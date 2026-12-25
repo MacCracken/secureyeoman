@@ -26,7 +26,7 @@ no source change: 9 unit + 48 backend + 13 UI passed on the old pins and again o
 - 🟡 **`--emit-js` drops the space between JSX text and what stands next to it.** `<p>Hi {name}</p>` is emitted as
   `h("p", null, "Hi", name)`, with exit 0; the page read "Sign into add notes". `web/app.tsx` writes such texts as
   `{" to add notes"}`. Texts on several lines keep their indentation, and `&amp;` stays as written. *(Filed 2026-12-25 —
-  cyrius, `2026-12-25-yeo-cy-test-emit-js-drops-spaces-in-jsx-text.md`. Not fixed yet.)*
+  cyrius, `2026-12-25-yeo-cy-test-emit-js-drops-spaces-in-jsx-text.md`; placed there in 6.8.4.)*
 - 🟡 **patra and ai-hwaccel both define `_hex_digit`, with opposite meanings.** patra's (`src/jsonl.cyr:70`) turns a value
   into a character; ai-hwaccel's (`src/detect/platform.cyr:210`, in 2.6.0) turns a character into a value, or -1. The
   arity is the same, so the last definition wins with a warning. Linked together, patra's JSON escape of the bytes
@@ -49,21 +49,28 @@ no source change: 9 unit + 48 backend + 13 UI passed on the old pins and again o
   the text's first page, set to itself. With a length of 4 GiB, `SELECT body FROM t` took 4 GiB of memory and 13 s.
   *(Fixed in patra 1.17.5, by its changelog and source: a length is held to the pages the file has. That release needs
   cyrius 6.8, so it was not run here.)*
-- 🟡 **patra's ordered walk always starts at the newest entry.** `WHERE seq < ? ORDER BY seq DESC LIMIT 200` passes over all
-  newer rows first, so reading a table page by page is quadratic: 0.2, 0.8 and 3.5 s for 10,000, 20,000 and 40,000 rows. With
-  a lower bound as well (`AND seq >= ?`) it takes the index's range instead: 0.07, 0.12 and 0.33 s. The audit chain is read
-  that way. *(To file — patra; not filed. The walk is the same in the source of 1.17.7.)*
-- 🟡 **cyrius's TLS takes a private key for PEM only when its first byte is a dash.** With one line of text before
-  `-----BEGIN`, as `openssl pkcs12` writes it, the server starts and every handshake fails, without a word
-  (`_tn_load_privkey`, `lib/tls_native_hs13.cyr:1560`). The probe cuts such text off, and refuses a key that is not
-  the certificate's. *(To file — cyrius; not filed.)*
+- 🟡 **patra's ordered walk starts at the end of the index, not at the `WHERE`'s bound.** `WHERE seq < ? ORDER BY seq DESC
+  LIMIT 200` visits the newer rows first. After about half a scan's pages it gives up, scans the table and sorts every match,
+  so reading a table page by page is quadratic: 0.2, 0.8 and 3.5 s for 10,000, 20,000 and 40,000 rows. Ascending order is slow
+  in the same way. A range of fewer than 1,024 rows is looked up in the index instead, so with `AND seq >= ?` 1,000 below the
+  cursor it took 0.07, 0.12 and 0.33 s. The audit chain is read that way. The answers are correct either way. *(Filed
+  2026-12-25 — patra, `2026-12-25-yeo-cy-test-ordered-walk-starts-at-the-where-bound.md`, with a tested patch. 1.17.7 is the
+  same.)*
+- 🟡 **cyrius's TLS takes a private key for PEM only when its first byte is a dash.** A line of text before `-----BEGIN`, as
+  `openssl pkcs12` writes it, is enough to have the key refused, and so is a blank first line or a byte order mark
+  (`_tn_load_privkey`, `lib/tls_native_hs13.cyr:1560`). The probe cuts such text off. *(To fix — cyrius, one or two lines and a
+  test row; not filed.)*
+- 🟡 **sandhi's TLS server starts with a certificate or key it cannot use.** It listens, drops every handshake and logs
+  nothing, although cyrius reports the refusal. A PEM certificate is such a case: two comments in sandhi allow it, and only
+  DER works. The probe turns its certificate into DER and checks the pair before it starts. *(Filed 2026-12-25 — sandhi,
+  `2026-12-25-yeo-cy-test-tls-server-starts-with-unusable-credentials.md`.)*
 - 🟡 **`cyrius deps` builds or does not build depending on the order of the `[deps.*]` tables.** A thin profile is left
   out when the full library is already in `lib/`, but the check looks only at what has been copied so far. With
   `[deps.sandhi]` (`dist/sandhi-server.cyr`, 1.14.10) before `[deps.kavach]` (`dist/kavach.cyr`, 3.14.9, whose `.deps` lists
-  `sandhi`), `lib/` gets both sandhis: 314 duplicate functions, then `const '_SANDHI_CONN_OWN_FL' is declared twice`.
-  With the two tables swapped, a program that prints one line builds and runs. The check is
-  `_dep_stdlib_seen_has(dep)` in cyrius's `cbt/deps/stdlib.cyr`. The probe does not use kavach. *(To file — cyrius; not
-  filed.)*
+  `sandhi`), `lib/` gets both sandhis on 6.7.24: 314 duplicate functions, and a const and two traits declared twice. With the
+  two tables swapped, a program that prints one line builds and runs. Naming the package in `[deps] stdlib` cures it too. The
+  probe does not use kavach. *(Filed 2026-12-25 — cyrius,
+  `2026-12-25-yeo-cy-test-deps-table-order-vendors-a-thin-profile-beside-its-fold.md`. 6.8.3 is the same.)*
 - 🟡 **szal 2.3.3's only bundle does not compile.** `dist/szal-mcp.cyr` defines a 2-argument `_fs_entry`, and since cyrius
   6.7.22 `lib/fs.cyr` has a 7-argument one: *"duplicate fn '_fs_entry' disagrees about arity"*. Renaming it in a copy is
   enough. *(To file — szal; not filed.)*
@@ -71,13 +78,15 @@ no source change: 9 unit + 48 backend + 13 UI passed on the old pins and again o
   newer (fixed in 2.13.1). A consumer of `dist/bote.cyr` has to name majra 2.13.1 in its own manifest. *(Not
   filed: on 2026-12-25 bote's working copy already names 2.13.1, uncommitted.)*
 - 🟡 **sandhi has no limit on how slowly a client may take an answer.** `request_ms` ends with the request. `idle_ms` also
-  limits each send, but only while the kernel can pass nothing on. Four clients with a receive buffer of 2,048 bytes
-  (`SO_RCVBUF`) that each read 3,000 bytes of a 2.8 MB answer every 2 s held all four workers of the plaintext pool: a fifth
-  had no answer when it gave up after 45 s. An option for the whole answer, like `request_ms`, would close it. *(To file —
-  sandhi; not filed.)*
-- 🔵 **sandhi's router has no HEAD.** It answers 405 on a route registered for GET, where axum answers with the headers
-  alone. The port copies sy-core's rule that HEAD counts as a read, and no request can reach it. *(To file — sandhi; not
-  filed.)*
+  limits each send, but only while the kernel can pass nothing on; the source says that is so for streaming handlers. Four
+  clients that each read 3,000 bytes of a 2.8 MB answer every 2 s held all four workers of the plaintext pool: a fifth had no
+  answer when it gave up after 45 s. A TLS pool is held as well, one such client is enough in `run_async`, and its stop then
+  takes longer than sandhi's guide says. `max_conns_per_peer` limits what one address can hold. *(Filed 2026-12-25 — sandhi,
+  `2026-12-25-yeo-cy-test-no-time-limit-on-an-answer.md`. 1.14.13 is the same.)*
+- 🔵 **sandhi's router does not answer HEAD on a GET route, and its 405 names no `Allow`.** axum answers such a HEAD with the
+  headers alone. A HEAD route can be registered, but no public call sends GET's `Content-Length` without the body. The port
+  copies sy-core's rule that HEAD counts as a read, and registers no HEAD route, so no request reaches it. *(Filed 2026-12-25 —
+  sandhi, `2026-12-25-yeo-cy-test-router-405-without-allow-and-no-answer-to-head.md`.)*
 
 Older items, re-checked by running them on 6.7.24:
 
