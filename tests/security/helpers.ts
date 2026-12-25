@@ -8,6 +8,9 @@ export {
   createTestStack,
   createTestGateway,
   loginAndGetToken,
+  setupTestDb,
+  teardownTestDb,
+  truncateAllTables,
   noopLogger,
   TEST_SIGNING_KEY,
   TEST_TOKEN_SECRET,
@@ -24,11 +27,7 @@ export function authHeaders(token: string): Record<string, string> {
   };
 }
 
-export async function injectGet(
-  app: FastifyInstance,
-  url: string,
-  token?: string,
-) {
+export async function injectGet(app: FastifyInstance, url: string, token?: string) {
   return app.inject({
     method: 'GET',
     url,
@@ -40,7 +39,7 @@ export async function injectPost(
   app: FastifyInstance,
   url: string,
   payload: unknown,
-  token?: string,
+  token?: string
 ) {
   return app.inject({
     method: 'POST',

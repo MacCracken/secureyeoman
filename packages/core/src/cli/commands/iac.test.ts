@@ -1,284 +1,193 @@
+import Fastify from 'fastify';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
+import type { IacManager } from '../../iac/iac-manager.js';
+import { registerIacRoutes } from '../../iac/iac-routes.js';
 import { iacCommand } from './iac.js';
-import type { CommandContext } from '../router.js';
 
-// Mock apiCall
-vi.mock('../utils.js', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../utils.js')>();
-  return {
-    ...mod,
-    apiCall: vi.fn(),
-  };
+const template = {
+  id: 'terraform/vpc',
+  name: 'VPC Setup',
+  tool: 'terraform',
+  cloudProvider: 'aws',
+  category: 'networking',
+  version: '1.2.0',
+  files: [{ path: 'main.tf', content: '', sha256: 'x' }],
+  valid: true,
+  validationErrors: [] as string[],
+};
+const broken = {
+  ...template,
+  id: 'helm/web',
+  name: 'Web',
+  tool: 'helm',
+  valid: false,
+  validationErrors: ['Chart.yaml is missing'],
+};
+const manager = {
+  listTemplates: vi.fn(async () => ({ items: [template, broken], total: 240 })),
+  getTemplate: vi.fn(async (id: string) => [template, broken].find((t) => t.id === id) ?? null),
+  syncFromGit: vi.fn(async () => ({ templates: [template], errors: [] as string[] })),
+  validateTemplate: vi.fn(async (id: string) => ({
+    valid: id === template.id,
+    errors: id === template.id ? [] : ['Chart.yaml is missing'],
+    warnings: ['No tags'],
+    tool: 'terraform',
+    fileCount: 1,
+    durationMs: 2,
+  })),
+  listDeployments: vi.fn(async () => [
+    {
+      id: 'iac-deploy-1',
+      templateId: template.id,
+      templateName: 'VPC Setup',
+      status: 'applied',
+      deployedAt: Date.UTC(2026, 0, 2),
+    },
+  ]),
+  getRepoInfo: vi.fn(async () => ({
+    commitSha: 'abcdef0123',
+    branch: 'main',
+    shortSha: 'abcdef01',
+  })),
+};
+
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  const app = Fastify();
+  registerIacRoutes(app, { iacManager: manager as unknown as IacManager });
+  await app.ready();
+  server = servedBy(app);
 });
 
-import { apiCall } from '../utils.js';
-const mockApiCall = vi.mocked(apiCall);
+const iac = (...argv: string[]) => runCommand(iacCommand, argv, server);
 
-function makeCtx(argv: string[]): CommandContext & { out: string; err: string } {
-  const ctx = {
-    argv,
-    out: '',
-    err: '',
-    stdout: {
-      write: (s: string) => {
-        ctx.out += s;
-        return true;
-      },
-      isTTY: true,
-    } as any,
-    stderr: {
-      write: (s: string) => {
-        ctx.err += s;
-        return true;
-      },
-    } as any,
-  };
-  return ctx;
-}
+/** One call of every subcommand. */
+const CALLS = [
+  ['templates'],
+  ['show', template.id],
+  ['sync'],
+  ['validate', template.id],
+  ['deployments'],
+  ['repo'],
+];
 
-describe('iac CLI command', () => {
-  beforeEach(() => {
-    mockApiCall.mockReset();
-  });
-
-  it('shows help with -h', async () => {
-    const ctx = makeCtx(['-h']);
-    const code = await iacCommand.run(ctx);
+describe('iac', () => {
+  it.each(['-h', '--help'])('shows help with %s', async (flag) => {
+    const { code, out } = await iac(flag);
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
-    expect(ctx.out).toContain('templates');
-    expect(ctx.out).toContain('deployments');
+    expect(out).toContain('validate <templateId>');
   });
 
-  it('shows help with --help', async () => {
-    const ctx = makeCtx(['--help']);
-    const code = await iacCommand.run(ctx);
+  it.each([[[]], [['unknown']]])('refuses the subcommand of %j', async (argv: string[]) => {
+    const { code, err } = await iac(...argv);
+    expect(code).toBe(1);
+    expect(err).toContain('Unknown subcommand');
+  });
+
+  it.each(CALLS)('sends the token and prints the answer as JSON: %s', async (...argv) => {
+    const { code, out, requests } = await iac(...argv, '--token', 'jwt', '--json');
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
+    expect(requests[0]!.headers.Authorization).toBe('Bearer jwt');
+    expect(() => JSON.parse(out)).not.toThrow();
   });
 
-  it('returns error for unknown subcommand', async () => {
-    const ctx = makeCtx(['unknown']);
-    const code = await iacCommand.run(ctx);
+  it.each(CALLS)('prints why the server refused: %s', async (...argv) => {
+    const { code, err } = await runCommand(iacCommand, argv, () =>
+      gatewayError(500, 'Internal Server Error', 'Git pull failed: no remote')
+    );
     expect(code).toBe(1);
-    expect(ctx.err).toContain('Unknown subcommand');
+    expect(err).toContain('Git pull failed: no remote (HTTP 500)');
   });
 
-  it('returns error for no subcommand', async () => {
-    const ctx = makeCtx([]);
-    const code = await iacCommand.run(ctx);
+  it('lists the templates, and says that there are more', async () => {
+    const { out } = await iac('templates');
+    expect(out).toContain('IaC Templates (2 of 240)');
+    expect(out).toContain('terraform/vpc  VPC Setup  [terraform, aws]');
+    expect(out).toMatch(/helm\/web .*invalid/);
+    expect(manager.listTemplates).toHaveBeenCalledWith(expect.objectContaining({ limit: 200 }));
+  });
+
+  it('says that there are no templates and no deployments', async () => {
+    manager.listTemplates.mockResolvedValueOnce({ items: [], total: 0 });
+    manager.listDeployments.mockResolvedValueOnce([]);
+    expect((await iac('templates')).out).toContain('No templates found');
+    expect((await iac('deployments')).out).toContain('No deployments found');
+  });
+
+  it('shows a template and what is wrong with it', async () => {
+    const shown = await iac('show', template.id);
+    expect(shown.code).toBe(0);
+    expect(shown.out).toMatch(/Tool: +terraform/);
+    expect(shown.out).toMatch(/Cloud: +aws/);
+    expect(shown.out).toMatch(/Valid: +yes/);
+    expect((await iac('show', broken.id)).out).toContain('Chart.yaml is missing');
+  });
+
+  it('counts what a sync brought', async () => {
+    const { code, out } = await iac('sync');
+    expect(code).toBe(0);
+    expect(out).toMatch(/Templates synced: 1\n/);
+  });
+
+  it.each([[[]], [['--json']]])('fails when a sync found errors %j', async (flags: string[]) => {
+    manager.syncFromGit.mockResolvedValueOnce({
+      templates: [template, broken],
+      errors: ['helm/web: Chart.yaml is missing'],
+    });
+    const { code, out } = await iac('sync', ...flags);
     expect(code).toBe(1);
+    expect(out).toContain('helm/web: Chart.yaml is missing');
   });
 
-  // ── templates ──────────────────────────────────────────────────────────
-
-  describe('templates', () => {
-    it('displays templates', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          templates: [{ id: 'tpl-1', name: 'VPC Setup', provider: 'aws', status: 'active' }],
-        },
-      } as any);
-      const ctx = makeCtx(['templates']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('IaC Templates');
-      expect(ctx.out).toContain('tpl-1');
-      expect(ctx.out).toContain('VPC Setup');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { templates: [{ id: 'tpl-1' }] },
-      } as any);
-      const ctx = makeCtx(['--json', 'templates']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ templates: [{ id: 'tpl-1' }] });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['templates']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch templates');
-    });
+  it('says that sync needs a license', async () => {
+    const { code, err } = await runCommand(iacCommand, ['sync'], () =>
+      Response.json({ error: 'x', feature: 'compliance_governance' }, { status: 402 })
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('requires an Enterprise license (feature: compliance_governance)');
   });
 
-  // ── show ───────────────────────────────────────────────────────────────
-
-  describe('show', () => {
-    it('displays template details', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          template: {
-            id: 'tpl-1',
-            name: 'VPC Setup',
-            provider: 'aws',
-            status: 'active',
-            version: '1.2.0',
-          },
-        },
-      } as any);
-      const ctx = makeCtx(['show', 'tpl-1']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Template Details');
-      expect(ctx.out).toContain('tpl-1');
-      expect(ctx.out).toContain('VPC Setup');
-      expect(ctx.out).toContain('1.2.0');
-    });
-
-    it('returns error when templateId is missing', async () => {
-      const ctx = makeCtx(['show']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'not found' } } as any);
-      const ctx = makeCtx(['show', 'bad-id']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch template');
-    });
+  it('validates a template', async () => {
+    const { code, out } = await iac('validate', template.id);
+    expect(code).toBe(0);
+    expect(out).toMatch(/Valid: +yes/);
+    expect(out).toContain('No tags');
   });
 
-  // ── sync ───────────────────────────────────────────────────────────────
-
-  describe('sync', () => {
-    it('syncs templates successfully', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { synced: 5 },
-      } as any);
-      const ctx = makeCtx(['sync']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Sync Complete');
-      expect(ctx.out).toContain('5');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['sync']);
-      const code = await iacCommand.run(ctx);
+  it.each([[[]], [['--json']]])(
+    'fails when the template is invalid %j',
+    async (flags: string[]) => {
+      const { code, out } = await iac('validate', broken.id, ...flags);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to sync templates');
-    });
+      expect(out).toContain('Chart.yaml is missing');
+    }
+  );
+
+  it('lists the deployments with their time', async () => {
+    const { out } = await iac('deployments');
+    expect(out).toContain('iac-deploy-1  VPC Setup  applied  2026-01-02 00:00:00');
   });
 
-  // ── validate ───────────────────────────────────────────────────────────
-
-  describe('validate', () => {
-    it('validates a template successfully', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { valid: true, errors: [] },
-      } as any);
-      const ctx = makeCtx(['validate', 'tpl-1']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Validation Result');
-    });
-
-    it('returns error when templateId is missing', async () => {
-      const ctx = makeCtx(['validate']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'invalid' } } as any);
-      const ctx = makeCtx(['validate', 'bad-id']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Validation failed');
-    });
+  it('shows branch and commit of the repository', async () => {
+    const { out } = await iac('repo');
+    expect(out).toMatch(/Branch: +main/);
+    expect(out).toMatch(/Commit: +abcdef0123/);
   });
 
-  // ── deployments ────────────────────────────────────────────────────────
-
-  describe('deployments', () => {
-    it('displays deployments', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          deployments: [
-            { id: 'dep-1', templateId: 'tpl-1', status: 'deployed', createdAt: '2026-03-08' },
-          ],
-        },
-      } as any);
-      const ctx = makeCtx(['deployments']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('IaC Deployments');
-      expect(ctx.out).toContain('dep-1');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['deployments']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch deployments');
-    });
+  it.each(['show', 'validate'])('asks for the template of %s', async (sub) => {
+    const { code, err, requests } = await iac(sub);
+    expect(code).toBe(1);
+    expect(err).toContain(`Usage: secureyeoman iac ${sub}`);
+    expect(requests).toEqual([]);
   });
 
-  // ── repo ───────────────────────────────────────────────────────────────
-
-  describe('repo', () => {
-    it('displays repo configuration', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          repo: {
-            url: 'https://github.com/org/iac-templates.git',
-            branch: 'main',
-            path: '/templates',
-          },
-        },
-      } as any);
-      const ctx = makeCtx(['repo']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Git Repository Configuration');
-      expect(ctx.out).toContain('https://github.com/org/iac-templates.git');
-      expect(ctx.out).toContain('main');
+  it('reports a server that is not there', async () => {
+    const { code, err } = await runCommand(iacCommand, ['templates'], () => {
+      throw new Error('Network error');
     });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['repo']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch repo configuration');
-    });
-  });
-
-  // ── error catch block ─────────────────────────────────────────────────
-
-  describe('error handling', () => {
-    it('catches thrown errors', async () => {
-      mockApiCall.mockRejectedValue(new Error('Network error'));
-      const ctx = makeCtx(['templates']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Network error');
-    });
-
-    it('catches non-Error thrown values', async () => {
-      mockApiCall.mockRejectedValue('string error');
-      const ctx = makeCtx(['templates']);
-      const code = await iacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('string error');
-    });
+    expect(code).toBe(1);
+    expect(err).toContain('Network error');
   });
 });

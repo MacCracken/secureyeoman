@@ -258,36 +258,14 @@ describe('UsersSettings', () => {
 
     await user.type(screen.getByPlaceholderText('user@example.com'), 'new@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'New User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'secret123');
 
     await user.click(screen.getByRole('button', { name: 'Create' }));
 
     await waitFor(() => {
-      expect(mockCreateUser).toHaveBeenCalledWith(
-        expect.objectContaining({
-          email: 'new@test.com',
-          displayName: 'New User',
-          password: 'secret123',
-          isAdmin: false,
-        })
-      );
-    });
-  });
-
-  it('sets isAdmin when checkbox is ticked in create form', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-    await user.click(await screen.findByText('Add User'));
-
-    await user.type(screen.getByPlaceholderText('user@example.com'), 'admin@test.com');
-    await user.type(screen.getByPlaceholderText('Jane Doe'), 'Admin User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
-    await user.click(screen.getByLabelText('Admin'));
-
-    await user.click(screen.getByRole('button', { name: 'Create' }));
-
-    await waitFor(() => {
-      expect(mockCreateUser).toHaveBeenCalledWith(expect.objectContaining({ isAdmin: true }));
+      expect(mockCreateUser.mock.lastCall?.[0]).toEqual({
+        email: 'new@test.com',
+        displayName: 'New User',
+      });
     });
   });
 
@@ -298,7 +276,6 @@ describe('UsersSettings', () => {
 
     await user.type(screen.getByPlaceholderText('user@example.com'), 'new@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'New User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
 
     await user.click(screen.getByRole('button', { name: 'Create' }));
 
@@ -315,7 +292,6 @@ describe('UsersSettings', () => {
 
     await user.type(screen.getByPlaceholderText('user@example.com'), 'dup@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'Dup User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
 
     await user.click(screen.getByRole('button', { name: 'Create' }));
 
@@ -332,7 +308,6 @@ describe('UsersSettings', () => {
 
     await user.type(screen.getByPlaceholderText('user@example.com'), 'new@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'New User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
 
     await user.click(screen.getByRole('button', { name: 'Create' }));
 
@@ -400,30 +375,6 @@ describe('UsersSettings', () => {
       expect(mockUpdateUser).toHaveBeenCalledWith(
         'user-1',
         expect.objectContaining({ displayName: 'Alice Updated' })
-      );
-    });
-  });
-
-  it('calls updateUser with toggled admin status', async () => {
-    const user = userEvent.setup();
-    mockFetchUsers.mockResolvedValue({ users: SAMPLE_USERS });
-    renderComponent();
-
-    await screen.findByText('Bob');
-    const editButtons = screen.getAllByTitle('Edit user');
-    // Click edit on Bob (index 1)
-    await user.click(editButtons[1]);
-
-    // Bob is not admin, toggle admin checkbox
-    const adminCheckbox = screen.getByLabelText('Admin');
-    await user.click(adminCheckbox);
-
-    await user.click(screen.getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => {
-      expect(mockUpdateUser).toHaveBeenCalledWith(
-        'user-2',
-        expect.objectContaining({ isAdmin: true })
       );
     });
   });

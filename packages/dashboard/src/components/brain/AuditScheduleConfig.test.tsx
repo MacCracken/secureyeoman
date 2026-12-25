@@ -120,8 +120,7 @@ describe('AuditScheduleConfig', () => {
 
   it('renders three Save buttons', async () => {
     renderComponent();
-    await screen.findByText('Audit Schedules');
-    const saveButtons = screen.getAllByText('Save');
+    const saveButtons = await screen.findAllByText('Save');
     expect(saveButtons).toHaveLength(3);
   });
 
@@ -171,6 +170,25 @@ describe('AuditScheduleConfig', () => {
       expect(inputs[1]).toHaveValue('0 0 * * 6');
       expect(inputs[2]).toHaveValue('0 4 15 * *');
     });
+  });
+
+  it('offers no schedule to save when the server has none', async () => {
+    mockFetchAuditSchedules.mockRejectedValue(new Error('Not Found'));
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent('not available: Not Found');
+    expect(screen.queryByText('Save')).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText('Cron expression')).not.toBeInTheDocument();
+  });
+
+  it('keeps a schedule that was refused, and shows why', async () => {
+    mockUpdateAuditSchedule.mockRejectedValue(new Error('Invalid cron expression'));
+    renderComponent();
+    const [daily] = await screen.findAllByPlaceholderText('Cron expression');
+    await userEvent.clear(daily);
+    await userEvent.type(daily, 'often');
+    await userEvent.click(screen.getAllByText('Save')[0]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid cron expression');
+    expect(daily).toHaveValue('often');
   });
 
   it('highlights the active preset button with primary styling', async () => {

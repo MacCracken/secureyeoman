@@ -22,11 +22,11 @@ vi.mock('../api/client', () => ({
   getAccessToken: vi.fn(() => null),
 }));
 
+const socket = vi.hoisted(() => ({ connected: false, lastMessage: null as unknown }));
 vi.mock('../hooks/useWebSocket', () => ({
   useWebSocket: () => ({
-    connected: false,
+    ...socket,
     reconnecting: false,
-    lastMessage: null,
     send: vi.fn(),
     subscribe: vi.fn(),
     unsubscribe: vi.fn(),
@@ -341,6 +341,36 @@ describe('AgentWorldWidget', () => {
       expect(screen.getByText('Alice')).toBeInTheDocument();
       expect(screen.getByText('Bob')).toBeInTheDocument();
     });
+  });
+
+  it('follows the live updates of tasks and personalities', async () => {
+    const show = (name: string) => {
+      mockFetchPersonalities.mockResolvedValue({
+        personalities: [makePersonality({ id: 'p-1', name })],
+      });
+    };
+    show('Alice');
+    renderWidget();
+    expect(await screen.findByText('Alice')).toBeInTheDocument();
+
+    // The gateway says that one has changed, not what it is now
+    show('Alicia');
+    Object.assign(socket, {
+      connected: true,
+      lastMessage: { channel: 'soul', payload: { event: 'updated', type: 'personality' } },
+    });
+    expect(await screen.findByText('Alicia')).toBeInTheDocument();
+
+    const task = makeTask({ name: 'write report', personalityId: 'p-1' });
+    socket.lastMessage = { channel: 'tasks', payload: { tasks: [task], total: 1 } };
+    expect(await screen.findByText('write report')).toBeInTheDocument();
+
+    // Nothing says that the task is over when the connection is gone
+    socket.connected = false;
+    await waitFor(() => {
+      expect(screen.queryByText('write report')).not.toBeInTheDocument();
+    });
+    socket.lastMessage = null;
   });
 
   it('respects maxAgents cap', async () => {

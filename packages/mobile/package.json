@@ -1,7 +1,7 @@
 {
   "name": "@secureyeoman/mobile",
   "version": "0.5.5",
-  "description": "SecureYeoman mobile app — Capacitor v8 shell",
+  "description": "SecureYeoman mobile app — Capacitor v9 shell",
   "private": true,
   "scripts": {
     "sync": "cap sync",
@@ -11,14 +11,14 @@
     "add:android": "cap add android"
   },
   "dependencies": {
-    "@capacitor/android": "^8",
-    "@capacitor/core": "^8",
-    "@capacitor/ios": "^8"
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/ios": "^9.2.1"
   },
   "devDependencies": {
-    "@capacitor/cli": "^8",
-    "typescript": "^5",
-    "vite": "^6.4.3",
-    "vitest": "^4.1.11"
+    "@capacitor/cli": "^9.2.1",
+    "@typescript/native": "npm:typescript@^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
   }
 }

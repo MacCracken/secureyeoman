@@ -5,7 +5,17 @@
  */
 
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, apiCall, colorContext } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+  colorContext,
+  formatCount,
+  formatTime,
+  handleLicenseError,
+  LONG_TIMEOUT_MS,
+} from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman iac <subcommand> [options]
@@ -13,14 +23,14 @@ Usage: secureyeoman iac <subcommand> [options]
 Subcommands:
   templates                List IaC templates
   show <templateId>        Show template details
-  sync                     Sync templates from Git repository
-  validate <templateId>    Validate a template
-  deployments              List deployment records
-  repo                     Show Git repository configuration
+  sync                     Sync templates from Git repository (exit code 1 on errors in them)
+  validate <templateId>    Validate a template (exit code 1 if it is not valid)
+  deployments              List deployment records, newest first
+  repo                     Show branch and commit of the Git repository
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
@@ -79,24 +89,24 @@ async function runTemplates(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/iac/templates', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch templates\n');
+  const res = await apiCall(baseUrl, '/api/v1/iac/templates?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch templates: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const templates = (res.data as any)?.templates ?? [];
+  const { items: templates, total } = res.data as any;
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('IaC Templates')} (${templates.length})\n\n`);
+  ctx.stdout.write(`\n  ${c.bold('IaC Templates')} (${formatCount(templates.length, total)})\n\n`);
   if (templates.length === 0) {
     ctx.stdout.write('  No templates found.\n');
   } else {
     for (const t of templates) {
       ctx.stdout.write(
-        `  ${c.cyan(t.id)}  ${t.name ?? ''}  [${t.provider ?? ''}]  ${t.status ?? ''}\n`
+        `  ${c.cyan(t.id)}  ${t.name}  [${t.tool}, ${t.cloudProvider}]  ${t.valid ? '' : c.red('invalid')}\n`
       );
     }
   }
@@ -118,23 +128,28 @@ async function runShow(
     ctx.stderr.write('Usage: secureyeoman iac show <templateId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/iac/templates/${templateId}`, { token });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to fetch template: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(baseUrl, `/api/v1/iac/templates/${encodeURIComponent(templateId)}`, {
+    token,
+  });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch template: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const t = (res.data as any)?.template ?? res.data;
+  const t = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Template Details')}\n\n`);
-  ctx.stdout.write(`  ID:        ${t.id ?? ''}\n`);
-  ctx.stdout.write(`  Name:      ${t.name ?? ''}\n`);
-  ctx.stdout.write(`  Provider:  ${t.provider ?? ''}\n`);
-  ctx.stdout.write(`  Status:    ${t.status ?? ''}\n`);
-  ctx.stdout.write(`  Version:   ${t.version ?? ''}\n`);
+  ctx.stdout.write(`  ID:        ${t.id}\n`);
+  ctx.stdout.write(`  Name:      ${t.name}\n`);
+  ctx.stdout.write(`  Tool:      ${t.tool}\n`);
+  ctx.stdout.write(`  Cloud:     ${t.cloudProvider}\n`);
+  ctx.stdout.write(`  Category:  ${t.category}\n`);
+  ctx.stdout.write(`  Version:   ${t.version}\n`);
+  ctx.stdout.write(`  Valid:     ${t.valid ? c.green('yes') : c.red('no')}\n`);
+  for (const error of t.validationErrors) ctx.stdout.write(`    - ${error}\n`);
   ctx.stdout.write('\n');
   return 0;
 }
@@ -147,21 +162,29 @@ async function runSync(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/iac/sync', { method: 'POST', token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to sync templates\n');
+  const res = await apiCall(baseUrl, '/api/v1/iac/sync', {
+    method: 'POST',
+    token,
+    timeoutMs: LONG_TIMEOUT_MS,
+  });
+  if (!res.ok) {
+    if (handleLicenseError(res, ctx.stderr)) return 1;
+    ctx.stderr.write(`Failed to sync templates: ${apiErrorMessage(res)}\n`);
     return 1;
   }
+  const data = res.data as any;
+  const exitCode = data.errorCount > 0 ? 1 : 0;
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
+    return exitCode;
   }
-  const data = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Sync Complete')}\n\n`);
-  ctx.stdout.write(`  Templates synced: ${data?.synced ?? 0}\n`);
+  ctx.stdout.write(`  Templates synced: ${data.templateCount}\n`);
+  ctx.stdout.write(`  Errors:           ${data.errorCount}\n`);
+  for (const error of data.errors) ctx.stdout.write(`    - ${error}\n`);
   ctx.stdout.write('\n');
-  return 0;
+  return exitCode;
 }
 
 // ── validate ──────────────────────────────────────────────────────────────────
@@ -183,17 +206,17 @@ async function runValidate(
     token,
     body: { templateId },
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Validation failed: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Validation failed: ${apiErrorMessage(res)}\n`);
     return 1;
   }
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
-  }
   const data = res.data as any;
+  const { valid } = data;
+  if (jsonOutput) {
+    ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
+    return valid ? 0 : 1;
+  }
   const c = colorContext(ctx.stdout);
-  const valid = data?.valid;
   ctx.stdout.write(`\n  ${c.bold('Validation Result')}\n\n`);
   ctx.stdout.write(`  Valid:   ${valid ? c.green('yes') : c.red('no')}\n`);
   if (data?.errors?.length) {
@@ -202,8 +225,14 @@ async function runValidate(
       ctx.stdout.write(`    - ${e}\n`);
     }
   }
+  if (data?.warnings?.length) {
+    ctx.stdout.write(`  Warnings: ${data.warnings.length}\n`);
+    for (const w of data.warnings) {
+      ctx.stdout.write(`    - ${w}\n`);
+    }
+  }
   ctx.stdout.write('\n');
-  return 0;
+  return valid ? 0 : 1;
 }
 
 // ── deployments ───────────────────────────────────────────────────────────────
@@ -214,16 +243,16 @@ async function runDeployments(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/iac/deployments', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch deployments\n');
+  const res = await apiCall(baseUrl, '/api/v1/iac/deployments?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch deployments: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const deployments = (res.data as any)?.deployments ?? [];
+  const { deployments } = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('IaC Deployments')} (${deployments.length})\n\n`);
   if (deployments.length === 0) {
@@ -231,7 +260,7 @@ async function runDeployments(
   } else {
     for (const d of deployments) {
       ctx.stdout.write(
-        `  ${c.cyan(d.id)}  ${d.templateId ?? ''}  ${d.status ?? ''}  ${d.createdAt ?? ''}\n`
+        `  ${c.cyan(d.id)}  ${d.templateName}  ${d.status}  ${formatTime(d.deployedAt)}\n`
       );
     }
   }
@@ -248,20 +277,19 @@ async function runRepo(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/iac/repo', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch repo configuration\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch repo: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const repo = (res.data as any)?.repo ?? res.data;
+  const repo = res.data as any;
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Git Repository Configuration')}\n\n`);
-  ctx.stdout.write(`  URL:     ${repo?.url ?? ''}\n`);
-  ctx.stdout.write(`  Branch:  ${repo?.branch ?? ''}\n`);
-  ctx.stdout.write(`  Path:    ${repo?.path ?? ''}\n`);
+  ctx.stdout.write(`\n  ${c.bold('Git Repository')}\n\n`);
+  ctx.stdout.write(`  Branch:  ${repo.branch}\n`);
+  ctx.stdout.write(`  Commit:  ${repo.commitSha || c.dim('none, is the repository set up?')}\n`);
   ctx.stdout.write('\n');
   return 0;
 }

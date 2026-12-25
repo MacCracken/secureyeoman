@@ -218,18 +218,20 @@ export class RiskAssessmentStorage extends PgBaseStorage {
     total: number;
   }> {
     const { limit = 50, offset = 0, status } = opts;
-    const where = status ? `WHERE status = $3` : '';
-    const params: unknown[] = [limit, offset];
-    if (status) params.push(status);
+    // First in both statements, so that it is $1 in both
+    const where = status ? `WHERE status = $1` : '';
+    const params: unknown[] = status ? [status] : [];
+    const next = params.length + 1;
 
     const [rows, countRow] = await Promise.all([
       this.queryMany<AssessmentRow>(
-        `SELECT * FROM risk.assessments ${where} ORDER BY created_at DESC LIMIT $1 OFFSET $2`,
-        params
+        `SELECT * FROM risk.assessments ${where}
+         ORDER BY created_at DESC LIMIT $${next} OFFSET $${next + 1}`,
+        [...params, limit, offset]
       ),
       this.queryOne<{ count: string }>(
         `SELECT COUNT(*) AS count FROM risk.assessments ${where}`,
-        status ? [status] : []
+        params
       ),
     ]);
 

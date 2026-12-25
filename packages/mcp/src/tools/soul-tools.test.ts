@@ -99,41 +99,6 @@ describe('soul-tools', () => {
     });
   });
 
-  describe('skill_execute', () => {
-    it('calls POST /api/v1/soul/skills/:id/execute', async () => {
-      const client = mockClient({
-        post: vi.fn().mockResolvedValue({ output: 'done' }),
-      });
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerSoulTools(server, client, noopMiddleware());
-
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('skill_execute')!;
-      const result = await handler({ skillId: 's-1', input: { data: 'test' } });
-
-      expect(result.isError).toBeFalsy();
-      expect(client.post).toHaveBeenCalledWith('/api/v1/soul/skills/s-1/execute', {
-        input: { data: 'test' },
-      });
-    });
-
-    it('passes empty input when not provided', async () => {
-      const client = mockClient({
-        post: vi.fn().mockResolvedValue({ output: 'done' }),
-      });
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerSoulTools(server, client, noopMiddleware());
-
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('skill_execute')!;
-      await handler({ skillId: 's-1' });
-
-      expect(client.post).toHaveBeenCalledWith('/api/v1/soul/skills/s-1/execute', {
-        input: {},
-      });
-    });
-  });
-
   describe('error handling', () => {
     it('returns error when API call fails', async () => {
       const client = mockClient({

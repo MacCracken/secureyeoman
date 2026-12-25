@@ -1,4 +1,3 @@
-import type { PresenceUser } from '../../hooks/useCollabEditor.js';
 import {
   Folder,
   Settings,
@@ -14,10 +13,10 @@ import {
   Search,
   Keyboard,
 } from 'lucide-react';
-import { CollabPresence } from './CollabPresence.js';
 import { ModelWidget } from '../ModelWidget';
 import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import type { Personality } from '../../types';
 
 interface EditorTab {
   id: string;
@@ -39,7 +38,11 @@ interface EditorToolbarProps {
   splitView: boolean;
   memoryEnabled: boolean;
   modelInfo: { current: { model: string } } | undefined;
+  /** The personality in use, when it has a model of its own: the server answers with that. */
+  ownModelOf?: Pick<Personality, 'name' | 'defaultModel'>;
   runDisabled: boolean;
+  /** Why running code is not possible, if it never is on this server. */
+  runUnavailable?: string;
   renamingTabId: string | null;
   renameValue: string;
   onToggleExplorer: () => void;
@@ -61,8 +64,6 @@ interface EditorToolbarProps {
   onToggleGit?: () => void;
   showGitButton?: boolean;
   onToggleKeybindings?: () => void;
-  collabUsers?: PresenceUser[];
-  collabConnected?: boolean;
 }
 
 export function EditorToolbar({
@@ -76,7 +77,9 @@ export function EditorToolbar({
   splitView,
   memoryEnabled,
   modelInfo,
+  ownModelOf,
   runDisabled,
+  runUnavailable,
   renamingTabId,
   renameValue,
   onToggleExplorer,
@@ -98,8 +101,6 @@ export function EditorToolbar({
   onToggleGit,
   showGitButton,
   onToggleKeybindings,
-  collabUsers = [],
-  collabConnected = false,
 }: EditorToolbarProps) {
   const [modelOpen, setModelOpen] = useState(false);
   const modelBtnRef = useRef<HTMLButtonElement>(null);
@@ -219,9 +220,9 @@ export function EditorToolbar({
       </button>
       <button
         onClick={onRun}
-        disabled={runDisabled}
+        disabled={runDisabled || !!runUnavailable}
         className="btn-ghost text-xs px-2 sm:px-3! py-1.5 rounded-sm border hover:border-primary flex items-center gap-1"
-        title="Run code in terminal (Ctrl+Enter)"
+        title={runUnavailable ?? 'Run code in terminal (Ctrl+Enter)'}
       >
         <Play className="w-3 h-3" />
         <span className="hidden sm:inline">Run</span>
@@ -260,12 +261,13 @@ export function EditorToolbar({
         >
           <Cpu className="w-3.5 h-3.5" />
           <span className="hidden xl:inline max-w-[70px] truncate">
-            {modelInfo?.current.model ?? 'Model'}
+            {ownModelOf?.defaultModel?.model ?? modelInfo?.current.model ?? 'Model'}
           </span>
         </button>
         {modelOpen && (
           <div className="absolute right-0 top-full mt-1 z-50">
             <ModelWidget
+              ownModelOf={ownModelOf}
               onClose={() => {
                 setModelOpen(false);
               }}
@@ -289,9 +291,6 @@ export function EditorToolbar({
           <span className="hidden xl:inline">Git</span>
         </button>
       )}
-
-      {/* Collab presence */}
-      <CollabPresence users={collabUsers} connected={collabConnected} />
 
       {/* Chat toggle */}
       <button

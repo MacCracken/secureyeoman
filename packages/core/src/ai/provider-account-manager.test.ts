@@ -5,6 +5,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ProviderAccountManager } from './provider-account-manager.js';
 
+vi.mock('../logging/logger.js', () => ({ getLogger: () => ({ warn: vi.fn() }) }));
+
 const mockStorage = {
   createAccount: vi.fn(),
   getAccount: vi.fn(),
@@ -107,39 +109,41 @@ describe('ProviderAccountManager', () => {
   });
 
   describe('resolveApiKey', () => {
-    it('resolves by explicit accountId', async () => {
-      const account = makeAccount();
-      mockStorage.getAccount.mockResolvedValue(account);
-      mockSecretsManager.get.mockResolvedValue('sk-test');
+    const second = { id: 'acc-2', secretName: 'second', isDefault: false };
 
-      const result = await manager.resolveApiKey('anthropic', 'acc-1');
-      expect(result).toEqual({ apiKey: 'sk-test', accountId: 'acc-1' });
+    beforeEach(() => {
+      mockSecretsManager.get.mockImplementation(async (name: string) => `key of ${name}`);
     });
 
-    it('falls back to provider default', async () => {
-      const account = makeAccount();
-      mockStorage.getAccount.mockResolvedValue(null);
-      mockStorage.getDefaultAccount.mockResolvedValue(account);
-      mockSecretsManager.get.mockResolvedValue('sk-default');
-
-      const result = await manager.resolveApiKey('anthropic');
-      expect(result).toEqual({ apiKey: 'sk-default', accountId: 'acc-1' });
+    it.each([
+      ['the one asked for', [makeAccount(), makeAccount(second)], 'acc-2', 'acc-2'],
+      ['the default', [makeAccount(), makeAccount(second)], undefined, 'acc-1'],
+      ['the default, when the one asked for is gone', [makeAccount()], 'acc-3', 'acc-1'],
+      ['the only one', [makeAccount(second)], undefined, 'acc-2'],
+      [
+        'the default, when the one asked for is disabled',
+        [makeAccount(), makeAccount({ ...second, status: 'disabled' })],
+        'acc-2',
+        'acc-1',
+      ],
+    ])('takes %s', async (_, accounts, asked, expected) => {
+      mockStorage.getAccountsByProvider.mockResolvedValue(accounts);
+      const account = accounts.find(({ id }) => id === expected)!;
+      expect(await manager.resolveApiKey('anthropic', asked)).toMatchObject({
+        apiKey: `key of ${account.secretName}`,
+        accountId: expected,
+      });
     });
 
-    it('falls back to sole account', async () => {
-      const account = makeAccount();
-      mockStorage.getAccount.mockResolvedValue(null);
-      mockStorage.getDefaultAccount.mockResolvedValue(null);
-      mockStorage.getAccountsByProvider.mockResolvedValue([account]);
-      mockSecretsManager.get.mockResolvedValue('sk-sole');
-
-      const result = await manager.resolveApiKey('anthropic');
-      expect(result).toEqual({ apiKey: 'sk-sole', accountId: 'acc-1' });
+    it('does not choose among several without a default', async () => {
+      mockStorage.getAccountsByProvider.mockResolvedValue([
+        makeAccount({ isDefault: false }),
+        makeAccount(second),
+      ]);
+      expect(await manager.resolveApiKey('anthropic')).toBeNull();
     });
 
     it('returns null when no account found', async () => {
-      mockStorage.getAccount.mockResolvedValue(null);
-      mockStorage.getDefaultAccount.mockResolvedValue(null);
       mockStorage.getAccountsByProvider.mockResolvedValue([]);
 
       const result = await manager.resolveApiKey('anthropic');
@@ -147,8 +151,7 @@ describe('ProviderAccountManager', () => {
     });
 
     it('returns null when secret not found', async () => {
-      const account = makeAccount();
-      mockStorage.getAccount.mockResolvedValue(account);
+      mockStorage.getAccountsByProvider.mockResolvedValue([makeAccount()]);
       mockSecretsManager.get.mockResolvedValue(undefined);
 
       const result = await manager.resolveApiKey('anthropic', 'acc-1');

@@ -1,8 +1,8 @@
 /**
  * OpenAI GPT Provider
  *
- * Uses the `openai` package for chat completions.
- * Maps function_call/tool_calls to the unified ToolCall format.
+ * Uses the `openai` package for chat completions, and for the Responses API where a model
+ * takes tools only there. Maps function_call/tool_calls to the unified ToolCall format.
  */
 
 import OpenAI from 'openai';
@@ -17,6 +17,15 @@ import type {
   AIProviderName,
 } from '@secureyeoman/shared';
 import { BaseProvider, type ProviderConfig } from './base.js';
+import { mapOAIStream, parseArguments } from './oai-compat.js';
+import {
+  buildResponsesPayload,
+  collectResponse,
+  isReasoningModel,
+  mapResponsesStream,
+  needsResponsesApi,
+  type ResponsesEvent,
+} from './openai-responses.js';
 import {
   RateLimitError,
   TokenLimitError,
@@ -67,21 +76,17 @@ export class OpenAIProvider extends BaseProvider {
     }
   }
 
-  private isReasoningModel(model: string): boolean {
-    return /^o[13](-mini)?$/.test(model);
-  }
-
   private buildParams(
     model: string,
     messages: OpenAI.ChatCompletionMessageParam[],
     request: AIRequest,
     streaming: boolean
   ): Record<string, unknown> {
-    const reasoning = this.isReasoningModel(model);
+    const reasoning = isReasoningModel(model);
     const params: Record<string, unknown> = {
       model,
       messages,
-      max_tokens: this.resolveMaxTokens(request),
+      [reasoning ? 'max_completion_tokens' : 'max_tokens']: this.resolveMaxTokens(request),
       ...(request.tools?.length ? { tools: this.mapTools(request.tools) } : {}),
       ...(request.stopSequences?.length ? { stop: request.stopSequences } : {}),
     };
@@ -101,6 +106,9 @@ export class OpenAIProvider extends BaseProvider {
   protected async doChat(request: AIRequest): Promise<AIResponse> {
     try {
       const model = this.resolveModel(request);
+      if (needsResponsesApi(model, request)) {
+        return await collectResponse(this.streamResponses(model, request), model);
+      }
       const messages = this.mapMessages(request.messages);
       const params = this.buildParams(model, messages, request, false);
 
@@ -115,55 +123,44 @@ export class OpenAIProvider extends BaseProvider {
 
   async *chatStream(request: AIRequest): AsyncGenerator<AIStreamChunk, void, unknown> {
     const model = this.resolveModel(request);
-    const messages = this.mapMessages(request.messages);
-    const params = this.buildParams(model, messages, request, true);
-
     try {
+      if (needsResponsesApi(model, request)) {
+        yield* this.streamResponses(model, request);
+        return;
+      }
+      const messages = this.mapMessages(request.messages);
+      const params = this.buildParams(model, messages, request, true);
+
       const stream = await this.client.chat.completions.create(
         params as unknown as OpenAI.ChatCompletionCreateParamsStreaming
       );
 
-      let currentToolId = '';
-      let currentToolName = '';
-
       try {
-        for await (const chunk of stream as AsyncIterable<OpenAI.ChatCompletionChunk>) {
-          const delta = chunk.choices[0]?.delta;
-
-          if (delta?.content) {
-            yield { type: 'content_delta', content: delta.content };
-          }
-
-          if (delta?.tool_calls?.length) {
-            for (const tc of delta.tool_calls) {
-              if (tc.id) currentToolId = tc.id;
-              if (tc.function?.name) currentToolName = tc.function.name;
-              yield {
-                type: 'tool_call_delta',
-                toolCall: { id: currentToolId, name: currentToolName },
-              };
-            }
-          }
-
-          // Usage comes in the final chunk
-          if (chunk.usage) {
-            const usage = this.mapChunkUsage(chunk.usage);
-            yield { type: 'usage', usage };
-          }
-
-          if (chunk.choices[0]?.finish_reason) {
-            yield {
-              type: 'done',
-              stopReason: this.mapStopReason(chunk.choices[0].finish_reason),
-            };
-          }
-        }
+        yield* mapOAIStream(stream as AsyncIterable<OpenAI.ChatCompletionChunk>);
       } finally {
         // Cleanup: abort the OpenAI SDK stream if the consumer stopped iterating early
         stream.controller?.abort();
       }
     } catch (error) {
       throw this.mapError(error);
+    }
+  }
+
+  private async *streamResponses(
+    model: string,
+    request: AIRequest
+  ): AsyncGenerator<AIStreamChunk, void, unknown> {
+    const stream = await this.client.responses.create({
+      ...buildResponsesPayload(model, request, {
+        maxTokens: this.resolveMaxTokens(request),
+        temperature: this.resolveTemperature(request),
+      }),
+      stream: true,
+    } as OpenAI.Responses.ResponseCreateParamsStreaming);
+    try {
+      yield* mapResponsesStream(stream as AsyncIterable<ResponsesEvent>, model);
+    } finally {
+      stream.controller.abort();
     }
   }
 
@@ -222,16 +219,10 @@ export class OpenAIProvider extends BaseProvider {
     if (choice?.message.tool_calls) {
       for (const tc of choice.message.tool_calls) {
         if ('function' in tc) {
-          let args: Record<string, unknown>;
-          try {
-            args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-          } catch {
-            args = { _raw: tc.function.arguments };
-          }
           toolCalls.push({
             id: tc.id,
             name: tc.function.name,
-            arguments: args,
+            arguments: parseArguments(tc.function.arguments),
           });
         }
       }
@@ -253,15 +244,6 @@ export class OpenAIProvider extends BaseProvider {
       stopReason: this.mapStopReason(choice?.finish_reason),
       model,
       provider: 'openai',
-    };
-  }
-
-  private mapChunkUsage(usage: OpenAI.CompletionUsage): TokenUsage {
-    return {
-      inputTokens: usage.prompt_tokens ?? 0,
-      outputTokens: usage.completion_tokens ?? 0,
-      cachedTokens: 0,
-      totalTokens: usage.total_tokens ?? 0,
     };
   }
 

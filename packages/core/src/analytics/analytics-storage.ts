@@ -77,6 +77,7 @@ export interface UnextractedConversation {
   id: string;
   personality_id: string | null;
   title: string | null;
+  message_count: number;
 }
 
 // ── Storage class ────────────────────────────────────────────────────────────
@@ -152,8 +153,9 @@ export class AnalyticsStorage {
       negative: string;
       avg_score: number;
     }>(
+      // The day as text: a DATE arrives as a JavaScript Date
       `SELECT
-         DATE(analyzed_at) AS date,
+         TO_CHAR(DATE(analyzed_at), 'YYYY-MM-DD') AS date,
          COUNT(*) FILTER (WHERE sentiment = 'positive') AS positive,
          COUNT(*) FILTER (WHERE sentiment = 'neutral')  AS neutral,
          COUNT(*) FILTER (WHERE sentiment = 'negative') AS negative,
@@ -361,17 +363,27 @@ export class AnalyticsStorage {
     }));
   }
 
+  /** Those without entities that have never been read, or have grown since. */
   async getUnextractedConversations(limit: number): Promise<UnextractedConversation[]> {
     const { rows } = await this.pool.query<UnextractedConversation>(
-      `SELECT c.id, c.personality_id, c.title
+      `SELECT c.id, c.personality_id, c.title, c.message_count
        FROM   chat.conversations c
-       LEFT   JOIN analytics.conversation_entities ce ON ce.conversation_id = c.id
-       WHERE  ce.id IS NULL
+       WHERE  c.entities_message_count IS DISTINCT FROM c.message_count
+         AND  NOT EXISTS (
+                SELECT 1 FROM analytics.conversation_entities ce WHERE ce.conversation_id = c.id)
        ORDER  BY c.updated_at DESC
        LIMIT  $1`,
       [limit]
     );
     return rows;
+  }
+
+  /** Records that a conversation has been read for entities, whether it has any or not. */
+  async markExtracted(conversation: UnextractedConversation): Promise<void> {
+    await this.pool.query(
+      'UPDATE chat.conversations SET entities_message_count = $2 WHERE id = $1',
+      [conversation.id, conversation.message_count]
+    );
   }
 
   // ── Key Phrases ──────────────────────────────────────────────────────────
@@ -403,10 +415,15 @@ export class AnalyticsStorage {
     }[]
   ): Promise<void> {
     if (rows.length === 0) return;
+    // A model may list a phrase twice, and one INSERT cannot update a row twice
+    const merged = new Map<string, (typeof rows)[number]>();
+    for (const r of rows) {
+      const key = JSON.stringify([r.personalityId, r.phrase, r.windowStart]);
+      merged.set(key, { ...r, frequency: r.frequency + (merged.get(key)?.frequency ?? 0) });
+    }
     const values: unknown[] = [];
     const placeholders: string[] = [];
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!;
+    for (const [i, r] of [...merged.values()].entries()) {
       const off = i * 5;
       placeholders.push(`($${off + 1}, $${off + 2}, $${off + 3}, $${off + 4}, $${off + 5}, NOW())`);
       values.push(r.personalityId, r.phrase, r.frequency, r.windowStart, r.windowEnd);

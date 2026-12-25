@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { describe, it, expect, vi } from 'vitest';
 import { NodeRuntime, PythonRuntime, ShellRuntime } from './runtimes.js';
 
 // ── NodeRuntime.validateCode ─────────────────────────────────────────
@@ -273,5 +274,55 @@ describe('ShellRuntime.execute()', () => {
       .map((c) => c.data)
       .join('');
     expect(stderr).toContain('sherr');
+  });
+});
+
+// ── How a run ends ──────────────────────────────────────────────────
+
+describe('ShellRuntime.execute — the end of a run', () => {
+  const run = async (code: string, opts: { timeout?: number; signal?: AbortSignal } = {}) => {
+    let output = '';
+    let exitCode: number | undefined;
+    const session = { id: 's', runtime: 'shell' } as never;
+    const chunks = new ShellRuntime().execute(code, session, { timeout: 10_000, ...opts });
+    for await (const chunk of chunks) {
+      output += chunk.data;
+      exitCode = chunk.exitCode ?? exitCode;
+    }
+    return { output, exitCode };
+  };
+
+  it('tells the exit code of the code', async () => {
+    expect(await run('echo so far; exit 3')).toEqual({ output: 'so far\n', exitCode: 3 });
+  });
+
+  it('ends at the time limit, with what the code started itself', async () => {
+    const began = Date.now();
+    // The second sleep keeps the output open
+    const { output, exitCode } = await run('sleep 8 & sleep 8', { timeout: 300 });
+    expect(Date.now() - began).toBeLessThan(5_000);
+    expect(output).toContain('longer than 300 ms');
+    expect(exitCode).not.toBe(0);
+  });
+
+  it('leaves nothing running in the background', async () => {
+    // It does not keep the output open, so that the code itself ends at once
+    const { output, exitCode } = await run('sleep 60 >/dev/null 2>&1 & echo $!');
+    expect(exitCode).toBe(0);
+    const running = () => {
+      try {
+        // A zombie has ended, but nobody has asked for its exit code yet
+        return !readFileSync(`/proc/${output.trim()}/stat`, 'utf8').includes(') Z ');
+      } catch {
+        return false;
+      }
+    };
+    await vi.waitFor(() => expect(running()).toBe(false));
+  });
+
+  it('ends when it is told to', async () => {
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(new Error('enough')), 200);
+    await expect(run('sleep 8', { signal: stop.signal })).rejects.toThrow('enough');
   });
 });

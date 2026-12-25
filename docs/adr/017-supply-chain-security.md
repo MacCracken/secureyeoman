@@ -22,8 +22,8 @@ The ClawHavoc supply chain attack (1,184+ malicious skills, 135,000+ exposed ins
 
 - `supply-chain/release-verifier.ts`: Verifies SHA256 checksums and optional Sigstore cosign signatures.
 - SHA256 checksum verification uses streaming hash for large binaries.
-- Cosign keyless signing in CI via `sigstore/cosign-installer@v3` GitHub Action.
-- Each binary gets `.sig` (signature) and `.cert` (certificate) files.
+- Cosign keyless signing in CI via the `sigstore/cosign-installer` GitHub Action (cosign 3).
+- Each binary gets a `.sigstore.json` bundle (signature, certificate, transparency log entry). Releases up to 0.5.5 have separate `.sig` and `.cert` files.
 - CLI: `secureyeoman verify <binary> [--sums FILE] [--cosign]`.
 
 ### SLSA Provenance (Level 3)

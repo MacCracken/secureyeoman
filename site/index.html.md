@@ -2,7 +2,7 @@
 
 Self-hosted, enterprise-hardened, answerable only to you. Your data moves when you say so.
 
-**v0.5.5** | AGPL-3.0 | 490 MCP Tools | 56 CLI Commands | ~22,000 Tests
+**v0.5.5** | AGPL-3.0 | 569 MCP Tools | 58 CLI Commands | ~22,000 Tests
 
 ---
 
@@ -38,10 +38,10 @@ Anthropic, OpenAI, Gemini, Ollama, DeepSeek, OpenCode, Mistral, LM Studio, Local
 - NVD / CVE vulnerability lookups
 - Kali toolkit (nmap, nuclei, sqlmap)
 
-### 490 MCP Tools & 38 Integrations
+### 569 MCP Tools & 38 Integrations
 - 38 platform integrations
 - 5 code forge adapters + artifact registries
-- 490 tools, 9 resources, 4 prompts
+- 569 tools, 9 resources, 4 prompts
 - SSRF protection + encrypted creds
 
 ### Multi-Agent & Workflows
@@ -57,9 +57,9 @@ Anthropic, OpenAI, Gemini, Ollama, DeepSeek, OpenCode, Mistral, LM Studio, Local
 - Memory audits — compression, reorganization, coherence
 
 ### Developer Experience
-- 56 CLI commands + full-screen TUI
+- 58 CLI commands + full-screen TUI
 - Rich lifecycle hooks
-- Sandboxed code execution
+- Code execution, switched in the security policy
 - Desktop control (consent-gated)
 
 ### Flexible Deployment
@@ -73,7 +73,7 @@ Anthropic, OpenAI, Gemini, Ollama, DeepSeek, OpenCode, Mistral, LM Studio, Local
 ### Ecosystem & Skills
 - Portable .skill.json import / export
 - Marketplace + Community origins with unified schema
-- Trust Tier install pipeline (sandboxed execution)
+- Trust Tier install pipeline
 - Companion apps: Shruti DAW, Rasa image editor, Tazama video editor, Mneme knowledge base
 
 ### Train & Evaluate
@@ -105,7 +105,7 @@ The OpenClaw security crisis (2026): 13+ CVEs (20+ GHSAs) including CVSS 8.8 RCE
 | Sandboxing | 6 modes + Firecracker | Basic | OpenShell | TEE + WASM | Basic |
 | Privacy Router | DLP + GPU | No | Gretel DP | No | No |
 | Secrets / Vault | SecretsManager | No | No | TEE vault | No |
-| MCP Tools | 490 | Limited | Inherits OC | Via path | No |
+| MCP Tools | 569 | Limited | Inherits OC | Via path | No |
 | CVEs (2026) | 0 | 13+ | Inherits OC | 0 | Pre-prod |
 | DAG Workflows | 23 step types | No | No | No | No |
 | Integrations | 38 | 23+ | No | ~2 | 11+ |
@@ -120,7 +120,7 @@ The OpenClaw security crisis (2026): 13+ CVEs (20+ GHSAs) including CVSS 8.8 RCE
 - **CISO** — Zero CVEs. Not because we're lucky — because we're paranoid.
 - **COO** — No cloud dependency means no cloud surprises. Your schedule, your uptime.
 - **CFO / Legal** — Every compliance framework needs controls. We ship them, not slide decks.
-- **CTO** — One binary. 490 tools. Six fewer vendor contracts.
+- **CTO** — One binary. 569 tools. Six fewer vendor contracts.
 - **CEO / Board** — Your competitors are patching. You're shipping.
 
 [Read the White Paper](whitepaper.html) — three security pillars, compliance readiness, multi-agent governance.

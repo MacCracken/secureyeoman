@@ -17,8 +17,12 @@ import type { WorkflowManager } from '../../workflow/workflow-manager.js';
 
 function buildApp(workflowManager?: WorkflowManager, webhookEventStore?: WebhookEventStore) {
   const app = Fastify({ logger: false });
-  // Minimal auth bypass: mark routes as skipAuth (route config) and skip any preHandler
-  registerCicdWebhookRoutes(app, { workflowManager, webhookEventStore });
+  const known = new Set<string>();
+  const webhookDeliveries = {
+    claim: async (id: string) => !known.has(id) && !!known.add(id),
+    release: async (id: string) => void known.delete(id),
+  };
+  registerCicdWebhookRoutes(app, { workflowManager, webhookEventStore, webhookDeliveries });
   return app.ready().then(() => app);
 }
 
@@ -131,6 +135,49 @@ describe('CI/CD Webhook Routes', () => {
         },
       });
       expect(res.statusCode).toBe(200);
+    });
+  });
+
+  describe('the signature', () => {
+    // As a sender writes it, which is not what JSON.stringify makes of the parsed body
+    const body = '{ "ref": "main",\n  "price": 1.0, "note": "caf\\u00e9" }';
+    const send = (app: Awaited<ReturnType<typeof buildApp>>, provider: string, headers: object) =>
+      app.inject({
+        method: 'POST',
+        url: `/api/v1/webhooks/ci/${provider}`,
+        headers: { 'Content-Type': 'application/json', ...headers },
+        payload: body,
+      });
+
+    it.each([
+      ['github', 'SECUREYEOMAN_WEBHOOK_SECRET', 'x-hub-signature-256', hmacSig],
+      ['northflank', 'NORTHFLANK_WEBHOOK_SECRET', 'x-northflank-signature', hmacHex],
+      ['delta', 'DELTA_WEBHOOK_SECRET', 'x-delta-signature', hmacHex],
+      ['bitbucket', 'BITBUCKET_WEBHOOK_SECRET', 'x-hub-signature', hmacSig],
+      ['gitea', 'GITEA_WEBHOOK_SECRET', 'x-gitea-signature', hmacHex],
+    ])('of %s is that of the bytes received', async (provider, variable, header, signature) => {
+      process.env[variable] = 'the-secret';
+      const store = new WebhookEventStore();
+      const app = await buildApp(undefined, store);
+
+      const genuine = { [header]: signature('the-secret', body) };
+      expect((await send(app, provider, genuine)).json().received).toBe(true);
+      expect(store.list().total).toBe(1);
+      // Seen by somebody and sent once more
+      expect((await send(app, provider, genuine)).json().duplicate).toBe(true);
+      expect(store.list().total).toBe(1);
+
+      for (const headers of [
+        {},
+        { [header]: '' },
+        { [header]: signature('other', body) },
+        { [header]: signature('the-secret', JSON.stringify(JSON.parse(body))) },
+      ]) {
+        expect((await send(app, provider, headers)).statusCode).toBe(401);
+      }
+      process.env[variable] = '';
+      expect((await send(app, provider, { [header]: signature('', body) })).statusCode).toBe(503);
+      await app.close();
     });
   });
 

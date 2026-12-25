@@ -16,7 +16,7 @@ Three-layer approach:
 2. **49 native MCP integration tools** across 6 platforms: Google Calendar (7), Linear (7), Todoist (6), Jira (8), Notion (7), Google Workspace — Drive/Sheets/Docs (14). Each MCP tool proxies through a core REST endpoint which handles credential resolution and external API calls. Two authentication patterns:
    - OAuth-based (Google Calendar, Google Workspace): `OAuthTokenService` with automatic token refresh via `fetchWithOAuthRetry`
    - Integration-config-based (Linear, Todoist, Jira, Notion): Credentials from `IntegrationManager.listIntegrations({ platform, enabled: true })`
-3. **Secrets management pipeline**: Core `/api/v1/internal/secrets/resolve` endpoint returns decrypted secrets from SecretsManager. MCP `enrichConfigWithSecrets()` loads secrets at startup. Dashboard `ServiceKeysPanel` provides categorized UI for 16 well-known service keys. Env vars take precedence over stored secrets for backward compatibility.
+3. **Secrets management pipeline**: Core `/api/v1/internal/secrets/resolve` endpoint returns decrypted secrets from SecretsManager; `sy-core` gives them to the holder of the MCP service key only, and only those of `MCP_SECRET_MAPPINGS`. MCP `enrichConfigWithSecrets()` loads secrets at startup. Dashboard `ServiceKeysPanel` provides categorized UI for 16 well-known service keys. Env vars take precedence over stored secrets for backward compatibility.
 
 ## Consequences
 

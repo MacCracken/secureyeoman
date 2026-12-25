@@ -6,6 +6,260 @@ All notable changes to SecureYeoman are documented in this file.
 
 ---
 
+## [Unreleased]
+
+*Languages, toolchains and dependencies move to their current releases, and the bug sweep that produced 0.5.4 and 0.5.5 continues through the Rust server, the TypeScript gateway, the MCP service, the dashboard, the installer and the deployment files. The largest part is the Rust server: its modules are ported to the tables that the migrations create, and what it cannot do yet answers 501 instead of reporting a success.*
+
+### Breaking
+
+**Both servers**
+
+- **Training data is exported only when the security policy allows it.** `allowTrainingExport` is off by default, but it only hid the page: `POST /api/v1/training/export` and `/preferences/export` answered everyone who may read training data. They answer 403 now. **Migration:** switch on Settings > Security > Training Dataset Export, or run `secureyeoman policy set allowTrainingExport true`.
+
+**Deployment**
+
+- **The MCP service signs in with `MCP_CORE_API_KEY`**, a key of at least 32 characters that core and the MCP service both get. Core accepts it as the user `mcp-service` with the role `service`; it no longer hands out a key of its own. **Migration:** set the same value for both (`openssl rand -hex 32`). Docker Compose generates one. The Helm chart needs `secrets.mcpCoreApiKey` when `mcp.enabled` is set, and with this key it does not work with image tags up to 0.5.5.
+- **Helm chart 0.2.0** installs from the published container image. **Migration:** set `secrets.adminPassword`; remove `dashboard` values, because the separate dashboard deployment is gone; with more than one core replica, set `secrets.signingKey`, `secrets.tokenSecret` and `secrets.encryptionKey`. The MCP server is off by default: build `docker/Dockerfile.mcp`, push it to your registry, and set `mcp.enabled` and `image.mcp.repository`.
+- **`/metrics` and `/prom/metrics` answer only direct requests from private addresses.** A request that came through a proxy gets 403, and the chart's ingress no longer exposes either path or `/api/v1/internal`. **Migration:** scrape inside the network; block the three paths yourself if you use another proxy.
+- **`DATABASE_URL`, `DATABASE_PORT` and `PGSSLMODE` are honoured** by the TypeScript gateway, which ignored them; a port or URL that is none stops the start. **Migration:** remove the variables if they do not match your database. **If you ran an earlier image with `DATABASE_URL` set, your data is in its embedded database:** dump that (`docker exec -u postgres <container> pg_dump secureyeoman`) before you upgrade, because the image no longer starts it then.
+- **Docker image and compose:**
+  - Mount a volume at `/home/secureyeoman/.secureyeoman`, also with an external database: generated secrets are kept there, and without them logins and the audit chain do not survive a new container.
+  - `sy-pg` is published on 127.0.0.1 only, and so are the monitoring services, with Grafana on port 3002.
+  - The OPA sidecar has no published port and no way out of its network, which needs Docker Engine 28. **Migration:** set `OPA_ADDR=http://sy-opa:8181`.
+  - A TLS certificate and key that you supply must be readable by uid 1001. An argon2 password hash in an env file needs single quotes.
+- **OPA 1.23** does not accept Rego in the old syntax. **Migration:** write `if` before rule bodies in the policies of your intent documents, as in the [guide](docs/guides/security/ai-governance.md).
+- **The logging stack uses Grafana Alloy** instead of Promtail, which reached its end of life. **Migration:** convert a customised `promtail-config.yml` with `alloy convert`.
+- **Render and DigitalOcean:** the blueprints pass the settings that the server reads. **Migration:** rename `SECUREYEOMAN_DB_PASSWORD` to `POSTGRES_PASSWORD` in existing deployments.
+- **The Firecracker root file system must be rebuilt** with `scripts/build-firecracker-rootfs.sh`, which no longer needs `--privileged` or reads `FIRECRACKER_NODE_VERSION`.
+- **The `-sqlite-` binaries are no longer released.** They were the same program as the others and needed PostgreSQL too, although their name and the release notes said otherwise. **Migration:** use `secureyeoman-<version>-<platform>`.
+- **Release signatures are cosign 3 bundles**, one `.sigstore.json` per file. **Migration:** in scripts that verify releases after 0.5.5, replace `--signature` and `--certificate` with `--bundle`.
+- **Node 24 is the minimum** (22 before) and Node 26 the default; Rust 1.100 is the minimum for building the crates.
+
+**Rust server (`sy-core`)**
+
+- **It exits when a configured database cannot be reached**, refuses tokens when its database is missing (it accepted revoked ones), and refuses to start with `[tls] enabled = true`, because it cannot serve HTTPS. **Migration:** run it under a supervisor that restarts it, and terminate TLS in a reverse proxy.
+- **An access mode applies only to the account it was granted for.** An entry with a bare platform name such as `github` covers only the token from the environment. Jira, Linear, Notion, Todoist and Google Calendar follow the access mode too. **Migration:** give stored integrations an entry with their own id, and `auto` where the assistant should write.
+- **A personality or default pinned to a provider is never answered by another one.** **Migration:** configure the provider or change the personality.
+- **A workflow agent step passes its reply on as plain text.** **Migration:** use `{{steps.x.output}}` instead of `{{steps.x.output.result}}`. A workflow, swarm, council or team that names an unknown agent profile fails instead of running as a plain agent.
+- **Skills marked as installed by an earlier 0.5.x release have no skill behind them.** **Migration:** install them again. Community workflows that the repository no longer has are stopped and deleted at the next sync.
+- **More secret names are refused**: variables that steer child processes (`GIT_*`, `SSH_*`, `NODE_*`, `SSL_*`, proxies and others). Stored ones are skipped at boot and can be deleted. The git of the community sync no longer sees the server's `GIT_*` variables. **Migration:** set such variables in the server's environment, and git credentials in the server user's git configuration.
+- **Audit reports need `audit:export`** to generate and download, so operators and viewers lose access.
+- **Emergency access is opened with an offline recovery key**, no longer by a signed-in administrator. **Migration:** create the key with `POST /api/v1/admin/break-glass/rotate`, with an administrator's token that is not limited to a scope, and store it offline.
+- **Scoped tokens and API keys cannot widen their own rights.** A scoped token no longer creates API keys, changes roles or gets a wider federation token, and an API key is no longer exchanged for a session through WebAuthn. A role permission with conditions is refused, and stored ones grant nothing, because the server cannot enforce conditions. **Migration:** use an administrator's session for these actions, and replace permissions that have conditions.
+- **The content guardrails' block list and PII mode are enforced** on the prompts and replies of chat, the gateway and agents, including the arguments of tool calls. Settings that the TypeScript gateway stored take effect with the upgrade. A stored pattern that cannot be matched stops the model calls it applies to with 503. **Migration:** check the block list under Settings > Security. With a `regex:` entry in it, a streamed reply arrives in one piece at the end.
+- **Tweets need an OAuth 2.0 user access token**, as do likes, the timeline and mentions.
+- **A swarm needs `allowSwarms` as well as `allowSubAgents`** in the security policy. Both are off by default. **Migration:** switch both on under Settings > Security if you use swarms.
+- **Do not run an older server on the same database for long.** A run or delegation that no server claims is marked as failed 10 minutes after its start, and older servers do not claim theirs. **Migration:** stop the old server before you start the new one.
+- **The MCP switches cover the same tools as on the gateway.** `github_` tools other than those for pull requests, issues and repositories need the GitHub switch, `terminal_` tools the terminal switch, and `web_fetch_markdown` the scraping switch. **Migration:** check the switches under Connections > MCP.
+- **`/api/v1/internal` answers only the key in `MCP_CORE_API_KEY`**, not an API key with the role `service` and no longer everybody with the permission for integrations. Only that key or an administrator can register a server named `YEOMAN MCP`.
+- **An edge node announces the address and port of its command line.** **Migration:** set `SECUREYEOMAN_EDGE_URL` on a node that the parent cannot reach there (container, NAT, TLS proxy), or that listens on a loopback address with a parent on another machine.
+- **Client contract.** For clients other than the dashboard:
+  - Lists: strategies are `{items, total}`; the integration platforms are a list of ids; `GET /metrics` figures that nobody measures are `null`, as are unknown model prices.
+  - Shapes: one integration comes under `integration`; an agent profile under `profile`, with times in milliseconds; delegation takes `profile`, not `profileId`, and its messages come under `messages`; the agent settings are `{config, allowedBySecurityPolicy}`; a memory comes under `memory` and the brain statistics under `stats`; `POST /integrations/message` answers 201 with the status `sent`, and a batch that failed in part 207; users, tasks, notifications, alerts, A2A, federation, SCIM, execution and proactive answers have the fields the dashboard reads; WebSocket payloads are JSON instead of a JSON string; an audit export is a file instead of an event stream.
+  - MCP: the values in `env` of a server read `[REDACTED]`; health is `{health: [...]}` or one such entry, with `unknown` for a server that was never checked; stored credentials are `{keys}`.
+  - Onboarding: the status is `{needed, agentName, personality}` instead of `{completed}`, and completing it answers 201 with the personality. `POST /auth/refresh` answers 503 instead of 401 when the database cannot record the token's use; the token stays valid. So does a request with an API key that cannot be looked up.
+  - `/ws/collab` closes with 4400 for an invalid id (was 1008), 4404 for a document that does not exist, 1009 for one that gets too large, 1011 for a damaged one, and 1013 when the server is full or has no database.
+  - Failures: a chat reply that fails is an `error` event with the partial text, is not saved, and no `done` follows. `GET /intent/active` answers 404 when none is active. An agent profile whose name is taken, or that has delegations on record when it is deleted, answers 409.
+  - Providers: with a token from the environment, provider routes return the provider's own JSON. Todoist tasks and projects have the API v1 field names. Notion search is a `POST`.
+  - Moved: `/api/v1/proactive/heartbeat-log` → `/api/v1/proactive/heartbeat/log`; `/api/v1/integrations/forge/*` → the admin-only `/api/v1/forge/*`; `PUT /conversations/{id}/title` → `PUT /conversations/{id}`; `/chat/export` → `GET /conversations/{id}/export`; `/chat/branch` → `POST /conversations/{id}/branch`; `PATCH /model/info` → `POST /model/switch`; `PUT /model/config` → `PATCH /model/config`; `/api/v1/integrations/outbound-webhooks` → `/api/v1/outbound-webhooks`, and webhook transforms → `/api/v1/webhook-transforms`; the status of an edge node is set with `PATCH`, editor annotations are exported with `GET`, `GET /diagnostics/ping-integrations` and `GET /agent-replay/diff` replace the `POST`, and side-by-side comparisons are rated with `POST /training/side-by-side/rate`.
+  - Removed, because their data was made up or their tables do not exist: `/api/v1/observability/*`, `/intent/patterns`, `/intent/detect`, `/intent/config`, `/analytics/summaries`, `/analytics/conversations/{id}/sentiments`, `/reports/compliance`, `/sandbox/profiles`, `/sandbox/config`, `POST /group-chats/{id}/messages`, `/security/scans`, `/chaos/config`, `/training/jobs`, `POST /training/judge/runs`, `POST /training/model-versions`, `/ai/cache/warmup`, `/responsible-ai/{policies,audits,evaluate,dashboard}`, and the test, refresh, usage, cost, stats and token-pools routes of provider accounts.
+- **What the server cannot do answers 501** and says what is missing, instead of a made-up success. The main ones are running tasks, terminal commands and code in a sandbox, MCP tool calls through the server, training, evaluation and batch runs, vision, speech and image generation, delivering outbound webhooks, creating alert rules and proactive triggers, SAML, and the security settings that nothing enforces. The [roadmap](docs/development/roadmap.md#endpoints-that-answer-501) has the full list. **`sy-core` cannot take backups:** back up PostgreSQL yourself.
+
+**TypeScript gateway**
+
+- **Chat follows the switches for every tool group**, not only for some: a tool needs the switch under Connections > MCP and the one of the personality. SRA, DLP, TEE, constitutional, PDF and charting tools disappear when their group is off in the MCP service. **Migration:** switch on the groups you use in chat (Docker, security, desktop control, CI/CD, knowledge base, intent and the ecosystem services) in both places.
+- **The assistant's own tools follow the security policy**: sub-agents, swarms, A2A, workflows, experiments and dynamic tools each need their setting there, and creating swarms has a switch of its own in the personality. **Migration:** allow what your personalities use under Settings > Security.
+- **A sandbox technology that does not work on the host refuses every task** with the reason. Before, tasks ran unconfined and were reported as sandboxed. **Migration:** set `security.sandbox.technology` to `auto`, or install what is missing. Landlock needs Linux 6.2, x64 or arm64, `prlimit`, and `setpriv` of util-linux 2.41 or later; SGX and SEV run no tasks.
+- **The standalone agent does not listen beyond 127.0.0.1 without protection.** **Migration:** set `SECUREYEOMAN_AGENT_API_TOKEN`, or `SECUREYEOMAN_PARENT_URL` so that the users of the parent can sign in. The agent needs a PostgreSQL database of its own, and `SECUREYEOMAN_AGENT_URL` with an address that the parent can reach, as in the [guide](docs/guides/deployment/agent.md). An edge node on another machine than its TypeScript gateway needs `SECUREYEOMAN_EDGE_URL`.
+- **An A2A peer that comes back under another address loses its trust level.** **Migration:** trust it again under Agents > A2A.
+
+**MCP service**
+
+- **`MCP_EXPOSE_WEB` is enforced and off by default**, as documented, together with `MCP_EXPOSE_WEB_SCRAPING` and `MCP_EXPOSE_WEB_SEARCH`. **Migration:** set `MCP_EXPOSE_WEB=true` to keep using the `web_*` tools.
+- **`browser_click`, `browser_fill` and `browser_evaluate` need the `url`** of the page and return the resulting state. **Migration:** pass `url` in every call.
+- **`sec_nmap` accepts a fixed set of nmap options**, none of which names another host or a file. **Migration:** remove other options from `flags`.
+- **`git_*` tools refuse a repository whose git directory, work tree or borrowed objects lie outside `MCP_ALLOWED_PATHS`**, and directories without a repository. **Migration:** allow every path of worktrees, submodules and shared clones.
+- **More tool groups have a switch.** The evaluation tools need `MCP_EXPOSE_EVAL=true`, and `memory_activation_stats` and `memory_associations` need `MCP_EXPOSE_COGNITIVE_MEMORY=true`.
+- The edge tools use `MCP_CORE_URL` and the service key; `SECUREYEOMAN_API_URL` is no longer read.
+- The routes under `/dashboard` of the service are gone. They always reported zero tools, and nothing used them.
+- Removed, because no core offers them: `skill_execute`, `voice_profile_switch`, `agnostic_council_review`, the setting `exposeOrgKnowledgeBase` and the `instanceId` argument of `knowledge_search`. `github_sync_fork` takes only `owner`, `repo` and `base`. `fs_search` answers with `matches`, `truncated` and `unreadable`.
+- MCP sessions end after a time without use, are limited in number, and can be used or ended only by the user who started them.
+
+**Command line**
+
+- **Commands ask `http://127.0.0.1:18789` by default**, the port both servers listen on, instead of port 3000. **Migration:** set `SECUREYEOMAN_URL` or `--url` if your server runs elsewhere.
+- **Failures end with an exit code other than 0**, also for a mistyped command, which used to start the server. `pac sync` fails unless every bundle was deployed, `iac sync` and `iac validate` fail on template errors, and `sbom deps --json` on critical or high alerts. **Migration:** check scripts and CI jobs that call them.
+- **`secureyeoman start` refuses unknown options**, options without a value and a port that is not a number. **Migration:** correct service files that pass such options.
+- **`.env` in the current directory is read** also when the command runs under Node, as in the released binary; variables of the environment win. An `.env` from an earlier `init` holds a `DATABASE_URL` that used to be ignored. **Migration:** check that it is correct, and run `chmod 600 .env`.
+- **`sandbox config set` changes only the technology**, because the server ignored the limits and network settings. **Migration:** set those under `security.sandbox` in `secureyeoman.yaml`.
+- `pac rollback` takes `<bundleName> <deploymentId>` and `pac evaluate` a `<policyId>`; `edge register` and `agent register` register a node that is already running.
+- Removed, because no server offers what they called: `observe` (`obs`), `crew runs`, `agents enable|disable binary-agents` (set `security.allowBinaryAgents` in the config file) and `knowledge --depth`.
+- Shell completion covers every command. **Migration:** generate the completion script again.
+
+### Added
+
+- **Releases contain the dashboard and the SQL migrations.** Both come as archives (`secureyeoman-<version>-dashboard.tar.gz`, `-migrations.tar.gz`) that belong beside the binary; the installer puts them there. Without the migrations the server did not start, and the published image answered 404 at `/`.
+- `sy-core` serves the built dashboard, applies the database schema at boot from the binary, and has `GET /health/ready` (503 while the database is down) and Prometheus metrics at `/metrics` and `/prom/metrics`.
+- Departmental risk, audit reports from the real audit log (JSON, HTML, CSV), ATHI scenarios, organizational intent documents (stored, not enforced), conversation analytics, experiments, extensions, hooks and webhooks, code forges (GitHub, GitLab, Bitbucket, Gitea, Delta), SCIM provisioning and custom reasoning strategies work on the Rust server.
+- These work on the Rust server too: a fleet of edge nodes, data loss prevention, the security reference architecture with the AWS, CISA and Microsoft blueprints, access reviews, tenants, IaC templates, custom dashboards, capture consents, editor annotations, model cards, and the records of training, evaluation and model versions. An edge node registers with an API key of the parent whose role may write agents.
+- **Swarms, councils and teams run on the Rust server**, with the built-in templates and teams of the TypeScript gateway and two councils to install from a catalog. Results, tokens and failures of every member are stored. A cancelled run stops its agents, on another server within about 20 seconds. What a stopped server left behind is marked as failed, with the reason, within about two minutes. Recorded agent traces can be listed, compared and deleted.
+- Skills given to an agent profile reach the agent's prompt.
+- Training data can be exported as ShareGPT, instruction or raw text, preference pairs as DPO JSONL and computer-use episodes as JSONL. An Ollama model can be deployed to a personality and rolled back.
+- Custom roles decide what a user may do on the Rust server, also in sessions that are already open, and API keys can be made for them.
+- `sy-core` records usage and cost of every model call, and keeps the records for 90 days.
+- Conversations can be renamed, exported, branched, shown as a tree and replayed on another model. Delegating a task to a sub-agent runs it when the security policy allows sub-agents, up to 5 at once per server.
+- What the MCP service's tools do is recorded in the audit chain, and emergency access is written there before its token is issued.
+- The GitHub Actions, Jenkins, GitLab CI and Northflank tools can be switched on (`MCP_EXPOSE_GITHUB_ACTIONS`, `MCP_EXPOSE_JENKINS`, `MCP_EXPOSE_GITLAB_CI`, `MCP_EXPOSE_NORTHFLANK`). `MCP_EXPOSE_KNOWLEDGE_BASE` and `MCP_EXPOSE_EXCALIDRAW` switch those tools.
+- The command line takes the token from `SECUREYEOMAN_TOKEN`, where other users cannot see it in the process list, and accepts API keys as tokens. `break-glass rotate` makes a new recovery key.
+- CI runs the tests in `tests/security`, checks every SQL statement of the Rust server against the schema, lints and renders the Helm chart, and fails on high-severity npm advisories and on `cargo audit` or `cargo deny` findings.
+
+### Changed
+
+- **Languages and toolchains:** Rust 1.100, Node 26 (24 supported), TypeScript 7.1 for type checks beside 6.0 for the tools that need its API, Debian trixie images.
+- **Rust crates:** sqlx 0.9 (rustls; managed PostgreSQL services with `sslmode=require` can be reached now), jsonwebtoken 12, webauthn-rs 0.6, argon2 0.6, sysinfo 0.40, and the RustCrypto generation of aes-gcm 0.11, sha2 0.11, hmac and hkdf 0.13, x25519-dalek and ed25519-dalek 3.
+- **Service images:** Caddy 2.11, nginx 1.30, Redis 8, Prometheus 3.17, Grafana 13.4, Loki 3.7, OPA 1.23. PostgreSQL stays at its current major version.
+- **npm packages:** Zod 4, Vitest 5, Vite 8, React 19, Recharts 3, `@xyflow/react` 13 (was `reactflow`), Sigma 4, Mermaid 13, Storybook 11, Anthropic SDK 1, OpenAI SDK 7, Slack Bolt 5, Baileys 7, `pdf-parse` 2, OpenTelemetry 3, `ioredis` 6, `better-sqlite3` 13, `imapflow` 2, `nodemailer` 11, Capacitor 9.
+- **Claude models:** the TypeScript gateway offers the current models with their context sizes and prices and drops the retired ones. Its default is `claude-sonnet-4-6`; with Anthropic as the provider, chat compaction and the LLM judge use `claude-haiku-4-5`.
+- **Dashboard:** Mission Control has the address `/mission-control`; `/metrics` leads there from within the dashboard. Controls for what no server does are gone: the local-first switch, the privacy routing policy, the heartbeat editor, the version history of personalities, the connectors for web pages, GitHub wikis and Mneme, and the renewal of the TLS certificate. Settings that the server does not enforce are shown as not available; on the TypeScript gateway these are the sandbox switches and anomaly detection.
+- **The upgrade builds full-text indexes** over memories and knowledge. Writes to these tables wait meanwhile, about 32 seconds with 100,000 memories on our loaded test machine.
+- The general rate limit of `sy-core` is 600 requests a minute (was 120), and health probes are not limited.
+- The version bump covers the lockfiles, the Rust workspace, the desktop crate and the Helm chart too.
+
+### Security
+
+- **MCP web and browser tools.** Every request of a browser page, redirects, frames, scripts and WebSockets included, and every web tool request is refused when it leads to a private address, also by way of a public name. Scraping through a proxy sent the proxy's credentials to the scraped site; **change that password** if you had configured one.
+- **MCP security tools** check the host inside a URL target, and `sqlmap`, `nuclei` and WhatWeb do not follow a redirect to another host unless `MCP_ALLOWED_TARGETS` is `*`. Failed or timed-out scans are errors instead of scans without findings.
+- **MCP git tools** refuse repositories whose configuration would run programs and stay out of submodules. `git_commit` commits only the files it is given, and `fs_write` refuses to write into git directories.
+- **Secret redaction** in MCP answers recognises more keys, private keys and URL passwords, covers error messages, and leaves ordinary text, screenshots and PDFs alone.
+- **Integrations** (`sy-core`): a calendar id could point a request at another Google endpoint; line breaks in mail headers are refused; the market data key is removed from error messages.
+- **Audit chain** (`sy-core`): someone who can write the database could add an unsigned row with the lowest sequence number, and verification skipped it and even took its word for where the chain starts, so a deleted start of history went unnoticed. Verification now reads every row. Retention records in the chain when it removed entries from a chain that did not verify.
+- **Ended sessions** (`sy-core`): open WebSocket connections and event streams close within 30 seconds after a token is revoked or its user is deactivated or given other rights. A user deactivated over SCIM loses the session, the refresh token and the API keys at once. Closing an access review revokes the roles and keys its reviewers rejected.
+- **MCP tool calls** (TypeScript gateway): every MCP server with a URL received a valid administrator token, good for five minutes, with each tool call. Only the server's own MCP service gets a token now, and that one may do no more than the role `service`. If you connected MCP servers of others, check the audit log for actions of `core-callthru`.
+- **Request limits** (TypeScript gateway): the limits, also the one on login attempts, could be got around with an escaped path or an `Upgrade: websocket` header. An escaped path also got past the switches for browser automation and multimodal input.
+- **Tool switches** (TypeScript gateway and MCP service): a workflow that a personality started with the MCP tool `workflow_run` could use tools that are switched off for that personality, and `agnos_bridge_call` ran any tool, switched on or not. Both now keep to the switches of the personality that calls them.
+- **Search by federation peers** (TypeScript gateway) answers with knowledge only. It could include memories of your personalities.
+- **API keys sent to another provider** (TypeScript gateway and agent): with `SECUREYEOMAN_PROVIDER` or `model.provider` set to a provider other than Anthropic and no `model.apiKeyEnv`, that provider received the value of `ANTHROPIC_API_KEY`. Each provider now gets the key of its own variable. **Replace the Anthropic key** if you ran it that way.
+- **Code execution** (TypeScript gateway): with `execution.enabled` set, code ran even after `allowExecution` was switched off in the security policy. The switch now takes effect at once.
+- **Sandbox** (TypeScript gateway): the quarantine routes accepted `../` in an id, so a request could read or delete a directory outside the quarantine. Tasks under Landlock could reach Unix sockets such as `docker.sock` and change the permissions of files elsewhere. An artifact scan whose scanner failed could pass. No task runs in the sandbox yet: the documentation claimed it for code execution and dynamic tools.
+- **Stored keys in answers** (TypeScript gateway): everyone with the right to read MCP settings, viewers included, got the stored GitLab, Jenkins, Northflank, NetBox and Twingate tokens and the environment of every MCP server with its values. The answers contain neither now. `secureyeoman scraper config` printed these tokens too: **replace them** if you ran it where the output is logged.
+- Text recalled from memory is filtered for prompt markers and labelled as reference data on the Rust server.
+- CSV files of audit reports and the risk register no longer let a cell run as a spreadsheet formula. Community sync follows no symbolic links and is limited in depth, count, size and time.
+- Busy but ordinary traffic no longer gets an address blocked for an hour. WebSocket clients that stop reading are disconnected, with at most 128 connections per user. IPv6 unique local addresses count as private.
+- The installer checks every file against `SHA256SUMS` before it moves anything into place. The pre-commit hook detects private keys, current OpenAI keys, GitHub fine-grained tokens and AWS secrets.
+
+### Fixed
+
+**Rust server**
+
+- **Chat** uses the model you chose, survives replies longer than 120 seconds, and sends enabled skills, the reasoning strategy, editor content and matching memories to the model. "Memory Off" keeps memories and knowledge out. Characters outside ASCII are no longer damaged in streamed replies, and their token usage is recorded.
+- **Personalities, skills and the marketplace:** every field of the form is saved, Spirit entries can be edited, installing a skill creates it, and searches filter on the server.
+- **Workflows:** the `fallback` error policy runs its step and continues, and agents use their profile's prompt, model and token budget.
+- **Integrations** can be created, edited, tested, started and stopped, and masked credentials survive an edit. Gmail, Google Calendar, Jira, Linear, Notion, Todoist, GitHub forks, Twitter, Finnhub and BullShift calls reach the right endpoint in the format it requires.
+- **Administration:** workspaces, user accounts (which cannot sign in yet), routing rules (which are not applied yet), tasks, notifications, federation and A2A peers, proactive triggers, policy bundles and provider accounts are read from and written to the shipped tables.
+- **Messages** can be sent through GitHub, Gmail, Google Calendar, Jira, Linear, Notion, Todoist and Twitter; before, the answer was "queued" and nothing was sent.
+- **Memory:** an update changes only the fields that are sent, edited entries are found by their new meaning, reindexing embeds what has no embedding yet, and a long document no longer keeps other memories from being recalled.
+- **Training, evaluation and analytics pages** read the tables that the server really has. Figures that nobody measured are no longer made up.
+- The download of an Ollama model shows its progress and goes on when the browser leaves.
+- An agent whose model provider answers without a completion is reported as failed.
+- **Search by meaning works with the default embedding models.** OpenAI's `text-embedding-3` models are asked for vectors of the width of the index, and with Ollama the default model is `all-minilm`. The defaults before were too wide, so nothing was indexed. A search returns the text of what it found, not only its id, so the MCP tool `kb_search` is of use to a model.
+- **Shared editing:** the server holds the document, stores edits within 2 seconds, and continues documents of the TypeScript gateway. Whoever opens a prompt or a skill gets the current state, also after everybody else has left. A text that was changed elsewhere in the meantime is no longer undone by an older document.
+- **Onboarding** names the agent and creates and activates its personality; before, completing it had no effect. The name that a server up to 0.5.5 stored is found after the upgrade.
+- **MCP servers:** a health check asks the server, credentials can be stored (encrypted; nothing uses them yet), and settings that cannot be read are an error instead of the defaults. Keys stored for the tools of the MCP service reach it when it starts, and it can keep encrypted copies of its GitHub SSH keys, for which it needs `SECUREYEOMAN_TOKEN_SECRET`.
+- **A database outage no longer ends sessions.** A token refresh that could not be recorded, or that the client gave up on, can be repeated.
+- **Empty settings count as not set**, as docker compose passes the ones you leave out. An empty `DATABASE_URL` kept the server from its database.
+- **Edge nodes** try to register until the parent answers and then send a heartbeat every minute, with the key they registered with.
+- `/metrics` exports `secureyeoman_cost_usd_today` and `secureyeoman_tokens_used_today`, which the shipped cost alert and dashboards read. The security feed shows emergency keys, role changes, emergency stops and removed audit entries.
+- Memories that the gateway stored with an end are deleted when it is reached.
+- `GET /api/v1/ai/health` checks the default model, so the dashboard can warn when the local model server is down. Stored keys that could not be read are an error instead of an empty list, and an account can be added without a password.
+- `[cors]` settings of the config file take effect, "remember me" sessions keep their 30 days, and audit exports honour the level and event filters.
+
+**TypeScript gateway**
+
+- Claude models from Opus 4.7, Sonnet 5 and Haiku 5.5 on work with and without thinking. A declined request shows the reason instead of an empty answer, and thinking blocks are passed back with tool results.
+- **Chat works with OpenAI, Groq and Gemini models while MCP is on.** A default installation sent them more tools than they accept, so they refused every message. They get as many as they take now, chosen by the message, and always the same for the same message. Tools also run in streamed replies, and with OpenAI models from GPT-5.4 on, whose requests with tools go to the Responses API and are not stored there (a custom `baseUrl` must serve `/responses`). A call with unreadable arguments is not run but asked for again, and long results and errors are cut before they reach the model.
+- Sub-agents, swarms and workflows that a chat starts get no tool that the personality does not have. The model is told when a tool fails.
+- **The emergency stop** of a personality stops its MCP tools in the chat too, and switching dynamic tools off in the security policy takes effect at once.
+- **Fallback models** are asked under their own name, and their cost is recorded under the provider that answered.
+- **Usage and cost:** a Claude request's tokens include the cached part, cache writes cost 1.25 times the input price, a dated id such as `gpt-4o-2024-08-06` is no longer priced as another model, and streamed replies are recorded under the model that answered. Usage figures and the daily token limit count more than before.
+- A lost IMAP connection no longer ends the process, and an integration that loses its connection is reconnected in up to five attempts. PDF extraction returns every page and works in the single-file binary. A login attempt counts once towards the limit, so five attempts per 15 minutes are possible instead of two.
+- **Rego policies of intent documents are applied.** One whose id contains a hyphen never was, all of them were lost when OPA restarted, and a draft could replace the policies of the active document. A policy that OPA refuses is named in the answer (`policyErrors`).
+- **Pages and jobs whose tables or columns did not exist work again.** They answered with a database error, or did nothing without saying so:
+  - **Memory:** audits by hand and on schedule, cognitive memory statistics, and Excalidraw drawings in the knowledge base. An audit leaves the memories of different personalities apart, runs once at a time on all servers, and answers 409 while another one runs.
+  - **Training:** distillation, curated datasets, quality scores, drift checks, dataset refreshes, the lineage of pipelines, cohort and fairness analyses, SHAP explanations and model cards. Files are written only to the training directory (`SECUREYEOMAN_TRAINING_DIR`, by default `training` in the data directory).
+  - **Others:** extensions can be registered and webhooks changed, the engagement and sentiment figures are shown, and a personality's mood reaches its prompt.
+- **Risk assessments** count security events, broken integrations, untrusted peers and heartbeat errors, which they passed over without a word. Scores can rise after the upgrade. A check that cannot run is a finding of its own.
+- **Semantic search works** when `brain.vector.enabled` is set, which it is not by default. It needs an embedding model and a Qdrant, Chroma or AGNOS service; the back ends match their current versions. While one of them cannot be reached, the gateway runs without it, says why, and catches up later, also with entries from before the switch. `POST /api/v1/brain/reindex` and `GET /api/v1/brain/search/similar`, which now returns the text of each hit, answer 501 when semantic search is off and 503 with the reason when it does not work. Gemini embeddings use `gemini-embedding-001`, because the former default is no longer served.
+- The memory health figures for compression and duplicates are measured, for each personality. They were taken from all personalities, and duplicates were always 0.
+- **Personality bundles contain knowledge**, up to 500 entries, and the import stores it with the new personality. Before, the export held none.
+- The routes for the provenance of training data answer 501, because nothing records it.
+- **The MCP service runs tools again.** Since 0.5.5 it refused every tool call, because it asks core whether the caller may run tools and the gateway did not answer that question. That check has a limit of its own now (600 per minute and address), so many users of the service no longer lock each other out. Managing API keys, roles, connected accounts and passkeys no longer counts towards the 5 requests per minute of the login.
+- **Emergency access works.** `POST /api/v1/auth/break-glass` required the login that it is meant to replace, and no route accepted its token. Revoking the emergency session ends the token.
+- A training export for several personalities contains all their conversations instead of the first 50, a role can be assigned by its name, and the egress statistics of data loss prevention are served.
+- Syncing a GitHub fork uses GitHub's call for it and takes the upstream branch of the same name.
+- **The standalone agent starts again**, creates its tables, chats as its personality with the memories and knowledge of its parent, and checks each caller's permission. It and the edge runtime register once under an address that the parent has reached, also with `sy-core`, and stop within about 5 seconds. Delegated tasks answer 501 instead of being confirmed and dropped.
+- **Sandbox technologies confine what they run.** Landlock, WASM, gVisor, Firecracker and the sy-agnos container run each task in a process, container or virtual machine of its own, keep to the limits of the configuration, and clean up when the gateway exits. With `auto` on a host without any of them, the status shows strength 0 and every result carries a violation. The macOS sandbox has not been tried on a Mac.
+- The routes for A2A peers and the edge fleet name the wrong field instead of answering 500, the trust level chosen in the dashboard is stored, and a node that measured no latency is no longer taken for the fastest.
+- Errors in the log carry their message, cause and stack, with secrets removed. They were logged as `{}`.
+- **Vault as the secret back end:** the gateway reads its secrets from Vault at start. Before, it generated new ones and wrote them over the stored ones. A rotated secret stays in use after a restart.
+- The download of an Ollama model is no longer cut off after 60 seconds, stops when you leave, and is reported as failed when Ollama ends it early.
+- A distillation job whose gateway stopped is shown as failed and can be started again, and its file holds no sample twice. Each job needs an output file of its own; one that exists already is refused.
+- An open stream of training events no longer keeps the gateway from stopping.
+- The Slack step `friday_process` answers in the channel of its new optional input `channel` instead of one named "workflow". Declare the input in your Slack manifest.
+- Entity and sentiment analysis no longer send the same messages to the model on every run.
+- `secureyeoman verify` works with cosign 3, and the browser may use the microphone for voice input.
+
+**MCP service**
+
+- Screenshots and PDFs arrive as image and resource content, Markdown scraping keeps the structure of the page, and requests to external services have a time limit. The network, PDF and charting tools can be switched with their `MCP_EXPOSE_*` variables; the service says at start which of these have no effect, and why.
+- **Tools report what happened.** A tool whose function the connected core does not offer fails with a sentence that says so. `memory_recall` uses its query, `knowledge_store` and `trading_journal_log` store what they are given, `pdf_upload` no longer claims to have stored a document that core did not take, `ollama_pull` reports the real outcome, failed Docker commands are errors, and actions that core confirms without a body are not.
+- **Models see the arguments of the tools.** Before, they got only names and descriptions of the MCP service's own tools. The list in core is now exactly what the service has registered, in terms that OpenAI, Anthropic and Gemini accept.
+- `ai_batch_inference`, `training_hyperparam_search` and `training_online_update` send what core expects; core still refuses them, because the service's role may not use them.
+- With the `stdio` transport no log line gets between the protocol messages any more.
+- When core is down or limits the service, callers get a 503 instead of the claim that their token is invalid.
+- `web_search_multi` also asks the Brave Search and Exa servers that are connected to core.
+- MCP resources with an id can be read, `compose-prompt` returns the real prompt instead of a made-up one, and direct tool calls check their arguments and apply defaults.
+- A GitHub SSH key that core did not store is no longer deleted when the MCP service restarts.
+- The market data tools work with a Finnhub key, Excalidraw connectors join their shapes, and AGNOS file names may contain `#`, `?` or `%`.
+
+**Dashboard**
+
+- **Code editor:** it loads from the dashboard's own server and works without internet access. Fast typing no longer drops characters, each tab has its own undo history, and the editor asks before you leave unsaved tabs.
+- **Canvas:** drawings are saved while you draw and survive a reload, restored widgets can be closed and keep their changes, and one failing widget no longer takes down the canvas.
+- **Workflow builder:** connections between steps are drawn and can be added, except into a cycle, and the config and error handling of a step can be edited.
+- **Chat:** messages and replies stay in their own conversation when you switch quickly or delete another one.
+- **Sessions:** the first request after a pause renews the session instead of failing; a server restart, a rate limit or a lost connection no longer logs you out; live updates reconnect after any length of outage.
+- **Shared editing:** prompts and skill instructions are no longer doubled when two people open them, and saving keeps the edits of others.
+  Two users in two tabs of one browser no longer end each other's session.
+- **Conversations** can be renamed, branched and replayed. "Edit & resend" continues in a branch that ends before the edited message. A reply that breaks off keeps its text and is marked as incomplete. Choosing a personality no longer changes the default model for everybody.
+- **Personalities:** pictures, export and import work, limits can be switched off again, and saving keeps MCP features that the form does not show. Community personalities are installed as personalities instead of skills.
+- **Knowledge:** the memory search works and shows how each result was found, **Semantic Search** shows the text it found instead of an id, and text and Markdown files can be added. A refused entry keeps what you typed.
+- **Connections:** integrations can be added, edited, started, stopped and tested, and Gmail takes an access token. The notification bell loads stored notifications and follows live ones. Hooks, webhooks, federation peers, routing rules and alert rules can be managed.
+- **Security and risk:** the intent editor creates, activates and deletes documents, risk and audit reports download in every format offered, exports of the audit log and of tasks contain the whole chosen period, and roles can lose their description and inherited roles again.
+- **Refused changes** show the server's reason and keep the input, on all pages.
+- **MCP page and personality editor:** there are switches for every tool group that the MCP service offers, and none for the terminal, desktop control, Twingate and organizational intent tools, which it withholds. Saving a personality keeps settings that were made over the API, and the tool count is the number of tools that are switched on.
+- **Swarms and delegations:** a run shows its members, their tool calls and why one of them failed, and pages reload by themselves only while something runs.
+- **Controls that the server always refuses are gone:** creating and testing alert rules, repairing the audit chain, saving drawings to the knowledge base, and the password of a new user.
+- **Nothing is made up when a request fails:** an audit chain that was not read is "unknown", the security settings show an error instead of defaults, figures that nobody measures are "not available" instead of 0, lists that could not be loaded are not shown as empty, scan targets and scraper lists cannot be edited while the stored list is unavailable, and the offline banner says that changes are not saved. The BullShift card no longer shows invented trades.
+- Market charts work with an Alpha Vantage or Finnhub key, push-to-talk records while the key is held, Mission Control links open the right pages, custom themes no longer overwrite each other, and pages load faster because the diagram library is fetched only when a diagram is shown.
+
+**Command line**
+
+- Most commands were refused or showed nothing, because they sent no token, called routes that do not exist or read fields that no server sends. `chat` prints the reply, `role`, `a2a`, `browser`, `scraper`, `tui`, `repl` and `world` send the token, and `memory`, `workflow`, `model`, `provider`, `policy`, `guardrail`, `dlp`, `tenant`, `audit` and `alert` match the server. A test checks every request of the command line against the routes of both servers.
+- Every command shows the server's reason for a refusal, names an unknown host or a bad certificate, and says when a list is incomplete.
+- `secureyeoman init` writes files that `start` can read, keeps keys that exist already, and refuses to overwrite `secureyeoman.yaml`. `start` and `migrate` say why the database could not be reached.
+- `chat -p` and `--strategy` accept names, `multimodal` sends the contents of files, `provider add` and `license set` ask for the key without showing it, and `verify --cosign` needs no identity for releases built from a tag.
+- `chaos`, `federated`, `iac`, `pac` and `replay` need `sy-core`; the released gateway does not offer their routes.
+
+**Deployment**
+
+- **Docker image:** it listens on all addresses, generates a JWT secret once when you set none, keeps its embedded database reachable when the container is replaced or `POSTGRES_PASSWORD` changes, reports itself healthy, and starts with only `TLS_DOMAIN` for automatic HTTPS.
+- The compose service `sy-mcp` runs the MCP server at `http://localhost:3001/mcp/v1`; it started the core before. It gets neither the admin nor the database password.
+- The production, development, agent and security toolkit images build from a checkout in one `docker build`, and host build output stays out of it.
+- The nginx image of the dashboard builds, streams chat answers, accepts uploads up to 10 MB, shows the page at `/metrics`, and does not expose the core's metrics or internal API.
+- `npm run dev` and `npm run db:create-test` name the profile and service that exist, and the quick starts use `.env.dev`.
+- The Helm chart's network policies let the core reach its database and the MCP server, and let Prometheus reach the core; it works with the External Secrets Operator 0.16 and later; the "server down" alert matches the job name.
+- `scripts/release.sh` creates the tag that starts the release workflow, and pre-releases no longer become the latest image.
+
 ## [0.5.5] — 2026-10-03
 
 *A second security and correctness review covered what 0.5.4 did not: the audit chain, the MCP service's tools, the sy-edge runtime, the workflow engine and agent orchestration, the data plane, the integrations, and the dashboard. The pattern behind most findings was the same: a control the TS gateway enforced was dropped in the port, or an endpoint answered as if it had done work it had not — the audit chain reported "valid" without existing, the guardrail pipeline reported filters that did not exist, workflow approval gates passed by themselves. Those now either work or answer 501. Several fixes restore TS behaviour that changes what an unconfigured install allows; they are under **Breaking**, each with its migration.*

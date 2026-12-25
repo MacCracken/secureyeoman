@@ -162,6 +162,11 @@ permit('/api/v1/personalities/:id/mood/reset', 'POST', 'simulation', 'write');
 // Cross-resource override (route prefix maps to different resource than convention)
 permit('/api/v1/auth/oauth/reload', 'POST', 'secrets', 'write');
 
+// GET → write (WebSockets that speak, transcribe and answer as the POST routes beside them do)
+permit('/api/v1/multimodal/audio/stream', 'GET', 'multimodal', 'write');
+permit('/api/v1/multimodal/audio/transcribe/stream', 'GET', 'multimodal', 'write');
+permit('/api/v1/multimodal/audio/agent', 'GET', 'multimodal', 'write');
+
 // ── Desktop / Capture routes — non-standard RBAC actions ─────────────
 // These use capture, configure, and stream instead of read/write.
 

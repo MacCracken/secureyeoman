@@ -3,10 +3,13 @@
  * to conversations for use in priority-weighted distillation sampling.
  *
  * Score formula (starts at 0.5):
- *   - -0.30 if any linked pipeline run ended in 'failed'
- *   - -0.15 per correction phrase found in any subsequent user message
+ *   - -0.15 per user message with a correction phrase
  *   - -0.10 * (injection_score - 0.5) when injection_score > 0.5
+ *   - -0.10 * (0.4 - average sentiment) when that is below 0.4
  *   - Clamped to [0.0, 1.0]
+ *
+ * sy-core scores by the same formula. How a pipeline run ended is no part of
+ * it: a run does not record which conversations it used.
  *
  * Lower score → higher priority in failure-first sampling mode.
  */
@@ -53,15 +56,10 @@ export class ConversationQualityScorer {
    */
   async scoreNewConversations(pool: Pool): Promise<number> {
     // Find conversations with no existing quality record
-    const { rows: unscored } = await pool.query<{
-      id: string;
-      pipeline_outcome: string | null;
-    }>(`
-      SELECT c.id,
-             pl.outcome AS pipeline_outcome
+    const { rows: unscored } = await pool.query<{ id: string }>(`
+      SELECT c.id
       FROM   chat.conversations c
       LEFT   JOIN training.conversation_quality cq ON cq.conversation_id = c.id
-      LEFT   JOIN training.pipeline_lineage      pl ON pl.conversation_ids @> ARRAY[c.id]
       WHERE  cq.conversation_id IS NULL
       LIMIT  200
     `);
@@ -72,15 +70,15 @@ export class ConversationQualityScorer {
 
     for (const row of unscored) {
       try {
-        const score = await this._computeScore(pool, row.id, row.pipeline_outcome);
-        await pool.query(
+        const score = await this._computeScore(pool, row.id);
+        const { rowCount } = await pool.query(
           `INSERT INTO training.conversation_quality
              (conversation_id, quality_score, signal_source, scored_at)
            VALUES ($1, $2, 'auto', NOW())
            ON CONFLICT (conversation_id) DO NOTHING`,
           [row.id, score]
         );
-        scored++;
+        scored += rowCount ?? 0; // 0: another run was faster
       } catch (err) {
         this.logger.warn(
           {
@@ -94,39 +92,6 @@ export class ConversationQualityScorer {
 
     this.logger.info({ scored }, 'ConversationQualityScorer: scored conversations');
     return scored;
-  }
-
-  /**
-   * Called after a pipeline run ends in 'failed'.
-   * Boosts (lowers) quality score for linked conversations so they get
-   * sampled first in failure-first mode.
-   */
-  async applyPrefailureBoost(pool: Pool, workflowRunId: string): Promise<void> {
-    // Find conversation_ids referenced in the lineage for this run
-    const { rows } = await pool.query<{ conversation_ids: string[] }>(
-      `SELECT conversation_ids FROM training.pipeline_lineage WHERE workflow_run_id = $1`,
-      [workflowRunId]
-    );
-    if (!rows.length || !rows[0]!.conversation_ids?.length) return;
-
-    const convIds = rows[0]!.conversation_ids;
-
-    await pool.query(
-      `UPDATE training.conversation_quality
-       SET    quality_score = LEAST(quality_score * 0.5, 0.25),
-              signal_source = 'prefailure_boost',
-              scored_at     = NOW()
-       WHERE  conversation_id = ANY($1)`,
-      [convIds]
-    );
-
-    this.logger.info(
-      {
-        workflowRunId,
-        conversationCount: convIds.length,
-      },
-      'ConversationQualityScorer: applied prefailure boost'
-    );
   }
 
   /** Start the background scoring interval. */
@@ -152,64 +117,10 @@ export class ConversationQualityScorer {
     }
   }
 
-  /**
-   * Get score distribution for a personality within a time range.
-   * Used by drift detection to compute baseline and current stats.
-   */
-  async getScoreDistribution(
-    personalityId: string,
-    fromTs?: string,
-    toTs?: string
-  ): Promise<{ mean: number; stddev: number; count: number }> {
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-    let idx = 1;
-
-    conditions.push(`m.personality_id = $${idx++}`);
-    params.push(personalityId);
-
-    if (fromTs) {
-      conditions.push(`cq.scored_at >= $${idx++}`);
-      params.push(fromTs);
-    }
-    if (toTs) {
-      conditions.push(`cq.scored_at <= $${idx}`);
-      params.push(toTs);
-    }
-
-    const where = conditions.join(' AND ');
-    const { rows } = await this.pool.query<{ avg: number; stddev: number; count: string }>(
-      `SELECT
-         COALESCE(AVG(cq.quality_score), 0) AS avg,
-         COALESCE(STDDEV(cq.quality_score), 0) AS stddev,
-         COUNT(*)::text AS count
-       FROM training.conversation_quality cq
-       JOIN chat.conversations c ON c.id = cq.conversation_id
-       JOIN chat.messages m ON m.conversation_id = c.id
-       WHERE ${where}`,
-      params
-    );
-
-    return {
-      mean: rows[0]?.avg ?? 0,
-      stddev: rows[0]?.stddev ?? 0,
-      count: parseInt(rows[0]?.count ?? '0', 10),
-    };
-  }
-
   // ── Private helpers ────────────────────────────────────────────────────────
 
-  private async _computeScore(
-    pool: Pool,
-    conversationId: string,
-    pipelineOutcome: string | null
-  ): Promise<number> {
+  private async _computeScore(pool: Pool, conversationId: string): Promise<number> {
     let score = 0.5;
-
-    // Penalty for failed pipeline outcome
-    if (pipelineOutcome === 'failed') {
-      score -= 0.3;
-    }
 
     // Penalty per correction phrase found in user messages
     const { rows: msgs } = await pool.query<{ content: string; injection_score: number | null }>(
@@ -237,17 +148,13 @@ export class ConversationQualityScorer {
     }
 
     // Sentiment penalty — negative conversations get priority boost (Phase 96)
-    try {
-      const { rows: sentimentRows } = await pool.query<{ avg: number | null }>(
-        `SELECT AVG(score) AS avg FROM analytics.turn_sentiments WHERE conversation_id = $1`,
-        [conversationId]
-      );
-      const avgSentiment = sentimentRows[0]?.avg;
-      if (avgSentiment != null && avgSentiment < 0.4) {
-        score -= 0.1 * (0.4 - avgSentiment);
-      }
-    } catch {
-      // analytics schema may not exist — skip
+    const { rows: sentimentRows } = await pool.query<{ avg: number | null }>(
+      `SELECT AVG(score) AS avg FROM analytics.turn_sentiments WHERE conversation_id = $1`,
+      [conversationId]
+    );
+    const avgSentiment = sentimentRows[0]?.avg;
+    if (avgSentiment != null && avgSentiment < 0.4) {
+      score -= 0.1 * (0.4 - avgSentiment);
     }
 
     return Math.max(0.0, Math.min(1.0, score));

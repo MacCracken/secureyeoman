@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import ReactFlow, { type Node, type Edge, Position, MarkerType } from 'reactflow';
-import 'reactflow/dist/style.css';
+import { MarkerType, Position, ReactFlow, type Edge, type Node } from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
 import { GitBranch, X } from 'lucide-react';
 import { fetchBranchTree } from '../../api/client';
 import type { BranchTreeNode } from '../../types';
@@ -90,7 +90,11 @@ export function BranchTreeView({
   onNavigate,
   onClose,
 }: BranchTreeViewProps) {
-  const { data: tree, isLoading } = useQuery({
+  const {
+    data: tree,
+    error,
+    isLoading,
+  } = useQuery({
     queryKey: ['branch-tree', conversationId],
     queryFn: () => fetchBranchTree(conversationId),
   });
@@ -124,6 +128,13 @@ export function BranchTreeView({
           <div className="flex items-center justify-center h-full text-sm text-muted-foreground">
             Loading tree...
           </div>
+        ) : error ? (
+          <div
+            role="alert"
+            className="flex items-center justify-center h-full p-4 text-sm text-destructive"
+          >
+            The branches could not be loaded: {error.message}
+          </div>
         ) : nodes.length === 0 ? (
           <div className="flex items-center justify-center h-full text-sm text-muted-foreground">
             No branches found
@@ -134,7 +145,8 @@ export function BranchTreeView({
             edges={edges}
             onNodeClick={onNodeClick}
             fitView
-            fitViewOptions={{ padding: 0.3 }}
+            // React Flow 12+ reads a bare number as pixels; this is the former ratio of 0.3, per side
+            fitViewOptions={{ padding: '11.5%' }}
             nodesDraggable={false}
             nodesConnectable={false}
             elementsSelectable={false}

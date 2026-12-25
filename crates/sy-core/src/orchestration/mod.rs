@@ -6,10 +6,12 @@
 //! - **council** — Multi-round deliberation with voting strategies
 //! - **team** — LLM-directed dynamic agent assignment
 //! - **delegation** — Shared agent delegation trait
+//! - **running** — Which runs are in progress, and stopping them
 
 pub mod council;
 pub mod delegation;
 pub mod hoosh;
+pub mod running;
 pub mod swarm;
 pub mod team;
 pub mod workflow;

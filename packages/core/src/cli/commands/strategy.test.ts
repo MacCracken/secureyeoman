@@ -2,7 +2,12 @@
  * Strategy CLI Command — unit tests.
  */
 
+import { Writable } from 'node:stream';
+import Fastify from 'fastify';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { StrategyStorage } from '../../soul/strategy-storage.js';
+import { registerStrategyRoutes } from '../../soul/strategy-routes.js';
+import { runCommand, servedBy } from '../__tests__/run-command.js';
 import { strategyCommand } from './strategy.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -10,18 +15,18 @@ import { strategyCommand } from './strategy.js';
 function createStreams() {
   let stdoutBuf = '';
   let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
+  const stdout = new Writable({
+    write(chunk, _encoding, done) {
+      stdoutBuf += String(chunk);
+      done();
     },
-  } as NodeJS.WriteStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
+  });
+  const stderr = new Writable({
+    write(chunk, _encoding, done) {
+      stderrBuf += String(chunk);
+      done();
     },
-  } as NodeJS.WriteStream;
+  });
   return { stdout, stderr, getStdout: () => stdoutBuf, getStderr: () => stderrBuf };
 }
 
@@ -212,5 +217,48 @@ describe('unknown subcommand', () => {
     const code = await strategyCommand.run({ argv: ['unknown'], stdout, stderr });
     expect(code).toBe(1);
     expect(getStderr()).toContain('Unknown subcommand');
+  });
+});
+
+// ── against the routes of the gateway ────────────────────────────────────────
+
+describe('strategy against the gateway', () => {
+  const storage = {
+    listStrategies: vi.fn(async () => ({ items: STRATEGY_LIST.items, total: 130 })),
+    deleteStrategy: vi.fn(async (id: string) => {
+      if (id === 's-1') throw new Error('Cannot delete built-in strategies');
+      return true;
+    }),
+  };
+  const strategy = async (...argv: string[]) => {
+    const app = Fastify();
+    registerStrategyRoutes(app, { strategyStorage: storage as unknown as StrategyStorage });
+    await app.ready();
+    return runCommand(strategyCommand, argv, servedBy(app));
+  };
+
+  it('lists the IDs that delete needs, and says when there are more', async () => {
+    const { out } = await strategy('list', '--category', 'standard');
+    expect(storage.listStrategies).toHaveBeenCalledWith({
+      category: 'standard',
+      limit: 100,
+      offset: 0,
+    });
+    expect(out).toContain('Strategies: 3 of 130');
+    expect(out).toMatch(/s-3\s+my-custom/);
+  });
+
+  it('deletes, and shows why the server refuses', async () => {
+    expect(JSON.parse((await strategy('delete', 's-3', '--json')).out)).toEqual({
+      deleted: true,
+      id: 's-3',
+    });
+    const { code, err } = await strategy('delete', 's-1');
+    expect(code).toBe(1);
+    expect(err).toBe('Error: Cannot delete built-in strategies (HTTP 403)\n');
+  });
+
+  it('documents every flag of create', async () => {
+    expect((await strategy('--help')).out).toContain('--description');
   });
 });

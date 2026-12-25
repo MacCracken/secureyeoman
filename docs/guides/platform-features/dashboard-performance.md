@@ -1,6 +1,6 @@
 # Dashboard Performance Guide
 
-This guide describes the patterns established during the dashboard performance optimization pass ([ADR 007 — Dashboard & Editor](../adr/007-dashboard-and-editor.md)). Follow these patterns when adding new components or pages.
+This guide describes the patterns established during the dashboard performance optimization pass ([ADR 007 — Dashboard & Editor](../../adr/007-dashboard-and-editor.md)). Follow these patterns when adding new components or pages.
 
 ---
 
@@ -26,26 +26,34 @@ useEffect(() => {
 }, [code, mTheme]);
 ```
 
-Add the library to `vite.config.ts` `manualChunks` so it gets its own async chunk:
+Add the library to the chunk groups in `vite.config.ts` so it gets its own chunk:
 
 ```ts
-manualChunks: {
-  'mermaid': ['mermaid'],
+rolldownOptions: {
+  output: {
+    codeSplitting: {
+      groups: [
+        { name: 'mermaid', test: /[\\/]node_modules[\\/]mermaid[\\/]dist[\\/]index\.js$/ },
+      ],
+    },
+  },
 }
 ```
 
 ### Chunk strategy
 
-`packages/dashboard/vite.config.ts` maintains explicit `manualChunks`. When adding a new heavyweight dependency, add it to an appropriate chunk or create a new one:
+`packages/dashboard/vite.config.ts` lists the groups. When adding a new heavyweight dependency, add it to an appropriate group or create a new one:
 
-| Chunk | Libraries |
-|-------|-----------|
+| Chunk | Contents |
+|-------|----------|
+| `preload-helper` | Vite's helper for dynamic imports |
 | `react-vendor` | react, react-dom, react-router-dom |
 | `query-vendor` | @tanstack/react-query |
 | `charts-vendor` | recharts |
-| `flow-vendor` | reactflow |
+| `flow-vendor` | @xyflow/react |
 | `dnd-vendor` | @dnd-kit/core, @dnd-kit/sortable, @dnd-kit/utilities |
-| `mermaid` | mermaid |
+| `mermaid` | Entry module of mermaid; diagram types stay in chunks of their own |
+| `excalidraw` | Entry module of @excalidraw/excalidraw; locales stay in chunks of their own |
 
 ---
 
@@ -59,13 +67,17 @@ Queries should live as close as possible to the component that uses them. Hoisti
 
 ```tsx
 // Bad — MetricsPage root always polls tasks, even when ActiveTasksSection is not in the layout
-const { data: tasksData } = useQuery({ queryKey: ['tasks'], queryFn: fetchTasks, refetchInterval: 5_000 });
+const { data: tasksData } = useQuery({
+  queryKey: ['tasks-running'],
+  queryFn: () => fetchTasks({ status: 'running', limit: 5 }),
+  refetchInterval: 5_000,
+});
 
 // Good — query only runs when the section is mounted
 const ActiveTasksSection = memo(function ActiveTasksSection({ ... }: SectionCommonProps) {
   const { data: tasksData } = useQuery({
-    queryKey: ['tasks'],
-    queryFn: fetchTasks,
+    queryKey: ['tasks-running'],
+    queryFn: () => fetchTasks({ status: 'running', limit: 5 }),
     refetchInterval: 5_000,
   });
   // ...
@@ -81,14 +93,14 @@ Multi-tab pages should lazy-load tab content so inactive tab queries never run:
 ```tsx
 import { lazy, Suspense } from 'react';
 
-const SecurityAuditTab = lazy(() =>
+const AuditLogTab = lazy(() =>
   import('./security/SecurityAuditTab').then((m) => ({ default: m.AuditLogTab }))
 );
 
 // In render:
 {activeTab === 'audit' && (
   <Suspense fallback={<TabSkeleton />}>
-    <SecurityAuditTab />
+    <AuditLogTab {...auditProps} />
   </Suspense>
 )}
 ```
@@ -164,24 +176,26 @@ return <div ref={containerRef}> ... </div>;
 
 ## WebSocket Over Polling
 
-The server broadcasts `metrics`, `tasks`, `security`, `audit`, `workflows`, and `soul` channels over `/ws/metrics`. Components that poll these endpoints should subscribe via WebSocket and disable HTTP polling once live data arrives:
+Components can subscribe to channels over `/ws/metrics`. The TypeScript gateway sends on the channels in [What the gateway sends](../../api/websocket-api.md#what-the-gateway-sends). `sy-core` accepts the subscription but sends only the events posted to its event bridge. Many channels say only that something has changed (`soul`, `audit`, `workflows`, `group_chat`): fetch the data again when a message arrives, and keep a slow poll.
+
+Where a channel carries the full data, subscribe and disable HTTP polling once live data arrives:
 
 ```tsx
 const { lastMessage, subscribe } = useWebSocket('/ws/metrics');
 const [wsData, setWsData] = useState(null);
 const wsHasDataRef = useRef(false);
 
-useEffect(() => { subscribe(['tasks']); }, [subscribe]);
+useEffect(() => { subscribe(['metrics']); }, [subscribe]);
 
 useEffect(() => {
-  if (!lastMessage || lastMessage.channel !== 'tasks') return;
-  setWsData(lastMessage.data);
+  if (!lastMessage || lastMessage.channel !== 'metrics') return;
+  setWsData(lastMessage.payload);
   wsHasDataRef.current = true;
 }, [lastMessage]);
 
 const { data: polledData } = useQuery({
-  queryKey: ['tasks'],
-  queryFn: fetchTasks,
+  queryKey: ['metrics'],
+  queryFn: fetchMetrics,
   // Poll only when WS hasn't delivered data yet; keep as hydration fallback
   refetchInterval: !wsHasDataRef.current ? 5_000 : false,
 });

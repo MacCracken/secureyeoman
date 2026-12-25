@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { SimilaritySearch } from './SimilaritySearch';
 
@@ -57,6 +57,35 @@ describe('SimilaritySearch', () => {
     // The SlidersHorizontal icon button
     const buttons = screen.getAllByRole('button');
     expect(buttons.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('shows the text and the kind of what was found', async () => {
+    mockSearchSimilar.mockResolvedValue({
+      results: [
+        {
+          id: 'm1',
+          score: 0.91,
+          content: 'The deploy runs on Fridays',
+          metadata: { type: 'memory', memoryType: 'semantic' },
+        },
+        {
+          id: 'k1',
+          score: 0.72,
+          content: 'Rollbacks need a ticket',
+          metadata: { type: 'knowledge', topic: 'runbook' },
+        },
+      ],
+    });
+    renderSearch();
+    fireEvent.change(screen.getByPlaceholderText(/search/i), { target: { value: 'deploy' } });
+    fireEvent.submit(screen.getByPlaceholderText(/search/i));
+
+    expect(await screen.findByText('The deploy runs on Fridays')).toBeInTheDocument();
+    expect(screen.getByText('Memory')).toBeInTheDocument();
+    expect(screen.getByText('semantic')).toBeInTheDocument();
+    expect(screen.getByText('Rollbacks need a ticket')).toBeInTheDocument();
+    expect(screen.getByText('Knowledge')).toBeInTheDocument();
+    expect(screen.getByText('runbook')).toBeInTheDocument();
   });
 
   it('shows no results initially', () => {

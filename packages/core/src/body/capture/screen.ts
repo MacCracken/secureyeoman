@@ -58,7 +58,6 @@ async function captureViaScreenshotDesktop(options: {
 }): Promise<Buffer> {
   let screenshotDesktop: any;
   try {
-    // @ts-expect-error — screenshot-desktop types may not be available
     screenshotDesktop = (await import('screenshot-desktop')).default;
   } catch {
     throw new Error('screenshot-desktop is not installed. Run: npm install screenshot-desktop');

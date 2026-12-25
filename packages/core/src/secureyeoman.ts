@@ -29,6 +29,8 @@ import {
 import { SandboxManager, type SandboxManagerConfig } from './sandbox/manager.js';
 import type { SandboxOptions } from './sandbox/types.js';
 import { GatewayServer, createGatewayServer } from './gateway/server.js';
+import { LiveUpdates } from './gateway/live-updates.js';
+import type { PublishEvent } from './events/types.js';
 import type { AIClient } from './ai/client.js';
 import type { UsageStorage } from './ai/usage-storage.js';
 import type { AuthStorage } from './security/auth-storage.js';
@@ -120,7 +122,6 @@ import type {
 import type { McpStorage } from './mcp/storage.js';
 import type { McpClientManager } from './mcp/client.js';
 import type { McpServer } from './mcp/server.js';
-import type { McpCredentialManager } from './mcp/credential-manager.js';
 import type { DashboardManager } from './dashboard/manager.js';
 import type { WorkspaceManager } from './workspace/manager.js';
 import type { ExperimentManager } from './experiment/manager.js';
@@ -214,6 +215,9 @@ export class SecureYeoman {
   private initialized = false;
   private startedAt: number | null = null;
   private shutdownPromise: Promise<void> | null = null;
+
+  /** What the clients of /ws/metrics are told, from the start of the gateway on */
+  private readonly liveUpdates = new LiveUpdates();
 
   // --- Standalone optional managers (config-gated, not worth a module) ---
   private proactiveManager: import('./proactive/manager.js').ProactiveManager | null = null;
@@ -536,6 +540,7 @@ export class SecureYeoman {
       await this.integrationMod.initCore({
         taskExecutor: this.taskExecutor,
         notificationManager: this.platformMod.getNotificationManager(),
+        validator: this.validator,
       });
 
       // Step 6.6: Initialize heartbeat + heart system (BodyModule)
@@ -574,6 +579,7 @@ export class SecureYeoman {
         aiClient: this.aiMod.getAIClient(),
         pool,
         strategyStorage: this.brainMod?.getStrategyStorage() ?? null,
+        getTokenSecret: () => this.authService?.getTokenSecret(),
       });
 
       // Step 6.11: Initialize DelegationModule
@@ -587,6 +593,13 @@ export class SecureYeoman {
           getTrainingMod: () => this.trainingMod,
           getMarketplaceManager: () => this.platformMod?.getMarketplaceManager() ?? null,
           getSoulManager: () => this.soulMod?.getSoulManager() ?? null,
+          getAuthService: () => this.authService,
+          getExecutionManager: () => this.executionManager,
+          getProviderAccountManager: () => this.aiMod?.getProviderAccountManager() ?? null,
+          onWorkflowRun: (run) => {
+            this.liveUpdates.runChanged(run);
+          },
+          publishEvent: this.publishEvent,
         });
         await this.delegationMod.init({ config: this.config, logger: this.logger });
 
@@ -646,6 +659,7 @@ export class SecureYeoman {
                 storage: this.executionStorage,
                 logger: this.logger!.child({ component: 'CodeExecutionManager' }),
                 auditChain: this.auditChain!,
+                isAllowed: () => this.config!.security.allowExecution,
               });
               await this.executionManager.initialize();
             })
@@ -698,6 +712,9 @@ export class SecureYeoman {
                 logger: this.logger!.child({ component: 'VideoStreamManager' }),
                 agnosBridge,
                 visionAnalyzer: this.multimodalManager ?? null,
+                onSession: (event) => {
+                  this.liveUpdates.send('video_stream', event);
+                },
               });
             })
           );
@@ -776,6 +793,9 @@ export class SecureYeoman {
               logger: this.logger!.child({ component: 'ProactiveManager' }),
               brainManager: this.brainManager!,
               integrationManager: this.integrationMod?.getIntegrationManager() ?? undefined,
+              broadcast: (channel, payload) => {
+                this.liveUpdates.send(channel, payload);
+              },
             },
             this.config!.proactive ?? {},
             patternLearner
@@ -869,6 +889,8 @@ export class SecureYeoman {
         this.edgeStore = new EdgeStore(pool, this.logger!.child({ component: 'EdgeStore' }));
       });
 
+      this.wireReports();
+
       // Step 7: Record initialization in audit log
       await this.auditChain.record({
         event: 'system_initialized',
@@ -919,6 +941,33 @@ export class SecureYeoman {
       }
       await this.cleanup();
       throw error;
+    }
+  }
+
+  /** Tells the event subscriptions what happened, as soon as there are any. */
+  private readonly publishEvent: PublishEvent = (type, data, tenantId) => {
+    this.platformMod?.getEventDispatcher()?.publish(type, data, tenantId);
+  };
+
+  /** Let the parts of the server say what happens in them, to the dashboard and to webhooks. */
+  private wireReports(): void {
+    const { liveUpdates } = this;
+    this.taskExecutor?.setChangeListener((task) => {
+      liveUpdates.taskChanged(task, this.taskExecutor?.getActiveTasks() ?? []);
+    });
+    this.auditChain?.setListener((entry) => {
+      liveUpdates.audited(entry);
+    });
+    this.integrationMod?.getIntegrationStorage()?.setChatListener((integrationId, chatId) => {
+      liveUpdates.chatChanged(integrationId, chatId);
+    });
+    for (const storage of [
+      this.brainStorage,
+      this.platformMod?.getConversationStorage(),
+      this.securityMod?.getClassificationStore(),
+      this.securityMod?.getDlpManager()?.getEgressStore(),
+    ]) {
+      storage?.setEventPublisher(this.publishEvent);
     }
   }
 
@@ -1173,7 +1222,11 @@ export class SecureYeoman {
     return this.auditMod!.repairAuditChain();
   }
 
-  async enforceAuditRetention(opts: { maxAgeDays?: number; maxEntries?: number }): Promise<number> {
+  async enforceAuditRetention(opts: {
+    maxAgeDays?: number;
+    maxEntries?: number;
+    appliedBy?: string;
+  }): Promise<number> {
     this.ensureInitialized();
     return this.auditMod!.enforceAuditRetention(opts);
   }
@@ -1336,14 +1389,6 @@ export class SecureYeoman {
         this.auditChain
       ) ?? null
     );
-  }
-
-  /**
-   * Register the MCP credential manager with the security module so that
-   * TOKEN_SECRET rotation can re-encrypt stored credentials.
-   */
-  setMcpCredentialManager(mgr: McpCredentialManager): void {
-    this.securityMod?.setMcpCredentialManager(mgr);
   }
 
   // ------------------------------------------------------------------
@@ -1910,6 +1955,7 @@ export class SecureYeoman {
     allowDynamicTools?: boolean;
     sandboxDynamicTools?: boolean;
     allowAnomalyDetection?: boolean;
+    allowSimulation?: boolean;
     sandboxGvisor?: boolean;
     sandboxWasm?: boolean;
     sandboxCredentialProxy?: boolean;
@@ -1978,6 +2024,8 @@ export class SecureYeoman {
       this.config!.security.sandboxDynamicTools = updates.sandboxDynamicTools;
     if (updates.allowAnomalyDetection !== undefined)
       this.config!.security.allowAnomalyDetection = updates.allowAnomalyDetection;
+    if (updates.allowSimulation !== undefined)
+      this.config!.security.allowSimulation = updates.allowSimulation;
     if (updates.sandboxGvisor !== undefined)
       this.config!.security.sandboxGvisor = updates.sandboxGvisor;
     if (updates.sandboxWasm !== undefined) this.config!.security.sandboxWasm = updates.sandboxWasm;
@@ -2057,11 +2105,9 @@ export class SecureYeoman {
     this.logger?.info('Security policy updated', updates);
 
     const { communityGitUrl: _url, ...persistableUpdates } = updates;
-    void this.persistSecurityPolicyToDb(persistableUpdates as Record<string, unknown>).catch(
-      (err: unknown) => {
-        this.logger?.error({ err }, 'Failed to persist security policy to DB');
-      }
-    );
+    void this.persistSecurityPolicyToDb(persistableUpdates).catch((err: unknown) => {
+      this.logger?.error({ err }, 'Failed to persist security policy to DB');
+    });
 
     void this.auditChain
       ?.record({
@@ -2117,6 +2163,7 @@ export class SecureYeoman {
         'allowDynamicTools',
         'sandboxDynamicTools',
         'allowAnomalyDetection',
+        'allowSimulation',
         'sandboxGvisor',
         'sandboxWasm',
         'sandboxCredentialProxy',
@@ -2214,6 +2261,7 @@ export class SecureYeoman {
       dashboardDist: this.options.dashboardDist,
     });
     await this.gateway.start();
+    this.liveUpdates.connect(this.gateway);
 
     this.logger!.info(
       {
@@ -2232,10 +2280,13 @@ export class SecureYeoman {
         port: this.config!.gateway.port,
       },
     });
+
+    this.integrationMod?.startIntegrations();
   }
 
   async stopGateway(): Promise<void> {
     if (!this.gateway) return;
+    this.liveUpdates.disconnect();
     await this.gateway.stop();
     this.gateway = null;
     this.logger?.info('Gateway server stopped');
@@ -2284,6 +2335,7 @@ export class SecureYeoman {
   private async cleanup(): Promise<void> {
     // Stop gateway first (stops accepting requests)
     if (this.gateway) {
+      this.liveUpdates.disconnect();
       await this.gateway.stop();
       this.gateway = null;
     }

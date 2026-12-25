@@ -10,19 +10,21 @@ import type { HealthStatus, McpServerConfig } from '../types';
 // We mock it to capture the onNodeClick handler and verify node rendering.
 
 let capturedOnNodeClick: ((event: unknown, node: { id: string }) => void) | undefined;
+let capturedNodeColor: ((node: { data: { status: string } }) => string) | undefined;
 
-vi.mock('reactflow', () => {
+vi.mock('@xyflow/react', () => {
   const Position = { Left: 'left', Right: 'right', Top: 'top', Bottom: 'bottom' };
   return {
-    default: ({
+    ReactFlow: ({
       nodes,
       onNodeClick,
       nodeTypes,
+      children,
     }: {
       nodes: { id: string; data: { label: string; icon: React.ReactNode; status: string } }[];
       onNodeClick?: (event: unknown, node: { id: string }) => void;
       nodeTypes: Record<string, React.ComponentType<{ data: unknown }>>;
-      [key: string]: unknown;
+      children: React.ReactNode;
     }) => {
       capturedOnNodeClick = onNodeClick;
       const SystemNode = nodeTypes.system;
@@ -33,18 +35,22 @@ vi.mock('reactflow', () => {
               <SystemNode data={n.data} />
             </div>
           ))}
+          {children}
         </div>
       );
     },
     Handle: () => null,
     Background: () => null,
     Controls: () => null,
-    MiniMap: () => null,
+    MiniMap: ({ nodeColor }: { nodeColor: typeof capturedNodeColor }) => {
+      capturedNodeColor = nodeColor;
+      return null;
+    },
     Position,
   };
 });
 
-vi.mock('reactflow/dist/style.css', () => ({}));
+vi.mock('@xyflow/react/dist/style.css', () => ({}));
 
 // ── Fixtures ────────────────────────────────────────────────────────
 
@@ -99,6 +105,30 @@ describe('MetricsGraph', () => {
     expect(screen.getByText('Memory')).toBeInTheDocument();
     expect(screen.getByText('Security')).toBeInTheDocument();
     expect(screen.getByText('MCP Servers')).toBeInTheDocument();
+  });
+
+  it('shows a figure the server does not measure as not available, not as 0', () => {
+    const metrics = createMetricsSnapshot();
+    render(
+      <MetricsGraph
+        metrics={{
+          ...metrics,
+          security: {
+            ...metrics.security,
+            blockedRequestsTotal: null,
+            injectionAttemptsTotal: null,
+          },
+        }}
+        health={createHealth()}
+        mcpServers={createMcpServers()}
+      />
+    );
+
+    expect(screen.getAllByText('not available')).toHaveLength(1);
+    // Nor as healthy on the small map
+    expect(capturedNodeColor?.({ data: { status: 'unknown' } })).not.toBe(
+      capturedNodeColor?.({ data: { status: 'ok' } })
+    );
   });
 
   it('fires onNodeClick with the correct node id', () => {
@@ -173,6 +203,26 @@ describe('MetricsGraph', () => {
       />
     );
     expect(screen.getByText('Down')).toBeInTheDocument();
+  });
+
+  it('calls a server that does not answer unreachable, not its database down', () => {
+    const { rerender } = render(
+      <MetricsGraph
+        metrics={createMetricsSnapshot()}
+        health={createHealth({ status: 'error', checks: {} })}
+        mcpServers={[]}
+      />
+    );
+    expect(screen.getByText('Unreachable')).toBeInTheDocument();
+    expect(screen.getByText('Unknown')).toBeInTheDocument();
+    expect(screen.queryByText('Down')).not.toBeInTheDocument();
+
+    // Nor is it known then which MCP servers there are
+    expect(screen.getByText('0/0')).toBeInTheDocument();
+    rerender(<MetricsGraph metrics={createMetricsSnapshot()} />);
+    expect(screen.queryByText('0/0')).not.toBeInTheDocument();
+    expect(screen.queryByText('Degraded')).not.toBeInTheDocument();
+    expect(screen.queryByText('Down')).not.toBeInTheDocument();
   });
 
   it('shows "Degraded" for agent core when health is not ok', () => {

@@ -29,8 +29,68 @@ function mockFetch(data: object, ok = true, status = 200) {
   });
 }
 
+/** Runs the command against one stubbed answer, returning also the request that it sent. */
+async function run(argv: string[], data: object = {}, ok = true, status = 200) {
+  const fetchMock = mockFetch(data, ok, status);
+  vi.stubGlobal('fetch', fetchMock);
+  const { stdout, stderr, getStdout, getStderr } = createStreams();
+  const code = await a2aCommand.run({ argv, stdout, stderr });
+  const [url, init] = (fetchMock.mock.calls[0] ?? []) as [string?, RequestInit?];
+  return { code, out: getStdout(), err: getStderr(), url, init };
+}
+
+const PEER = {
+  id: '0193f3c0-1111-7000-8000-000000000003',
+  name: 'P1',
+  url: 'https://p1.example',
+  publicKey: '',
+  trustLevel: 'verified',
+  capabilities: [],
+  lastSeen: 1,
+  status: 'online',
+};
+
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe('a2a command — common behaviour', () => {
+  const calls: [string[], object][] = [
+    [['peers'], { peers: [PEER], total: 1 }],
+    [['add', '--peer-url', 'https://p1.example'], { peer: PEER }],
+    [['remove', PEER.id], {}],
+    [['trust', PEER.id, '--level', 'verified'], { peer: PEER }],
+    [['discover'], { discovered: [PEER] }],
+    [['delegate', '--peer', PEER.id, '--task', 't'], { message: { id: 'm1' } }],
+    [['messages'], { messages: [], total: 0 }],
+  ];
+
+  it.each(calls)('sends the token with %j', async (argv, data) => {
+    const { code, init } = await run([...argv, '--token', 'tok'], data);
+    expect(code).toBe(0);
+    expect(init?.headers).toMatchObject({ Authorization: 'Bearer tok' });
+  });
+
+  it.each(calls)('prints only JSON for --json %j', async (argv, data) => {
+    const { code, out } = await run(['--json', ...argv], data);
+    expect(code).toBe(0);
+    expect(() => JSON.parse(out) as unknown).not.toThrow();
+  });
+
+  it('says why a request failed', async () => {
+    const { code, err } = await run(
+      ['remove', 'x'],
+      { error: 'Not Found', message: 'Peer not found', statusCode: 404 },
+      false,
+      404
+    );
+    expect(code).toBe(1);
+    expect(err).toBe('Failed to remove peer: Peer not found (HTTP 404)\n');
+  });
+
+  it('encodes the peer ID', async () => {
+    expect((await run(['remove', 'a/b'])).url).toMatch(/\/a2a\/peers\/a%2Fb$/);
+  });
 });
 
 describe('a2a command — help', () => {
@@ -64,16 +124,20 @@ describe('a2a command — peers subcommand', () => {
             status: 'online',
           },
         ],
+        total: 150,
       })
     );
     const { stdout, stderr, getStdout } = createStreams();
     const code = await a2aCommand.run({ argv: ['peers'], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('trusted');
+    expect(getStdout()).toContain('Total: 1 of 150');
+    // remove, trust and delegate need the whole ID.
+    expect(getStdout()).toContain('peer-abc123');
   });
 
   it('outputs JSON with --json flag', async () => {
-    const data = { peers: [] };
+    const data = { peers: [], total: 0 };
     vi.stubGlobal('fetch', mockFetch(data));
     const { stdout, stderr, getStdout } = createStreams();
     const code = await a2aCommand.run({ argv: ['peers', '--json'], stdout, stderr });
@@ -150,15 +214,20 @@ describe('a2a command — remove subcommand', () => {
 
 describe('a2a command — trust subcommand', () => {
   it('sets trust level', async () => {
-    vi.stubGlobal('fetch', mockFetch({ peer: { id: 'peer-1' } }));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await a2aCommand.run({
-      argv: ['trust', 'peer-1', '--level', 'trusted'],
-      stdout,
-      stderr,
+    const { code, out, url, init } = await run(['trust', 'peer-1', '--level', 'trusted'], {
+      peer: { ...PEER, id: 'peer-1', trustLevel: 'trusted' },
     });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('trusted');
+    expect(out).toContain('trust level set to trusted');
+    expect(url).toMatch(/\/a2a\/peers\/peer-1\/trust$/);
+    expect(JSON.parse(init?.body as string)).toEqual({ trustLevel: 'trusted' });
+  });
+
+  it('rejects an unknown level', async () => {
+    const { code, err, url } = await run(['trust', 'peer-1', '--level', 'full']);
+    expect(code).toBe(1);
+    expect(err).toContain('untrusted|verified|trusted');
+    expect(url).toBeUndefined();
   });
 
   it('returns 1 when id or level missing', async () => {
@@ -183,11 +252,19 @@ describe('a2a command — trust subcommand', () => {
 
 describe('a2a command — discover subcommand', () => {
   it('reports discovered peers', async () => {
-    vi.stubGlobal('fetch', mockFetch({ peers: [{ id: 'p1', name: 'Peer 1' }] }));
+    vi.stubGlobal('fetch', mockFetch({ discovered: [PEER] }));
     const { stdout, stderr, getStdout } = createStreams();
     const code = await a2aCommand.run({ argv: ['discover'], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('Discovered 1 peer');
+  });
+
+  it('waits for a server that asks peers which are down', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    await run(['discover'], { discovered: [] });
+    // 5 s for each of them, one after the other.
+    expect(timeout.mock.calls[0]?.[0]).toBeGreaterThan(60_000);
+    timeout.mockRestore();
   });
 
   it('returns 1 on API error', async () => {

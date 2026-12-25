@@ -32,6 +32,9 @@ export interface AIProvider {
 
   /** Streaming chat completion (async generator). */
   chatStream(request: AIRequest): AsyncGenerator<AIStreamChunk, void, unknown>;
+
+  /** The model that answers the request. */
+  resolveModel?(request: AIRequest): string;
 }
 
 /**
@@ -72,7 +75,7 @@ export abstract class BaseProvider implements AIProvider {
   /**
    * Resolve the model to use: request override or config default.
    */
-  protected resolveModel(request: AIRequest): string {
+  resolveModel(request: AIRequest): string {
     return request.model ?? this.modelConfig.model;
   }
 

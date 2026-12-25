@@ -207,15 +207,12 @@ An `install.sh` script detects OS and architecture, downloads the correct binary
 
 #### Kubernetes Deployment
 
-A Helm chart packages the system as three independent deployments:
+A Helm chart packages the system as two deployments:
 
 | Deployment | Purpose | Scaling |
 |------------|---------|---------|
-| `secureyeoman-core` | Gateway and agent engine (port 18789) | CPU-intensive, HPA-managed |
+| `secureyeoman-core` | Gateway and agent engine (port 18789), serves the dashboard | CPU-intensive, HPA-managed |
 | `secureyeoman-mcp` | MCP server (port 3001) | Optional |
-| `secureyeoman-dashboard` | Nginx serving the SPA with API proxy | Lightweight |
-
-This separation enables independent scaling and deployment — the dashboard can be updated without restarting core.
 
 PostgreSQL runs as a managed external service (RDS, Cloud SQL, Azure Database) rather than as a StatefulSet, avoiding the operational complexity of stateful workloads on Kubernetes. Database migrations run as a Helm pre-install/pre-upgrade Job hook (single pod, weight -5) with a PostgreSQL advisory lock (`pg_advisory_lock`) as a secondary safeguard against race conditions in multi-replica deployments.
 

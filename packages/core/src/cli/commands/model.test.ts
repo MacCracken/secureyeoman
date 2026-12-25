@@ -1,1132 +1,299 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import Fastify from 'fastify';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerModelRoutes } from '../../ai/model-routes.js';
+import type { SecureYeoman } from '../../secureyeoman.js';
+import type { SoulManager } from '../../soul/manager.js';
+import { registerSoulRoutes } from '../../soul/soul-routes.js';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { modelCommand } from './model.js';
 
-function createStreams() {
-  let stdoutBuf = '';
-  let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  return {
-    stdout,
-    stderr,
-    getStdout: () => stdoutBuf,
-    getStderr: () => stderrBuf,
-  };
-}
+const { ollama } = vi.hoisted(() => ({
+  ollama: {
+    pull: vi.fn(),
+    deleteModel: vi.fn(),
+  },
+}));
+vi.mock('../../ai/providers/ollama.js', () => ({ OllamaProvider: ollama }));
+vi.mock('../../ai/cost-calculator.js', () => ({
+  getAvailableModelsAsync: async () => ({
+    anthropic: [
+      { provider: 'anthropic', model: 'claude-sonnet-4-6', inputPer1M: 3, outputPer1M: 15 },
+    ],
+    ollama: [{ provider: 'ollama', model: 'llama3', inputPer1M: 0, outputPer1M: 0 }],
+  }),
+}));
 
-function mockFetch(data: unknown, status = 200) {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn().mockResolvedValue({
-      ok: status >= 200 && status < 300,
-      status,
-      headers: { get: () => 'application/json' },
-      json: async () => data,
-    })
+const fallback = { provider: 'openai', model: 'gpt-4o' };
+const personalities = [
+  { id: 'pers-1', name: 'FRIDAY', modelFallbacks: [fallback] },
+  { id: 'pers-2', name: 'EDITH', modelFallbacks: [] },
+];
+const gateway = {
+  getConfig: vi.fn(() => ({
+    model: { provider: 'ollama', model: 'llama3', maxTokens: 8192, temperature: 0.7 },
+  })),
+  switchModel: vi.fn(),
+  getModelDefault: vi.fn((): { provider: string; model: string } | null => null),
+  setModelDefault: vi.fn(async () => undefined),
+  clearModelDefault: vi.fn(async () => undefined),
+};
+const soul = {
+  getActivePersonality: vi.fn(async (): Promise<unknown> => personalities[0]),
+  listPersonalities: vi.fn(async () => ({ personalities, total: 2 })),
+  updatePersonality: vi.fn(async (id: string, data: object) => ({ id, ...data })),
+};
+
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  const app = Fastify();
+  registerModelRoutes(app, { secureYeoman: gateway as unknown as SecureYeoman });
+  registerSoulRoutes(app, { soulManager: soul as unknown as SoulManager });
+  await app.ready();
+  server = servedBy(app);
+});
+
+const model = (...argv: string[]) => runCommand(modelCommand, argv, server);
+
+/** The stream of a pull, as sy-core or an interrupted gateway sends it. */
+const stream = (...events: object[]) =>
+  new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+
+describe('model', () => {
+  it.each([[], ['--help'], ['-h']])('shows help: %s', async (...argv) => {
+    const { code, out } = await model(...argv);
+    expect(code).toBe(0);
+    expect(out).toContain('personality-fallbacks');
+  });
+
+  it.each([['bogus'], ['default'], ['personality-fallbacks', 'bogus']])(
+    'refuses an unknown action: %s',
+    async (...argv) => {
+      const { code, err } = await model(...argv);
+      expect(code).toBe(1);
+      expect(err).toContain('Usage:');
+    }
   );
-}
 
-describe('model command', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+  it.each([['switch', 'openai'], ['default', 'set', 'openai'], ['pull'], ['rm']])(
+    'needs its arguments: %s',
+    async (...argv) => {
+      const { code, err, requests } = await model(...argv);
+      expect(code).toBe(1);
+      expect(err).toContain('Usage: secureyeoman model');
+      expect(requests).toEqual([]);
+    }
+  );
 
-  // ── help ─────────────────────────────────────────────────────────
-
-  it('prints help with --help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['--help'], stdout, stderr });
+  it('shows the current model', async () => {
+    const { code, out } = await model('info');
     expect(code).toBe(0);
-    expect(getStdout()).toContain('info');
-    expect(getStdout()).toContain('list');
-    expect(getStdout()).toContain('switch');
-    expect(getStdout()).toContain('default');
+    expect(out).toContain('Provider:     ollama');
+    expect(out).toContain('Model:        llama3');
+    expect(out).toContain('Max Tokens:   8192');
+    expect(out).toContain('Temperature:  0.7');
+    expect(JSON.parse((await model('info', '--json')).out)).toMatchObject({ provider: 'ollama' });
   });
 
-  it('prints help when no action given', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: [], stdout, stderr });
+  it('lists the models of the providers with their prices', async () => {
+    const { code, out } = await model('list');
     expect(code).toBe(0);
-    expect(getStdout()).toContain('Usage');
-  });
+    expect(out).toContain('anthropic:\n  claude-sonnet-4-6  ($3.0000/MTok in, $15.0000/MTok out)');
+    expect(out).toContain('ollama:\n  llama3');
 
-  // ── info ─────────────────────────────────────────────────────────
-
-  it('info prints provider, model, maxTokens, temperature', async () => {
-    mockFetch({
-      current: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-        maxTokens: 8192,
-        temperature: 0.7,
-      },
-      available: {},
+    const filtered = await model('list', '--provider', 'ollama');
+    expect(filtered.out).toContain('llama3');
+    expect(filtered.out).not.toContain('claude');
+    expect(JSON.parse((await model('list', '--provider', 'ollama', '--json')).out)).toEqual({
+      ollama: [{ provider: 'ollama', model: 'llama3', inputPer1M: 0, outputPer1M: 0 }],
     });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['info'], stdout, stderr });
+    expect((await model('list', '--provider', 'grok')).out).toContain('No models of grok');
+  });
+
+  it('lists a model without a known price, as sy-core sends it', async () => {
+    const available = { grok: [{ model: 'grok-9', inputPer1M: null, outputPer1M: null }] };
+    const { out } = await runCommand(modelCommand, ['list'], () => ({ available }));
+    expect(out).toBe('\ngrok:\n  grok-9\n');
+  });
+
+  it('switches the model, and shows why the server refuses', async () => {
+    const { code, out } = await model('switch', 'openai', 'gpt-4o');
+    expect(gateway.switchModel).toHaveBeenCalledWith('openai', 'gpt-4o');
     expect(code).toBe(0);
-    expect(getStdout()).toContain('anthropic');
-    expect(getStdout()).toContain('claude-sonnet-4-6');
-    expect(getStdout()).toContain('8192');
-    expect(getStdout()).toContain('0.7');
+    expect(out).toContain('Model switched to openai/gpt-4o');
+    const refused = await model('switch', 'nope', 'x');
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('Failed to switch model: Invalid provider. Must be one of');
   });
 
-  it('info --json outputs JSON', async () => {
-    mockFetch({
-      current: { provider: 'openai', model: 'gpt-4o', maxTokens: 4096, temperature: 1 },
-      available: {},
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['--json', 'info'], stdout, stderr });
+  it('gets, sets and clears the default', async () => {
+    expect((await model('default', 'get')).out).toContain('No persistent model default');
+    gateway.getModelDefault.mockReturnValueOnce(fallback);
+    expect((await model('default', 'get')).out).toBe('Provider: openai\nModel:    gpt-4o\n');
+    expect((await model('default', 'set', 'openai', 'gpt-4o')).out).toContain(
+      'Model default set to openai/gpt-4o'
+    );
+    expect(gateway.setModelDefault).toHaveBeenCalledWith('openai', 'gpt-4o');
+    expect((await model('default', 'clear')).out).toContain('Model default cleared');
+    expect(gateway.clearModelDefault).toHaveBeenCalled();
+    expect(JSON.parse((await model('default', 'clear', '--json')).out)).toEqual({ success: true });
+
+    gateway.setModelDefault.mockRejectedValueOnce(new Error('Invalid provider: nope'));
+    const refused = await model('default', 'set', 'nope', 'x');
+    expect(refused.code).toBe(1);
+    expect(refused.err).toBe('Failed to set model default: Invalid provider: nope (HTTP 400)\n');
+  });
+
+  it('shows the fallbacks of the active personality', async () => {
+    const { code, out } = await model('personality-fallbacks', 'get');
     expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { provider: string; model: string };
-    expect(parsed.provider).toBe('openai');
-    expect(parsed.model).toBe('gpt-4o');
-  });
-
-  it('info returns error code on HTTP failure', async () => {
-    mockFetch({ error: 'server error' }, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['info'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to get model info');
-  });
-
-  // ── list ─────────────────────────────────────────────────────────
-
-  it('list prints available models', async () => {
-    mockFetch({
-      current: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-        maxTokens: 8192,
-        temperature: 0.7,
-      },
-      available: {
-        anthropic: {
-          models: {
-            'claude-sonnet-4-6': { inputPricePerMToken: 3, outputPricePerMToken: 15 },
-          },
-        },
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['list'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('anthropic');
-    expect(getStdout()).toContain('claude-sonnet-4-6');
-  });
-
-  it('list --provider filters to a single provider', async () => {
-    mockFetch({
-      current: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-6',
-        maxTokens: 8192,
-        temperature: 0.7,
-      },
-      available: {
-        anthropic: { models: { 'claude-sonnet-4-6': {} } },
-        openai: { models: { 'gpt-4o': {} } },
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['list', '--provider', 'anthropic'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('anthropic');
-    expect(getStdout()).not.toContain('openai');
-  });
-
-  // ── switch ────────────────────────────────────────────────────────
-
-  it('switch calls POST /api/v1/model/switch', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ success: true, model: 'openai/gpt-4o' }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['switch', 'openai', 'gpt-4o'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('openai/gpt-4o');
-    const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('/api/v1/model/switch');
-    expect((opts as { method: string }).method).toBe('POST');
-  });
-
-  it('switch returns error when args missing', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['switch', 'openai'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  // ── default get ───────────────────────────────────────────────────
-
-  it('default get prints provider and model', async () => {
-    mockFetch({ provider: 'anthropic', model: 'claude-haiku-4-5' });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['default', 'get'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('anthropic');
-    expect(getStdout()).toContain('claude-haiku-4-5');
-  });
-
-  it('default get prints "no default" when provider is null', async () => {
-    mockFetch({ provider: null, model: null });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['default', 'get'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No persistent model default');
-  });
-
-  it('default get --json outputs JSON', async () => {
-    mockFetch({ provider: 'gemini', model: 'gemini-pro' });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['--json', 'default', 'get'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { provider: string; model: string };
-    expect(parsed.provider).toBe('gemini');
-  });
-
-  // ── default set ───────────────────────────────────────────────────
-
-  it('default set calls POST /api/v1/model/default', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ success: true, provider: 'anthropic', model: 'claude-haiku-4-5' }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['default', 'set', 'anthropic', 'claude-haiku-4-5'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('anthropic/claude-haiku-4-5');
-    const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('/api/v1/model/default');
-    expect((opts as { method: string }).method).toBe('POST');
-  });
-
-  it('default set returns error when args missing', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['default', 'set', 'anthropic'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  // ── default clear ─────────────────────────────────────────────────
-
-  it('default clear calls DELETE /api/v1/model/default', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ success: true }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['default', 'clear'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('cleared');
-    const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('/api/v1/model/default');
-    expect((opts as { method: string }).method).toBe('DELETE');
-  });
-
-  // ── unknown action ────────────────────────────────────────────────
-
-  it('returns error for unknown action', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['bogus'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Unknown action');
-  });
-
-  // ── personality-fallbacks get ─────────────────────────────────────
-
-  it('personality-fallbacks get prints fallbacks from active personality', async () => {
-    mockFetch({
-      id: 'p1',
-      modelFallbacks: [{ provider: 'openai', model: 'gpt-4o' }],
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['personality-fallbacks', 'get'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('openai/gpt-4o');
-  });
-
-  it('personality-fallbacks get prints "No model fallbacks" when list is empty', async () => {
-    mockFetch({ id: 'p1', modelFallbacks: [] });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['personality-fallbacks', 'get'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No model fallbacks');
-  });
-
-  it('personality-fallbacks get --json outputs raw JSON array', async () => {
-    const fallbacks = [{ provider: 'gemini', model: 'gemini-2.0-flash' }];
-    mockFetch({ id: 'p1', modelFallbacks: fallbacks });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['--json', 'personality-fallbacks', 'get'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as typeof fallbacks;
-    expect(parsed[0]?.provider).toBe('gemini');
-  });
-
-  // ── personality-fallbacks set ─────────────────────────────────────
-
-  it('personality-fallbacks set calls PUT with correct body', async () => {
-    const fetchMock = vi
-      .fn()
-      // First call resolves active personality
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [] }),
-      })
-      // Second call is the PUT update
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          id: 'p1',
-          modelFallbacks: [{ provider: 'anthropic', model: 'claude-haiku-4-5-20251001' }],
-        }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'set', 'anthropic/claude-haiku-4-5-20251001'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('anthropic/claude-haiku-4-5-20251001');
-
-    // Verify the PUT request body
-    const [, putOpts] = fetchMock.mock.calls[1] as [string, RequestInit];
-    const body = JSON.parse((putOpts as { body: string }).body) as {
-      modelFallbacks: Array<{ provider: string; model: string }>;
-    };
-    expect(body.modelFallbacks).toEqual([
-      { provider: 'anthropic', model: 'claude-haiku-4-5-20251001' },
+    expect(out).toBe('Model fallbacks for personality pers-1:\n  1. openai/gpt-4o\n');
+    expect(JSON.parse((await model('personality-fallbacks', 'get', '--json')).out)).toEqual([
+      fallback,
     ]);
+    soul.getActivePersonality.mockResolvedValueOnce(null);
+    const none = await model('personality-fallbacks', 'get');
+    expect(none.code).toBe(1);
+    expect(none.err).toContain('No personality is active');
   });
 
-  it('personality-fallbacks set with --personality-id fetches by ID', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'my-id', modelFallbacks: [] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          id: 'my-id',
-          modelFallbacks: [{ provider: 'openai', model: 'gpt-4o' }],
-        }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'set', '--personality-id', 'my-id', 'openai/gpt-4o'],
-      stdout,
-      stderr,
-    });
+  it.each(['pers-2', 'edith'])('shows the fallbacks of personality %s', async (id) => {
+    const { code, out } = await model('personality-fallbacks', 'get', '--personality-id', id);
     expect(code).toBe(0);
-    const [getUrl] = fetchMock.mock.calls[0] as [string];
-    expect(getUrl).toContain('/my-id');
+    expect(out).toContain('No model fallbacks configured');
   });
 
-  it('personality-fallbacks set returns error when no models given', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'set'],
-      stdout,
-      stderr,
-    });
+  it('says that a personality does not exist', async () => {
+    const { code, err } = await model('personality-fallbacks', 'clear', '--personality-id', 'x');
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
+    expect(err).toBe('Personality not found: x\n');
+    expect(soul.updatePersonality).not.toHaveBeenCalled();
   });
 
-  // ── personality-fallbacks clear ───────────────────────────────────
-
-  it('personality-fallbacks clear calls PUT with modelFallbacks: []', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [{ provider: 'openai', model: 'gpt-4o' }] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [] }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'clear'],
-      stdout,
-      stderr,
-    });
+  it('sets the fallbacks of the active personality', async () => {
+    const set = ['personality-fallbacks', 'set', 'openai/gpt-4o', 'openrouter/meta/llama-3'];
+    const modelFallbacks = [fallback, { provider: 'openrouter', model: 'meta/llama-3' }];
+    const { code, out } = await model(...set);
+    expect(soul.updatePersonality).toHaveBeenCalledWith('pers-1', { modelFallbacks });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('cleared');
-
-    const [, putOpts] = fetchMock.mock.calls[1] as [string, RequestInit];
-    const body = JSON.parse((putOpts as { body: string }).body) as {
-      modelFallbacks: unknown[];
-    };
-    expect(body.modelFallbacks).toEqual([]);
+    expect(out).toContain('  2. openrouter/meta/llama-3');
+    expect(JSON.parse((await model(...set, '--json')).out)).toEqual(modelFallbacks);
   });
 
-  it('personality-fallbacks clear --json outputs JSON', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [] }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['--json', 'personality-fallbacks', 'clear'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { modelFallbacks: unknown[] };
-    expect(parsed.modelFallbacks).toEqual([]);
-  });
-
-  // ── personality-fallbacks unknown sub ─────────────────────────────
-
-  it('personality-fallbacks returns error for unknown sub-action', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'bogus'],
-      stdout,
-      stderr,
-    });
+  it.each([
+    [[], 'Usage:'],
+    [['a/1', 'a/2', 'a/3', 'a/4', 'a/5', 'a/6'], 'maximum 5'],
+    [['openai/gpt-4o', 'gpt-4o'], '"gpt-4o" is not <provider/model>'],
+  ])('refuses to set %s', async (entries, reason) => {
+    const { code, err, requests } = await model('personality-fallbacks', 'set', ...entries);
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
+    expect(err).toContain(reason);
+    expect(requests).toEqual([]);
   });
 
-  // ── info edge cases ─────────────────────────────────────────────────
+  it('clears the fallbacks', async () => {
+    const clear = ['personality-fallbacks', 'clear', '--personality-id', 'pers-2'];
+    expect((await model(...clear)).out).toContain('cleared for personality pers-2');
+    expect(soul.updatePersonality).toHaveBeenCalledWith('pers-2', { modelFallbacks: [] });
+    expect(JSON.parse((await model(...clear, '--json')).out)).toEqual({ modelFallbacks: [] });
 
-  it('info with --token passes Authorization header', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({
-        current: {
-          provider: 'anthropic',
-          model: 'claude-sonnet-4-6',
-          maxTokens: 8192,
-          temperature: 0.7,
-        },
-      }),
+    soul.updatePersonality.mockRejectedValueOnce(new Error('Personality is locked'));
+    const refused = await model(...clear);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('Failed to clear model fallbacks: Personality is locked');
+  });
+
+  it('pulls a model and shows the progress', async () => {
+    ollama.pull.mockImplementation(async function* () {
+      yield { status: 'pulling manifest' };
+      yield { status: 'downloading', total: 200, completed: 100 };
+      yield { status: 'success' };
     });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr } = createStreams();
-    await modelCommand.run({ argv: ['info', '--token', 'my-secret'], stdout, stderr });
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect((opts as { headers: Record<string, string> }).headers.Authorization).toBe(
-      'Bearer my-secret'
+    const { code, out, requests } = await model('pull', 'llama3', '--token', 'sck_key');
+    expect(requests[0]).toMatchObject({
+      method: 'POST',
+      path: '/api/v1/model/ollama/pull',
+      headers: { 'X-API-Key': 'sck_key' },
+      body: { model: 'llama3' },
+    });
+    expect(code).toBe(0);
+    expect(out).toContain('  pulling manifest\n');
+    expect(out).toContain('[==========          ] 50% downloading');
+    expect(out).toContain('✓ llama3 pulled successfully');
+
+    const json = await model('pull', 'llama3', '--json');
+    expect(JSON.parse(json.out)).toEqual({ success: true, model: 'llama3' });
+    expect(json.err).toContain('downloading');
+  });
+
+  it('fails when Ollama fails', async () => {
+    ollama.pull.mockImplementation(async function* () {
+      yield { status: 'pulling manifest' };
+      throw new Error('disk full');
+    });
+    const { code, out, err } = await model('pull', 'llama3');
+    expect(code).toBe(1);
+    expect(err).toContain('disk full');
+    expect(out).not.toContain('pulled successfully');
+  });
+
+  it('fails when the stream ends early', async () => {
+    const answer = () => stream({ status: 'downloading', total: 200, completed: 100 });
+    const { code, err } = await runCommand(modelCommand, ['pull', 'llama3'], answer);
+    expect(code).toBe(1);
+    expect(err).toContain('ended before llama3 was pulled');
+  });
+
+  it('takes the last word of Ollama from sy-core, which adds none', async () => {
+    const answer = () => stream({ status: 'verifying' }, { status: 'success' });
+    expect((await runCommand(modelCommand, ['pull', 'llama3'], answer)).code).toBe(0);
+  });
+
+  it('fails when the server refuses the pull', async () => {
+    gateway.getConfig.mockReturnValueOnce({
+      model: { provider: 'openai', model: 'gpt-4o', maxTokens: 1, temperature: 0 },
+    });
+    const { code, out, err } = await model('pull', 'llama3');
+    expect(code).toBe(1);
+    expect(err).toContain('Pull is only available when Ollama is the configured provider');
+    expect(out).not.toContain('pulled successfully');
+  });
+
+  it('removes a model', async () => {
+    const { code, out } = await model('rm', 'library/llama3:8b');
+    expect(ollama.deleteModel).toHaveBeenCalledWith('http://localhost:11434', 'library/llama3:8b');
+    expect(code).toBe(0);
+    expect(out).toContain('✓ library/llama3:8b removed');
+    expect(JSON.parse((await model('rm', 'llama3', '--json')).out)).toEqual({
+      success: true,
+      model: 'llama3',
+    });
+    ollama.deleteModel.mockRejectedValueOnce(new Error('Model not found'));
+    expect((await model('rm', 'x')).err).toBe(
+      'Failed to remove model: Model not found (HTTP 404)\n'
     );
   });
 
-  // ── list edge cases ─────────────────────────────────────────────────
-
-  it('list fails on HTTP error', async () => {
-    mockFetch({ error: 'fail' }, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['list'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to get model info');
-  });
-
-  it('list --json outputs raw JSON', async () => {
-    mockFetch({
-      current: { provider: 'anthropic', model: 'x', maxTokens: 1, temperature: 0 },
-      available: {
-        anthropic: {
-          models: { 'claude-sonnet-4-6': { inputPricePerMToken: 3, outputPricePerMToken: 15 } },
-        },
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['--json', 'list'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Record<string, unknown>;
-    expect(parsed).toHaveProperty('anthropic');
-  });
-
-  it('list displays pricing when available', async () => {
-    mockFetch({
-      current: { provider: 'anthropic', model: 'x', maxTokens: 1, temperature: 0 },
-      available: {
-        anthropic: {
-          models: {
-            'claude-sonnet-4-6': { inputPricePerMToken: 3, outputPricePerMToken: 15 },
-          },
-        },
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['list'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('$3.0000/MTok in');
-    expect(getStdout()).toContain('$15.0000/MTok out');
-  });
-
-  it('list handles models with no pricing info', async () => {
-    mockFetch({
-      current: { provider: 'ollama', model: 'x', maxTokens: 1, temperature: 0 },
-      available: {
-        ollama: {
-          models: {
-            'llama3.2': {},
-          },
-        },
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['list'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('llama3.2');
-    expect(getStdout()).not.toContain('MTok');
-  });
-
-  it('list handles missing available key gracefully', async () => {
-    mockFetch({
-      current: { provider: 'anthropic', model: 'x', maxTokens: 1, temperature: 0 },
-      // no available key
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['list'], stdout, stderr });
-    expect(code).toBe(0);
-    // Should not crash, just show nothing
-    expect(getStdout()).toBe('');
-  });
-
-  // ── switch edge cases ───────────────────────────────────────────────
-
-  it('switch --json outputs raw JSON on success', async () => {
-    mockFetch({ success: true, model: 'openai/gpt-4o' });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['--json', 'switch', 'openai', 'gpt-4o'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { success: boolean };
-    expect(parsed.success).toBe(true);
-  });
-
-  it('switch returns error message from response body', async () => {
-    mockFetch({ error: 'Invalid provider' }, 400);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['switch', 'invalid', 'model'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Invalid provider');
-  });
-
-  it('switch falls back to HTTP status when no error in body', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['switch', 'openai', 'gpt-4o'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 500');
-  });
-
-  it('switch with no args at all returns error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['switch'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  // ── default edge cases ──────────────────────────────────────────────
-
-  it('default without sub-action returns error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['default'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('default get fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['default', 'get'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to get model default');
-  });
-
-  it('default set --json outputs raw JSON', async () => {
-    mockFetch({ success: true, provider: 'anthropic', model: 'claude-sonnet-4-6' });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['--json', 'default', 'set', 'anthropic', 'claude-sonnet-4-6'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { provider: string };
-    expect(parsed.provider).toBe('anthropic');
-  });
-
-  it('default set fails on HTTP error with error message', async () => {
-    mockFetch({ error: 'Unsupported provider' }, 400);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['default', 'set', 'bogus', 'model'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Unsupported provider');
-  });
-
-  it('default set falls back to HTTP status on error without message', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['default', 'set', 'anthropic', 'model'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 500');
-  });
-
-  it('default clear --json outputs raw JSON', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ success: true }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['--json', 'default', 'clear'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { success: boolean };
-    expect(parsed.success).toBe(true);
-  });
-
-  it('default clear fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['default', 'clear'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to clear model default');
-  });
-
-  // ── personality-fallbacks get edge cases ──────────────────────────────
-
-  it('personality-fallbacks get fails when resolve returns null', async () => {
-    mockFetch({}, 404);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['personality-fallbacks', 'get'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to resolve personality');
-  });
-
-  it('personality-fallbacks get with --personality-id fetches specific personality', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({
-        id: 'specific-id',
-        modelFallbacks: [{ provider: 'openai', model: 'gpt-4o' }],
-      }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'get', '--personality-id', 'specific-id'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('openai/gpt-4o');
-    const [url] = fetchMock.mock.calls[0] as [string];
-    expect(url).toContain('/specific-id');
-  });
-
-  it('personality-fallbacks get prints numbered list', async () => {
-    mockFetch({
-      id: 'p1',
-      modelFallbacks: [
-        { provider: 'openai', model: 'gpt-4o' },
-        { provider: 'anthropic', model: 'claude-haiku-4-5' },
-      ],
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['personality-fallbacks', 'get'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('1. openai/gpt-4o');
-    expect(getStdout()).toContain('2. anthropic/claude-haiku-4-5');
-  });
-
-  // ── personality-fallbacks set edge cases ──────────────────────────────
-
-  it('personality-fallbacks set fails when > 5 models given', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'set', 'a/1', 'b/2', 'c/3', 'd/4', 'e/5', 'f/6'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('maximum 5');
-  });
-
-  it('personality-fallbacks set fails when resolve returns null', async () => {
-    mockFetch({}, 404);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'set', 'openai/gpt-4o'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to resolve personality');
-  });
-
-  it('personality-fallbacks set fails on PUT error', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [] }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 400,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ error: 'Invalid model' }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'set', 'bad/model'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Invalid model');
-  });
-
-  it('personality-fallbacks set --json outputs raw JSON on success', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [] }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          id: 'p1',
-          modelFallbacks: [{ provider: 'openai', model: 'gpt-4o' }],
-        }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['--json', 'personality-fallbacks', 'set', 'openai/gpt-4o'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ provider: string }>;
-    expect(parsed[0]?.provider).toBe('openai');
-  });
-
-  // ── personality-fallbacks clear edge cases ────────────────────────────
-
-  it('personality-fallbacks clear fails when resolve returns null', async () => {
-    mockFetch({}, 404);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'clear'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to resolve personality');
-  });
-
-  it('personality-fallbacks clear fails on PUT error', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', modelFallbacks: [{ provider: 'openai', model: 'gpt-4o' }] }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 500,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ error: 'Internal error' }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({
-      argv: ['personality-fallbacks', 'clear'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Internal error');
-  });
-
-  // ── pull ──────────────────────────────────────────────────────────────
-
-  it('pull without model returns error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('pull returns error on connection failure', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNREFUSED')));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'llama3.2'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('ECONNREFUSED');
-  });
-
-  it('pull returns error when response has no body', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: null,
-      })
+  it('sends the token, and shows why the server refuses', async () => {
+    expect((await model('info', '--token', 'jwt')).requests[0]!.headers.Authorization).toBe(
+      'Bearer jwt'
     );
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'llama3.2'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('No response body');
+    for (const argv of [['info'], ['list'], ['default', 'get'], ['personality-fallbacks', 'get']]) {
+      const { code, err } = await runCommand(modelCommand, argv, () =>
+        gatewayError(401, 'Unauthorized', 'Missing token')
+      );
+      expect(code).toBe(1);
+      expect(err).toContain('Missing token (HTTP 401). Pass --token or set SECUREYEOMAN_TOKEN.');
+    }
   });
 
-  it('pull streams progress and completes on "done" status', async () => {
-    const chunks = [
-      'data: {"status":"pulling","completed":50,"total":100}\n',
-      'data: {"status":"done"}\n',
-    ];
-    let chunkIdx = 0;
-    const reader = {
-      read: vi.fn().mockImplementation(async () => {
-        if (chunkIdx < chunks.length) {
-          const encoder = new TextEncoder();
-          const value = encoder.encode(chunks[chunkIdx]!);
-          chunkIdx++;
-          return { done: false, value };
-        }
-        return { done: true, value: undefined };
-      }),
-      releaseLock: vi.fn(),
-    };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: { getReader: () => reader },
-      })
-    );
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'llama3.2'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('pulled successfully');
-    expect(reader.releaseLock).toHaveBeenCalled();
-  });
-
-  it('pull handles error in stream response', async () => {
-    const chunks = ['data: {"error":"Model not found"}\n'];
-    let chunkIdx = 0;
-    const reader = {
-      read: vi.fn().mockImplementation(async () => {
-        if (chunkIdx < chunks.length) {
-          const encoder = new TextEncoder();
-          const value = encoder.encode(chunks[chunkIdx]!);
-          chunkIdx++;
-          return { done: false, value };
-        }
-        return { done: true, value: undefined };
-      }),
-      releaseLock: vi.fn(),
-    };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: { getReader: () => reader },
-      })
-    );
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'nonexistent'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Model not found');
-  });
-
-  it('pull shows progress bar with percentage', async () => {
-    const chunks = ['{"status":"pulling","completed":50,"total":100}\n', '{"status":"done"}\n'];
-    let chunkIdx = 0;
-    const reader = {
-      read: vi.fn().mockImplementation(async () => {
-        if (chunkIdx < chunks.length) {
-          const encoder = new TextEncoder();
-          const value = encoder.encode(chunks[chunkIdx]!);
-          chunkIdx++;
-          return { done: false, value };
-        }
-        return { done: true, value: undefined };
-      }),
-      releaseLock: vi.fn(),
-    };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: { getReader: () => reader },
-      })
-    );
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'llama3.2'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('50%');
-  });
-
-  it('pull shows status line when no total/completed', async () => {
-    const chunks = ['{"status":"verifying sha256 digest"}\n', '{"status":"done"}\n'];
-    let chunkIdx = 0;
-    const reader = {
-      read: vi.fn().mockImplementation(async () => {
-        if (chunkIdx < chunks.length) {
-          const encoder = new TextEncoder();
-          const value = encoder.encode(chunks[chunkIdx]!);
-          chunkIdx++;
-          return { done: false, value };
-        }
-        return { done: true, value: undefined };
-      }),
-      releaseLock: vi.fn(),
-    };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: { getReader: () => reader },
-      })
-    );
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'llama3.2'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('verifying sha256 digest');
-  });
-
-  it('pull returns success when stream ends without explicit done', async () => {
-    const chunks = ['{"status":"pulling","completed":100,"total":100}\n'];
-    let chunkIdx = 0;
-    const reader = {
-      read: vi.fn().mockImplementation(async () => {
-        if (chunkIdx < chunks.length) {
-          const encoder = new TextEncoder();
-          const value = encoder.encode(chunks[chunkIdx]!);
-          chunkIdx++;
-          return { done: false, value };
-        }
-        return { done: true, value: undefined };
-      }),
-      releaseLock: vi.fn(),
-    };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        body: { getReader: () => reader },
-      })
-    );
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['pull', 'llama3.2'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('pulled successfully');
-  });
-
-  it('pull passes auth token when provided', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      body: {
-        getReader: () => ({
-          read: vi.fn().mockResolvedValue({ done: true, value: undefined }),
-          releaseLock: vi.fn(),
-        }),
-      },
+  it.each([['info'], ['pull', 'llama3']])('says why it cannot connect: %s', async (...argv) => {
+    const { code, err } = await runCommand(modelCommand, argv, () => {
+      throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND sy') });
     });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr } = createStreams();
-    await modelCommand.run({ argv: ['pull', 'llama3.2', '--token', 'tok123'], stdout, stderr });
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect((opts as { headers: Record<string, string> }).headers.Authorization).toBe(
-      'Bearer tok123'
-    );
-  });
-
-  // ── rm ────────────────────────────────────────────────────────────────
-
-  it('rm without model returns error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['rm'], stdout, stderr });
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('rm calls DELETE with encoded model name', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ success: true }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['rm', 'llama3.2:latest'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('removed');
-    const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain(encodeURIComponent('llama3.2:latest'));
-    expect((opts as { method: string }).method).toBe('DELETE');
-  });
-
-  it('rm fails on HTTP error', async () => {
-    mockFetch({ message: 'Model not found' }, 404);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['rm', 'nonexistent'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Model not found');
-  });
-
-  it('rm falls back to HTTP status when no message in response', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['rm', 'model'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 500');
-  });
-
-  // ── general error handling ────────────────────────────────────────────
-
-  it('catches thrown errors and returns 1', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['info'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Network error');
-  });
-
-  it('catches non-Error thrown values', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue('raw string error'));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await modelCommand.run({ argv: ['info'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('raw string error');
-  });
-
-  // ── help edge cases ───────────────────────────────────────────────────
-
-  it('-h flag prints help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await modelCommand.run({ argv: ['-h'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Usage');
-    expect(getStdout()).toContain('pull');
-    expect(getStdout()).toContain('rm');
-  });
-
-  it('help includes personality-fallbacks', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    await modelCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(getStdout()).toContain('personality-fallbacks');
-  });
-
-  // ── command metadata ──────────────────────────────────────────────────
-
-  it('has correct name', () => {
-    expect(modelCommand.name).toBe('model');
-  });
-
-  it('has a description', () => {
-    expect(modelCommand.description.length).toBeGreaterThan(0);
+    expect(err).toBe('Cannot reach http://127.0.0.1:18789: getaddrinfo ENOTFOUND sy\n');
   });
 });

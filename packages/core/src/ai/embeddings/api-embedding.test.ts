@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { VectorConfigSchema } from '@secureyeoman/shared';
 import { ApiEmbeddingProvider } from './api.js';
+import { createEmbeddingProvider } from './index.js';
 import { BaseEmbeddingProvider } from './base.js';
 
 // ── BaseEmbeddingProvider (via concrete subclass) ─────────────────────
@@ -187,6 +189,18 @@ describe('ApiEmbeddingProvider — Gemini', () => {
     const result = await provider.embed(['hello', 'world']);
     expect(result).toHaveLength(2);
     expect(result[0]).toHaveLength(768);
+  });
+
+  it('asks Gemini for a model of Gemini when the configuration names none', async () => {
+    const vector = (over: object) =>
+      VectorConfigSchema.parse({ provider: 'api', api: { provider: 'gemini', ...over } });
+    await createEmbeddingProvider(vector({}), 'gk-test').embed(['x']);
+    await createEmbeddingProvider(vector({ model: 'my-model' }), 'gk-test').embed(['x']);
+    const paths = vi.mocked(fetch).mock.calls.map(([url]) => new URL(String(url)).pathname);
+    expect(paths).toEqual([
+      '/v1beta/models/gemini-embedding-001:batchEmbedContents',
+      '/v1beta/models/my-model:batchEmbedContents',
+    ]);
   });
 
   it('throws on non-ok Gemini response', async () => {

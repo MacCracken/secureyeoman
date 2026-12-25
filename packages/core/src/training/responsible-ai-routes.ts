@@ -2,19 +2,19 @@
  * Responsible AI Routes — Phase 130
  *
  * REST endpoints for cohort error analysis, fairness metrics,
- * SHAP explainability, data provenance, and model cards.
+ * SHAP explainability, and model cards. Data provenance is refused.
  */
 
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { SecureYeoman } from '../secureyeoman.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { licenseGuard } from '../licensing/license-guard.js';
-import type {
-  CohortAnalysisCreate,
-  FairnessReportCreate,
-  ShapExplanationCreate,
-  ProvenanceQuery,
-  ModelCardCreate,
+import {
+  ModelCardSchema,
+  type CohortAnalysisCreate,
+  type FairnessReportCreate,
+  type ShapExplanationCreate,
+  type ModelCardCreate,
 } from '@secureyeoman/shared';
 
 export interface ResponsibleAiRoutesOptions {
@@ -146,68 +146,31 @@ export function registerResponsibleAiRoutes(
 
   // ── Data Provenance ───────────────────────────────────────────
 
-  app.get('/api/v1/responsible-ai/provenance', async (request, reply) => {
-    try {
-      const q = request.query as Record<string, string | undefined>;
-      const results = await getManager().queryProvenance({
-        datasetId: q.datasetId,
-        conversationId: q.conversationId,
-        userId: q.userId,
-        status: q.status as ProvenanceQuery['status'],
-        limit: q.limit ? Number(q.limit) : 100,
-        offset: q.offset ? Number(q.offset) : 0,
-      });
-      return reply.send({ items: results });
-    } catch (err) {
-      return sendError(reply, 500, toErrorMessage(err));
-    }
-  });
+  // Not an empty list, and not `{ redacted: 0 }`: either would read as "your
+  // data was never used".
+  const noProvenance = async (_request: FastifyRequest, reply: FastifyReply) =>
+    sendError(
+      reply,
+      501,
+      'This server does not record which conversations went into a training dataset, nor whose ' +
+        'they were, so it can neither look up nor redact them'
+    );
 
-  app.get('/api/v1/responsible-ai/provenance/summary/:datasetId', async (request, reply) => {
-    try {
-      const { datasetId } = request.params as { datasetId: string };
-      const summary = await getManager().getProvenanceSummary(datasetId);
-      return reply.send(summary);
-    } catch (err) {
-      return sendError(reply, 500, toErrorMessage(err));
-    }
-  });
-
-  app.get('/api/v1/responsible-ai/provenance/user/:userId', async (request, reply) => {
-    try {
-      const { userId } = request.params as { userId: string };
-      // Only allow users to query their own data, or admins to query any
-      const authUser = (request as any).authUser;
-      if (authUser?.userId && authUser.userId !== userId && authUser.role !== 'admin') {
-        return sendError(reply, 403, "Not authorized to view this user's provenance data");
-      }
-      const entries = await getManager().findUserProvenance(userId);
-      return reply.send({ items: entries });
-    } catch (err) {
-      return sendError(reply, 500, toErrorMessage(err));
-    }
-  });
-
-  app.post('/api/v1/responsible-ai/provenance/redact/:userId', async (request, reply) => {
-    try {
-      const { userId } = request.params as { userId: string };
-      // Only allow users to redact their own data, or admins to redact any
-      const authUser = (request as any).authUser;
-      if (authUser?.userId && authUser.userId !== userId && authUser.role !== 'admin') {
-        return sendError(reply, 403, "Not authorized to redact this user's data");
-      }
-      const count = await getManager().redactUserData(userId);
-      return reply.send({ redacted: count });
-    } catch (err) {
-      return sendError(reply, 500, toErrorMessage(err));
-    }
-  });
+  app.get('/api/v1/responsible-ai/provenance', noProvenance);
+  app.get('/api/v1/responsible-ai/provenance/summary/:datasetId', noProvenance);
+  app.get('/api/v1/responsible-ai/provenance/user/:userId', noProvenance);
+  app.post('/api/v1/responsible-ai/provenance/redact/:userId', noProvenance);
 
   // ── Model Cards ───────────────────────────────────────────────
 
   app.post('/api/v1/responsible-ai/model-cards', async (request, reply) => {
     try {
       const body = request.body as ModelCardCreate;
+      if (!body?.personalityId?.trim() || !body.modelName?.trim())
+        return sendError(reply, 400, 'personalityId and modelName are required');
+      const riskClasses = ModelCardSchema.shape.riskClassification.unwrap().options;
+      if (body.riskClassification && !riskClasses.includes(body.riskClassification))
+        return sendError(reply, 400, `riskClassification must be one of ${riskClasses.join(', ')}`);
       const card = await getManager().generateModelCard(body);
       return reply.code(201).send(card);
     } catch (err) {

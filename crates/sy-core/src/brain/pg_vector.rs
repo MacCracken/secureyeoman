@@ -12,7 +12,7 @@
 
 use sqlx::PgPool;
 
-use super::vector::{VectorError, VectorResult, VectorStore, VectorStoreResult};
+use super::vector::{EntryKind, VectorError, VectorResult, VectorStore, VectorStoreResult};
 
 /// Width of the schema's `embedding vector(384)` columns.
 pub const EMBEDDING_DIMENSIONS: usize = 384;
@@ -29,7 +29,7 @@ impl PgVectorStore {
     }
 }
 
-fn check_dimensions(vector: &[f32]) -> VectorStoreResult<()> {
+pub(super) fn check_dimensions(vector: &[f32]) -> VectorStoreResult<()> {
     if vector.len() == EMBEDDING_DIMENSIONS {
         Ok(())
     } else {
@@ -42,7 +42,7 @@ fn check_dimensions(vector: &[f32]) -> VectorStoreResult<()> {
 
 /// A zero vector carries no meaning (the no-op embedding provider returns
 /// them) and has no cosine similarity: it is never stored or searched.
-fn is_zero(vector: &[f32]) -> bool {
+pub(super) fn is_zero(vector: &[f32]) -> bool {
     vector.iter().all(|x| *x == 0.0)
 }
 
@@ -51,12 +51,15 @@ fn store_error(e: sqlx::Error) -> VectorError {
 }
 
 /// Set the embedding of memory or knowledge entry `id`; false when neither
-/// exists. The `real[]` parameter is cast to `vector` (pgvector's cast).
+/// exists, or its text is no longer the `content` of the metadata: it can be
+/// edited while the old text is being embedded. The `real[]` parameter is cast
+/// to `vector` (pgvector's cast).
 async fn set_embedding<'c, E>(
     executor: E,
     id: &str,
     tenant_id: &str,
     vector: &[f32],
+    metadata: &serde_json::Value,
 ) -> Result<bool, sqlx::Error>
 where
     E: sqlx::Executor<'c, Database = sqlx::Postgres>,
@@ -64,16 +67,17 @@ where
     let updated: i64 = sqlx::query_scalar(
         "WITH memory AS (
            UPDATE brain.memories SET embedding = $2::vector
-           WHERE id = $1 AND tenant_id = $3 RETURNING 1
+           WHERE id = $1 AND tenant_id = $3 AND content = COALESCE($4, content) RETURNING 1
          ), knowledge AS (
            UPDATE brain.knowledge SET embedding = $2::vector
-           WHERE id = $1 AND tenant_id = $3 RETURNING 1
+           WHERE id = $1 AND tenant_id = $3 AND content = COALESCE($4, content) RETURNING 1
          )
          SELECT (SELECT COUNT(*) FROM memory) + (SELECT COUNT(*) FROM knowledge)",
     )
     .bind(id)
     .bind(vector)
     .bind(tenant_id)
+    .bind(metadata["content"].as_str())
     .fetch_one(executor)
     .await?;
     Ok(updated > 0)
@@ -84,20 +88,20 @@ impl VectorStore for PgVectorStore {
         &self,
         id: &str,
         vector: &[f32],
-        _metadata: serde_json::Value,
+        metadata: serde_json::Value,
     ) -> VectorStoreResult<()> {
         check_dimensions(vector)?;
         if is_zero(vector) {
             return Ok(());
         }
-        if set_embedding(&self.pool, id, &self.tenant_id, vector)
+        if set_embedding(&self.pool, id, &self.tenant_id, vector, &metadata)
             .await
             .map_err(store_error)?
         {
             Ok(())
         } else {
             Err(VectorError::Store(format!(
-                "no memory or knowledge entry {id} to index"
+                "no memory or knowledge entry {id} with that text to index"
             )))
         }
     }
@@ -110,13 +114,13 @@ impl VectorStore for PgVectorStore {
             check_dimensions(vector)?;
         }
         let mut tx = self.pool.begin().await.map_err(store_error)?;
-        for (id, vector, _) in items.iter().filter(|(_, v, _)| !is_zero(v)) {
-            if !set_embedding(&mut *tx, id, &self.tenant_id, vector)
+        for (id, vector, metadata) in items.iter().filter(|(_, v, _)| !is_zero(v)) {
+            if !set_embedding(&mut *tx, id, &self.tenant_id, vector, metadata)
                 .await
                 .map_err(store_error)?
             {
                 return Err(VectorError::Store(format!(
-                    "no memory or knowledge entry {id} to index"
+                    "no memory or knowledge entry {id} with that text to index"
                 )));
             }
         }
@@ -126,6 +130,7 @@ impl VectorStore for PgVectorStore {
     async fn search(
         &self,
         vector: &[f32],
+        kind: EntryKind,
         limit: usize,
         threshold: f32,
     ) -> VectorStoreResult<Vec<VectorResult>> {
@@ -134,39 +139,44 @@ impl VectorStore for PgVectorStore {
             return Ok(Vec::new());
         }
         // pgvector's `<=>` is cosine distance in [0, 2]; similarity = 1 - distance.
-        // Each table takes its nearest `limit` by distance, the shape its HNSW
-        // index serves; the threshold then applies to the merged hits.
+        // The nearest `limit` are taken by distance, the shape the HNSW index
+        // serves; the threshold then applies to those.
         // A zero vector stored earlier scores NaN, which sorts above every
         // number in PostgreSQL, so NaN is excluded explicitly.
-        let rows: Vec<(String, f64, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, score, kind, personality_id FROM (
-               (SELECT id, 1 - (embedding <=> $1::vector) AS score, 'memory' AS kind, personality_id
-                FROM brain.memories WHERE tenant_id = $2 AND embedding IS NOT NULL
-                ORDER BY embedding <=> $1::vector LIMIT $4)
-               UNION ALL
-               (SELECT id, 1 - (embedding <=> $1::vector) AS score, 'knowledge' AS kind, personality_id
-                FROM brain.knowledge WHERE tenant_id = $2 AND embedding IS NOT NULL
-                ORDER BY embedding <=> $1::vector LIMIT $4)
-             ) hits
-             WHERE score >= $3 AND score <> 'NaN'::float8
-             ORDER BY score DESC, id
-             LIMIT $4",
-        )
-        .bind(vector)
-        .bind(&self.tenant_id)
-        .bind(f64::from(threshold))
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(store_error)?;
+        let nearest = match kind {
+            EntryKind::Memory => sqlx::query_as::<_, (String, f64, Option<String>)>(
+                "SELECT id, score, personality_id FROM (
+                   SELECT id, 1 - (embedding <=> $1::vector) AS score, personality_id
+                   FROM brain.memories WHERE tenant_id = $2 AND embedding IS NOT NULL
+                   ORDER BY embedding <=> $1::vector LIMIT $4) nearest
+                 WHERE score >= $3 AND score <> 'NaN'::float8
+                 ORDER BY score DESC, id",
+            ),
+            EntryKind::Knowledge => sqlx::query_as::<_, (String, f64, Option<String>)>(
+                "SELECT id, score, personality_id FROM (
+                   SELECT id, 1 - (embedding <=> $1::vector) AS score, personality_id
+                   FROM brain.knowledge WHERE tenant_id = $2 AND embedding IS NOT NULL
+                   ORDER BY embedding <=> $1::vector LIMIT $4) nearest
+                 WHERE score >= $3 AND score <> 'NaN'::float8
+                 ORDER BY score DESC, id",
+            ),
+        };
+        let rows = nearest
+            .bind(vector)
+            .bind(&self.tenant_id)
+            .bind(f64::from(threshold))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(store_error)?;
 
         Ok(rows
             .into_iter()
-            .map(|(id, score, kind, personality_id)| VectorResult {
+            .map(|(id, score, personality_id)| VectorResult {
                 id,
                 score: score as f32,
                 metadata: serde_json::json!({
-                    "kind": kind,
+                    "kind": kind.as_str(),
                     "personalityId": personality_id,
                     "tenantId": self.tenant_id,
                 }),
@@ -239,12 +249,13 @@ impl VectorStore for DynVectorStore {
     async fn search(
         &self,
         vector: &[f32],
+        kind: EntryKind,
         limit: usize,
         threshold: f32,
     ) -> VectorStoreResult<Vec<VectorResult>> {
         match self {
-            Self::InMemory(s) => s.search(vector, limit, threshold).await,
-            Self::Postgres(s) => s.search(vector, limit, threshold).await,
+            Self::InMemory(s) => s.search(vector, kind, limit, threshold).await,
+            Self::Postgres(s) => s.search(vector, kind, limit, threshold).await,
         }
     }
 

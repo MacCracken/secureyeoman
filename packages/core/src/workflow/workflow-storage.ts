@@ -2,10 +2,17 @@
  * WorkflowStorage — PostgreSQL-backed storage for workflow definitions, runs, and step runs.
  */
 
+import type { Pool, PoolClient } from 'pg';
 import { PgBaseStorage } from '../storage/pg-base.js';
 import { toTs } from '../storage/query-helpers.js';
 import { uuidv7 } from '../utils/crypto.js';
+import type { EventType } from '../events/types.js';
 import { WorkflowEngine } from './workflow-engine.js';
+import {
+  validateSchedules,
+  type ScheduledWorkflow,
+  type ScheduleOwner,
+} from './workflow-schedules.js';
 import type {
   WorkflowDefinition,
   WorkflowDefinitionCreate,
@@ -122,7 +129,18 @@ function stepRunFromRow(row: WorkflowStepRunRow): WorkflowStepRun {
 
 // ─── Storage ────────────────────────────────────────────────────────
 
+const RUN_EVENTS: Partial<Record<WorkflowRunStatus, EventType>> = {
+  running: 'workflow.started',
+  completed: 'workflow.completed',
+  failed: 'workflow.failed',
+};
+
 export class WorkflowStorage extends PgBaseStorage {
+  /** @param onRunChange called with each run that was created, or whose status changed */
+  constructor(private readonly onRunChange?: (run: WorkflowRun) => void) {
+    super();
+  }
+
   // ── Definition operations ─────────────────────────────────────
 
   async seedBuiltinWorkflows(templates: WorkflowDefinitionCreateInput[]): Promise<void> {
@@ -132,7 +150,14 @@ export class WorkflowStorage extends PgBaseStorage {
         `INSERT INTO workflow.definitions
            (id, name, description, steps_json, edges_json, triggers_json, is_enabled, version, created_by, autonomy_level, emergency_stop_procedure, created_at, updated_at)
          VALUES (gen_random_uuid(), $1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11, $12)
-         ON CONFLICT (name) DO NOTHING`,
+         ON CONFLICT (name) DO UPDATE
+           SET description = EXCLUDED.description, steps_json = EXCLUDED.steps_json,
+               edges_json = EXCLUDED.edges_json, triggers_json = EXCLUDED.triggers_json
+           -- Only one of ours that nobody has changed. What somebody made has the same
+           -- creator, but an id of version 7
+           WHERE definitions.created_by = 'system'
+             AND substr(definitions.id::text, 15, 1) = '4'
+             AND definitions.updated_at = definitions.created_at`,
         [
           tmpl.name,
           tmpl.description ?? null,
@@ -151,7 +176,12 @@ export class WorkflowStorage extends PgBaseStorage {
     }
   }
 
-  async createDefinition(data: WorkflowDefinitionCreate): Promise<WorkflowDefinition> {
+  /** @param setUpBy Whose rights apply when the workflow runs on a schedule. Without, it does not. */
+  async createDefinition(
+    data: WorkflowDefinitionCreate,
+    setUpBy?: ScheduleOwner
+  ): Promise<WorkflowDefinition> {
+    validateSchedules(data.triggers);
     // Validate condition expressions at save time
     if (data.steps?.length) {
       const conditionErrors = WorkflowEngine.validateWorkflowConditions(data.steps);
@@ -187,7 +217,9 @@ export class WorkflowStorage extends PgBaseStorage {
         now,
       ]
     );
-    return definitionFromRow(row!);
+    const definition = definitionFromRow(row!);
+    if (setUpBy) await this.setScheduleOwner(definition, setUpBy);
+    return definition;
   }
 
   async getDefinition(id: string): Promise<WorkflowDefinition | null> {
@@ -220,10 +252,13 @@ export class WorkflowStorage extends PgBaseStorage {
     };
   }
 
+  /** @param setUpBy As for `createDefinition`: what runs from now on is what they saved. */
   async updateDefinition(
     id: string,
-    data: WorkflowDefinitionUpdate
+    data: WorkflowDefinitionUpdate,
+    setUpBy?: ScheduleOwner
   ): Promise<WorkflowDefinition | null> {
+    validateSchedules(data.triggers);
     // Validate condition expressions at save time
     if (data.steps?.length) {
       const conditionErrors = WorkflowEngine.validateWorkflowConditions(data.steps);
@@ -283,15 +318,80 @@ export class WorkflowStorage extends PgBaseStorage {
     values.push(Date.now());
     values.push(id);
 
-    const row = await this.queryOne<WorkflowDefinitionRow>(
-      `UPDATE workflow.definitions SET ${updates.join(', ')} WHERE id = $${p} RETURNING *`,
-      values
-    );
-    return row ? definitionFromRow(row) : null;
+    // Together, so that no steps are ever run with the rights of who saved others before
+    return this.withTransaction(async (client) => {
+      const { rows } = await client.query<WorkflowDefinitionRow>(
+        `UPDATE workflow.definitions SET ${updates.join(', ')} WHERE id = $${p} RETURNING *`,
+        values
+      );
+      if (!rows[0]) return null;
+      const definition = definitionFromRow(rows[0]);
+      // The community sync replaces the steps as well, and nobody has looked at those
+      if (setUpBy || data.steps || data.triggers) {
+        await this.setScheduleOwner(definition, setUpBy, client);
+      }
+      return definition;
+    });
   }
 
   async deleteDefinition(id: string): Promise<boolean> {
     const count = await this.execute(`DELETE FROM workflow.definitions WHERE id = $1`, [id]);
+    return count > 0;
+  }
+
+  // ── Schedules ─────────────────────────────────────────────────
+
+  private async setScheduleOwner(
+    { id, triggers }: WorkflowDefinition,
+    owner: ScheduleOwner | undefined,
+    db: Pool | PoolClient = this.getPool()
+  ): Promise<void> {
+    if (!owner || !triggers.some(({ type }) => type === 'schedule')) {
+      await db.query(`DELETE FROM workflow.schedules WHERE workflow_id = $1`, [id]);
+      return;
+    }
+    await db.query(
+      `INSERT INTO workflow.schedules (workflow_id, user_id, role, personality_id)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (workflow_id) DO UPDATE
+         SET user_id = EXCLUDED.user_id, role = EXCLUDED.role,
+             personality_id = EXCLUDED.personality_id`,
+      [id, owner.userId ?? null, owner.role ?? null, owner.personalityId ?? null]
+    );
+  }
+
+  async listScheduled(): Promise<ScheduledWorkflow[]> {
+    const rows = await this.queryMany<{
+      id: string;
+      name: string;
+      triggers_json: WorkflowTrigger[];
+      user_id: string | null;
+      role: string | null;
+      personality_id: string | null;
+    }>(
+      `SELECT d.id, d.name, d.triggers_json, s.user_id, s.role, s.personality_id
+       FROM workflow.schedules s JOIN workflow.definitions d ON d.id = s.workflow_id
+       WHERE d.is_enabled`
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      triggers: row.triggers_json,
+      owner: {
+        userId: row.user_id ?? undefined,
+        role: row.role ?? undefined,
+        personalityId: row.personality_id ?? undefined,
+      },
+    }));
+  }
+
+  /** True for the one gateway that is to start the workflow for this time. */
+  async claimDueTime(workflowId: string, dueAt: number): Promise<boolean> {
+    const count = await this.execute(
+      `UPDATE workflow.schedules SET last_due_at = $2
+       WHERE workflow_id = $1 AND last_due_at < $2`,
+      [workflowId, dueAt]
+    );
     return count > 0;
   }
 
@@ -312,7 +412,9 @@ export class WorkflowStorage extends PgBaseStorage {
        RETURNING *`,
       [id, workflowId, workflowName, input ? JSON.stringify(input) : null, triggeredBy, now]
     );
-    return runFromRow(row!);
+    const run = runFromRow(row!);
+    this.onRunChange?.(run);
+    return run;
   }
 
   async updateRun(
@@ -353,11 +455,28 @@ export class WorkflowStorage extends PgBaseStorage {
     if (updates.length === 0) return null;
     values.push(id);
 
+    // A run ends once: what a cancelled one still does must not change how it ended
+    const open = data.status === undefined ? '' : ` AND status IN ('pending', 'running')`;
     const row = await this.queryOne<WorkflowRunRow>(
-      `UPDATE workflow.runs SET ${updates.join(', ')} WHERE id = $${p} RETURNING *`,
+      `UPDATE workflow.runs SET ${updates.join(', ')} WHERE id = $${p}${open} RETURNING *`,
       values
     );
-    return row ? runFromRow(row) : null;
+    if (!row) return null;
+    const run = runFromRow(row);
+    if (data.status !== undefined) {
+      this.onRunChange?.(run);
+      const event = RUN_EVENTS[data.status];
+      if (event) {
+        this.publish?.(event, {
+          runId: run.id,
+          workflowId: run.workflowId,
+          workflowName: run.workflowName,
+          triggeredBy: run.triggeredBy,
+          ...(run.error && { error: run.error }),
+        });
+      }
+    }
+    return run;
   }
 
   async getRun(id: string): Promise<WorkflowRun | null> {

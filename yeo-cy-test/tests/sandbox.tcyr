@@ -1,0 +1,224 @@
+# What the kernel can confine with (src/sandbox.cyr), against sy-core's real Rust code.
+#
+# tests/oracle/sandbox.txt is what crates/sy-core/src/sandbox/ answers, printed by
+# tests/oracle/sandbox.sh: "function|input|answer", every input of the Rust's own tests among them.
+# A "tree" line is a whole machine: its files are put where /proc and /sys/fs/cgroup are, in a mount
+# namespace that only a child of this test sees. `tests/oracle/sandbox.sh live` compares the answers
+# for the machine it runs on.
+
+include "src/httpd.cyr"
+include "src/sandbox.cyr"
+
+var ORACLE_LINES = 383;
+var CLONE_NEWUSER_NEWNS = 0x10020000;
+var MS_BIND_MOUNT = 4096;
+var NOT_HERE = 77;          # a child's exit code: this machine refuses what the case needs
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+
+# The bytes of an oracle field, whose \xNN stand for one each.
+fn unescape(s: Str): Str {
+    var digits = S("0123456789abcdef");
+    var sb = str_builder_new();
+    var p = str_data(s);
+    var i = 0;
+    while (i < str_len(s)) {
+        if (load8(p + i) == 92) {
+            var high = str_index_of(digits, load8(p + i + 2));
+            str_builder_putc(sb, high * 16 + str_index_of(digits, load8(p + i + 3)));
+            i = i + 4;
+        } else {
+            str_builder_putc(sb, load8(p + i));
+            i = i + 1;
+        }
+    }
+    return str_builder_build(sb);
+}
+
+# An Option<u64> as the oracle prints it.
+fn shown(ok, v): Str {
+    if (ok == 0) { return S("none"); }
+    if (v >= 0) { return str_from_int(v); }
+    var tens = (v >> 1) / 5;
+    return str_cat(str_from_int(tens), str_from_int(v - tens * 10));
+}
+
+fn list_answer(names, want: Str): Str {
+    if (str_eq(str_join(names, S(" ")), want) == 0) { return S("another list"); }
+    return str_from_int(vec_len(names));
+}
+
+fn answer(what: Str, input: Str): Str {
+    if (str_eq_cstr(what, "mode") == 1) { return seccomp_parse_mode(input); }
+    if (str_eq_cstr(what, "mounts") == 1) { return str_from_int(cgroup_parse_mounts(input)); }
+    if (str_eq_cstr(what, "memory_max") == 1) { var ok, v = cgroup_parse_memory(input); return shown(ok, v); }
+    if (str_eq_cstr(what, "abi") == 1) { var abi = landlock_parse_abi(input); return shown(abi != 0, abi); }
+    if (str_eq_cstr(what, "kernel") == 1) { return str_from_int(landlock_kernel_version_supported(input)); }
+    if (str_eq_cstr(what, "allowed") == 1) { return str_from_int(seccomp_is_syscall_allowed(input)); }
+    if (str_eq_cstr(what, "allowed_syscalls") == 1) { return list_answer(seccomp_allowed_syscalls(), input); }
+    if (str_eq_cstr(what, "blocked_syscalls") == 1) { return list_answer(seccomp_blocked_syscalls(), input); }
+    return S("no such function");
+}
+
+# Every answer that takes no argument, as the oracle prints them.
+fn machine_answer(): Str {
+    var c: *SandboxCapabilities = sandbox_detect_capabilities();
+    if (seccomp_is_available() != c.seccomp_available) { return S("two answers about seccomp"); }
+    var has_limit, limit = cgroup_memory_limit();
+    var has_use, use_now = cgroup_memory_current();
+    var sb = str_builder_new();
+    str_builder_add(sb, sandbox_capabilities_json(c)); str_builder_putc(sb, '|');
+    str_builder_add(sb, shown(has_limit, limit)); str_builder_putc(sb, '|');
+    str_builder_add(sb, shown(has_use, use_now));
+    return str_builder_build(sb);
+}
+
+fn must(rc): i64 {
+    if (rc < 0) { sys_exit_group(1); }
+    return 0;
+}
+
+fn write_text(path, text: Str): i64 { return file_write_all(path, str_data(text), str_len(text)); }
+
+# Writes "path=text" ("path=-> x", a link to x; "path/", a directory) under /tmp, the child's own.
+fn plant(file: Str): i64 {
+    var eq = str_index_of(file, '=');
+    var path = str_cat(S("/tmp/"), file);
+    if (eq >= 0) { path = str_sub(path, 0, eq + 5); }
+    var i = 5;
+    while (i < str_len(path)) {
+        if (load8(str_data(path) + i) == '/') { sys_mkdir(str_cstr(str_sub(path, 0, i)), 0x1ED); }
+        i = i + 1;
+    }
+    if (eq < 0) { return 0; }
+    var text = unescape(str_sub(file, eq + 1, str_len(file) - eq - 1));
+    if (str_starts_with(text, S("-> ")) == 1) {
+        return must(sys_symlink(str_cstr(str_sub(text, 3, str_len(text) - 3)), str_cstr(path)));
+    }
+    return must(write_text(str_cstr(path), text));
+}
+
+# In a child: gives it `files` as its /proc and /sys/fs/cgroup.
+fn enter_tree(files: Str): i64 {
+    var uid = str_cat(str_cat(S("0 "), str_from_int(sys_getuid())), S(" 1"));
+    var gid = str_cat(str_cat(S("0 "), str_from_int(sys_getgid())), S(" 1"));
+    if (sys_unshare(CLONE_NEWUSER_NEWNS) < 0) { sys_exit_group(NOT_HERE); }
+    write_text("/proc/self/setgroups", S("deny"));
+    if (write_text("/proc/self/uid_map", uid) < 0) { sys_exit_group(NOT_HERE); }
+    if (write_text("/proc/self/gid_map", gid) < 0) { sys_exit_group(NOT_HERE); }
+    if (sys_mount("tmpfs", "/tmp", "tmpfs", 0, 0) < 0) { sys_exit_group(NOT_HERE); }
+    must(sys_mkdir("/tmp/proc", 0x1ED));
+    must(sys_mkdir("/tmp/cgroup", 0x1ED));
+    var list = str_split(files, ';');
+    var i = 0;
+    while (i < vec_len(list)) {
+        if (str_len(vec_get(list, i)) > 0) { plant(vec_get(list, i)); }
+        i = i + 1;
+    }
+    must(sys_mount("/tmp/cgroup", "/sys/fs/cgroup", 0, MS_BIND_MOUNT, 0));
+    must(sys_mount("/tmp/proc", "/proc", 0, MS_BIND_MOUNT, 0));
+    return 0;
+}
+
+# In a child: puts it under a seccomp filter that allows everything.
+fn enter_filter(): i64 {
+    var allow[8];
+    store64(&allow, 0x7FFF000000000006);        # BPF_RET, SECCOMP_RET_ALLOW
+    var prog[16];
+    store64(&prog, 1);
+    store64(&prog + 8, &allow);
+    if (sys_prctl(38, 1, 0, 0, 0) < 0) { sys_exit_group(NOT_HERE); }      # PR_SET_NO_NEW_PRIVS
+    if (sys_seccomp(1, 0, &prog) < 0) { sys_exit_group(NOT_HERE); }       # SECCOMP_SET_MODE_FILTER
+    return 0;
+}
+
+# What a child answers once it is inside: its exit code and its text. files = 0 is the filter.
+fn in_child(files: Str): (i64, Str) {
+    var fds[8];
+    must(sys_pipe(&fds));
+    var pid = sys_fork();
+    must(pid);
+    if (pid == 0) {
+        if (files == 0) { enter_filter(); } else { enter_tree(files); }
+        var text = machine_answer();
+        file_write(load32(&fds + 4), str_data(text), str_len(text));
+        sys_exit_group(0);
+    }
+    file_close(load32(&fds + 4));
+    var buf = alloc(4096);
+    var got = file_read(load32(&fds), buf, 4096);
+    file_close(load32(&fds));
+    var status = 0;
+    sys_waitpid(pid, &status, 0);
+    if (got < 0) { got = 0; }
+    return ((status >> 8) & 255, str_new(buf, got));
+}
+
+fn check_tree(name: Str, files: Str, want: Str): i64 {
+    var rc, got = in_child(files);
+    var label = str_cstr(name);
+    if (rc == NOT_HERE) {
+        return assert_skip(str_cstr(str_cat(name, S(": no private mount namespace here"))));
+    }
+    assert_eq(rc, 0, label);
+    assert_streq(str_cstr(got), str_cstr(want), label);
+    return 0;
+}
+
+fn test_oracle(text: Str): i64 {
+    test_group("every answer of the Rust module");
+    var lines = str_split(str_trim(text), 10);
+    assert_eq(vec_len(lines), ORACLE_LINES, "lines in tests/oracle/sandbox.txt");
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var line: Str = vec_get(lines, i);
+        var f = str_split(line, '|');
+        if (str_eq_cstr(vec_get(f, 0), "tree") == 1) {
+            var at = str_index_of(line, '{');
+            check_tree(vec_get(f, 1), vec_get(f, 2), str_sub(line, at, str_len(line) - at));
+        } else {
+            var got = answer(vec_get(f, 0), unescape(vec_get(f, 1)));
+            assert_streq(str_cstr(got), str_cstr(vec_get(f, 2)), str_cstr(line));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_filtered_process(): i64 {
+    test_group("a process under a real seccomp filter");
+    var rc, got = in_child(0);
+    if (rc == NOT_HERE) { return assert_skip("no seccomp here"); }
+    assert_eq(rc, 0, "the child answered");
+    assert_eq(str_contains_cstr(got, "\"seccomp_available\":true,\"seccomp_mode\":\"filter\""), 1, "filter");
+    return 0;
+}
+
+fn test_this_machine(): i64 {
+    test_group("this machine, as the Rust sees it");
+    var live = getenv("SY_SANDBOX_LIVE");
+    if (live == 0) { return assert_skip("tests/oracle/sandbox.sh live runs the Rust to compare with"); }
+    var want = str_split(S(live), '|');
+    var got = str_split(machine_answer(), '|');
+    assert_streq(str_cstr(vec_get(got, 0)), str_cstr(vec_get(want, 0)), "capabilities");
+    assert_streq(str_cstr(vec_get(got, 1)), str_cstr(vec_get(want, 1)), "memory limit");
+    # The use changes from one read to the next; that there is one does not.
+    assert_eq(str_eq_cstr(vec_get(got, 2), "none"), str_eq_cstr(vec_get(want, 2), "none"), "memory use");
+    println(live);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var n = 0;
+    var text = file_read_whole("tests/oracle/sandbox.txt", &n);
+    if (text == 0) { println("run from yeo-cy-test: tests/oracle/sandbox.txt not found"); return 1; }
+    test_oracle(str_new(text, n));
+    test_filtered_process();
+    test_this_machine();
+    return assert_summary();
+}
+
+var failed = main();
+if (failed > 255) { failed = 255; }
+sys_exit_group(failed);

@@ -1,192 +1,186 @@
-# SSO & SAML 2.0 Configuration
+# Single Sign-On
 
-SecureYeoman supports Single Sign-On via OIDC and SAML 2.0 (Phase 61). This allows users to log in using your organization's identity provider (Okta, Auth0, Azure AD, Google Workspace, SimpleSAMLphp, etc.) and maps IdP group membership to SecureYeoman roles.
+Both servers can sign users in through **OpenID Connect** (Okta, Auth0, Azure AD, Google, Keycloak, ...). `sy-core`, the Rust server, takes one provider from its environment. The TypeScript gateway stores providers in its database. There is no SAML.
 
----
+| Feature | sy-core | TypeScript gateway |
+|---------|---------|--------------------|
+| OpenID Connect sign-in | API only | API only |
+| Button on the dashboard's login page | No | No |
+| Several providers, adding providers over the API | No, answers 501 | Yes |
+| SAML 2.0 | No, answers 501 | No, answers 501 |
+| Roles from the groups of the identity provider | No | No |
 
-## Supported Protocols
+`sy-core` is what `Dockerfile` and `docker-compose.yml` build. The released binaries and the published container image contain the TypeScript gateway.
 
-| Protocol | Use case |
-|----------|----------|
-| OIDC / OAuth 2.0 | Google, GitHub, Auth0, Okta (OIDC endpoint), Azure AD |
-| SAML 2.0 | Okta (SAML app), Azure AD SAML, ADFS, SimpleSAMLphp, Keycloak |
-
----
-
-## OIDC / OAuth 2.0
-
-OIDC providers are configured in **Connections → OAuth** and follow the standard OAuth 2.0 authorization code flow. See the [Integrations guide](integrations.md) for provider-specific setup.
+> The accounts under **Connections → OAuth** are something else: they connect services such as Gmail or GitHub, and do not sign users in.
 
 ---
 
-## SAML 2.0
+## OpenID Connect on sy-core
 
-### Prerequisites
+### Step 1 — Register SecureYeoman with the identity provider
 
-- `node-saml` is an optional peer dependency — it is lazy-loaded at runtime. If you get `Cannot find module 'node-saml'`, install it: `npm install node-saml` in the core container.
-- Your IdP must support SAML 2.0 Service Provider metadata
+Create a web application (confidential client, authorization code flow) and set its redirect URI. The redirect URI is a page of your own, see [step 3](#step-3--complete-the-sign-in). Note the client ID and the client secret.
 
-### Step 1 — Register the SAML Identity Provider
+### Step 2 — Configure sy-core
+
+Set these variables in the environment of `sy-core` and restart it:
+
+```bash
+OIDC_ISSUER_URL=https://your-org.okta.com        # without /.well-known/...
+OIDC_CLIENT_ID=<client-id>
+OIDC_CLIENT_SECRET=<client-secret>
+OIDC_REDIRECT_URI=https://secureyeoman.example.com/auth/sso/callback
+OIDC_DEFAULT_ROLE=viewer                         # optional
+```
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `OIDC_ISSUER_URL` | ✅ | Address of the issuer. The other addresses are read from its discovery document |
+| `OIDC_CLIENT_ID` | ✅ | Client ID of the application |
+| `OIDC_CLIENT_SECRET` | ✅ | Client secret of the application |
+| `OIDC_REDIRECT_URI` | ✅ | Where the provider sends the browser back to; must be the same as in the provider's settings |
+| `OIDC_DEFAULT_ROLE` | | Role of users who sign in this way: `viewer` (default), `operator`, `auditor` or `service`. Any other value, `admin` included, counts as `viewer` |
+
+Single sign-on is off unless all four required variables are set. It needs the database.
+
+### Step 3 — Complete the sign-in
+
+The dashboard has no page for the redirect, so the page at `OIDC_REDIRECT_URI` has to do these requests. Neither needs a token:
+
+1. `GET /api/v1/auth/sso/authorize/oidc` answers with the address of the provider's login page:
+
+   ```json
+   {
+     "redirectUrl": "https://your-org.okta.com/oauth2/v1/authorize?...",
+     "state": "...",
+     "providerId": "oidc"
+   }
+   ```
+
+   Send the browser to `redirectUrl`. The sign-in has to be completed within 10 minutes.
+
+2. The provider sends the browser to `OIDC_REDIRECT_URI` with `code` and `state` in the address. Exchange them, once, for a session:
+
+   ```bash
+   curl -X POST https://your-instance/api/v1/auth/sso/exchange \
+     -H "Content-Type: application/json" \
+     -d '{"providerId": "oidc", "code": "<code>", "state": "<state>"}'
+   ```
+
+   The answer has the `accessToken`, `refreshToken` and `expiresIn` of a normal login.
+
+The flow uses PKCE, and the signature, issuer, audience, expiry and nonce of the ID token are checked.
+
+---
+
+## OpenID Connect on the TypeScript Gateway
+
+### Step 1 — Set the public address
+
+The identity provider sends the browser back to the gateway, so the gateway has to know the address that users open. Without it, the gateway uses its own host and port, `localhost` if it listens on all interfaces:
+
+```bash
+SECUREYEOMAN_EXTERNAL_URL=https://secureyeoman.example.com
+```
+
+If the browser uses another address for sign-ins, set `OAUTH_REDIRECT_BASE_URL` to it as well. Restart the gateway after a change.
+
+### Step 2 — Add the provider
 
 ```bash
 curl -X POST https://your-instance/api/v1/auth/sso/providers \
-  -H "Authorization: Bearer <admin-jwt>" \
+  -H "Authorization: Bearer <admin-token>" \
   -H "Content-Type: application/json" \
   -d '{
-    "name": "Okta SAML",
-    "type": "saml",
-    "entryPoint": "https://your-org.okta.com/app/secureyeoman/sso/saml",
-    "issuer": "https://your-instance.example.com",
-    "callbackUrl": "https://your-instance.example.com/api/v1/auth/sso/saml/<id>/acs",
-    "cert": "MIIDpDCCA...base64-encoded-IdP-certificate...",
-    "nameIdFormat": "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress",
-    "groupAttribute": "groups",
-    "groupRoleMap": {
-      "SecureYeoman-Admins": "admin",
-      "SecureYeoman-Operators": "operator",
-      "SecureYeoman-Viewers": "viewer"
-    }
+    "name": "Okta",
+    "type": "oidc",
+    "issuerUrl": "https://your-org.okta.com",
+    "clientId": "<client-id>",
+    "clientSecret": "<client-secret>"
   }'
 ```
 
-The response includes the provider `id`. Use it in the URLs below.
+| Field | Description |
+|-------|-------------|
+| `name`, `type` | Required. `type` is `oidc` |
+| `issuerUrl`, `clientId`, `clientSecret` | From the identity provider. The secret is stored encrypted |
+| `scopes` | Default `openid email profile` |
+| `defaultRole` | `viewer` (default), `operator`, `auditor` or `service` |
+| `autoProvision` | Default `true`: a user who signs in for the first time is created. With `false`, only people whose verified email address belongs to an existing user can sign in |
+| `enabled` | Default `true` |
 
-### Step 2 — Retrieve SP Metadata
+The answer has the `id` of the provider. Register this redirect URI with the identity provider:
 
-Give your IdP the Service Provider metadata:
-
-```bash
-curl https://your-instance/api/v1/auth/sso/saml/<id>/metadata
+```
+https://secureyeoman.example.com/api/v1/auth/sso/callback/<id>
 ```
 
-Returns an `<md:EntityDescriptor>` XML document. In Okta, paste this XML into "Identity Provider metadata" when setting up the SAML app. In Azure AD, upload it in the "Basic SAML Configuration" section.
+`GET`, `PUT` and `DELETE` on `/api/v1/auth/sso/providers/<id>` read, change and delete a provider.
 
-### Step 3 — Configure the IdP
+### Step 3 — Complete the sign-in
 
-Use the following values in your IdP SAML app configuration:
+1. Open `https://secureyeoman.example.com/api/v1/auth/sso/authorize/<id>` in the browser. The gateway sends it on to the provider's login page. The sign-in has to be completed within 10 minutes.
 
-| Field | Value |
-|-------|-------|
-| **SP Entity ID / Audience URI** | `https://your-instance.example.com` |
-| **ACS URL / Single Sign-On URL** | `https://your-instance.example.com/api/v1/auth/sso/saml/<id>/acs` |
-| **Name ID Format** | Email address (recommended) |
-| **Attribute Statements** | Map group membership to a `groups` attribute (or whatever `groupAttribute` you configured) |
+2. After the login, the browser ends up at the public address with `?sso_code=<code>`, or with `?sso_error=sso_auth_failed` if the sign-in failed. The dashboard does not use the code yet, so a page of your own has to exchange it. The code works once, for one minute:
 
-### Step 4 — Test the Login Flow
+   ```bash
+   curl -X POST https://your-instance/api/v1/auth/sso/exchange \
+     -H "Content-Type: application/json" \
+     -d '{"code": "<code>"}'
+   ```
 
-1. Open `https://your-instance/api/v1/auth/sso/authorize/<id>` in a browser
-2. You should be redirected to your IdP login page
-3. After authenticating, you'll be redirected back to SecureYeoman with a JWT in the URL fragment
-4. SecureYeoman creates or updates the user account and assigns the role from `groupRoleMap`
+   The answer has the `accessToken`, `refreshToken` and `expiresIn` of a normal login.
+
+The gateway uses PKCE and checks the ID token in the same way as `sy-core`. The administrator cannot sign in through a provider, only with the password.
 
 ---
 
-## Provider Configuration Fields
+## Roles
 
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | ✅ | Display name shown in the login UI |
-| `type` | ✅ | `saml` or `oidc` |
-| `entryPoint` | ✅ (SAML) | IdP SSO URL (the redirect target for the AuthnRequest) |
-| `issuer` | ✅ (SAML) | SP entity ID — must match what you configure in the IdP |
-| `callbackUrl` | ✅ (SAML) | ACS URL — where the IdP posts the SAML response |
-| `cert` | ✅ (SAML) | IdP signing certificate (PEM-encoded, without `-----BEGIN CERTIFICATE-----` header) |
-| `nameIdFormat` | | Defaults to `emailAddress`. Use `persistent` for stateless IdPs |
-| `groupAttribute` | | SAML attribute name that carries group membership (default: `groups`) |
-| `groupRoleMap` | | Maps IdP group names to SecureYeoman roles (`admin`, `operator`, `viewer`) |
-
----
-
-## Group-to-Role Mapping
-
-When a user logs in via SAML, SecureYeoman reads the `groupAttribute` from the SAML assertion and finds the first matching key in `groupRoleMap`. If no group matches, the user is assigned the `viewer` role by default.
-
-```json
-{
-  "groupRoleMap": {
-    "sg-secureyeoman-admins": "admin",
-    "sg-secureyeoman-ops": "operator",
-    "sg-secureyeoman-readonly": "viewer"
-  }
-}
-```
-
-Group names are case-sensitive and must match the exact value sent by the IdP in the SAML assertion attribute.
-
-> **Note:** If a user's group does not match any key in `groupRoleMap`, they are assigned the `viewer` role by default.
-
----
-
-## Listing and Managing Providers
+Everyone who signs in gets the default role: `OIDC_DEFAULT_ROLE` on `sy-core`, the `defaultRole` of the provider on the gateway. An administrator can give a user another one. The user ID is in the audit log entry of the sign-in. On `sy-core` it is `oidc:<issuer>|<subject>`:
 
 ```bash
-# List all SSO providers
-curl -H "Authorization: Bearer <admin-jwt>" \
+secureyeoman role assign --user "oidc:https://your-org.okta.com|00u1abcd" --role operator
+```
+
+A user whom the identity provider deactivated over [SCIM](enterprise-security.md#scim-20-provisioning) cannot sign in.
+
+---
+
+## Showing the Provider
+
+```bash
+curl -H "Authorization: Bearer <admin-token>" \
   https://your-instance/api/v1/auth/sso/providers
-
-# Get a single provider
-curl -H "Authorization: Bearer <admin-jwt>" \
-  https://your-instance/api/v1/auth/sso/providers/<id>
-
-# Update a provider (e.g. rotate the IdP certificate)
-curl -X PATCH https://your-instance/api/v1/auth/sso/providers/<id> \
-  -H "Authorization: Bearer <admin-jwt>" \
-  -H "Content-Type: application/json" \
-  -d '{ "cert": "MIIDpDCCA...new-certificate..." }'
-
-# Delete a provider
-curl -X DELETE -H "Authorization: Bearer <admin-jwt>" \
-  https://your-instance/api/v1/auth/sso/providers/<id>
 ```
 
----
+`sy-core` lists the provider of its environment, without its client secret, or nothing if none is configured. To change it, change the environment and restart the server.
 
-## Provider-Specific Notes
-
-### Okta (SAML)
-
-1. In Okta Admin → Applications → Create App Integration → SAML 2.0
-2. Set **Single sign-on URL** to your ACS URL
-3. Set **Audience URI (SP Entity ID)** to your instance URL
-4. Under **Attribute Statements**, add a `groups` attribute with filter `Matches regex .*`
-5. Download the **IdP metadata XML** and extract the signing certificate
-
-### Azure Active Directory
-
-1. Azure Portal → Enterprise Applications → New application → Non-gallery app
-2. Set up **Single Sign-On → SAML**
-3. Set **Identifier (Entity ID)** = your instance URL, **Reply URL** = ACS URL
-4. Add a **Group claim** under Attributes & Claims
-5. Download **Certificate (Base64)** from the SAML Signing Certificate section
-
-### Keycloak
-
-1. Clients → Create → Client Protocol: `saml`
-2. Set **Root URL** to your instance URL, **Valid Redirect URIs** to `/api/v1/auth/sso/saml/<id>/acs`
-3. In **Mappers**, add a Group Membership mapper with attribute name `groups`
-4. Under **Keys**, export the realm certificate
+The gateway answers without a token, with the `id`, `name` and `type` of the enabled providers.
 
 ---
 
 ## Troubleshooting
 
-### "Cannot find module 'node-saml'"
+Unless noted otherwise, these are answers of `sy-core`. The gateway sends the browser back with `?sso_error=sso_auth_failed`; its log has the cause.
 
-`node-saml` is not installed in the core container. Add it to `packages/core/package.json` dependencies and rebuild the image, or run `npm install node-saml` inside the running container.
+### 503 "OIDC SSO is not configured"
 
-### Redirect to IdP but ACS returns 400
+One of the four required variables is missing or empty.
 
-The SAML response failed validation. Common causes:
-- **Wrong certificate** — the `cert` field must match the IdP's current signing certificate exactly
-- **Clock skew** — SAML assertions have short validity windows (typically 5 minutes). Ensure NTP is configured on both the SecureYeoman host and the IdP
-- **Audience mismatch** — the `issuer` in the provider config must exactly match the **SP Entity ID** configured in the IdP
+### 502 "SSO is temporarily unavailable"
 
-### User logs in but gets `viewer` role unexpectedly
+`sy-core` could not read the discovery document of the issuer. Check that `OIDC_ISSUER_URL` is the bare address of the issuer and that the server can reach it. The log has the cause.
 
-- Check that the `groupAttribute` name matches exactly what the IdP sends (use a SAML tracer browser extension to inspect the assertion)
-- Verify the group name in `groupRoleMap` matches the exact string in the SAML attribute (case-sensitive)
-- Check that the IdP is configured to include group membership in the SAML response
+### 401 "SSO sign-in failed"
 
-### SP metadata endpoint returns 404
+The provider refused the code, or the ID token is not valid. Check the client secret and that `OIDC_REDIRECT_URI` is the same as in the provider's settings. The log has the cause.
 
-The provider ID in the URL must match the `id` returned when you created the provider. Verify with `GET /api/v1/auth/sso/providers`.
+### 400 "invalid or already-used state"
+
+Each `state` works once. Start again at `authorize`.
+
+### 501 "SAML sign-in is not available on this server; use OpenID Connect."
+
+Both servers. Configure an OpenID Connect application in your identity provider instead of a SAML one.

@@ -252,6 +252,75 @@ describe('chart-scene — renderPieChart', () => {
   });
 });
 
+describe('chart-scene — pie geometry', () => {
+  /**
+   * The area a path of M, L, A and Z encloses, with every arc walked as SVG
+   * defines it: an arc that ends where it starts is left out.
+   */
+  function area(d: string): number {
+    const points: [number, number][] = [];
+    for (const [, command, text] of d.matchAll(/([MLAZ])([^MLAZ]*)/g)) {
+      const n = text!
+        .split(/[\s,]+/)
+        .filter(Boolean)
+        .map(Number);
+      if (command === 'Z') continue;
+      const [x, y] = n.slice(-2) as [number, number];
+      if (command === 'A') {
+        const [x0, y0] = points.at(-1)!;
+        const [r, , , large, sweep] = n as [number, number, number, number, number];
+        const chord = Math.hypot(x - x0, y - y0);
+        if (chord > 1e-9) {
+          const half = Math.asin(Math.min(1, chord / 2 / r));
+          const turn = (large ? 2 * Math.PI - 2 * half : 2 * half) * (sweep ? 1 : -1);
+          const side = (large ? -1 : 1) * (sweep ? 1 : -1);
+          const height = Math.sqrt(Math.max(0, r * r - (chord / 2) ** 2)) * side;
+          const cx = (x0 + x) / 2 - ((y - y0) / chord) * height;
+          const cy = (y0 + y) / 2 + ((x - x0) / chord) * height;
+          const from = Math.atan2(y0 - cy, x0 - cx);
+          for (let i = 1; i < 500; i++) {
+            const angle = from + (turn * i) / 500;
+            points.push([cx + r * Math.cos(angle), cy + r * Math.sin(angle)]);
+          }
+        }
+      }
+      points.push([x, y]);
+    }
+    const doubled = points.reduce((sum, [x, y], i) => {
+      const [nx, ny] = points[(i + 1) % points.length]!;
+      return sum + x * ny - nx * y;
+    }, 0);
+    return Math.abs(doubled) / 2;
+  }
+
+  const r = 140; // for 400 x 400
+  const size = { width: 400, height: 400 };
+  const whole = Math.PI * r ** 2;
+  const ring = whole - Math.PI * (r - 40) ** 2;
+
+  it.each([
+    ['one slice', [100]],
+    ['one slice beside an empty one', [100, 0]],
+    ['nearly everything', [99_999_999, 1]],
+    ['more than half', [70, 30]],
+    ['small slices', [10, 20, 30, 40]],
+  ])('draws %s in proportion', (_name, values) => {
+    const slices = values.map((value, i) => ({ label: `s${i}`, value }));
+    const total = values.reduce((a, b) => a + b, 0);
+    for (const [donut, full] of [
+      [false, whole],
+      [true, ring],
+    ] as const) {
+      const svg = renderPieChart(slices, { ...size, donut });
+      const paths = [...svg.matchAll(/<path d="([^"]*)"/g)].map(([, d]) => area(d!));
+      expect(paths).toHaveLength(values.length);
+      values.forEach((value, i) => {
+        expect(Math.abs(paths[i]! - (value / total) * full)).toBeLessThan(full / 1000);
+      });
+    }
+  });
+});
+
 // ── renderScatterPlot ───────────────────────────────────────────────────────
 
 describe('chart-scene — renderScatterPlot', () => {

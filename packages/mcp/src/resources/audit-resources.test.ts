@@ -78,16 +78,13 @@ describe('audit-resources', () => {
       expect(parsed.totalEntries).toBe(500);
     });
 
-    it('returns error message when audit stats API fails', async () => {
+    it('fails with the reason when audit stats API fails', async () => {
       const client = mockClient({
         get: vi.fn().mockRejectedValue(new Error('Service unavailable')),
       });
       const handlers = captureResourceHandlers(client);
 
-      const result = await handlers['audit-stats']();
-
-      const parsed = JSON.parse(result.contents[0].text);
-      expect(parsed.error).toBe('Audit stats unavailable');
+      await expect(handlers['audit-stats']()).rejects.toThrow('Service unavailable');
     });
   });
 });

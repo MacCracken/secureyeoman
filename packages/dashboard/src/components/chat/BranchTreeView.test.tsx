@@ -5,8 +5,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BranchTreeView } from './BranchTreeView';
 import type { BranchTreeNode } from '../../types';
 
-// Mock reactflow — it doesn't render in jsdom
-vi.mock('reactflow', () => {
+// Mock React Flow — it doesn't render in jsdom
+vi.mock('@xyflow/react', () => {
   const MockReactFlow = (props: {
     nodes: { id: string; data: { label: React.ReactNode } }[];
     edges: unknown[];
@@ -25,14 +25,13 @@ vi.mock('reactflow', () => {
     </div>
   );
   return {
-    __esModule: true,
-    default: MockReactFlow,
+    ReactFlow: MockReactFlow,
     Position: { Top: 'top', Bottom: 'bottom' },
     MarkerType: { ArrowClosed: 'arrowclosed' },
   };
 });
 
-vi.mock('reactflow/dist/style.css', () => ({}));
+vi.mock('@xyflow/react/dist/style.css', () => ({}));
 
 vi.mock('../../api/client', () => ({
   fetchBranchTree: vi.fn(),
@@ -104,6 +103,13 @@ describe('BranchTreeView', () => {
     vi.mocked(fetchBranchTree).mockReturnValue(new Promise(() => {}));
     renderView();
     expect(screen.getByText('Loading tree...')).toBeInTheDocument();
+  });
+
+  it('says so when the branches cannot be loaded', async () => {
+    vi.mocked(fetchBranchTree).mockRejectedValue(new Error('Conversation not found'));
+    renderView();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Conversation not found');
+    expect(screen.queryByText('No branches found')).not.toBeInTheDocument();
   });
 
   it('renders tree nodes', async () => {

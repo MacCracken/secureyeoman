@@ -60,7 +60,8 @@ Tools available when enabled (prefix: qbo_):
     }
 
     if (subcommand === 'status') {
-      const enabled = process.env.MCP_EXPOSE_QUICKBOOKS_TOOLS === 'true';
+      // The values that the MCP service takes for true.
+      const enabled = ['true', '1'].includes(process.env.MCP_EXPOSE_QUICKBOOKS_TOOLS ?? '');
       const environment = process.env.QUICKBOOKS_ENVIRONMENT ?? 'sandbox';
       const creds = checkCredentials();
       const missingCreds = creds.filter((c) => !c.present);
@@ -76,10 +77,13 @@ Tools available when enabled (prefix: qbo_):
       }
 
       if (missingCreds.length > 0) {
-        ctx.stdout.write('\nMissing credentials — QBO tools will return auth errors:\n');
+        ctx.stdout.write('\nMissing credentials in this environment:\n');
         for (const { key } of missingCreds) {
           ctx.stdout.write(`  ${key}\n`);
         }
+        ctx.stdout.write(
+          'QBO tools return auth errors, unless these are stored as secrets in the dashboard.\n'
+        );
       } else if (enabled) {
         ctx.stdout.write('\nAll credentials present. QBO tools are ready.\n');
       } else {

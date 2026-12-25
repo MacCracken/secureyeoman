@@ -38,6 +38,13 @@ export const ALL_EVENT_TYPES: EventType[] = [
   'dlp.warned',
 ];
 
+/** Tells the subscribers of an event type what happened. Returns at once. */
+export type PublishEvent = (
+  type: EventType,
+  data: Record<string, unknown>,
+  tenantId?: string
+) => void;
+
 export interface EventPayload {
   id: string;
   type: EventType;

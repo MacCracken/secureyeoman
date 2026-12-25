@@ -6,9 +6,6 @@
  */
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import {
   createTestStack,
   TEST_SIGNING_KEY,
@@ -163,37 +160,30 @@ describe('Audit Trail Integration', () => {
 
   // ── SQLite persistence ────────────────────────────────────────────
 
-  it('persists to SQLite, reopens, and verifies', async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), 'audit-test-'));
-    const dbPath = join(tmpDir, 'audit.db');
+  it('persists, reopens, and verifies', async () => {
+    // Create and populate
+    const storage1 = new SQLiteAuditStorage();
+    const chain1 = new AuditChain({ storage: storage1, signingKey: TEST_SIGNING_KEY });
+    await chain1.initialize();
 
-    try {
-      // Create and populate
-      const storage1 = new SQLiteAuditStorage({ dbPath });
-      const chain1 = new AuditChain({ storage: storage1, signingKey: TEST_SIGNING_KEY });
-      await chain1.initialize();
+    await chain1.record({ event: 'persist_1', level: 'info', message: 'Persisted 1' });
+    await chain1.record({ event: 'persist_2', level: 'info', message: 'Persisted 2' });
+    storage1.close();
 
-      await chain1.record({ event: 'persist_1', level: 'info', message: 'Persisted 1' });
-      await chain1.record({ event: 'persist_2', level: 'info', message: 'Persisted 2' });
-      storage1.close();
+    // Reopen
+    const storage2 = new SQLiteAuditStorage();
+    const chain2 = new AuditChain({ storage: storage2, signingKey: TEST_SIGNING_KEY });
+    await chain2.initialize();
 
-      // Reopen
-      const storage2 = new SQLiteAuditStorage({ dbPath });
-      const chain2 = new AuditChain({ storage: storage2, signingKey: TEST_SIGNING_KEY });
-      await chain2.initialize();
+    // Add more entries
+    await chain2.record({ event: 'persist_3', level: 'info', message: 'Persisted 3' });
 
-      // Add more entries
-      await chain2.record({ event: 'persist_3', level: 'info', message: 'Persisted 3' });
+    // Verify
+    const result = await chain2.verify();
+    expect(result.valid).toBe(true);
+    expect(result.entriesChecked).toBe(3);
 
-      // Verify
-      const result = await chain2.verify();
-      expect(result.valid).toBe(true);
-      expect(result.entriesChecked).toBe(3);
-
-      storage2.close();
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+    storage2.close();
   });
 
   // ── Auth operations → audit log ───────────────────────────────────

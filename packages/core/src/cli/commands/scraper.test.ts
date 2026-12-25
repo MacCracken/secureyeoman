@@ -1,175 +1,113 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import Fastify from 'fastify';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerMcpRoutes, type McpRoutesOptions } from '../../mcp/mcp-routes.js';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { scraperCommand } from './scraper.js';
 
-function createStreams() {
-  let stdoutBuf = '';
-  let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  return { stdout, stderr, getStdout: () => stdoutBuf, getStderr: () => stderrBuf };
-}
+const mcpServer = {
+  id: 'mcp-1',
+  name: 'filesystem',
+  description: '',
+  transport: 'stdio',
+  args: [],
+  env: {},
+  enabled: false,
+  createdAt: 0,
+  updatedAt: 0,
+};
+const tool = (name: string) => ({
+  name,
+  description: `About ${name}`,
+  inputSchema: {},
+  serverId: 'ext',
+  serverName: 'external',
+});
 
-describe('scraper command', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+const storage = {
+  listServers: vi.fn(async () => ({ servers: [mcpServer], total: 120 })),
+  getConfig: vi.fn(async () => ({
+    exposeWeb: true,
+    allowedUrls: ['https://a.test'],
+    gitlabToken: 'glpat-1',
+  })),
+};
+const client = { getAllTools: vi.fn(() => [tool('web_scrape_markdown'), tool('kb_search')]) };
 
-  it('should print help with --help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['--help'], stdout, stderr });
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  const app = Fastify();
+  registerMcpRoutes(app, {
+    mcpStorage: storage,
+    mcpClient: client,
+    mcpServer: {},
+  } as unknown as McpRoutesOptions);
+  await app.ready();
+  server = servedBy(app);
+});
+
+const scraper = (...argv: string[]) => runCommand(scraperCommand, argv, server);
+
+describe('scraper', () => {
+  it('shows help', async () => {
+    const { code, out } = await scraper('--help');
     expect(code).toBe(0);
-    expect(getStdout()).toContain('config');
-    expect(getStdout()).toContain('tools');
+    expect(out).toContain('--token');
   });
 
-  it('should show config', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          exposeWeb: true,
-          webSearchProvider: 'exa',
-          webScrapeProvider: 'brightdata',
-        }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['config'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('exposeWeb');
+  it('shows the config', async () => {
+    expect((await scraper()).out).toContain('"exposeWeb": true');
+    expect((await scraper('config')).out).toContain('https://a.test');
   });
 
-  it('should list tools', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          tools: [
-            { name: 'web_search', description: 'Search the web', inputSchema: {} },
-            { name: 'web_scrape', description: 'Scrape a URL', inputSchema: {} },
-          ],
-        }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['tools'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('web_search');
+  it('prints no token of another tool, which the server sends too', async () => {
+    const sent = JSON.stringify(await storage.getConfig());
+    for (const flags of [[], ['--json']]) {
+      const { out } = await scraper('config', ...flags);
+      expect(sent).toContain('glpat-1');
+      expect(out).not.toContain('glpat-1');
+      expect(out).not.toContain('gitlabToken');
+    }
   });
 
-  it('should list servers', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => [
-          { id: 'mcp-1', name: 'filesystem', status: 'connected', enabled: true },
-          { id: 'mcp-2', name: 'brave-search', status: 'disconnected', enabled: false },
-        ],
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['servers'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('filesystem');
+  it('lists the web tools by their real names', async () => {
+    const { out } = await scraper('tools');
+    expect(out).toContain('web_scrape_markdown');
+    expect(out).toContain('About web_scrape_markdown');
+    expect(out).not.toContain('kb_search');
   });
 
-  it('should return 1 on error', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
-    );
+  it('says how to get web tools when there are none', async () => {
+    client.getAllTools.mockReturnValueOnce([tool('kb_search')]);
+    expect((await scraper('tools')).out).toContain('Enable MCP_EXPOSE_WEB=true');
+  });
 
-    const { stdout, stderr } = createStreams();
-    const code = await scraperCommand.run({ argv: ['config'], stdout, stderr });
+  it('lists the servers', async () => {
+    const { out, requests } = await scraper('servers');
+    expect(requests[0]!.query).toEqual({ limit: '100' });
+    expect(out).toContain('MCP servers: 1 of 120');
+    expect(out).toMatch(/mcp-1\s+filesystem\s+stdio\s+no/);
+    storage.listServers.mockResolvedValueOnce({ servers: [], total: 0 });
+    expect((await scraper('servers')).out).toContain('No MCP servers registered');
+  });
+
+  it.each(['config', 'tools', 'servers'])('prints JSON and sends the token: %s', async (sub) => {
+    const { out, requests } = await scraper(sub, '--json', '--token', 'jwt');
+    expect(() => JSON.parse(out)).not.toThrow();
+    expect(requests[0]!.headers.Authorization).toBe('Bearer jwt');
+  });
+
+  it.each(['config', 'tools', 'servers'])('shows why the server refuses: %s', async (sub) => {
+    const { code, err } = await runCommand(scraperCommand, [sub], () =>
+      gatewayError(403, 'Forbidden', 'No access')
+    );
     expect(code).toBe(1);
+    expect(err).toBe(`Failed to fetch ${sub}: No access (HTTP 403)\n`);
   });
 
-  it('should output JSON with --json for config', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ exposeWeb: true }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['config', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { exposeWeb: boolean };
-    expect(parsed.exposeWeb).toBe(true);
-  });
-
-  it('should output JSON with --json for tools', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          tools: [{ name: 'web_search', description: 'Search', inputSchema: {} }],
-        }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['tools', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { tools: Array<{ name: string }> };
-    expect(parsed.tools[0]?.name).toBe('web_search');
-  });
-
-  it('should output JSON with --json for servers', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => [{ id: 'mcp-1', name: 'filesystem', status: 'connected', enabled: true }],
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await scraperCommand.run({ argv: ['servers', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ id: string }>;
-    expect(parsed[0]?.id).toBe('mcp-1');
-  });
-
-  it('should include --json in help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    await scraperCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(getStdout()).toContain('--json');
+  it('refuses an unknown subcommand', async () => {
+    const { code, err } = await scraper('nope');
+    expect(code).toBe(1);
+    expect(err).toContain('Unknown subcommand');
   });
 });

@@ -6,18 +6,15 @@
  */
 
 import type { SecureLogger } from '../logging/logger.js';
-import type { SubAgentManager } from '../agents/manager.js';
-import type { SwarmManager } from '../agents/swarm-manager.js';
-import type { AuditChain } from '../logging/audit-chain.js';
+import { errorToString } from '../utils/errors.js';
 import { WorkflowStorage } from './workflow-storage.js';
-import { WorkflowEngine } from './workflow-engine.js';
+import { WorkflowEngine, type WorkflowEngineDeps } from './workflow-engine.js';
+import {
+  WorkflowSchedules,
+  type ScheduledWorkflow,
+  type ScheduleOwner,
+} from './workflow-schedules.js';
 import { BUILTIN_WORKFLOW_TEMPLATES } from './workflow-templates.js';
-import type { DataCurationManager } from '../training/data-curation.js';
-import type { EvaluationManager } from '../training/evaluation-manager.js';
-import type { PipelineApprovalManager } from '../training/approval-manager.js';
-import type { PipelineLineageStorage } from '../training/pipeline-lineage.js';
-import type { DistillationManager } from '../training/distillation-manager.js';
-import type { FinetuneManager } from '../training/finetune-manager.js';
 import type {
   WorkflowDefinition,
   WorkflowDefinitionCreate,
@@ -25,32 +22,18 @@ import type {
   WorkflowRun,
   WorkflowStepRun,
 } from '@secureyeoman/shared';
-import type { AlertManager } from '../telemetry/alert-manager.js';
-import type { CouncilManager } from '../agents/council-manager.js';
 import type { WorkflowVersionManager } from './workflow-version-manager.js';
-import type { CicdEngineConfig } from './workflow-engine.js';
 
-export interface WorkflowManagerDeps {
-  storage: WorkflowStorage;
-  subAgentManager?: SubAgentManager | null;
-  swarmManager?: SwarmManager | null;
-  auditChain?: AuditChain | null;
-  logger: SecureLogger;
-  // ML Pipeline deps (Phase 73)
-  dataCurationManager?: DataCurationManager | null;
-  distillationManager?: DistillationManager | null;
-  finetuneManager?: FinetuneManager | null;
-  evaluationManager?: EvaluationManager | null;
-  approvalManager?: PipelineApprovalManager | null;
-  lineageStorage?: PipelineLineageStorage | null;
-  // Alert pipeline (Phase 104)
-  alertManager?: AlertManager | null;
+/** The engine reads what it is given anew for each step, so that a getter can stand for it. */
+export interface WorkflowManagerDeps extends WorkflowEngineDeps {
   // Versioning (Phase 114)
   workflowVersionManager?: WorkflowVersionManager | null;
-  // Council of AIs
-  councilManager?: CouncilManager | null;
-  // CI/CD config (tokens, URLs)
-  cicdConfig?: CicdEngineConfig | null;
+  securityConfig?: { allowNetBoxWrite?: boolean; allowWorkflows?: boolean };
+  /**
+   * Do something with the rights of whoever set up a schedule, or throw what is in the way.
+   * Without it, no workflow runs on a schedule.
+   */
+  runAs?: (owner: ScheduleOwner, work: () => Promise<unknown>) => Promise<void>;
 }
 
 export class WorkflowManager {
@@ -58,27 +41,22 @@ export class WorkflowManager {
   private readonly engine: WorkflowEngine;
   private readonly logger: SecureLogger;
   private readonly workflowVersionManager: WorkflowVersionManager | null;
+  private readonly schedules: WorkflowSchedules | null = null;
 
   constructor(deps: WorkflowManagerDeps) {
     this.storage = deps.storage;
     this.logger = deps.logger;
     this.workflowVersionManager = deps.workflowVersionManager ?? null;
-    this.engine = new WorkflowEngine({
-      storage: deps.storage,
-      subAgentManager: deps.subAgentManager,
-      swarmManager: deps.swarmManager,
-      auditChain: deps.auditChain,
-      logger: deps.logger.child({ component: 'WorkflowEngine' }),
-      dataCurationManager: deps.dataCurationManager,
-      distillationManager: deps.distillationManager,
-      finetuneManager: deps.finetuneManager,
-      evaluationManager: deps.evaluationManager,
-      approvalManager: deps.approvalManager,
-      lineageStorage: deps.lineageStorage,
-      alertManager: deps.alertManager,
-      councilManager: deps.councilManager,
-      cicdConfig: deps.cicdConfig,
-    });
+    this.engine = new WorkflowEngine(deps, deps.logger.child({ component: 'WorkflowEngine' }));
+    const { runAs } = deps;
+    if (runAs) {
+      this.schedules = new WorkflowSchedules({
+        storage: deps.storage,
+        start: (workflow, input) => this.startScheduled(workflow, input, runAs),
+        isAllowed: () => deps.securityConfig?.allowWorkflows ?? false,
+        logger: deps.logger.child({ component: 'WorkflowSchedules' }),
+      });
+    }
   }
 
   // ── Lifecycle ─────────────────────────────────────────────────
@@ -86,12 +64,22 @@ export class WorkflowManager {
   async initialize(): Promise<void> {
     await this.storage.seedBuiltinWorkflows(BUILTIN_WORKFLOW_TEMPLATES);
     this.logger.debug('Workflow built-in templates seeded');
+    this.schedules?.start();
+  }
+
+  /** Start no more workflows on a schedule. */
+  stop(): void {
+    this.schedules?.stop();
   }
 
   // ── Definition operations ─────────────────────────────────────
 
-  async createDefinition(data: WorkflowDefinitionCreate): Promise<WorkflowDefinition> {
-    return this.storage.createDefinition(data);
+  /** @param setUpBy Whose rights apply when it runs on a schedule. Without, it does not. */
+  async createDefinition(
+    data: WorkflowDefinitionCreate,
+    setUpBy?: ScheduleOwner
+  ): Promise<WorkflowDefinition> {
+    return this.storage.createDefinition(data, setUpBy);
   }
 
   async getDefinition(id: string): Promise<WorkflowDefinition | null> {
@@ -107,9 +95,10 @@ export class WorkflowManager {
 
   async updateDefinition(
     id: string,
-    data: WorkflowDefinitionUpdate
+    data: WorkflowDefinitionUpdate,
+    setUpBy?: ScheduleOwner
   ): Promise<WorkflowDefinition | null> {
-    const result = await this.storage.updateDefinition(id, data);
+    const result = await this.storage.updateDefinition(id, data, setUpBy);
     if (result) {
       // Fire-and-forget version recording
       this.workflowVersionManager?.recordVersion(id).catch((err: unknown) => {
@@ -150,7 +139,7 @@ export class WorkflowManager {
         this.logger.error(
           {
             runId: run.id,
-            error: err instanceof Error ? err.message : String(err),
+            error: errorToString(err),
           },
           'Workflow engine execution error'
         );
@@ -158,6 +147,22 @@ export class WorkflowManager {
     });
 
     return run;
+  }
+
+  private async startScheduled(
+    { id, name, owner }: ScheduledWorkflow,
+    input: Record<string, unknown>,
+    runAs: NonNullable<WorkflowManagerDeps['runAs']>
+  ): Promise<void> {
+    try {
+      await runAs(owner, () => this.triggerRun(id, input, 'schedule'));
+    } catch (err) {
+      // Where somebody who misses the run looks for it
+      const run = await this.storage.createRun(id, name, input, 'schedule');
+      const error = `Not started: ${errorToString(err)}`;
+      await this.storage.updateRun(run.id, { status: 'failed', error, completedAt: Date.now() });
+      this.logger.warn({ workflowId: id, error }, 'Scheduled workflow not started');
+    }
   }
 
   async getRun(runId: string): Promise<(WorkflowRun & { stepRuns: WorkflowStepRun[] }) | null> {
@@ -178,9 +183,12 @@ export class WorkflowManager {
     const run = await this.storage.getRun(runId);
     if (!run) return null;
     if (run.status !== 'pending' && run.status !== 'running') return run;
-    return this.storage.updateRun(runId, {
+    const cancelled = await this.storage.updateRun(runId, {
       status: 'cancelled',
       completedAt: Date.now(),
     });
+    this.engine.cancel(runId);
+    // Null when it has just ended by itself
+    return cancelled ?? this.storage.getRun(runId);
   }
 }

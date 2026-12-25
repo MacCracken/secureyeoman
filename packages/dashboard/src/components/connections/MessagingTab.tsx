@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Cable, Plus, HelpCircle } from 'lucide-react';
+import { Cable, Plus } from 'lucide-react';
 import type { IntegrationInfo } from '../../types';
 import { PLATFORM_META } from './platformMetadata';
 import { IntegrationCard } from './IntegrationCard';
+import { ConnectForm } from './ConnectForm';
 
 export function MessagingTab({
   integrations,
@@ -56,112 +57,18 @@ export function MessagingTab({
     <div className="space-y-6">
       {/* -- Connect form (inline, replaces picker when a platform is selected) -- */}
       {connectingPlatform && PLATFORM_META[connectingPlatform] && (
-        <div className="card overflow-hidden border-primary/60">
-          {/* Header */}
-          <div className="flex items-center justify-between px-4 py-3 bg-primary/5 border-b border-primary/20">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 rounded-lg bg-primary/10 text-primary">
-                {PLATFORM_META[connectingPlatform].icon}
-              </div>
-              <div>
-                <h3 className="font-semibold text-sm">
-                  Connect {PLATFORM_META[connectingPlatform].name}
-                </h3>
-                <p className="text-xs text-muted-foreground">
-                  {PLATFORM_META[connectingPlatform].description}
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                onConnectPlatform(null);
-                setShowAddPicker(false);
-              }}
-              className="text-muted-foreground hover:text-foreground text-lg leading-none"
-              aria-label="Cancel"
-            >
-              &times;
-            </button>
-          </div>
-
-          <div className="p-4 space-y-4">
-            {/* Setup steps */}
-            {PLATFORM_META[connectingPlatform].setupSteps && (
-              <div className="p-3 bg-muted/40 rounded-lg border border-border/60">
-                <p className="text-xs font-semibold text-foreground mb-2">Setup Steps</p>
-                <ol className="space-y-1.5">
-                  {PLATFORM_META[connectingPlatform].setupSteps.map((step, idx) => (
-                    <li key={idx} className="flex gap-2.5 text-xs text-muted-foreground">
-                      <span className="text-primary font-medium shrink-0">{idx + 1}.</span>
-                      <span>{step}</span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            )}
-
-            {/* Fields */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                onCreateIntegration();
-              }}
-              className="space-y-3"
-            >
-              {PLATFORM_META[connectingPlatform].fields.map((field) => (
-                <div key={field.key}>
-                  <label className="text-sm font-medium text-foreground block mb-1.5">
-                    {field.label}
-                  </label>
-                  <input
-                    type={field.type}
-                    placeholder={field.placeholder}
-                    value={formData[field.key] || ''}
-                    onChange={(e) => {
-                      onFormDataChange({ ...formData, [field.key]: e.target.value });
-                    }}
-                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-hidden focus:ring-1 focus:ring-primary"
-                  />
-                  {field.helpText && (
-                    <p className="text-xs text-muted-foreground mt-1.5 flex items-center gap-1.5">
-                      <HelpCircle className="w-3.5 h-3.5 shrink-0" />
-                      {field.helpText}
-                    </p>
-                  )}
-                </div>
-              ))}
-
-              {createError && (
-                <div className="p-2.5 rounded-md bg-red-500/10 border border-red-500/20">
-                  <p className="text-sm text-red-600 dark:text-red-400">
-                    {createError.message || 'Connection failed'}
-                  </p>
-                </div>
-              )}
-
-              <div className="flex gap-2 pt-1">
-                <button
-                  type="submit"
-                  disabled={!formData.displayName || isCreating}
-                  className="btn btn-primary text-sm px-4 py-2"
-                >
-                  {isCreating ? 'Connecting\u2026' : 'Connect'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onConnectPlatform(null);
-                    setShowAddPicker(false);
-                  }}
-                  className="btn btn-ghost text-sm px-4 py-2"
-                >
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <ConnectForm
+          platform={connectingPlatform}
+          formData={formData}
+          onFormDataChange={onFormDataChange}
+          onSubmit={onCreateIntegration}
+          onCancel={() => {
+            onConnectPlatform(null);
+            setShowAddPicker(false);
+          }}
+          isConnecting={isCreating}
+          error={createError}
+        />
       )}
 
       {/* -- Connected integrations grid -- */}

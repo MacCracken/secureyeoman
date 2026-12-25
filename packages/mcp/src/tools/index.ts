@@ -10,6 +10,7 @@ import type { InputValidatorMiddleware } from '../middleware/input-validator.js'
 import type { AuditLoggerMiddleware } from '../middleware/audit-logger.js';
 import type { SecretRedactorMiddleware } from '../middleware/secret-redactor.js';
 import { registerBrainTools } from './brain-tools.js';
+import { recordToolSchemas } from './tool-utils.js';
 import { registerTaskTools } from './task-tools.js';
 import { registerSystemTools } from './system-tools.js';
 import { registerIntegrationTools } from './integration-tools.js';
@@ -80,7 +81,8 @@ export async function registerAllTools(
   middleware: ToolMiddleware,
   onBrowserSessionEvent?: OnBrowserSessionEvent
 ): Promise<void> {
-  registerBrainTools(server, client, middleware);
+  recordToolSchemas(server);
+  registerBrainTools(server, client, config, middleware);
   registerTaskTools(server, client, middleware);
   registerSystemTools(server, client, config, middleware);
   registerIntegrationTools(server, client, middleware);
@@ -97,8 +99,8 @@ export async function registerAllTools(
   registerMultimodalTools(server, client, middleware);
   await registerSecurityTools(server, config, middleware);
   registerAgnosticTools(server, config, middleware);
-  registerAgnosTools(server, config, middleware);
-  registerTradingTools(server, config, middleware);
+  registerAgnosTools(server, client, config, middleware);
+  registerTradingTools(server, client, config, middleware);
   registerPhotisnadiTools(server, config, middleware);
   registerIfranTools(server, config, middleware);
   registerDeltaTools(server, config, middleware);
@@ -121,26 +123,28 @@ export async function registerAllTools(
   registerJenkinsTools(server, config, middleware);
   registerGitlabCiTools(server, config, middleware);
   registerNorthflankTools(server, config, middleware);
-  // SRA tools (Phase 123)
-  registerSraTools(server, client, config, middleware);
   // Excalidraw diagramming tools (Phase 117)
   registerExcalidrawTools(server, config, middleware);
+  // Core has no switch for these groups: while one is off, registering its tools
+  // would offer them to every model, only to be told that they are disabled.
+  // SRA tools (Phase 123)
+  if (config.exposeSra) registerSraTools(server, client, config, middleware);
   // PDF analysis tools (Phase 122-A)
-  registerPdfTools(server, client, config, middleware);
+  if (config.exposePdf) registerPdfTools(server, client, config, middleware);
   // Financial charting tools (Phase 125)
-  registerChartTools(server, config, middleware);
+  if (config.exposeCharting) registerChartTools(server, config, middleware);
   // Constitutional AI tools
-  registerConstitutionalTools(server, client, config, middleware);
+  if (config.exposeConstitutional) registerConstitutionalTools(server, client, config, middleware);
+  // TEE / Confidential Computing tools (Phase 129-D)
+  if (config.exposeTee) registerTeeTools(server, client, config, middleware);
+  // DLP tools (Phase 136-F)
+  if (config.exposeDlp) registerDlpTools(server, client, config, middleware);
   // Responsible AI tools (Phase 130)
   registerResponsibleAiTools(server, client, middleware);
-  // TEE / Confidential Computing tools (Phase 129-D)
-  registerTeeTools(server, client, config, middleware);
   // Training, inference optimization, and continual learning tools (Phases 131-133)
   registerTrainingTools(server, client, middleware);
   // Agent Eval Harness tools (Phase 135)
-  registerEvalTools(server, client, middleware);
-  // DLP tools (Phase 136-F)
-  registerDlpTools(server, client, config, middleware);
+  registerEvalTools(server, client, config, middleware);
   // Terminal tools
   registerTerminalTools(server, client, config, middleware);
   // Integration adapter tools (Google Calendar, Linear, Todoist, Jira, Notion)
@@ -154,7 +158,7 @@ export async function registerAllTools(
   // Voice profile tools
   registerVoiceTools(server, client, config, middleware);
   // Edge fleet tools (Phase 14D)
-  registerEdgeTools(server, config, middleware);
+  registerEdgeTools(server, client, config, middleware);
   // Shruti DAW tools (Phase 16)
   registerShrutiTools(server, config, middleware);
 }

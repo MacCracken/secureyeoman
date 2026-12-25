@@ -277,22 +277,40 @@ export function saveCustomThemes(themes: CustomTheme[]): void {
   localStorage.setItem(CUSTOM_THEMES_KEY, JSON.stringify(themes.slice(0, MAX_CUSTOM_THEMES)));
 }
 
-export function addCustomTheme(exported: CustomThemeExport): CustomTheme {
+/** A readable id that no stored theme has; names without Latin letters or digits get `theme`. */
+function newThemeId(name: string, themes: CustomTheme[]): string {
+  const base =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .slice(0, 32)
+      .replace(/^-|-$/g, '') || 'theme';
+  let id = base;
+  for (let n = 2; themes.some((t) => t.id === id); n++) id = `${base}-${n}`;
+  return id;
+}
+
+/**
+ * Stores a theme. It replaces the theme `editedId`, which keeps its id under a new name because
+ * the chosen theme and the schedule refer to it; without one, it replaces a theme of that name.
+ */
+export function addCustomTheme(exported: CustomThemeExport, editedId?: string): CustomTheme {
   const themes = loadCustomThemes();
-  const id = exported.name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/-+/g, '-')
-    .slice(0, 32);
-  const theme: CustomTheme = { id, ...exported };
-  // Replace if same name exists, otherwise append
-  const idx = themes.findIndex((t) => t.id === id);
+  const idx = themes.findIndex((t) =>
+    editedId === undefined ? t.name === exported.name : t.id === editedId
+  );
+  const theme: CustomTheme = {
+    ...exported,
+    id: themes[idx]?.id ?? newThemeId(exported.name, themes),
+  };
   if (idx >= 0) {
     themes[idx] = theme;
   } else {
     themes.push(theme);
   }
   saveCustomThemes(themes);
+  // Choosing the theme that is already in use changes nothing, so an edit is applied here.
+  if (globalTheme === `custom:${theme.id}`) applyTheme(globalTheme);
   return theme;
 }
 

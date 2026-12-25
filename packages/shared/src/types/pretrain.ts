@@ -123,5 +123,5 @@ export const PretrainingConfigSchema = z
     maxCorpusSizeGb: z.number().min(0.1).max(500).default(50),
     checkpointRetentionDays: z.number().int().min(1).max(365).default(30),
   })
-  .default({});
+  .prefault({});
 export type PretrainingConfig = z.infer<typeof PretrainingConfigSchema>;

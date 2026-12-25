@@ -72,11 +72,18 @@ describe('MacOSKeychainProvider', () => {
       );
     });
 
-    it('returns undefined when exec throws', () => {
+    it('returns undefined when there is no such secret', () => {
       mockExecFileSync.mockImplementationOnce(() => {
-        throw new Error('item not found');
+        throw Object.assign(new Error('Command failed'), { status: 44 });
       });
       expect(provider.get('svc', 'key')).toBeUndefined();
+    });
+
+    it('throws when the keychain cannot be read', () => {
+      mockExecFileSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error('User interaction is not allowed'), { status: 36 });
+      });
+      expect(() => provider.get('svc', 'key')).toThrow('User interaction is not allowed');
     });
 
     it('returns undefined when output is empty', () => {

@@ -74,6 +74,11 @@ export function SearchPanel({ cwd, onNavigate, onClose }: SearchPanelProps) {
       setTotalMatches(data.matchCount);
       setTruncated(data.truncated);
     },
+    onError: () => {
+      // The matches of the search before would read as those of this one
+      setFileGroups([]);
+      setTotalMatches(0);
+    },
   });
 
   const replaceMutation = useMutation({
@@ -93,6 +98,7 @@ export function SearchPanel({ cwd, onNavigate, onClose }: SearchPanelProps) {
       if (query) searchMutation.mutate();
     },
   });
+  const error = searchMutation.error ?? replaceMutation.error;
 
   const handleSearch = useCallback(() => {
     if (!query.trim()) return;
@@ -233,6 +239,12 @@ export function SearchPanel({ cwd, onNavigate, onClose }: SearchPanelProps) {
       {/* Results */}
       <div className="flex-1 overflow-y-auto text-xs">
         {searchMutation.isPending && <div className="p-3 text-muted-foreground">Searching...</div>}
+
+        {error && (
+          <p role="alert" className="p-3 text-destructive">
+            {error.message}
+          </p>
+        )}
 
         {!searchMutation.isPending && totalMatches > 0 && (
           <div className="flex items-center justify-between px-3 py-1.5 text-muted-foreground border-b border-border">

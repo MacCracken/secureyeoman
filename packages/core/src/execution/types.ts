@@ -1,5 +1,5 @@
 /**
- * Sandboxed Code Execution Types (Phase 6.4b)
+ * Code Execution Types (Phase 6.4b)
  */
 
 export type RuntimeType = 'node' | 'python' | 'shell';
@@ -18,6 +18,12 @@ export interface ExecutionRequest {
   code: string;
   sessionId?: string;
   timeout?: number;
+  /** Who asks for the run; an approval counts for this user only. */
+  userId?: string;
+  /** Ends the code, for example because the workflow that runs it is cancelled. */
+  signal?: AbortSignal;
+  /** Close the new session after the run: nobody goes on with it, and open ones are limited. */
+  oneOff?: boolean;
 }
 
 export interface ExecutionResult {
@@ -34,10 +40,13 @@ export interface OutputChunk {
   stream: 'stdout' | 'stderr';
   data: string;
   timestamp: number;
+  /** Only in the last chunk: how the program ended. */
+  exitCode?: number;
 }
 
 export interface ApprovalRecord {
   id: string;
+  /** What the approval is for: `runtime:<name>` or `code:<name>:<hash of the code>`. */
   requestId: string;
   status: 'pending' | 'approved' | 'rejected';
   requestedAt: number;

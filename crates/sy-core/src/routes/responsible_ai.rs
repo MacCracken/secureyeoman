@@ -1,78 +1,27 @@
-//! Responsible AI routes — policy management, audits, evaluation, cohort analysis,
-//! fairness, SHAP explainability, data provenance, and model cards.
+//! Responsible AI routes (TS `responsible-ai-routes`): model cards. The
+//! analyses need data that evaluations here do not carry, and answer 501.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use chrono::{DateTime, SecondsFormat};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::db::responsible_ai;
+use crate::db::responsible_ai::{self, ModelCardRow, NewModelCard};
+use crate::routes::respond::{db_unavailable, error, internal_error, not_implemented};
 use crate::state::AppState;
 
+const BASE: &str = "/api/v1/responsible-ai";
+
 pub fn router() -> Router<AppState> {
-    Router::new()
-        // Existing
-        .route("/api/v1/responsible-ai/policies", get(list_policies))
-        .route("/api/v1/responsible-ai/policies", post(create_policy))
-        .route("/api/v1/responsible-ai/policies/{id}", get(get_policy))
-        .route("/api/v1/responsible-ai/audits", get(list_audits))
-        .route("/api/v1/responsible-ai/evaluate", post(evaluate))
-        .route("/api/v1/responsible-ai/dashboard", get(dashboard))
-        // Cohort analysis
-        .route(
-            "/api/v1/responsible-ai/cohort-analysis",
-            post(create_cohort_analysis),
-        )
-        .route(
-            "/api/v1/responsible-ai/cohort-analysis",
-            get(list_cohort_analyses),
-        )
-        .route(
-            "/api/v1/responsible-ai/cohort-analysis/{id}",
-            get(get_cohort_analysis),
-        )
-        // Fairness
-        .route(
-            "/api/v1/responsible-ai/fairness",
-            post(create_fairness_report),
-        )
-        .route(
-            "/api/v1/responsible-ai/fairness",
-            get(list_fairness_reports),
-        )
-        .route(
-            "/api/v1/responsible-ai/fairness/{id}",
-            get(get_fairness_report),
-        )
-        // SHAP explainability
-        .route("/api/v1/responsible-ai/shap", post(create_shap_explanation))
-        .route("/api/v1/responsible-ai/shap", get(list_shap_explanations))
-        .route(
-            "/api/v1/responsible-ai/shap/{id}",
-            get(get_shap_explanation),
-        )
-        // Data provenance
-        .route("/api/v1/responsible-ai/provenance", get(list_provenance))
-        .route(
-            "/api/v1/responsible-ai/provenance/summary/{datasetId}",
-            get(provenance_summary_by_dataset),
-        )
-        .route(
-            "/api/v1/responsible-ai/provenance/user/{userId}",
-            get(provenance_by_user),
-        )
-        .route(
-            "/api/v1/responsible-ai/provenance/redact/{userId}",
-            post(redact_provenance),
-        )
-        // Model cards
+    let mut router = Router::new()
         .route(
             "/api/v1/responsible-ai/model-cards",
-            post(create_model_card),
+            get(list_model_cards).post(create_model_card),
         )
-        .route("/api/v1/responsible-ai/model-cards", get(list_model_cards))
         .route(
             "/api/v1/responsible-ai/model-cards/{id}",
             get(get_model_card),
@@ -83,569 +32,198 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/responsible-ai/model-cards/by-personality/{personalityId}",
-            get(get_model_cards_by_personality),
+            get(get_model_card_by_personality),
         )
-}
-
-#[derive(Deserialize)]
-struct ListQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
-}
-
-fn default_limit() -> i64 {
-    20
-}
-
-async fn list_policies(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match responsible_ai::list_policies(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        .route(
+            "/api/v1/responsible-ai/provenance/redact/{userId}",
+            post(no_provenance),
+        );
+    for analysis in ["cohort-analysis", "fairness", "shap"] {
+        router = router
+            .route(
+                &format!("{BASE}/{analysis}"),
+                get(no_analysis).post(no_analysis),
+            )
+            .route(&format!("{BASE}/{analysis}/{{id}}"), get(no_analysis));
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreatePolicyRequest {
-    name: String,
-    description: Option<String>,
-    category: String,
-    rules: Option<serde_json::Value>,
-}
-
-async fn create_policy(
-    State(state): State<AppState>,
-    Json(body): Json<CreatePolicyRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let rules = body.rules.unwrap_or(serde_json::json!({}));
-    match responsible_ai::create_policy(
-        pool,
-        &id,
-        "default",
-        &body.name,
-        body.description.as_deref(),
-        &body.category,
-        &rules,
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    for query in ["", "/summary/{datasetId}", "/user/{userId}"] {
+        router = router.route(&format!("{BASE}/provenance{query}"), get(no_provenance));
     }
+    router
 }
 
-async fn get_policy(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match responsible_ai::get_policy(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Policy not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn list_audits(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match responsible_ai::list_audits(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EvaluateRequest {
-    policy_id: Option<String>,
-    action: String,
-    context: Option<serde_json::Value>,
-}
-
-async fn evaluate(
-    State(state): State<AppState>,
-    Json(body): Json<EvaluateRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let details = body.context.unwrap_or(serde_json::json!({}));
-    match responsible_ai::create_audit(
-        pool,
-        &id,
-        "default",
-        body.policy_id.as_deref(),
-        &body.action,
-        "pass",
-        &details,
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn dashboard(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    // Return recent audits and policy count as a dashboard summary
-    let policies = responsible_ai::list_policies(pool, "default", 100, 0).await;
-    let audits = responsible_ai::list_audits(pool, "default", 10, 0).await;
-    match (policies, audits) {
-        (Ok(p), Ok(a)) => Json(serde_json::json!({
-            "totalPolicies": p.len(),
-            "recentAudits": serde_json::to_value(a).unwrap(),
-        }))
-        .into_response(),
-        (Err(e), _) | (_, Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// ============================================================
-// Shared helpers
-// ============================================================
-
-fn no_db() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
+async fn no_analysis() -> Response {
+    not_implemented(
+        "This server does not compute cohort, fairness or SHAP analyses: it has no model judge, \
+         and evaluation samples do not record the attributes to compare",
     )
 }
 
-fn db_err(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": e.to_string()})),
+/// Not an empty list, and not `{ redacted: 0 }`: either would read as "your
+/// data was never used".
+async fn no_provenance() -> Response {
+    not_implemented(
+        "This server does not record which conversations went into a training dataset, so it can \
+         neither look up nor redact them",
     )
 }
 
-fn not_found(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": msg})),
-    )
+// ── Model cards ─────────────────────────────────────────────────────────
+
+const CARD_MISSING: &str = "Model card not found";
+const RISK_CLASSES: [&str; 4] = ["minimal", "limited", "high", "unacceptable"];
+const DEFAULT_INTENDED_USE: &str = "General-purpose conversational AI assistant.";
+const DEFAULT_LIMITATIONS: &str = "Model may generate inaccurate or biased outputs. \
+     Not suitable for high-stakes decisions without human oversight.";
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ModelCardBody {
+    personality_id: String,
+    model_name: String,
+    version: Option<String>,
+    intended_use: Option<String>,
+    limitations: Option<String>,
+    ethical_considerations: Option<String>,
+    risk_classification: Option<String>,
 }
 
-fn empty_obj() -> serde_json::Value {
-    serde_json::json!({})
+fn given(text: &Option<String>) -> Option<&str> {
+    text.as_deref().filter(|t| !t.trim().is_empty())
 }
 
-// ============================================================
-// Cohort analysis
-// ============================================================
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateCohortAnalysisRequest {
-    name: String,
-    #[serde(default = "empty_obj")]
-    config: serde_json::Value,
-}
-
-async fn create_cohort_analysis(
-    State(state): State<AppState>,
-    Json(body): Json<CreateCohortAnalysisRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match responsible_ai::create_cohort_analysis(pool, &id, "default", &body.name, &body.config)
-        .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
+fn found<T: Serialize>(row: Result<Option<T>, sqlx::Error>, missing: &str) -> Response {
+    match row {
+        Ok(Some(row)) => Json(row).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, missing),
+        Err(e) => internal_error(e),
     }
-}
-
-async fn list_cohort_analyses(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::list_cohort_analyses(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn get_cohort_analysis(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_cohort_analysis(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Cohort analysis not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-// ============================================================
-// Fairness
-// ============================================================
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateFairnessReportRequest {
-    name: String,
-    #[serde(default = "empty_obj")]
-    config: serde_json::Value,
-}
-
-async fn create_fairness_report(
-    State(state): State<AppState>,
-    Json(body): Json<CreateFairnessReportRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match responsible_ai::create_fairness_report(pool, &id, "default", &body.name, &body.config)
-        .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn list_fairness_reports(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::list_fairness_reports(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn get_fairness_report(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_fairness_report(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Fairness report not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-// ============================================================
-// SHAP explainability
-// ============================================================
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateShapExplanationRequest {
-    name: String,
-    #[serde(default = "empty_obj")]
-    config: serde_json::Value,
-}
-
-async fn create_shap_explanation(
-    State(state): State<AppState>,
-    Json(body): Json<CreateShapExplanationRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match responsible_ai::create_shap_explanation(pool, &id, "default", &body.name, &body.config)
-        .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn list_shap_explanations(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::list_shap_explanations(pool, "default", q.limit.min(100), q.offset).await
-    {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn get_shap_explanation(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_shap_explanation(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("SHAP explanation not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-// ============================================================
-// Data provenance
-// ============================================================
-
-async fn list_provenance(
-    State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::list_provenance(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn provenance_summary_by_dataset(
-    State(state): State<AppState>,
-    Path(dataset_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_provenance_summary_by_dataset(pool, &dataset_id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn provenance_by_user(
-    State(state): State<AppState>,
-    Path(user_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_provenance_by_user(pool, &user_id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn redact_provenance(
-    State(state): State<AppState>,
-    Path(user_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match responsible_ai::redact_provenance_by_user(pool, &user_id).await {
-        Ok(count) => Json(serde_json::json!({"redacted": count})).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-// ============================================================
-// Model cards
-// ============================================================
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateModelCardRequest {
-    name: String,
-    personality_id: Option<String>,
-    #[serde(default = "empty_obj")]
-    content: serde_json::Value,
 }
 
 async fn create_model_card(
     State(state): State<AppState>,
-    Json(body): Json<CreateModelCardRequest>,
-) -> impl IntoResponse {
+    Json(body): Json<ModelCardBody>,
+) -> Response {
+    if body.personality_id.trim().is_empty() || body.model_name.trim().is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "personalityId and modelName are required",
+        );
+    }
+    let risk_classification = given(&body.risk_classification);
+    if risk_classification.is_some_and(|class| !RISK_CLASSES.contains(&class)) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "riskClassification must be minimal, limited, high or unacceptable",
+        );
+    }
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match responsible_ai::create_model_card(
-        pool,
-        &id,
-        "default",
-        &body.name,
-        body.personality_id.as_deref(),
-        &body.content,
+    let card = NewModelCard {
+        personality_id: &body.personality_id,
+        model_name: &body.model_name,
+        version: given(&body.version),
+        intended_use: given(&body.intended_use).unwrap_or(DEFAULT_INTENDED_USE),
+        limitations: given(&body.limitations).unwrap_or(DEFAULT_LIMITATIONS),
+        ethical_considerations: given(&body.ethical_considerations),
+        risk_classification,
+    };
+    let id = Uuid::now_v7().to_string();
+    match responsible_ai::create_model_card(pool, &id, &card).await {
+        Ok(card) => (StatusCode::CREATED, Json(card)).into_response(),
+        Err(e) => internal_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CardQuery {
+    personality_id: Option<String>,
+    limit: Option<i64>,
+}
+
+/// GET /api/v1/responsible-ai/model-cards — `{ items }`, latest first.
+async fn list_model_cards(State(state): State<AppState>, Query(q): Query<CardQuery>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    let limit = q.limit.filter(|l| *l >= 1).unwrap_or(50).min(200);
+    match responsible_ai::list_model_cards(pool, q.personality_id.as_deref(), limit).await {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(e) => internal_error(e),
+    }
+}
+
+async fn get_model_card(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    found(
+        responsible_ai::get_model_card(pool, &id).await,
+        CARD_MISSING,
     )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
 }
 
-async fn list_model_cards(
+/// GET /api/v1/responsible-ai/model-cards/by-personality/{personalityId} —
+/// its latest card.
+async fn get_model_card_by_personality(
     State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
+    Path(personality_id): Path<String>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    match responsible_ai::list_model_cards(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+    let latest = responsible_ai::list_model_cards(pool, Some(&personality_id), 1).await;
+    found(
+        latest.map(|cards| cards.into_iter().next()),
+        "No model card found for personality",
+    )
 }
 
-async fn get_model_card(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_model_card(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Model card not found").into_response(),
-        Err(e) => db_err(e).into_response(),
+/// The card in the Hugging Face model card format.
+fn markdown(card: &ModelCardRow) -> String {
+    let mut text = format!("# Model Card: {}\n\n", card.model_name);
+    if let Some(version) = &card.version {
+        text.push_str(&format!("**Version**: {version}\n"));
     }
+    text.push_str(&format!("**Personality**: {}\n", card.personality_id));
+    if let Some(class) = &card.risk_classification {
+        text.push_str(&format!("**EU AI Act Risk Classification**: {class}\n"));
+    }
+    for (title, body) in [
+        ("Intended Use", Some(&card.intended_use)),
+        ("Limitations", Some(&card.limitations)),
+        (
+            "Ethical Considerations",
+            card.ethical_considerations.as_ref(),
+        ),
+    ] {
+        if let Some(body) = body {
+            text.push_str(&format!("\n## {title}\n\n{body}\n"));
+        }
+    }
+    let created = DateTime::from_timestamp_millis(card.created_at)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    text.push_str(&format!("\n---\n*Generated at {created}*\n"));
+    text
 }
 
 async fn get_model_card_markdown(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
     match responsible_ai::get_model_card(pool, &id).await {
-        Ok(Some(row)) => {
-            // Render content JSON as a simple markdown representation.
-            let md = format!(
-                "# Model Card: {}\n\n```json\n{}\n```\n",
-                row.name,
-                serde_json::to_string_pretty(&row.content).unwrap_or_default()
-            );
-            (
-                StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "text/markdown")],
-                md,
-            )
-                .into_response()
-        }
-        Ok(None) => not_found("Model card not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn get_model_cards_by_personality(
-    State(state): State<AppState>,
-    Path(personality_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match responsible_ai::get_model_card_by_personality(pool, &personality_id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+        Ok(Some(card)) => (
+            [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+            markdown(&card),
+        )
+            .into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, CARD_MISSING),
+        Err(e) => internal_error(e),
     }
 }

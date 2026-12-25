@@ -1,24 +1,33 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
-import { resolve } from 'path';
-import type { Plugin as EsbuildPlugin } from 'esbuild';
+import { readdirSync, readFileSync } from 'fs';
+import { createRequire } from 'module';
+import { dirname, resolve } from 'path';
 
 /**
- * Vite plugin: resolve micromark deep imports (e.g. micromark/lib/parse.js)
- * that are blocked by micromark@4's strict `exports` field.
- * Mermaid (via excalidraw) imports these sub-modules, but the hoisted
- * micromark@4 only exposes "." and "./stream" in its exports map.
+ * Serves the drawing fonts of Excalidraw at /excalidraw/fonts/, where ExcalidrawEditorLazy.tsx
+ * tells it to look. They are not imported by its code, so Vite does not know about them.
  */
-function micromarkResolve(): Plugin {
-  const prefix = 'micromark/';
+function excalidrawFonts(): Plugin {
+  const entry = createRequire(import.meta.url).resolve('@excalidraw/excalidraw');
+  const fonts = resolve(dirname(entry), 'fonts');
   return {
-    name: 'micromark-deep-resolve',
-    enforce: 'pre',
-    resolveId(source) {
-      if (source.startsWith(prefix) && source !== 'micromark/stream') {
-        const subpath = source.slice('micromark'.length); // e.g. /lib/parse.js
-        return resolve(__dirname, `../../node_modules/micromark${subpath}`);
+    name: 'excalidraw-fonts',
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        req.url = req.url?.replace(/^\/excalidraw\/fonts\//, `/@fs/${fonts}/`);
+        next();
+      });
+    },
+    generateBundle() {
+      for (const file of readdirSync(fonts, { recursive: true, encoding: 'utf8' })) {
+        if (!file.endsWith('.woff2')) continue;
+        this.emitFile({
+          type: 'asset',
+          fileName: `excalidraw/fonts/${file.replaceAll('\\', '/')}`,
+          source: readFileSync(resolve(fonts, file)),
+        });
       }
     },
   };
@@ -26,7 +35,7 @@ function micromarkResolve(): Plugin {
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
-  const env = { ...loadEnv(mode, resolve(__dirname, '../..'), ''), ...process.env };
+  const env = { ...loadEnv(mode, resolve(import.meta.dirname, '../..'), ''), ...process.env };
   const GATEWAY_URL = env.VITE_GATEWAY_URL || 'http://127.0.0.1:18789';
 
   // Derive allowed hosts from SECUREYEOMAN_EXTERNAL_URL if VITE_ALLOWED_HOSTS not set
@@ -43,30 +52,20 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [
-      micromarkResolve(),
       react(),
+      excalidrawFonts(),
       VitePWA({
         registerType: 'prompt',
         includeAssets: ['favicon.svg'],
         manifest: false, // Use public/manifest.webmanifest
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
+          // Xiaolai, the font for Chinese text in drawings, is 13 MB in 200 parts, of which a
+          // drawing needs a few.
+          globIgnores: ['excalidraw/fonts/Xiaolai/**'],
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024, // 8 MB — Monaco workers are ~7 MB
-          runtimeCaching: [
-            {
-              urlPattern: /^\/api\/v1\/(conversations|settings|personalities)/,
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'api-cache',
-                expiration: { maxEntries: 100, maxAgeSeconds: 300 },
-                networkTimeoutSeconds: 5,
-              },
-            },
-            {
-              urlPattern: /^\/api\//,
-              handler: 'NetworkOnly',
-            },
-          ],
+          // Only the app itself is cached. API answers hold the user's data and always come from
+          // the server.
           navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/health/, /^\/prom/],
         },
@@ -74,7 +73,7 @@ export default defineConfig(({ mode }) => {
     ],
     resolve: {
       alias: {
-        '@': resolve(__dirname, './src'),
+        '@': resolve(import.meta.dirname, './src'),
       },
       dedupe: ['react', 'react-dom', '@tanstack/react-virtual'],
     },
@@ -85,22 +84,6 @@ export default defineConfig(({ mode }) => {
         '@tanstack/virtual-core',
         '@excalidraw/excalidraw',
       ],
-      esbuildOptions: {
-        define: {
-          global: 'global',
-        },
-        plugins: [
-          {
-            name: 'micromark-deep-resolve',
-            setup(build) {
-              build.onResolve({ filter: /^micromark\/lib\// }, (args) => {
-                const subpath = args.path.slice('micromark'.length);
-                return { path: resolve(__dirname, `../../node_modules/micromark${subpath}`) };
-              });
-            },
-          } satisfies EsbuildPlugin,
-        ],
-      },
     },
     server: {
       // Bind to all interfaces for external access
@@ -118,7 +101,10 @@ export default defineConfig(({ mode }) => {
         const cert = env.VITE_TLS_CERT || (env.TLS_CERT_PATH ?? '').replace(/^\/app\//, '');
         const key = env.VITE_TLS_KEY || (env.TLS_KEY_PATH ?? '').replace(/^\/app\//, '');
         return cert && key
-          ? { cert: resolve(__dirname, '../..', cert), key: resolve(__dirname, '../..', key) }
+          ? {
+              cert: resolve(import.meta.dirname, '../..', cert),
+              key: resolve(import.meta.dirname, '../..', key),
+            }
           : undefined;
       })(),
       // Proxy API requests to the gateway
@@ -182,16 +168,36 @@ export default defineConfig(({ mode }) => {
     build: {
       outDir: 'dist',
       sourcemap: false,
-      rollupOptions: {
+      rolldownOptions: {
         output: {
-          manualChunks: {
-            'react-vendor': ['react', 'react-dom', 'react-router-dom'],
-            'query-vendor': ['@tanstack/react-query'],
-            'charts-vendor': ['recharts'],
-            'flow-vendor': ['reactflow'],
-            'dnd-vendor': ['@dnd-kit/core', '@dnd-kit/sortable', '@dnd-kit/utilities'],
-            mermaid: ['mermaid'],
-            excalidraw: ['@excalidraw/excalidraw'],
+          codeSplitting: {
+            // Each group also takes the static dependencies of the modules it matches.
+            groups: [
+              // Every dynamic import needs this helper. In a chunk of its own, no page has to
+              // load Mermaid or Excalidraw, which use it too, to get it.
+              { name: 'preload-helper', test: /vite[\\/]preload-helper/ },
+              {
+                name: 'react-vendor',
+                test: /[\\/]node_modules[\\/](react|react-dom|react-router-dom)[\\/]/,
+              },
+              {
+                name: 'query-vendor',
+                test: /[\\/]node_modules[\\/]@tanstack[\\/]react-query[\\/]/,
+              },
+              { name: 'charts-vendor', test: /[\\/]node_modules[\\/]recharts[\\/]/ },
+              { name: 'flow-vendor', test: /[\\/]node_modules[\\/]@xyflow[\\/]react[\\/]/ },
+              {
+                name: 'dnd-vendor',
+                test: /[\\/]node_modules[\\/]@dnd-kit[\\/](core|sortable|utilities)[\\/]/,
+              },
+              // These two load parts of themselves on demand (diagram types, locales), so
+              // match only the entry module and leave the rest in separate chunks.
+              { name: 'mermaid', test: /[\\/]node_modules[\\/]mermaid[\\/]dist[\\/]index\.js$/ },
+              {
+                name: 'excalidraw',
+                test: /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/]prod[\\/]index\.js$/,
+              },
+            ],
           },
         },
       },

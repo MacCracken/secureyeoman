@@ -1,83 +1,118 @@
-//! Reports storage — report records via PostgreSQL.
+//! Report storage — generated audit reports via PostgreSQL. TS kept them in
+//! memory, so a restart lost them.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::PgPool;
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+/// A report without its content, serialized as the TS `AuditReport`.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportRow {
     pub id: String,
-    pub report_type: String,
     pub title: String,
-    pub status: String,
-    pub parameters: serde_json::Value,
-    pub result_json: Option<serde_json::Value>,
-    pub created_at: i64,
-    pub completed_at: Option<i64>,
+    pub format: String,
+    pub generated_at: i64,
+    pub entry_count: i32,
+    pub size_bytes: i64,
 }
 
+macro_rules! summary_columns {
+    () => {
+        "id, title, format, generated_at, entry_count, octet_length(content)::bigint AS size_bytes"
+    };
+}
+
+/// Reports, newest first, and the total.
 pub async fn list_reports(
     pool: &PgPool,
     limit: i64,
     offset: i64,
-) -> Result<Vec<ReportRow>, sqlx::Error> {
-    sqlx::query_as::<_, ReportRow>(
-        "SELECT * FROM reports.reports ORDER BY created_at DESC LIMIT $1 OFFSET $2",
-    )
+) -> Result<(Vec<ReportRow>, i64), sqlx::Error> {
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reports.reports")
+        .fetch_one(pool)
+        .await?;
+    let rows = sqlx::query_as::<_, ReportRow>(concat!(
+        "SELECT ",
+        summary_columns!(),
+        " FROM reports.reports ORDER BY generated_at DESC, id DESC LIMIT $1 OFFSET $2"
+    ))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
-    .await
-}
-
-pub async fn list_reports_by_type(
-    pool: &PgPool,
-    report_type: &str,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<ReportRow>, sqlx::Error> {
-    sqlx::query_as::<_, ReportRow>(
-        "SELECT * FROM reports.reports WHERE report_type = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-    )
-    .bind(report_type)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await
+    .await?;
+    Ok((rows, total))
 }
 
 pub async fn get_report(pool: &PgPool, id: &str) -> Result<Option<ReportRow>, sqlx::Error> {
-    sqlx::query_as::<_, ReportRow>("SELECT * FROM reports.reports WHERE id = $1")
+    sqlx::query_as::<_, ReportRow>(concat!(
+        "SELECT ",
+        summary_columns!(),
+        " FROM reports.reports WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// A report's format and content.
+pub async fn report_content(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT format, content FROM reports.reports WHERE id = $1")
         .bind(id)
         .fetch_optional(pool)
         .await
 }
 
+pub struct NewReport<'a> {
+    pub title: &'a str,
+    pub format: &'a str,
+    pub generated_at: i64,
+    pub entry_count: i32,
+    pub content: &'a str,
+    pub created_by: Option<&'a str>,
+}
+
 pub async fn create_report(
     pool: &PgPool,
-    id: &str,
-    report_type: &str,
-    title: &str,
-    parameters: &serde_json::Value,
+    report: &NewReport<'_>,
 ) -> Result<ReportRow, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, ReportRow>(
-        "INSERT INTO reports.reports (id, report_type, title, status, parameters, created_at)
-         VALUES ($1, $2, $3, 'generating', $4, $5)
-         RETURNING *",
-    )
-    .bind(id)
-    .bind(report_type)
-    .bind(title)
-    .bind(parameters)
-    .bind(now)
+    sqlx::query_as::<_, ReportRow>(concat!(
+        "INSERT INTO reports.reports
+           (id, title, format, generated_at, entry_count, content, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ",
+        summary_columns!()
+    ))
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(report.title)
+    .bind(report.format)
+    .bind(report.generated_at)
+    .bind(report.entry_count)
+    .bind(report.content)
+    .bind(report.created_by)
     .fetch_one(pool)
     .await
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+/// A task as a report lists it.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskLine {
+    pub id: String,
+    pub name: String,
+    pub r#type: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+/// The newest tasks.
+pub async fn list_tasks(pool: &PgPool, limit: i64) -> Result<Vec<TaskLine>, sqlx::Error> {
+    sqlx::query_as::<_, TaskLine>(
+        "SELECT id, name, type, status, created_at FROM task.tasks
+         ORDER BY created_at DESC LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
 }

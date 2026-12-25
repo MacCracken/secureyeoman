@@ -13,6 +13,8 @@ import {
 } from '../../api/client';
 import type { ReportSummary } from '../../api/client';
 
+import { ErrorNote } from '../common/ErrorNote';
+
 const AuditLogTab = lazy(() =>
   import('./SecurityAuditTab').then((m) => ({ default: m.AuditLogTab }))
 );
@@ -60,11 +62,11 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
   const [format, setFormat] = useState('json');
   const [selectedDept, setSelectedDept] = useState('');
 
-  const { data, isLoading } = useQuery({ queryKey: ['reports'], queryFn: fetchReports });
+  const { data, isLoading, error } = useQuery({ queryKey: ['reports'], queryFn: fetchReports });
 
-  const { data: deptsData } = useQuery({
+  const { data: deptsData, error: deptsError } = useQuery({
     queryKey: ['risk-departments'],
-    queryFn: () => fetchDepartments(),
+    queryFn: () => fetchDepartments({ limit: 100 }),
     staleTime: 30_000,
   });
   const departments = deptsData?.items ?? [];
@@ -81,7 +83,7 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
           return;
         case 'audit-export': {
           const blob = await exportAuditLog({ format: format as 'jsonl' | 'csv' | 'syslog' });
-          triggerDownload(blob, `audit-export.${format}`);
+          triggerDownload(blob, `audit-export.${format === 'syslog' ? 'log' : format}`);
           return;
         }
         case 'department-scorecard': {
@@ -114,14 +116,12 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
     if (!NEEDS_DEPARTMENT[type]) setSelectedDept('');
   };
 
-  const handleDownload = async (report: ReportSummary) => {
-    try {
+  const download = useMutation({
+    mutationFn: async (report: ReportSummary) => {
       const blob = await downloadReport(report.id);
       triggerDownload(blob, `report-${report.id}.${report.format}`);
-    } catch {
-      // download failed silently
-    }
-  };
+    },
+  });
 
   const needsDept = NEEDS_DEPARTMENT[reportType];
 
@@ -193,12 +193,15 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
                 <option value="">
                   {needsDept === 'required' ? 'Select department...' : 'All departments'}
                 </option>
-                {departments.map((d: any) => (
+                {departments.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.name}
                   </option>
                 ))}
               </select>
+              {!deptsData && (
+                <ErrorNote prefix="The departments could not be loaded" error={deptsError} />
+              )}
             </div>
           )}
 
@@ -228,7 +231,7 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
         {mutation.isError && (
           <div className="card p-4 flex items-center gap-3 border-destructive/30 bg-destructive/5">
             <XCircle className="w-5 h-5 text-destructive" />
-            <p className="text-sm text-destructive">Failed to generate report. Please try again.</p>
+            <ErrorNote prefix="The report was not generated" error={mutation.error} />
           </div>
         )}
 
@@ -243,7 +246,10 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
       {/* Existing Reports List */}
       <div className="space-y-4">
         <h3 className="font-semibold">Generated Reports</h3>
-        {isLoading ? (
+        <ErrorNote prefix="The report could not be downloaded" error={download.error} />
+        {!data && error ? (
+          <ErrorNote prefix="The reports could not be loaded" error={error} />
+        ) : isLoading ? (
           <div className="flex justify-center py-12">
             <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
           </div>
@@ -261,14 +267,16 @@ export function ReportsTab({ reviewed, onMarkReviewed, onMarkAllReviewed }: Repo
                   <div>
                     <p className="font-medium text-sm">{report.title}</p>
                     <p className="text-xs text-muted-foreground">
-                      {report.format.toUpperCase()} •{' '}
+                      {report.format?.toUpperCase()} •{' '}
                       {new Date(report.generatedAt).toLocaleString()} • {report.entryCount} entries
                     </p>
                   </div>
                 </div>
                 <button
                   className="btn btn-ghost text-xs"
-                  onClick={() => void handleDownload(report)}
+                  onClick={() => {
+                    download.mutate(report);
+                  }}
                 >
                   <Download className="w-4 h-4 mr-1" />
                   Download

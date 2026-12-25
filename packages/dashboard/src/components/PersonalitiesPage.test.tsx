@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { PersonalityEditor, PersonalityView } from './PersonalitiesPage';
 import { createSoulConfig } from '../test/mocks';
+import { useCollabEditor } from '../hooks/useCollabEditor';
+import { stubCollabRelay } from '../test/collab-relay';
 
 // ── Capture navigate calls ──────────────────────────────────────────
 
@@ -33,7 +35,6 @@ vi.mock('../api/client', async (importOriginal) => {
     disablePersonality: vi.fn(),
     setDefaultPersonality: vi.fn(),
     clearDefaultPersonality: vi.fn(),
-    fetchPromptPreview: vi.fn(),
     fetchModelInfo: vi.fn(),
     fetchPassions: vi.fn(),
     createPassion: vi.fn(),
@@ -49,11 +50,6 @@ vi.mock('../api/client', async (importOriginal) => {
     updateKnowledge: vi.fn(),
     deleteKnowledge: vi.fn(),
     fetchHeartbeatTasks: vi.fn(),
-    updateHeartbeatTask: vi.fn(),
-    fetchExternalSyncStatus: vi.fn(),
-    fetchExternalBrainConfig: vi.fn(),
-    updateExternalBrainConfig: vi.fn(),
-    triggerExternalSync: vi.fn(),
     fetchSkills: vi.fn(),
     fetchMcpConfig: vi.fn(),
     fetchSecurityPolicy: vi.fn(),
@@ -85,8 +81,6 @@ import * as api from '../api/client';
 const mockFetchPersonalities = vi.mocked(api.fetchPersonalities);
 const mockFetchSkills = vi.mocked(api.fetchSkills);
 const mockFetchKnowledge = vi.mocked(api.fetchKnowledge);
-const mockFetchExternalSyncStatus = vi.mocked(api.fetchExternalSyncStatus);
-const mockFetchExternalBrainConfig = vi.mocked(api.fetchExternalBrainConfig);
 const mockFetchPassions = vi.mocked(api.fetchPassions);
 const mockFetchSoulConfig = vi.mocked(api.fetchSoulConfig);
 const mockSetDefaultPersonality = vi.mocked(api.setDefaultPersonality);
@@ -183,8 +177,6 @@ beforeEach(() => {
   mockClearDefaultPersonality.mockResolvedValue({ success: true });
   mockFetchSkills.mockResolvedValue({ skills: [] });
   mockFetchKnowledge.mockResolvedValue({ knowledge: [] });
-  mockFetchExternalSyncStatus.mockResolvedValue({ configured: false });
-  mockFetchExternalBrainConfig.mockResolvedValue({ configured: false });
   mockFetchPassions.mockResolvedValue({ passions: [] });
   mockFetchInspirations.mockResolvedValue({ inspirations: [] });
   mockFetchPains.mockResolvedValue({ pains: [] });
@@ -253,9 +245,38 @@ describe('PersonalityEditor', () => {
     const editBtn = await screen.findByLabelText(`Edit personality ${MOCK_PERSONALITY.name}`);
     await user.click(editBtn);
 
-    await waitFor(() => {
-      expect(screen.getByDisplayValue(MOCK_PERSONALITY.name)).toBeInTheDocument();
+    // Every field answers to the label beside it
+    expect(await screen.findByLabelText('Identity')).toHaveValue(MOCK_PERSONALITY.name);
+    expect(screen.getByLabelText('Identity Abstract')).toHaveValue(MOCK_PERSONALITY.description);
+    expect(screen.getByLabelText('Physiognomy (Gender)')).toHaveValue('unspecified');
+    expect(screen.getByLabelText('Core Heuristics')).toHaveValue('');
+    expect(screen.getByRole('checkbox', { name: 'Ontostasis' })).toBeInTheDocument();
+  });
+
+  it('saves the prompt as it is on screen, with the edits of others', async () => {
+    stubCollabRelay();
+    vi.mocked(api.updatePersonality).mockResolvedValue({} as never);
+    mockFetchPersonalities.mockResolvedValue({
+      personalities: [{ ...MOCK_PERSONALITY, systemPrompt: 'Be kind.' }],
+    } as never);
+    const other = renderHook(() => useCollabEditor('personality:p1', 'systemPrompt', 'Be kind.'));
+    renderComponent();
+    await userEvent.click(
+      await screen.findByLabelText(`Edit personality ${MOCK_PERSONALITY.name}`)
+    );
+    const field = await screen.findByDisplayValue('Be kind.');
+
+    await act(() => new Promise((r) => setTimeout(r, 1100)));
+    act(() => {
+      other.result.current.onTextChange('Be kind. Always.');
     });
+    await waitFor(() => {
+      expect(field).toHaveValue('Be kind. Always.');
+    });
+    await userEvent.click(screen.getByText('Save'));
+    expect(vi.mocked(api.updatePersonality).mock.lastCall![1].systemPrompt).toBe(
+      'Be kind. Always.'
+    );
   });
 
   it('Brain section shows skills for the personality', async () => {
@@ -741,77 +762,7 @@ describe('PersonalityEditor — default personality toggle', () => {
   });
 });
 
-// ── Org Intent toggle in Brain section ──────────────────────────────
-
-describe('PersonalityEditor — Organizational Intent toggle', () => {
-  it.todo(
-    'Org Intent shows not-enabled state when allowIntentEditor is off — needs collapsible section test fix'
-  );
-
-  it('Org Intent toggle is enabled when both allowOrgIntent and exposeOrgIntentTools are true', async () => {
-    mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
-    mockFetchSecurityPolicy.mockResolvedValue({
-      allowSubAgents: false,
-      allowA2A: false,
-      allowSwarms: false,
-      allowExtensions: false,
-      allowExecution: false,
-      allowProactive: false,
-      allowExperiments: false,
-      allowStorybook: false,
-      allowMultimodal: false,
-      allowDesktopControl: false,
-      allowCamera: false,
-      allowDynamicTools: false,
-      sandboxDynamicTools: false,
-      allowAnomalyDetection: false,
-      sandboxGvisor: false,
-      sandboxWasm: false,
-      sandboxCredentialProxy: false,
-      allowNetworkTools: false,
-      allowNetBoxWrite: false,
-      allowWorkflows: false,
-      allowCommunityGitFetch: false,
-      allowTwingate: false,
-      allowOrgIntent: true,
-      allowIntentEditor: true,
-      allowCodeEditor: true,
-      allowAdvancedEditor: false,
-      allowTrainingExport: false,
-      promptGuardMode: 'warn' as const,
-      responseGuardMode: 'warn' as const,
-      jailbreakThreshold: 0.5,
-      jailbreakAction: 'warn' as const,
-      strictSystemPromptConfidentiality: false,
-      abuseDetectionEnabled: true,
-      contentGuardrailsEnabled: false,
-      contentGuardrailsPiiMode: 'disabled' as const,
-      contentGuardrailsToxicityEnabled: false,
-      contentGuardrailsToxicityMode: 'warn' as const,
-      contentGuardrailsToxicityThreshold: 0.7,
-      contentGuardrailsBlockList: [],
-      contentGuardrailsBlockedTopics: [],
-      contentGuardrailsGroundingEnabled: false,
-      contentGuardrailsGroundingMode: 'flag' as const,
-    });
-    mockFetchMcpConfig.mockResolvedValue({ exposeOrgIntentTools: true } as any);
-
-    const user = userEvent.setup();
-    renderComponent();
-
-    const editBtn = await screen.findByLabelText(`Edit personality ${MOCK_PERSONALITY.name}`);
-    await user.click(editBtn);
-
-    const brainHeader = await screen.findByText('Brain - Intellect');
-    await user.click(brainHeader);
-
-    const toggle = await screen.findByRole('checkbox', { name: /organizational intent signal/i });
-    expect(toggle).not.toBeDisabled();
-    expect(
-      screen.getByText('Allow this personality to read live org intent signals')
-    ).toBeInTheDocument();
-  });
-
+describe('PersonalityEditor — Brain section', () => {
   // ── Phase 119: New Brain Section Controls ─────────────────────
 
   it('shows reasoning effort presets in Brain section', async () => {
@@ -1066,14 +1017,6 @@ describe('PersonalityEditor — personality list cards', () => {
     });
   });
 
-  it('shows Preview Prompt button on personality card', async () => {
-    mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
-    renderComponent();
-    await waitFor(() => {
-      expect(screen.getByText('Preview Prompt')).toBeInTheDocument();
-    });
-  });
-
   it('shows export button on personality card', async () => {
     mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
     renderComponent();
@@ -1222,8 +1165,6 @@ describe('PersonalityEditor — personality list cards', () => {
 
 // ── PersonalityView tests ──────────────────────────────────────────────
 
-const mockPromptPreview = vi.mocked(api.fetchPromptPreview);
-
 function renderPersonalityView() {
   return render(
     <MemoryRouter>
@@ -1333,60 +1274,6 @@ describe('PersonalityView', () => {
     });
   });
 
-  it('shows Preview Prompt button', async () => {
-    mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
-    renderPersonalityView();
-    await waitFor(() => {
-      expect(screen.getByText('Preview Prompt')).toBeInTheDocument();
-    });
-  });
-
-  it('shows prompt preview when Preview Prompt clicked', async () => {
-    mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
-    mockPromptPreview.mockResolvedValue({
-      prompt: 'You are a test assistant',
-      charCount: 25,
-      estimatedTokens: 7,
-      tools: [],
-    } as any);
-    const user = userEvent.setup();
-    renderPersonalityView();
-    await waitFor(() => {
-      expect(screen.getByText('Preview Prompt')).toBeInTheDocument();
-    });
-    await user.click(screen.getByText('Preview Prompt'));
-    await waitFor(() => {
-      expect(screen.getByText('System Prompt Preview')).toBeInTheDocument();
-      expect(screen.getByText('You are a test assistant')).toBeInTheDocument();
-      expect(screen.getByText('25 chars')).toBeInTheDocument();
-      expect(screen.getByText('~7 tokens')).toBeInTheDocument();
-    });
-  });
-
-  it('toggles prompt preview off with Hide Preview', async () => {
-    mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
-    mockPromptPreview.mockResolvedValue({
-      prompt: 'You are a test assistant',
-      charCount: 25,
-      estimatedTokens: 7,
-      tools: [],
-    } as any);
-    const user = userEvent.setup();
-    renderPersonalityView();
-    await waitFor(() => {
-      expect(screen.getByText('Preview Prompt')).toBeInTheDocument();
-    });
-    await user.click(screen.getByText('Preview Prompt'));
-    await waitFor(() => {
-      expect(screen.getByText('Hide Preview')).toBeInTheDocument();
-    });
-    await user.click(screen.getByText('Hide Preview'));
-    await waitFor(() => {
-      expect(screen.getByText('Preview Prompt')).toBeInTheDocument();
-      expect(screen.queryByText('System Prompt Preview')).not.toBeInTheDocument();
-    });
-  });
-
   it('shows Enable button for disabled personality', async () => {
     const disabled = { ...MOCK_PERSONALITY, isActive: false };
     mockFetchPersonalities.mockResolvedValue({ personalities: [disabled] });
@@ -1471,25 +1358,6 @@ describe('PersonalityView', () => {
     await waitFor(() => {
       expect(screen.getByText('Alpha')).toBeInTheDocument();
       expect(screen.getByText('Beta')).toBeInTheDocument();
-    });
-  });
-
-  it('shows prompt preview with tools count when tools exist', async () => {
-    mockFetchPersonalities.mockResolvedValue({ personalities: [MOCK_PERSONALITY] });
-    mockPromptPreview.mockResolvedValue({
-      prompt: 'System prompt here',
-      charCount: 18,
-      estimatedTokens: 5,
-      tools: ['tool1', 'tool2', 'tool3'],
-    } as any);
-    const user = userEvent.setup();
-    renderPersonalityView();
-    await waitFor(() => {
-      expect(screen.getByText('Preview Prompt')).toBeInTheDocument();
-    });
-    await user.click(screen.getByText('Preview Prompt'));
-    await waitFor(() => {
-      expect(screen.getByText('3 tools')).toBeInTheDocument();
     });
   });
 });

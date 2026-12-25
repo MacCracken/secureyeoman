@@ -2,10 +2,19 @@
  * MCP Client Manager — connects to external MCP servers, discovers tools
  */
 
-import type { McpToolDef, McpResourceDef, McpToolManifest } from '@secureyeoman/shared';
+import {
+  ACTING_PERSONALITY_HEADER,
+  type McpToolDef,
+  type McpResourceDef,
+  type McpToolManifest,
+} from '@secureyeoman/shared';
 import type { SecureLogger } from '../logging/logger.js';
+import { actingPersonality } from '../ai/mcp-tool-selection.js';
 import * as bote from '../native/bote.js';
-import { McpStorage } from './storage.js';
+import { McpStorage, type McpFeatureConfig } from './storage.js';
+import { toModelSchema } from './model-schema.js';
+import { isToolSwitchedOn, LOCAL_MCP_NAME } from './tool-switches.js';
+import { signActingPersonality, verifyActingPersonality } from './acting-personality.js';
 import type { McpCredentialManager } from './credential-manager.js';
 import { SignJWT } from 'jose';
 import { randomUUID } from 'node:crypto';
@@ -19,13 +28,16 @@ export interface McpClientManagerDeps {
   tokenSecret?: string;
 }
 
-/** Mint a short-lived service JWT for core → MCP callthrough. */
+/**
+ * Mint a short-lived service JWT for core → MCP callthrough. The MCP service asks core
+ * whether its bearer may run tools, which the service role may; it needs no more.
+ */
 async function mintCallthruToken(secret: string): Promise<string> {
   const key = new TextEncoder().encode(secret);
   return new SignJWT({
     sub: 'core-callthru',
-    role: 'admin',
-    permissions: ['*:*'],
+    role: 'service',
+    permissions: ['mcp:execute'],
     type: 'access',
     jti: randomUUID(),
   })
@@ -35,39 +47,61 @@ async function mintCallthruToken(secret: string): Promise<string> {
     .sign(key);
 }
 
+const forModels = (tool: McpToolDef): McpToolDef => ({
+  ...tool,
+  inputSchema: toModelSchema(tool.inputSchema),
+});
+
 export class McpClientManager {
   private storage: McpStorage;
   private logger: SecureLogger;
   private credentialManager?: McpCredentialManager;
-  private tokenSecret?: string;
+  /** With input schemas as the model providers accept them; the storage has the original ones. */
   private discoveredTools = new Map<string, McpToolDef[]>();
   private discoveredResources = new Map<string, McpResourceDef[]>();
 
-  constructor(storage: McpStorage, deps: McpClientManagerDeps) {
+  constructor(
+    storage: McpStorage,
+    private readonly deps: McpClientManagerDeps
+  ) {
     this.storage = storage;
     this.logger = deps.logger;
     this.credentialManager = deps.credentialManager;
-    this.tokenSecret = deps.tokenSecret;
+  }
+
+  private get tokenSecret(): string | undefined {
+    return this.deps.tokenSecret;
+  }
+
+  private keepTools(serverId: string, tools: McpToolDef[]): McpToolDef[] {
+    const kept = tools.map(forModels);
+    this.discoveredTools.set(serverId, kept);
+    return kept;
   }
 
   /**
    * Register tools provided by an MCP server during auto-registration.
-   * Persists tools to SQLite so they survive toggle cycles.
+   * Persists tools so they survive toggle cycles. While the server is disabled
+   * they only go to the storage, from where enabling it brings them back.
    */
   async registerTools(
     serverId: string,
     serverName: string,
     tools: McpToolManifest[]
   ): Promise<void> {
-    const mcpTools: McpToolDef[] = tools.map((t) => ({
-      name: t.name,
-      description: t.description ?? '',
-      inputSchema: t.inputSchema ?? {},
-      serverId,
-      serverName,
-    }));
-    this.discoveredTools.set(serverId, mcpTools);
+    const mcpTools = tools.map((t) =>
+      forModels({
+        name: t.name,
+        description: t.description ?? '',
+        inputSchema: t.inputSchema ?? {},
+        serverId,
+        serverName,
+      })
+    );
     await this.storage.saveTools(serverId, serverName, tools);
+    const server = await this.storage.getServer(serverId);
+    if (server?.enabled) this.discoveredTools.set(serverId, mcpTools);
+    else this.clearTools(serverId);
 
     // Mirror into bote's Rust-backed registry for schema validation
     for (const tool of mcpTools) {
@@ -103,9 +137,8 @@ export class McpClientManager {
     }
 
     // Fall back to persisted tools (survives toggle off/on)
-    const persisted = await this.storage.loadTools(serverId);
+    const persisted = this.keepTools(serverId, await this.storage.loadTools(serverId));
     if (persisted.length > 0) {
-      this.discoveredTools.set(serverId, persisted);
       this.logger.info(
         {
           serverId,
@@ -144,6 +177,11 @@ export class McpClientManager {
     return allTools;
   }
 
+  /** The feature switches of the MCP settings, for those who hold only this client. */
+  getSwitches(): Promise<McpFeatureConfig> {
+    return this.storage.getConfig();
+  }
+
   getAllResources(): McpResourceDef[] {
     const allResources: McpResourceDef[] = [];
     for (const resources of this.discoveredResources.values()) {
@@ -152,10 +190,18 @@ export class McpClientManager {
     return allResources;
   }
 
+  /** The id of the personality behind a token that `callTool` sent along; throws for any other. */
+  async verifyActingPersonality(token: string): Promise<string> {
+    if (!this.tokenSecret) throw new Error('McpClientManager: tokenSecret not configured');
+    return verifyActingPersonality(this.tokenSecret, token);
+  }
+
+  /** `personalityId`: who calls, unless the call is made in the context of a personality. */
   async callTool(
     serverId: string,
     toolName: string,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    personalityId = actingPersonality.getStore()?.id
   ): Promise<unknown> {
     const tracer = getTracer('secureyeoman.mcp');
 
@@ -174,7 +220,17 @@ export class McpClientManager {
         }
         span.setAttribute('mcp.server_name', server.name);
 
-        if (!this.tokenSecret) {
+        // Whoever calls: a tool that is switched off does not run. The callers check the
+        // rest, namely the personality's switches and what the security policy says on NetBox.
+        const isLocal = server.name === LOCAL_MCP_NAME;
+        if (
+          isLocal &&
+          !isToolSwitchedOn(toolName, { ...(await this.getSwitches()), allowNetBoxWrite: true })
+        ) {
+          throw new Error(`MCP tool '${toolName}' is switched off in the MCP settings`);
+        }
+
+        if (isLocal && !this.tokenSecret) {
           throw new Error('McpClientManager: tokenSecret not configured — cannot call MCP tools');
         }
 
@@ -183,7 +239,19 @@ export class McpClientManager {
           await this.credentialManager.injectCredentials(serverId, server.env);
         }
 
-        const token = await mintCallthruToken(this.tokenSecret);
+        // Only our own MCP service gets a token of ours: anyone else could use it on core.
+        const authorization: Record<string, string> =
+          isLocal && this.tokenSecret
+            ? {
+                Authorization: `Bearer ${await mintCallthruToken(this.tokenSecret)}`,
+                ...(personalityId && {
+                  [ACTING_PERSONALITY_HEADER]: await signActingPersonality(
+                    this.tokenSecret,
+                    personalityId
+                  ),
+                }),
+              }
+            : {};
         const endpoint = `${server.url}/api/v1/internal/tool-call`;
 
         this.logger.info({ serverId, toolName }, 'Calling MCP tool via internal callthrough');
@@ -192,7 +260,7 @@ export class McpClientManager {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+            ...authorization,
           },
           body: JSON.stringify({ name: toolName, arguments: args }),
           signal: AbortSignal.timeout(60_000),
@@ -244,9 +312,8 @@ export class McpClientManager {
    * Used by the toggle route where updateServer(enabled:true) has already run.
    */
   async restoreTools(serverId: string): Promise<McpToolDef[]> {
-    const persisted = await this.storage.loadTools(serverId);
+    const persisted = this.keepTools(serverId, await this.storage.loadTools(serverId));
     if (persisted.length > 0) {
-      this.discoveredTools.set(serverId, persisted);
       this.logger.info(
         {
           serverId,

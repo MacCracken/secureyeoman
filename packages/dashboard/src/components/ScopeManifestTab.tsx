@@ -32,7 +32,7 @@ export function ScopeManifestTab() {
   const [validationError, setValidationError] = useState('');
   const [wildcardAcknowledged, setWildcardAcknowledged] = useState(false);
 
-  const { data: config, isLoading } = useQuery({
+  const { data: config, error } = useQuery({
     queryKey: ['mcp-config'],
     queryFn: fetchMcpConfig,
     refetchInterval: 30_000,
@@ -40,14 +40,16 @@ export function ScopeManifestTab() {
 
   const patchMut = useMutation({
     mutationFn: patchMcpConfig,
-    onSuccess: () => {
+    onSuccess: (saved) => {
+      // The next edit sends the whole list again, so it has to start from the one just saved.
+      queryClient.setQueryData(['mcp-config'], saved);
       void queryClient.invalidateQueries({ queryKey: ['mcp-config'] });
     },
   });
 
   const exposeSecurityTools = config?.exposeSecurityTools ?? false;
   const allowedTargets = config?.allowedTargets ?? [];
-  const isWildcard = allowedTargets.length === 1 && allowedTargets[0] === '*';
+  const isWildcard = allowedTargets.includes('*');
   const alwaysSendFullSchemas = config?.alwaysSendFullSchemas ?? false;
 
   const handleToggleEnable = () => {
@@ -64,7 +66,7 @@ export function ScopeManifestTab() {
 
   const handleAddTarget = () => {
     const value = newTarget.trim();
-    if (!value) return;
+    if (!value || patchMut.isPending) return;
 
     if (!isValidScopeEntry(value)) {
       setValidationError(
@@ -80,11 +82,27 @@ export function ScopeManifestTab() {
 
     setValidationError('');
     setWildcardAcknowledged(false);
-    patchMut.mutate({ allowedTargets: [...allowedTargets.filter((t) => t !== value), value] });
-    setNewTarget('');
+    patchMut.mutate(
+      { allowedTargets: [...allowedTargets.filter((t) => t !== value), value] },
+      {
+        onSuccess: () => {
+          // Unless the next one is being typed already
+          setNewTarget((current) => (current.trim() === value ? '' : current));
+        },
+      }
+    );
   };
 
-  if (isLoading) {
+  // Every edit sends the whole list, so nothing can be edited before the stored list is known.
+  if (!config && error) {
+    return (
+      <p role="alert" className="py-12 text-center text-sm text-destructive">
+        The scope configuration could not be loaded: {error.message}
+      </p>
+    );
+  }
+
+  if (!config) {
     return (
       <div className="flex items-center justify-center py-12 text-muted-foreground gap-2">
         <Loader2 className="w-4 h-4 animate-spin" />
@@ -277,6 +295,11 @@ export function ScopeManifestTab() {
         )}
 
         {validationError && <p className="text-xs text-destructive">{validationError}</p>}
+        {patchMut.isError && (
+          <p role="alert" className="text-xs text-destructive">
+            The change was not saved: {patchMut.error.message}
+          </p>
+        )}
 
         <p className="text-xs text-muted-foreground">
           Supported formats: IPv4 (<code>10.10.10.5</code>), CIDR (<code>10.10.10.0/24</code>),

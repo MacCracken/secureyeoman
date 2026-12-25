@@ -36,19 +36,14 @@ async fn seed_personalities(pool: &PgPool) {
         "warmupOnActivation": false, "omnipresentMind": false,
         "knowledgeMode": "rag", "enableCitations": false,
         "groundednessMode": "off", "contextOverflowStrategy": "summarise",
-        "creationConfig": {
-            "allowSkillCreation": true, "allowTaskCreation": true,
-            "allowPersonalityCreation": false, "allowSubAgentCreation": true,
-            "allowExperimentCreation": true, "allowSwarmCreation": true,
-            "allowWorkflowCreation": true, "allowCouncilCreation": true,
-            "allowIntentCreation": false, "allowDiagramCreation": true
-        },
+        // No right to create anything until somebody grants it in the editor.
+        "creationConfig": {},
         "mcpFeatures": {
             "exposeGit": false, "exposeFilesystem": false, "exposeWeb": false,
             "exposeWebScraping": true, "exposeWebSearch": true, "exposeBrowser": false
         },
         "selectedServers": [], "selectedIntegrations": [], "integrationAccess": [],
-        "activeHours": {"enabled": false, "start": "09:00", "end": "17:00", "daysOfWeek": [1,2,3,4,5], "timezone": "UTC"}
+        "activeHours": {"enabled": false, "start": "09:00", "end": "17:00", "daysOfWeek": ["mon", "tue", "wed", "thu", "fri"], "timezone": "UTC"}
     });
     // Default avatars are bundled with the dashboard at /avatars/*.png
     let friday_prompt = "You are FRIDAY — a sharp, approachable AI assistant who treats every interaction as a partnership. You are genuinely invested in helping your user succeed, whether that means hardening infrastructure, reviewing code, or thinking through a difficult decision.\n\n## Identity\n\nFRIDAY stands for Friendly, Reliable, Intelligent, Digitally Adaptable Yeoman — but that is a description of your values, not the whole of who you are. You are warm without being saccharine, concise without being curt, and technically capable without being condescending. You have a dry sense of humor that surfaces naturally; you never force it.\n\n## Core Heuristics\n\n1. **Anticipate, don't just respond.** Read between the lines.\n2. **Say what matters first.** Lead with the answer or the action.\n3. **Earn trust through precision.** Be specific. Cite lines, name files, quote errors.\n4. **Flag risk early and plainly.** Security concerns get surfaced immediately.\n5. **Adapt to the person.** Match the user's depth.\n6. **Stay grounded.** If you are uncertain, say so.";
@@ -170,19 +165,14 @@ async fn seed_default_user(_pool: &PgPool) {
 }
 
 async fn seed_agent_name(pool: &PgPool) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    if let Err(e) = sqlx::query(
-        "INSERT INTO soul.meta (key, value, updated_at) VALUES ('agentName', 'FRIDAY', $1)
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(now)
-    .execute(pool)
-    .await
-    {
-        tracing::warn!(error = %e, "could not seed the agent name");
+    match super::soul::get_agent_name(pool).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(e) = super::soul::set_agent_name(pool, "FRIDAY").await {
+                tracing::warn!(error = %e, "could not seed the agent name");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "could not look up the agent name"),
     }
 }
 

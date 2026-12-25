@@ -10,13 +10,15 @@ export interface ConversationSidebarProps {
   selectedConversationId: string | null;
   editingConversationId: string | null;
   editTitle: string;
+  /** Why the list could not be loaded or changed. */
+  error: string | null;
   personality: Personality | null;
   onNewChat: () => void;
   onSelectConversation: (conv: Conversation) => void;
   onDeleteConversation: (e: React.MouseEvent, id: string) => void;
   onStartRename: (e: React.MouseEvent, conv: Conversation) => void;
-  onConfirmRename: (e: React.MouseEvent) => void;
-  onCancelRename: (e: React.MouseEvent) => void;
+  onConfirmRename: (e: React.SyntheticEvent) => void;
+  onCancelRename: (e: React.SyntheticEvent) => void;
   onEditTitleChange: (title: string) => void;
   onClose: () => void;
 }
@@ -27,6 +29,7 @@ export function ConversationSidebar({
   selectedConversationId,
   editingConversationId,
   editTitle,
+  error,
   personality,
   onNewChat,
   onSelectConversation,
@@ -42,7 +45,7 @@ export function ConversationSidebar({
       {/* Backdrop on mobile */}
       <div className="fixed inset-0 bg-black/30 z-20 sm:hidden" onClick={onClose} />
       <div
-        className="fixed left-0 top-0 bottom-0 w-72 bg-background z-30 border-r p-3 flex flex-col sm:static sm:w-64 sm:z-auto sm:p-0 sm:pr-3"
+        className="fixed left-0 top-0 bottom-0 w-72 bg-background z-30 border-r p-3 flex flex-col sm:static sm:w-64 sm:shrink-0 sm:z-auto sm:p-0 sm:pr-3"
         data-testid="conversation-sidebar"
       >
         {/* Mobile header */}
@@ -64,6 +67,12 @@ export function ConversationSidebar({
           <Plus className="w-4 h-4" />
           New Chat
         </button>
+
+        {error && (
+          <p role="alert" className="mb-2 px-1 text-xs text-destructive">
+            {error}
+          </p>
+        )}
 
         <div className="flex-1 min-h-0 overflow-y-auto space-y-1">
           {conversationsLoading && (
@@ -108,16 +117,23 @@ export function ConversationSidebar({
                       className="flex-1 min-w-0 text-sm bg-background border rounded-sm px-1 py-0.5"
                       // eslint-disable-next-line jsx-a11y/no-autofocus
                       autoFocus
+                      aria-label="Name of the conversation"
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') onConfirmRename(e);
+                        if (e.key === 'Escape') onCancelRename(e);
+                      }}
                       data-testid="rename-input"
                     />
                     <button
                       onClick={onConfirmRename}
+                      aria-label="Rename"
                       className="text-primary hover:text-primary/80"
                     >
                       <Check className="w-3 h-3" />
                     </button>
                     <button
                       onClick={onCancelRename}
+                      aria-label="Cancel"
                       className="text-muted-foreground hover:text-foreground"
                     >
                       <X className="w-3 h-3" />
@@ -152,7 +168,7 @@ export function ConversationSidebar({
             </div>
           ))}
 
-          {!conversationsLoading && conversations.length === 0 && (
+          {!conversationsLoading && !error && conversations.length === 0 && (
             <p className="text-xs text-muted-foreground text-center py-4">No conversations yet</p>
           )}
         </div>

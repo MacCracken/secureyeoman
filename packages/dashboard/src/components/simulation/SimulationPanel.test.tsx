@@ -36,6 +36,9 @@ function createWrapper() {
   );
 }
 
+/** An APIError, which the mock of the client does not have */
+const NOT_FOUND = Object.assign(new Error('Not found'), { status: 404 });
+
 const TICK_CONFIG = {
   id: 'tc-1',
   personalityId: 'p-1',
@@ -192,7 +195,7 @@ describe('SimulationPanel', () => {
   });
 
   it('shows start simulation form when no tick config exists', async () => {
-    (mockApi.fetchSimTickConfig as any).mockRejectedValue(new Error('Not found'));
+    (mockApi.fetchSimTickConfig as any).mockRejectedValue(NOT_FOUND);
     const user = userEvent.setup();
     render(<SimulationPanel />, { wrapper: createWrapper() });
     await typePersonalityId(user);
@@ -393,7 +396,7 @@ describe('SimulationPanel', () => {
   });
 
   it('calls startSimTick when start button is clicked', async () => {
-    (mockApi.fetchSimTickConfig as any).mockResolvedValue(undefined);
+    (mockApi.fetchSimTickConfig as any).mockRejectedValue(NOT_FOUND);
     (mockApi.startSimTick as any).mockResolvedValue(TICK_CONFIG);
     const user = userEvent.setup();
     render(<SimulationPanel />, { wrapper: createWrapper() });

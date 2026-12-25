@@ -166,6 +166,44 @@ export const MCP_SECRET_MAPPINGS: {
   },
 ];
 
+/**
+ * Tool groups whose switch is deliberately not read, and why. A switch must not
+ * make a group reachable whose checks do not hold, or that cannot work.
+ */
+const WITHHELD_GROUPS = {
+  exposeTwingateTools:
+    'twingate_mcp_connect accepts any host, loopback and metadata services included',
+  exposeTerminal: 'sy-core only queues terminal commands and never runs them',
+  exposeDlp: 'sy-core does not let the MCP service use the security API',
+  exposeSra: 'sy-core does not let the MCP service use the security API',
+  exposeTee: 'sy-core does not let the MCP service use the security API',
+  exposeConstitutional: 'sy-core does not let the MCP service use the security API',
+  exposeOrgIntentTools: 'sy-core does not let the MCP service use the intent API',
+  exposeDesktopControl: 'sy-core does not let the MCP service use the desktop API',
+} satisfies Partial<Record<keyof McpServiceConfig, string>>;
+
+/** Settings that loadConfig may leave out; the compiler asks for every other one. */
+type UnreadSetting =
+  | keyof typeof WITHHELD_GROUPS
+  // used by withheld groups only
+  | 'terminalAllowedCommands';
+
+/** Say on stderr that a switch has no effect, instead of leaving the operator to find out. */
+function warnAboutWithheldGroups(
+  env: Record<string, string | undefined>,
+  config: McpServiceConfig
+): void {
+  for (const [key, reason] of Object.entries(WITHHELD_GROUPS)) {
+    const actual = config[key as keyof typeof WITHHELD_GROUPS];
+    const envVar = `MCP_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
+    if (parseBool(env[envVar], actual) !== actual) {
+      process.stderr.write(
+        `[secureyeoman-mcp] ${envVar}=${env[envVar]} has no effect: ${reason}.\n`
+      );
+    }
+  }
+}
+
 export function loadConfig(
   env: Record<string, string | undefined> = process.env
 ): McpServiceConfig {
@@ -179,17 +217,9 @@ export function loadConfig(
     advertiseUrl: env.MCP_ADVERTISE_URL,
     tokenSecret: env.SECUREYEOMAN_TOKEN_SECRET,
     exposeFilesystem: parseBool(env.MCP_EXPOSE_FILESYSTEM, false),
-    allowedPaths: env.MCP_ALLOWED_PATHS
-      ? env.MCP_ALLOWED_PATHS.split(',')
-          .map((p) => p.trim())
-          .filter(Boolean)
-      : [],
+    allowedPaths: parseList(env.MCP_ALLOWED_PATHS),
     exposeWeb: parseBool(env.MCP_EXPOSE_WEB, false),
-    allowedUrls: env.MCP_ALLOWED_URLS
-      ? env.MCP_ALLOWED_URLS.split(',')
-          .map((u) => u.trim())
-          .filter(Boolean)
-      : [],
+    allowedUrls: parseList(env.MCP_ALLOWED_URLS),
     webRateLimitPerMinute: parseIntSafe(env.MCP_WEB_RATE_LIMIT, 10),
     exposeWebScraping: parseBool(env.MCP_EXPOSE_WEB_SCRAPING, true),
     exposeWebSearch: parseBool(env.MCP_EXPOSE_WEB_SEARCH, true),
@@ -207,11 +237,7 @@ export function loadConfig(
     rateLimitPerTool: parseIntSafe(env.MCP_RATE_LIMIT_PER_TOOL, 30),
     logLevel: env.MCP_LOG_LEVEL ?? 'info',
     proxyEnabled: parseBool(env.MCP_PROXY_ENABLED, false),
-    proxyProviders: env.MCP_PROXY_PROVIDERS
-      ? env.MCP_PROXY_PROVIDERS.split(',')
-          .map((p) => p.trim())
-          .filter(Boolean)
-      : [],
+    proxyProviders: parseList(env.MCP_PROXY_PROVIDERS),
     proxyStrategy: env.MCP_PROXY_STRATEGY ?? 'round-robin',
     proxyDefaultCountry: env.MCP_PROXY_DEFAULT_COUNTRY,
     proxyBrightdataUrl: env.MCP_PROXY_BRIGHTDATA_URL,
@@ -222,11 +248,7 @@ export function loadConfig(
     exposeSecurityTools: parseBool(env.MCP_EXPOSE_SECURITY_TOOLS, false),
     securityToolsMode: (env.MCP_SECURITY_TOOLS_MODE ?? 'native') as 'native' | 'docker-exec',
     securityToolsContainer: env.MCP_SECURITY_TOOLS_CONTAINER ?? 'kali-sy-toolkit',
-    allowedTargets: env.MCP_ALLOWED_TARGETS
-      ? env.MCP_ALLOWED_TARGETS.split(',')
-          .map((t) => t.trim())
-          .filter(Boolean)
-      : [],
+    allowedTargets: parseList(env.MCP_ALLOWED_TARGETS),
     shodanApiKey: env.SHODAN_API_KEY,
     exposeAgnosticTools: parseBool(env.MCP_EXPOSE_AGNOSTIC_TOOLS, false),
     agnosticUrl: env.AGNOSTIC_URL ?? 'http://127.0.0.1:8000',
@@ -263,9 +285,35 @@ export function loadConfig(
     exposeShrutiTools: parseBool(env.MCP_EXPOSE_SHRUTI_TOOLS, false),
     shrutiUrl: env.SHRUTI_URL ?? 'http://localhost:8050',
     shrutiApiKey: env.SHRUTI_API_KEY,
-  };
+    exposeNetworkTools: parseBool(env.MCP_EXPOSE_NETWORK_TOOLS, false),
+    allowedNetworkTargets: parseList(env.MCP_ALLOWED_NETWORK_TARGETS),
+    netboxUrl: env.NETBOX_URL || undefined,
+    netboxToken: env.NETBOX_TOKEN,
+    nvdApiKey: env.NVD_API_KEY,
+    twingateNetwork: env.TWINGATE_NETWORK,
+    twingateApiKey: env.TWINGATE_API_KEY,
+    exposePdf: parseBool(env.MCP_EXPOSE_PDF, true),
+    exposePdfAdvanced: parseBool(env.MCP_EXPOSE_PDF_ADVANCED, true),
+    exposeCharting: parseBool(env.MCP_EXPOSE_CHARTING, true),
+    exposeExcalidraw: parseBool(env.MCP_EXPOSE_EXCALIDRAW, true),
+    exposeKnowledgeBase: parseBool(env.MCP_EXPOSE_KNOWLEDGE_BASE, false),
+    exposeCognitiveMemory: parseBool(env.MCP_EXPOSE_COGNITIVE_MEMORY, false),
+    exposeEval: parseBool(env.MCP_EXPOSE_EVAL, false),
+    exposeGithubActions: parseBool(env.MCP_EXPOSE_GITHUB_ACTIONS, false),
+    exposeJenkins: parseBool(env.MCP_EXPOSE_JENKINS, false),
+    jenkinsUrl: env.JENKINS_URL || undefined,
+    jenkinsUsername: env.JENKINS_USERNAME,
+    jenkinsApiToken: env.JENKINS_API_TOKEN,
+    exposeGitlabCi: parseBool(env.MCP_EXPOSE_GITLAB_CI, false),
+    gitlabUrl: env.GITLAB_URL || undefined,
+    gitlabToken: env.GITLAB_TOKEN,
+    exposeNorthflank: parseBool(env.MCP_EXPOSE_NORTHFLANK, false),
+    northflankApiKey: env.NORTHFLANK_API_KEY,
+  } satisfies Record<Exclude<keyof McpServiceConfig, UnreadSetting>, unknown>;
 
-  return McpServiceConfigSchema.parse(raw);
+  const config = McpServiceConfigSchema.parse(raw);
+  warnAboutWithheldGroups(env, config);
+  return config;
 }
 
 /**
@@ -298,8 +346,11 @@ export async function enrichConfigWithSecrets(
     }
 
     return McpServiceConfigSchema.parse(enriched);
-  } catch {
-    // Core unavailable at startup — proceed with env-only config
+  } catch (err) {
+    // The environment may hold everything that is needed, so this is not fatal.
+    process.stderr.write(
+      `[secureyeoman-mcp] Secrets stored in core are not loaded: ${err instanceof Error ? err.message : String(err)}\n`
+    );
     return config;
   }
 }
@@ -307,6 +358,13 @@ export async function enrichConfigWithSecrets(
 function parseBool(value: string | undefined, defaultValue: boolean): boolean {
   if (value === undefined) return defaultValue;
   return value === 'true' || value === '1';
+}
+
+function parseList(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
 
 function parseIntSafe(value: string | undefined, defaultValue: number): number {

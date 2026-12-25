@@ -85,8 +85,10 @@ describe('Auth Middleware — RBAC & Workspace', () => {
 
     // Register test routes that match the permission map
     app.get('/health', async () => ({ status: 'ok' }));
-    app.post('/api/v1/auth/login', async () => ({ ok: true }));
-    app.post('/api/v1/auth/logout', async (req) => ({ user: req.authUser?.userId }));
+    app.post('/api/v1/auth/login', { config: { access: 'public' } }, async () => ({ ok: true }));
+    app.post('/api/v1/auth/logout', { config: { access: 'signed-in' } }, async (req) => ({
+      user: req.authUser?.userId,
+    }));
     app.get('/api/v1/metrics', async (req) => ({ user: req.authUser?.userId }));
     app.get('/api/v1/tasks', async (req) => ({ user: req.authUser?.userId }));
     app.get('/api/v1/audit', async (req) => ({ user: req.authUser?.userId }));
@@ -553,7 +555,7 @@ describe('Auth Middleware — RBAC & Workspace', () => {
       };
 
       await hook(mockRequest as any, {} as any);
-      expect(mockRequest.authUser.role).toBe('role_viewer');
+      expect(mockRequest.authUser.role).toBe('viewer');
       expect(mockRequest.authUser.userId).toBe('cert-viewer');
     });
   });

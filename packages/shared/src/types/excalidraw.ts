@@ -136,7 +136,7 @@ export const ExcalidrawSceneSchema = z.object({
     viewBackgroundColor: z.string(),
     theme: z.enum(['light', 'dark']).optional(),
   }),
-  files: z.record(z.unknown()),
+  files: z.record(z.string(), z.unknown()),
 });
 
 export type ExcalidrawScene = z.infer<typeof ExcalidrawSceneSchema>;
@@ -151,7 +151,7 @@ export const PatchOperationSchema = z.object({
   /** Element spec to add (required for 'add'). */
   element: ExcalidrawElementSpecSchema.optional(),
   /** Properties to update/move/restyle. For move: { dx, dy }. */
-  properties: z.record(z.unknown()).optional(),
+  properties: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type PatchOperation = z.infer<typeof PatchOperationSchema>;

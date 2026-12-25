@@ -77,15 +77,25 @@ function approvalFromRow(row: ApprovalRow): ApprovalRecord {
 export class ExecutionStorage extends PgBaseStorage {
   // ── Session operations ─────────────────────────────────────────
 
-  async createSession(data: { runtime: RuntimeType }): Promise<ExecutionSession> {
+  async createSession(data: { runtime: RuntimeType; userId?: string }): Promise<ExecutionSession> {
     const id = uuidv7();
     const row = await this.queryOne<SessionRow>(
-      `INSERT INTO execution.sessions (id, runtime, status, created_at, last_activity)
-       VALUES ($1, $2, 'active', now(), now())
+      `INSERT INTO execution.sessions (id, runtime, status, created_at, last_activity, user_id)
+       VALUES ($1, $2, 'active', now(), now(), $3)
        RETURNING *`,
-      [id, data.runtime]
+      [id, data.runtime, data.userId ?? null]
     );
     return sessionFromRow(row!);
+  }
+
+  /** Whether this user has run code with this runtime; terminated sessions do not count. */
+  async hasUsedRuntime(runtime: RuntimeType, userId: string): Promise<boolean> {
+    const row = await this.queryOne(
+      `SELECT 1 FROM execution.sessions
+       WHERE runtime = $1 AND user_id = $2 AND status <> 'terminated' LIMIT 1`,
+      [runtime, userId]
+    );
+    return row !== null;
   }
 
   async getSession(id: string): Promise<ExecutionSession | null> {
@@ -150,7 +160,7 @@ export class ExecutionStorage extends PgBaseStorage {
   async expireStaleSessions(timeoutMs: number): Promise<number> {
     const cutoff = Date.now() - timeoutMs;
     return this.execute(
-      `UPDATE execution.sessions SET status = 'expired' WHERE status = 'active' AND last_activity < $1`,
+      `UPDATE execution.sessions SET status = 'expired' WHERE status = 'active' AND last_activity < to_timestamp($1 / 1000.0)`,
       [cutoff]
     );
   }
@@ -164,6 +174,7 @@ export class ExecutionStorage extends PgBaseStorage {
 
   async recordExecution(data: {
     sessionId: string;
+    code: string;
     exitCode: number;
     stdout: string;
     stderr: string;
@@ -172,10 +183,19 @@ export class ExecutionStorage extends PgBaseStorage {
   }): Promise<ExecutionResult> {
     const id = uuidv7();
     const row = await this.queryOne<ExecutionRow>(
-      `INSERT INTO execution.history (id, session_id, exit_code, stdout, stderr, duration, truncated, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+      `INSERT INTO execution.history (id, session_id, exit_code, stdout, stderr, duration, truncated, code, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
        RETURNING *`,
-      [id, data.sessionId, data.exitCode, data.stdout, data.stderr, data.duration, data.truncated]
+      [
+        id,
+        data.sessionId,
+        data.exitCode,
+        data.stdout,
+        data.stderr,
+        data.duration,
+        data.truncated,
+        data.code,
+      ]
     );
     return executionFromRow(row!);
   }
@@ -223,15 +243,51 @@ export class ExecutionStorage extends PgBaseStorage {
 
   // ── Approval operations ────────────────────────────────────────
 
-  async createApproval(data: { requestId: string }): Promise<ApprovalRecord> {
-    const id = uuidv7();
+  /**
+   * Asks for an approval of `requestId` for one user. A request that is still
+   * open is returned again, so that asking twice does not need two approvals.
+   */
+  async createApproval(data: {
+    requestId: string;
+    requestedBy: string;
+    maxAgeMs: number;
+  }): Promise<ApprovalRecord> {
+    const open = await this.queryOne<ApprovalRow>(
+      `SELECT * FROM execution.approvals
+       WHERE request_id = $1 AND requested_by = $2 AND status = 'pending'
+         AND requested_at > now() - make_interval(secs => $3 / 1000.0)
+       ORDER BY requested_at DESC LIMIT 1`,
+      [data.requestId, data.requestedBy, data.maxAgeMs]
+    );
+    if (open) return approvalFromRow(open);
+
     const row = await this.queryOne<ApprovalRow>(
-      `INSERT INTO execution.approvals (id, request_id, status, requested_at)
-       VALUES ($1, $2, 'pending', now())
+      `INSERT INTO execution.approvals (id, request_id, status, requested_at, requested_by)
+       VALUES ($1, $2, 'pending', now(), $3)
        RETURNING *`,
-      [id, data.requestId]
+      [uuidv7(), data.requestId, data.requestedBy]
     );
     return approvalFromRow(row!);
+  }
+
+  /** Uses up one approval of `requestId` for this user; false when there is none. */
+  async useApproval(data: {
+    requestId: string;
+    requestedBy: string;
+    maxAgeMs: number;
+  }): Promise<boolean> {
+    const count = await this.execute(
+      `UPDATE execution.approvals SET used_at = now()
+       WHERE used_at IS NULL AND id = (
+         SELECT id FROM execution.approvals
+         WHERE request_id = $1 AND requested_by = $2 AND status = 'approved' AND used_at IS NULL
+           AND requested_at > now() - make_interval(secs => $3 / 1000.0)
+         ORDER BY requested_at LIMIT 1
+         FOR UPDATE SKIP LOCKED
+       )`,
+      [data.requestId, data.requestedBy, data.maxAgeMs]
+    );
+    return count > 0;
   }
 
   async getApproval(id: string): Promise<ApprovalRecord | null> {
@@ -242,13 +298,18 @@ export class ExecutionStorage extends PgBaseStorage {
     return row ? approvalFromRow(row) : null;
   }
 
+  /** Decides a request that is pending and not older than `maxAgeMs`. */
   async updateApproval(
     id: string,
-    status: 'approved' | 'rejected'
+    status: 'approved' | 'rejected',
+    maxAgeMs: number
   ): Promise<ApprovalRecord | null> {
     const row = await this.queryOne<ApprovalRow>(
-      `UPDATE execution.approvals SET status = $1, resolved_at = now() WHERE id = $2 AND status = 'pending' RETURNING *`,
-      [status, id]
+      `UPDATE execution.approvals SET status = $1, resolved_at = now()
+       WHERE id = $2 AND status = 'pending'
+         AND requested_at > now() - make_interval(secs => $3 / 1000.0)
+       RETURNING *`,
+      [status, id, maxAgeMs]
     );
     return row ? approvalFromRow(row) : null;
   }

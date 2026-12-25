@@ -2,6 +2,7 @@ import { Key, RefreshCw, ShieldCheck, AlertTriangle, ShieldAlert } from 'lucide-
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { fetchKeyRotationStatus, rotateKey } from '../api/client';
 import type { RotationStatus } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 const CATEGORY_LABELS: Record<string, string> = {
   jwt: 'JWT Token Secret',
@@ -93,7 +94,7 @@ function nextRotation(s: RotationStatus): string {
 export function KeyRotationCard() {
   const queryClient = useQueryClient();
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['key-rotation-status'],
     queryFn: fetchKeyRotationStatus,
     refetchInterval: 30_000,
@@ -122,14 +123,8 @@ export function KeyRotationCard() {
       <div className="p-4">
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading...</p>
-        ) : isError ? (
-          <p className="text-sm text-muted-foreground">
-            Key rotation is not enabled. Enable it in your configuration with{' '}
-            <code className="text-xs bg-surface px-1 py-0.5 rounded-sm">
-              security.rotation.enabled: true
-            </code>
-            .
-          </p>
+        ) : error ? (
+          <ErrorNote error={error} prefix="The state of the secrets is not available" />
         ) : statuses.length === 0 ? (
           <p className="text-sm text-muted-foreground">No tracked secrets.</p>
         ) : (

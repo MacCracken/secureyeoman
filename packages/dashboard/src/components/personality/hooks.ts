@@ -11,6 +11,16 @@ import {
   clearDefaultPersonality,
 } from '../../api/client';
 import type { PersonalityCreate } from '../../types';
+import { readPersonalityFile } from './transfer';
+
+/** Creates a personality from an exported file. */
+export function useImportPersonality() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (file: File) => createPersonality(await readPersonalityFile(file)),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['personalities'] }),
+  });
+}
 
 /**
  * Shared personality mutations used by both PersonalityEditor (inline editor)
@@ -59,7 +69,6 @@ export function usePersonalityMutations(opts?: {
     onSuccess: () => {
       setActivatingId(null);
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      void queryClient.invalidateQueries({ queryKey: ['promptPreview'] });
     },
     onError: (err: Error) => {
       setActivatingId(null);
@@ -81,7 +90,6 @@ export function usePersonalityMutations(opts?: {
     mutationFn: (id: string) => setDefaultPersonality(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      void queryClient.invalidateQueries({ queryKey: ['promptPreview'] });
     },
   });
 
@@ -89,7 +97,6 @@ export function usePersonalityMutations(opts?: {
     mutationFn: () => clearDefaultPersonality(),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      void queryClient.invalidateQueries({ queryKey: ['promptPreview'] });
     },
   });
 

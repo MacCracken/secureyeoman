@@ -242,11 +242,14 @@ describe('runMigrations()', () => {
     }
   });
 
-  it('legacy compatibility — old baseline IDs cause tier-split IDs to be marked applied', async () => {
+  it('legacy compatibility — the baselines are marked applied, later files are run', async () => {
     await wipeAllSchemas();
     // Simulate an old DB that has the monolithic migration
     await runMigrations('enterprise');
     const pool = getPool();
+
+    // An old database lacks what the files after the baselines add
+    await pool.query('ALTER TABLE soul.personalities DROP COLUMN voice_profile_id');
 
     // Wipe tracking table and re-insert old-style IDs
     await pool.query('DELETE FROM schema_migrations');
@@ -258,8 +261,12 @@ describe('runMigrations()', () => {
     await runMigrations('enterprise');
 
     const ids = await appliedIds();
-    expect(ids).toContain('001_community');
-    expect(ids).toContain('002_pro');
-    expect(ids).toContain('003_enterprise');
+    expect(ids).toEqual(expect.arrayContaining(MIGRATION_MANIFEST.map((m) => m.id)));
+    const column = await pool.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = 'soul' AND table_name = 'personalities'
+         AND column_name = 'voice_profile_id'`
+    );
+    expect(column.rows).toHaveLength(1);
   });
 });

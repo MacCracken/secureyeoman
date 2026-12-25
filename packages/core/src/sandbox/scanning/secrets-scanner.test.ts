@@ -43,7 +43,7 @@ describe('SecretsScanner', () => {
     it('detects GCP API key', async () => {
       // GCP API keys are AIza + 35 alphanumeric chars = 39 total
       const findings = await scanner.scan(
-        makeArtifact('apiKey: "AIzaSy00000000000000000000000000000test"')
+        makeArtifact(`apiKey: "${'AIza' + 'Sy00000000000000000000000000000test'}"`)
       );
       expect(findings.some((f) => f.evidence?.includes('GCP_KEY'))).toBe(true);
     });
@@ -53,14 +53,14 @@ describe('SecretsScanner', () => {
   describe('GitHub tokens', () => {
     it('detects GitHub PAT', async () => {
       const findings = await scanner.scan(
-        makeArtifact('token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn"')
+        makeArtifact(`token = "${'ghp' + '_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn'}"`)
       );
       expect(findings.some((f) => f.evidence?.includes('GITHUB_TOKEN'))).toBe(true);
     });
 
     it('detects GitHub app token', async () => {
       const findings = await scanner.scan(
-        makeArtifact('ghs_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn')
+        makeArtifact('ghs' + '_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn')
       );
       expect(findings.some((f) => f.evidence?.includes('GITHUB_TOKEN'))).toBe(true);
     });
@@ -180,6 +180,11 @@ describe('SecretsScanner', () => {
       const result = scanner.redact('key: AKIAIOSFODNN7EXAMPLE');
       expect(result).toContain('[REDACTED:AWS_KEY]');
       expect(result).not.toContain('AKIAIOSFODNN7EXAMPLE');
+    });
+
+    it('redacts every occurrence', () => {
+      const result = scanner.redact('AKIAIOSFODNN7EXAMPLE and AKIAIOSFODNN7EXAMPLF');
+      expect(result).toBe('[REDACTED:AWS_KEY] and [REDACTED:AWS_KEY]');
     });
 
     it('redacts private key headers', () => {

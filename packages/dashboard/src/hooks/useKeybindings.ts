@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
 
 export interface KeyBinding {
   id: string;
@@ -65,7 +65,7 @@ export const DEFAULT_KEYBINDINGS: KeyBinding[] = [
   },
   {
     id: 'toggle-terminal',
-    label: 'Focus Terminal',
+    label: 'Show Terminal',
     category: 'terminal',
     shortcut: 'Ctrl+`',
     defaultShortcut: 'Ctrl+`',
@@ -100,17 +100,34 @@ export const DEFAULT_KEYBINDINGS: KeyBinding[] = [
   },
 ];
 
-function loadOverrides(): Record<string, string> {
+/** Components using the bindings: the settings dialog and the editor that obeys them. */
+const listeners = new Set<() => void>();
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function storedOverrides(): string | null {
+  return localStorage.getItem(STORAGE_KEY);
+}
+
+function parseOverrides(raw: string | null): Record<string, string> {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
     return raw ? JSON.parse(raw) : {};
   } catch {
     return {};
   }
 }
 
-function saveOverrides(overrides: Record<string, string>) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
+function storeOverrides(overrides: Record<string, string> | null): void {
+  if (overrides) localStorage.setItem(STORAGE_KEY, JSON.stringify(overrides));
+  else localStorage.removeItem(STORAGE_KEY);
+  listeners.forEach((notify) => {
+    notify();
+  });
 }
 
 /** Parse a display shortcut into the parts a KeyboardEvent check needs. */
@@ -127,6 +144,16 @@ export function parseShortcut(
   return { ctrl, shift, alt, meta, key };
 }
 
+/** How a shortcut writes a key whose event name is another one. */
+const KEY_NAMES: Record<string, string> = {
+  ' ': 'Space',
+  '+': 'Plus',
+  ArrowUp: 'Up',
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+};
+
 /** Check if a KeyboardEvent matches a shortcut string. */
 export function matchesShortcut(e: KeyboardEvent, shortcut: string): boolean {
   const parsed = parseShortcut(shortcut);
@@ -135,7 +162,7 @@ export function matchesShortcut(e: KeyboardEvent, shortcut: string): boolean {
     (parsed.ctrl ? e.ctrlKey || e.metaKey : !e.ctrlKey && !e.metaKey) &&
     parsed.shift === e.shiftKey &&
     parsed.alt === e.altKey;
-  const keyMatch = e.key.toLowerCase() === parsed.key.toLowerCase() || e.key === parsed.key;
+  const keyMatch = (KEY_NAMES[e.key] ?? e.key).toLowerCase() === parsed.key.toLowerCase();
   return modMatch && keyMatch;
 }
 
@@ -150,38 +177,13 @@ export function eventToShortcut(e: KeyboardEvent | React.KeyboardEvent): string 
   // Ignore modifier-only keypresses
   if (['Control', 'Shift', 'Alt', 'Meta'].includes(key)) return '';
 
-  // Normalize special keys
-  const normalized =
-    key === ' '
-      ? 'Space'
-      : key === 'Escape'
-        ? 'Escape'
-        : key === 'Enter'
-          ? 'Enter'
-          : key === 'Backspace'
-            ? 'Backspace'
-            : key === 'Delete'
-              ? 'Delete'
-              : key === 'Tab'
-                ? 'Tab'
-                : key === 'ArrowUp'
-                  ? 'Up'
-                  : key === 'ArrowDown'
-                    ? 'Down'
-                    : key === 'ArrowLeft'
-                      ? 'Left'
-                      : key === 'ArrowRight'
-                        ? 'Right'
-                        : key.length === 1
-                          ? key.toUpperCase()
-                          : key;
-
-  parts.push(normalized);
+  parts.push(KEY_NAMES[key] ?? (key.length === 1 ? key.toUpperCase() : key));
   return parts.join('+');
 }
 
 export function useKeybindings() {
-  const [overrides, setOverrides] = useState<Record<string, string>>(loadOverrides);
+  const stored = useSyncExternalStore(subscribe, storedOverrides);
+  const overrides = useMemo(() => parseOverrides(stored), [stored]);
 
   const bindings = useMemo<KeyBinding[]>(() => {
     return DEFAULT_KEYBINDINGS.map((kb) => ({
@@ -191,24 +193,16 @@ export function useKeybindings() {
   }, [overrides]);
 
   const setBinding = useCallback((id: string, shortcut: string) => {
-    setOverrides((prev) => {
-      const next = { ...prev, [id]: shortcut };
-      saveOverrides(next);
-      return next;
-    });
+    storeOverrides({ ...parseOverrides(storedOverrides()), [id]: shortcut });
   }, []);
 
   const resetBinding = useCallback((id: string) => {
-    setOverrides((prev) => {
-      const { [id]: _, ...next } = prev;
-      saveOverrides(next);
-      return next;
-    });
+    const { [id]: _, ...rest } = parseOverrides(storedOverrides());
+    storeOverrides(rest);
   }, []);
 
   const resetAll = useCallback(() => {
-    setOverrides({});
-    localStorage.removeItem(STORAGE_KEY);
+    storeOverrides(null);
   }, []);
 
   /** Get the current shortcut for a binding by id. */

@@ -248,6 +248,11 @@ export class ConversationStorage extends PgBaseStorage {
         now,
       ]
     );
+    this.publish?.('conversation.started', {
+      conversationId: id,
+      personalityId: data.personalityId ?? null,
+      parentConversationId: data.parentConversationId ?? null,
+    });
 
     return (await this.getConversation(id))!;
   }
@@ -318,6 +323,8 @@ export class ConversationStorage extends PgBaseStorage {
 
   async deleteConversation(id: string): Promise<boolean> {
     const changes = await this.execute('DELETE FROM chat.conversations WHERE id = $1', [id]);
+    // Any other conversation can go on at any time
+    if (changes > 0) this.publish?.('conversation.ended', { conversationId: id });
     return changes > 0;
   }
 
@@ -373,6 +380,12 @@ export class ConversationStorage extends PgBaseStorage {
         [now, data.conversationId]
       );
     });
+    // Without the text, which would leave the server otherwise; whoever may read it asks for it
+    this.publish?.('message.created', {
+      conversationId: data.conversationId,
+      messageId: id,
+      role: data.role,
+    });
 
     return (await this.getMessage(id))!;
   }
@@ -412,7 +425,7 @@ export class ConversationStorage extends PgBaseStorage {
       throw new Error(`Invalid message index: ${messageIndex}`);
     }
 
-    return await this.withTransaction(async (client) => {
+    const branch = await this.withTransaction(async (client) => {
       const now = Date.now();
       const newId = uuidv7();
       const title = opts?.title ?? `Branch of: ${source.title}`;
@@ -468,6 +481,12 @@ export class ConversationStorage extends PgBaseStorage {
       }
       return rowToConversation(row.rows[0]);
     });
+    this.publish?.('conversation.started', {
+      conversationId: branch.id,
+      personalityId: branch.personalityId,
+      parentConversationId: sourceId,
+    });
+    return branch;
   }
 
   async getBranchTree(rootId: string): Promise<BranchTreeNode> {

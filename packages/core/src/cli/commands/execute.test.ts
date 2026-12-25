@@ -1,241 +1,154 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import Fastify from 'fastify';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerExecutionRoutes } from '../../execution/execution-routes.js';
+import { ApprovalRequiredError, type CodeExecutionManager } from '../../execution/manager.js';
+import { runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { executeCommand } from './execute.js';
 
-function createStreams() {
-  let stdoutBuf = '';
-  let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  return { stdout, stderr, getStdout: () => stdoutBuf, getStderr: () => stderrBuf };
-}
+const ID = '019a0000-0000-7000-8000-000000000001';
+const SESSION = '019a0000-0000-7000-8000-000000000002';
+const result = {
+  id: ID,
+  sessionId: SESSION,
+  exitCode: 0,
+  stdout: 'Hello\n',
+  stderr: '',
+  duration: 50,
+  truncated: false,
+};
 
-function mockFetch(data: object, ok = true, status = 200) {
-  return vi.fn().mockResolvedValue({
-    ok,
-    status,
-    headers: { get: () => 'application/json' },
-    json: async () => data,
-    text: async () => JSON.stringify(data),
-  });
-}
+const manager = {
+  execute: vi.fn(async () => result),
+  listSessions: vi.fn(async () => ({
+    sessions: [
+      {
+        id: SESSION,
+        runtime: 'node',
+        status: 'active',
+        createdAt: Date.UTC(2026, 0, 2),
+        lastActivity: 0,
+      },
+    ],
+    total: 1,
+  })),
+  getExecutionHistory: vi.fn(async () => ({ executions: [result], total: 120 })),
+  approve: vi.fn(async (id: string) => (id === 'a/1' ? { id, status: 'approved' } : null)),
+  reject: vi.fn(async (id: string) => (id === 'a/1' ? { id, status: 'rejected' } : null)),
+};
 
-afterEach(() => {
-  vi.unstubAllGlobals();
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  const app = Fastify();
+  registerExecutionRoutes(app, { executionManager: manager as unknown as CodeExecutionManager });
+  await app.ready();
+  server = servedBy(app);
 });
 
-describe('execute command — help', () => {
-  it('shows help with --help flag', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['--help'], stdout, stderr });
+const execute = (...argv: string[]) => runCommand(executeCommand, argv, server);
+const RUN = ['run', '--runtime', 'node', '--code', 'console.log("Hello")'];
+
+describe('execute', () => {
+  it.each([['--help'], []])('shows help: %s', async (...argv) => {
+    const { code, out } = await execute(...argv);
     expect(code).toBe(0);
-    expect(getStdout()).toContain('--runtime');
-    expect(getStdout()).toContain('--code');
+    expect(out).toContain('--runtime');
   });
 
-  it('shows help with no arguments', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: [], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Subcommands');
+  it('sends the token with every request', async () => {
+    for (const argv of [RUN, ['sessions'], ['history'], ['approve', 'a/1'], ['reject', 'a/1']]) {
+      const { code, requests } = await execute(...argv, '--token', 'jwt');
+      expect(code, argv[0]).toBe(0);
+      expect(requests[0]!.headers.Authorization, argv[0]).toBe('Bearer jwt');
+    }
   });
-});
 
-describe('execute command — run subcommand', () => {
-  it('executes code and shows output', async () => {
-    vi.stubGlobal('fetch', mockFetch({ exitCode: 0, stdout: 'Hello\n', stderr: '', duration: 50 }));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({
-      argv: ['run', '--runtime', 'node', '--code', 'console.log("Hello")'],
-      stdout,
-      stderr,
+  it('runs code in the session that is given', async () => {
+    const { code, out } = await execute(...RUN, '--session', SESSION);
+    expect(manager.execute).toHaveBeenCalledWith({
+      runtime: 'node',
+      code: 'console.log("Hello")',
+      sessionId: SESSION,
     });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('Hello');
-    expect(getStdout()).toContain('Exit code: 0');
+    expect(out).toContain('Hello');
+    expect(out).toContain('Exit code: 0 (50ms)');
+    expect(out).toContain(`Session: ${SESSION}`);
   });
 
-  it('returns 1 when exit code is non-zero', async () => {
-    vi.stubGlobal('fetch', mockFetch({ exitCode: 1, stdout: '', stderr: 'error\n', duration: 20 }));
-    const { stdout, stderr } = createStreams();
-    const code = await executeCommand.run({
-      argv: ['run', '--runtime', 'node', '--code', 'process.exit(1)'],
-      stdout,
-      stderr,
-    });
+  it('fails when the code fails', async () => {
+    manager.execute.mockResolvedValueOnce({ ...result, exitCode: 1, stderr: 'boom\n' });
+    const { code, err } = await execute(...RUN);
     expect(code).toBe(1);
+    expect(err).toContain('boom');
   });
 
-  it('outputs JSON with --json flag', async () => {
-    const data = { exitCode: 0, stdout: 'ok\n', stderr: '', duration: 10 };
-    vi.stubGlobal('fetch', mockFetch(data));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({
-      argv: ['run', '--runtime', 'node', '--code', 'console.log("ok")', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(JSON.parse(getStdout())).toMatchObject(data);
+  it('says that the code waits for an approval', async () => {
+    manager.execute.mockRejectedValue(new ApprovalRequiredError('Needs approval', 'ap-1'));
+    const plain = await execute(...RUN);
+    expect(plain.code).toBe(1);
+    expect(plain.out).not.toContain('undefined');
+    expect(plain.err).toContain('Not executed: Needs approval');
+    expect(plain.err).toContain('secureyeoman execute approve ap-1');
+    const json = await execute(...RUN, '--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out)).toMatchObject({ approvalId: 'ap-1', status: 'pending_approval' });
+    manager.execute.mockReset().mockResolvedValue(result);
   });
 
-  it('returns 1 when runtime or code missing', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({
-      argv: ['run', '--runtime', 'node'],
-      stdout,
-      stderr,
-    });
+  it('shows why the server refuses', async () => {
+    manager.execute.mockRejectedValueOnce(new Error('Code execution is disabled'));
+    const { code, err } = await execute(...RUN);
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
+    expect(err).toBe('Execution failed: Code execution is disabled (HTTP 400)\n');
   });
 
-  it('returns 1 when API call fails', async () => {
-    vi.stubGlobal('fetch', mockFetch({ error: 'bad request' }, false, 400));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({
-      argv: ['run', '--runtime', 'node', '--code', 'bad'],
-      stdout,
-      stderr,
-    });
+  it('asks for what is missing', async () => {
+    for (const argv of [['run', '--runtime', 'node'], ['approve'], ['reject']]) {
+      const { code, err, requests } = await execute(...argv);
+      expect(code).toBe(1);
+      expect(err).toContain('Usage');
+      expect(requests).toEqual([]);
+    }
+  });
+
+  it('lists sessions with the IDs that --session takes', async () => {
+    const { out, requests } = await execute('sessions', '--limit', '7');
+    expect(out).toContain(SESSION);
+    expect(out).toContain('2026-01-02 00:00:00');
+    expect(requests[0]!.query).toEqual({ limit: '7' });
+  });
+
+  it('lists the history, and how much of it is shown', async () => {
+    const { out, requests } = await execute('history');
+    expect(out).toContain('Executions: 1 of 120');
+    expect(out).toContain(ID);
+    expect(out).toContain('50ms');
+    expect(out).not.toContain('Invalid Date');
+    expect(requests[0]!.query).toEqual({ limit: '50' });
+  });
+
+  it('approves and rejects by an encoded ID', async () => {
+    expect((await execute('approve', 'a/1')).out).toContain('a/1 approved');
+    expect((await execute('reject', 'a/1')).out).toContain('a/1 rejected');
+    const missing = await execute('approve', 'nope');
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain('Approval failed: Pending approval not found (HTTP 404)');
+    expect((await execute('reject', 'nope')).err).toContain('Rejection failed');
+  });
+
+  it.each([['sessions'], ['history'], ['approve', 'a/1'], ['reject', 'a/1']])(
+    'prints JSON with --json: %s',
+    async (...argv) => {
+      const { code, out } = await execute(...argv, '--json');
+      expect(code).toBe(0);
+      expect(() => JSON.parse(out)).not.toThrow();
+    }
+  );
+
+  it('refuses an unknown subcommand', async () => {
+    const { code, err } = await execute('unknown');
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Execution failed');
-  });
-});
-
-describe('execute command — sessions subcommand', () => {
-  it('lists sessions in table format', async () => {
-    const data = {
-      sessions: [{ id: 'sess-abc123', runtime: 'node', status: 'active', createdAt: Date.now() }],
-    };
-    vi.stubGlobal('fetch', mockFetch(data));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['sessions'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('node');
-  });
-
-  it('outputs JSON with --json flag', async () => {
-    const data = { sessions: [] };
-    vi.stubGlobal('fetch', mockFetch(data));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['sessions', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(JSON.parse(getStdout())).toMatchObject(data);
-  });
-
-  it('returns 1 when API call fails', async () => {
-    vi.stubGlobal('fetch', mockFetch({ error: 'server error' }, false, 500));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['sessions'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch sessions');
-  });
-});
-
-describe('execute command — history subcommand', () => {
-  it('lists execution history', async () => {
-    const data = {
-      executions: [{ id: 'exec-1', exitCode: 0, duration: 50, createdAt: Date.now() }],
-      total: 1,
-    };
-    vi.stubGlobal('fetch', mockFetch(data));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['history'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Total: 1');
-  });
-
-  it('outputs JSON with --json flag', async () => {
-    const data = { executions: [], total: 0 };
-    vi.stubGlobal('fetch', mockFetch(data));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['history', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(JSON.parse(getStdout()).total).toBe(0);
-  });
-
-  it('returns 1 when API call fails', async () => {
-    vi.stubGlobal('fetch', mockFetch({}, false, 500));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['history'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch history');
-  });
-});
-
-describe('execute command — approve subcommand', () => {
-  it('approves pending execution', async () => {
-    vi.stubGlobal('fetch', mockFetch({ approval: { status: 'approved' } }));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['approve', 'req-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('approved');
-  });
-
-  it('returns 1 when no ID provided', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['approve'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('returns 1 when API call fails', async () => {
-    vi.stubGlobal('fetch', mockFetch({}, false, 404));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['approve', 'missing'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Approval failed');
-  });
-});
-
-describe('execute command — reject subcommand', () => {
-  it('rejects pending execution', async () => {
-    vi.stubGlobal('fetch', mockFetch({}));
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await executeCommand.run({ argv: ['reject', 'req-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('rejected');
-  });
-
-  it('returns 1 when no ID provided', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['reject'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('returns 1 when API call fails', async () => {
-    vi.stubGlobal('fetch', mockFetch({}, false, 404));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['reject', 'missing'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Rejection failed');
-  });
-});
-
-describe('execute command — unknown subcommand', () => {
-  it('returns 1 for unknown subcommand', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['unknown'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Unknown subcommand');
-  });
-
-  it('returns 1 on thrown error', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network error')));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await executeCommand.run({ argv: ['sessions'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('network error');
+    expect(err).toContain('Unknown subcommand');
   });
 });

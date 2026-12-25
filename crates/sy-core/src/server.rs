@@ -1,4 +1,4 @@
-//! Server router — builds the axum Router with the 13-layer middleware stack
+//! Server router — builds the axum Router with the middleware stack
 //! and all route modules.
 
 use axum::Router;
@@ -15,20 +15,29 @@ use crate::auth::middleware::{enforce_rbac, require_auth};
 use crate::middleware::backpressure::check_backpressure;
 use crate::middleware::body_limit::BodyLimitLayer;
 use crate::middleware::correlation_id::CorrelationIdLayer;
+use crate::middleware::dashboard::serve_dashboard;
 use crate::middleware::fingerprinting::check_fingerprint;
 use crate::middleware::ip_reputation::IpReputationLayer;
 use crate::middleware::local_network::check_local_network;
 use crate::middleware::rate_limit::{RateLimitLayer, RateLimitState};
+use crate::middleware::request_stats::count_requests;
 use crate::middleware::security_headers::SecurityHeadersLayer;
 use crate::routes::health;
 use crate::state::AppState;
+use crate::types::config::{CorsConfig, env_value};
 
-/// Build the CORS layer from environment config.
+/// Build the CORS layer.
 ///
-/// Reads `SECUREYEOMAN_CORS_ORIGINS` (comma-separated). Defaults to `http://localhost:5173`.
-fn build_cors_layer() -> CorsLayer {
-    let origins_raw = std::env::var("SECUREYEOMAN_CORS_ORIGINS")
-        .unwrap_or_else(|_| "http://localhost:5173".to_string());
+/// The origins come from `SECUREYEOMAN_CORS_ORIGINS` (comma-separated), else
+/// from `[cors] allowed_origins`, else are the dashboard's dev server. With
+/// `[cors] enabled = false` no other origin is let in at all.
+fn build_cors_layer(config: &CorsConfig) -> CorsLayer {
+    if !config.enabled {
+        return CorsLayer::new();
+    }
+    let origins_raw = env_value("SECUREYEOMAN_CORS_ORIGINS")
+        .or_else(|| (!config.allowed_origins.is_empty()).then(|| config.allowed_origins.join(",")))
+        .unwrap_or_else(|| "http://localhost:5173".to_string());
 
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(cors_origins(&origins_raw)))
@@ -59,7 +68,7 @@ fn cors_origins(raw: &str) -> Vec<HeaderValue> {
         .filter(|s| {
             if *s == "*" {
                 tracing::warn!(
-                    "SECUREYEOMAN_CORS_ORIGINS: ignoring \"*\" (credentialed requests need explicit origins)"
+                    "CORS origins: ignoring \"*\" (credentialed requests need explicit origins)"
                 );
             }
             *s != "*"
@@ -69,7 +78,7 @@ fn cors_origins(raw: &str) -> Vec<HeaderValue> {
 }
 
 /// Fallback handler for unmatched routes. Returns a 404 JSON error.
-async fn not_found() -> impl IntoResponse {
+pub(crate) async fn not_found() -> impl IntoResponse {
     (
         StatusCode::NOT_FOUND,
         [("content-type", "application/json")],
@@ -82,10 +91,14 @@ pub fn build_router(state: AppState) -> Router {
     // Routes implemented in Rust
     let api = Router::new()
         .route("/health", get(health::health))
+        .route("/health/live", get(health::live))
+        .route("/health/ready", get(health::ready))
+        .merge(crate::routes::metrics::router())
         .merge(crate::routes::auth::router())
         .merge(crate::routes::brain::router())
         .merge(crate::routes::soul::router())
         .merge(crate::routes::soul_skills::router())
+        .merge(crate::routes::strategies::router())
         .merge(crate::routes::chat::router())
         .merge(crate::routes::agents::router())
         .merge(crate::routes::workflow::router())
@@ -96,6 +109,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::tasks::router())
         .merge(crate::routes::alerts::router())
         .merge(crate::routes::mcp::router())
+        .merge(crate::routes::internal::router())
         .merge(crate::routes::notifications::router())
         .merge(crate::routes::workspace::router())
         .merge(crate::routes::gateway::router())
@@ -103,6 +117,11 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::training::router())
         .merge(crate::routes::edge::router())
         .merge(crate::routes::security::router())
+        .merge(crate::routes::access_review::router())
+        .merge(crate::routes::dlp::router())
+        .merge(crate::routes::sra::router())
+        .merge(crate::routes::athi::router())
+        .merge(crate::routes::security_ml::router())
         .merge(crate::routes::analytics::router())
         .merge(crate::routes::risk::router())
         .merge(crate::routes::federation::router())
@@ -134,7 +153,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::desktop::router())
         .merge(crate::routes::responsible_ai::router())
         .merge(crate::routes::provider_accounts::router())
-        .merge(crate::routes::observability::router())
         .merge(crate::routes::intent::router())
         .merge(crate::routes::chaos::router())
         .merge(crate::routes::dashboards::router())
@@ -164,8 +182,6 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::reports::router())
         .merge(crate::routes::admin_settings::router())
         .merge(crate::routes::ai_batch::router())
-        .merge(crate::routes::cicd_timeline::router())
-        .merge(crate::routes::integrations_forge::router())
         .merge(crate::routes::eval::router())
         .merge(crate::routes::iac::router())
         .merge(crate::routes::multimodal::router())
@@ -175,9 +191,10 @@ pub fn build_router(state: AppState) -> Router {
     let app = api.fallback(not_found);
 
     // Middleware stack (outermost → innermost execution order):
-    // TraceLayer → CompressionLayer → CorsLayer → LocalNetworkCheck → IpReputation →
-    // Backpressure → RateLimit → BodyLimit → CorrelationId → Fingerprint →
-    // SecurityHeaders → require_auth → enforce_rbac → handler
+    // TraceLayer → CompressionLayer → CorsLayer → RequestStats → LocalNetworkCheck →
+    // IpReputation → Dashboard → Backpressure → RateLimit → BodyLimit →
+    // CorrelationId → Fingerprint → SecurityHeaders → require_auth → enforce_rbac →
+    // handler
     app.layer(axum_mw::from_fn_with_state(state.clone(), enforce_rbac))
         .layer(axum_mw::from_fn_with_state(state.clone(), require_auth))
         .layer(SecurityHeadersLayer)
@@ -196,6 +213,7 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             check_backpressure,
         ))
+        .layer(axum_mw::from_fn_with_state(state.clone(), serve_dashboard))
         // Share the AppState Ip-reputation instance so the blocking layer sees the
         // violations the fingerprint/rate-limit feeders record (they all use
         // `state.ip_reputation()`).
@@ -207,7 +225,8 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             check_local_network,
         ))
-        .layer(build_cors_layer())
+        .layer(axum_mw::from_fn_with_state(state.clone(), count_requests))
+        .layer(build_cors_layer(&state.config().cors))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -320,6 +339,24 @@ mod tests {
             .unwrap();
         // Should not echo back the disallowed origin
         assert!(resp.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn cors_follows_the_config_file() {
+        let allowed = async |cors: &str, origin: &str| {
+            let config: crate::types::CoreConfig = toml::from_str(cors).unwrap();
+            let app = build_router(AppState::new(config).with_allow_remote_access(true));
+            let req = Request::get("/health").header("origin", origin);
+            let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            resp.headers().contains_key("access-control-allow-origin")
+        };
+        const LISTED: &str = "https://dashboard.example.com";
+        let listed = format!("[cors]\nallowed_origins = [\"{LISTED}\"]");
+        assert!(allowed(&listed, LISTED).await);
+        // The list replaces the development default.
+        assert!(!allowed(&listed, "http://localhost:5173").await);
+        let disabled = format!("{listed}\nenabled = false");
+        assert!(!allowed(&disabled, LISTED).await);
     }
 
     #[tokio::test]

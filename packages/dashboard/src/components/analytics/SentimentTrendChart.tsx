@@ -12,6 +12,7 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import type { SentimentTrendPoint } from '../../api/client';
+import { seriesOrder } from '../../utils/chart-order';
 
 interface SentimentTrendChartProps {
   data: SentimentTrendPoint[];
@@ -49,6 +50,7 @@ export function SentimentTrendChart({ data, isLoading }: SentimentTrendChartProp
               borderRadius: '6px',
               fontSize: '12px',
             }}
+            itemSorter={seriesOrder(['positive', 'neutral', 'negative'])}
           />
           <Area
             type="monotone"

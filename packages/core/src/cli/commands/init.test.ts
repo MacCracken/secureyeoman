@@ -1,898 +1,442 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import {
+  existsSync,
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { parseEnv } from 'node:util';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// ─── Hoisted Mocks ────────────────────────────────────────────
-
-const {
-  mockExistsSync,
-  mockReadFileSync,
-  mockWriteFileSync,
-  mockGenerateSecretKey,
-  mockExtractFlag,
-  mockExtractBoolFlag,
-  mockExtractCommonFlags,
-  mockApiCall,
-  mockPrompt,
-  mockPromptChoice,
-  mockCreateInterface,
-  mockVaultSet,
-} = vi.hoisted(() => {
-  const _flagCallCount = 0;
-
-  return {
-    mockExistsSync: vi.fn().mockReturnValue(false),
-    mockReadFileSync: vi.fn().mockReturnValue(''),
-    mockWriteFileSync: vi.fn(),
-    mockGenerateSecretKey: vi.fn().mockImplementation((n: number) => `key-${n}`),
-    mockExtractCommonFlags: vi.fn().mockImplementation((argv: string[]) => ({
-      baseUrl: 'http://127.0.0.1:3000',
-      token: undefined,
-      json: false,
-      rest: argv,
-    })),
-    mockExtractFlag: vi.fn().mockImplementation((argv: string[], long: string, _short?: string) => {
-      const idx = argv.findIndex((a) => a === `--${long}`);
-      if (idx !== -1 && argv[idx + 1]) {
-        const value = argv[idx + 1];
-        const rest = [...argv.slice(0, idx), ...argv.slice(idx + 2)];
-        return { value, rest };
-      }
-      return { value: undefined, rest: argv };
-    }),
-    mockExtractBoolFlag: vi
-      .fn()
-      .mockImplementation((argv: string[], long: string, short?: string) => {
-        const hasLong = argv.includes(`--${long}`);
-        const hasShort = short ? argv.includes(`-${short}`) : false;
-        const value = hasLong || hasShort;
-        const rest = argv.filter((a) => a !== `--${long}` && (!short || a !== `-${short}`));
-        return { value, rest };
-      }),
-    mockApiCall: vi.fn().mockResolvedValue({ ok: false }),
-    mockPrompt: vi
-      .fn()
-      .mockImplementation((_rl: any, _q: string, def: string) => Promise.resolve(def)),
-    mockPromptChoice: vi
-      .fn()
-      .mockImplementation((_rl: any, _q: string, choices: string[], defIdx: number) =>
-        Promise.resolve(choices[defIdx])
-      ),
-    mockCreateInterface: vi.fn().mockReturnValue({ close: vi.fn() }),
-    mockVaultSet: vi.fn().mockResolvedValue(undefined),
-  };
-});
-
-vi.mock('node:readline', () => ({
-  createInterface: mockCreateInterface,
-}));
-
-vi.mock('node:fs', () => ({
-  writeFileSync: mockWriteFileSync,
-  readFileSync: mockReadFileSync,
-  existsSync: mockExistsSync,
+const { mockVaultHas, mockVaultSet, terminal } = vi.hoisted(() => ({
+  mockVaultHas: vi.fn(),
+  mockVaultSet: vi.fn(),
+  terminal: {} as { input: NodeJS.ReadableStream; output: NodeJS.WritableStream },
 }));
 
 vi.mock('../../security/vault-backend.js', () => ({
-  VaultBackend: function VaultBackend() {
-    return { set: mockVaultSet, get: vi.fn() };
+  VaultBackend: class {
+    has = mockVaultHas;
+    set = mockVaultSet;
   },
 }));
 
-vi.mock('../utils.js', () => ({
-  extractFlag: mockExtractFlag,
-  extractBoolFlag: mockExtractBoolFlag,
-  extractCommonFlags: mockExtractCommonFlags,
-  generateSecretKey: mockGenerateSecretKey,
-  prompt: mockPrompt,
-  promptChoice: mockPromptChoice,
-  apiCall: mockApiCall,
-}));
+vi.mock('node:readline', async (importOriginal) => {
+  const readline = await importOriginal<typeof import('node:readline')>();
+  return { ...readline, createInterface: () => readline.createInterface(terminal) };
+});
 
-// ─── Tests ────────────────────────────────────────────────────
-
+import { loadConfig } from '../../config/loader.js';
+import { closePool, initPoolFromConfig } from '../../storage/pg-pool.js';
+import { gatewayError, runCommand, type Answer } from '../__tests__/run-command.js';
 import { initCommand } from './init.js';
 
-function makeCtx(argv: string[]) {
-  const out: string[] = [];
-  const err: string[] = [];
-  return {
-    argv,
-    stdout: { write: (s: string) => out.push(s) },
-    stderr: { write: (s: string) => err.push(s) },
-    out,
-    err,
-  };
+/** Answer each question that contains a key of `answers`; the others keep their default. */
+function answer(answers: Record<string, string | string[]>, endAt?: string): string[] {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const questions: string[] = [];
+  Object.assign(terminal, { input, output });
+  output.on('data', (chunk: Buffer) => {
+    const question = chunk.toString();
+    if (!question.endsWith(': ')) return;
+    questions.push(question);
+    if (endAt && question.includes(endAt)) {
+      input.end();
+      return;
+    }
+    const key = Object.keys(answers).find((k) => question.includes(k));
+    const value = key === undefined ? '' : answers[key]!;
+    input.write(`${typeof value === 'string' ? value : (value.shift() ?? '')}\n`);
+  });
+  return questions;
 }
 
-describe('initCommand', () => {
+const noServer: Answer = () => {
+  throw new TypeError('fetch failed');
+};
+
+const init = (argv: string[], server = noServer) => runCommand(initCommand, argv, server);
+
+const env = (): string => readFileSync('.env', 'utf-8');
+
+describe('init command', () => {
+  const startDir = process.cwd();
+  let dir: string;
+
   beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'sy-init-'));
+    process.chdir(dir);
     vi.clearAllMocks();
-    mockExistsSync.mockReturnValue(false);
-    mockReadFileSync.mockReturnValue('');
-    mockWriteFileSync.mockImplementation(() => {});
-    mockGenerateSecretKey.mockImplementation((n: number) => `key-${n}`);
-    mockApiCall.mockResolvedValue({ ok: false });
-    mockPrompt.mockImplementation((_rl: any, _q: string, def: string) => Promise.resolve(def));
-    mockPromptChoice.mockImplementation((_rl: any, _q: string, choices: string[], defIdx: number) =>
-      Promise.resolve(choices[defIdx])
-    );
-    mockCreateInterface.mockReturnValue({ close: vi.fn() });
-    // Reset extractBoolFlag to handle non-interactive flag
-    mockExtractBoolFlag.mockImplementation((argv: string[], long: string, short?: string) => {
-      const hasLong = argv.includes(`--${long}`);
-      const hasShort = short ? argv.includes(`-${short}`) : false;
-      const value = hasLong || hasShort;
-      const rest = argv.filter((a) => a !== `--${long}` && (!short || a !== `-${short}`));
-      return { value, rest };
+    mockVaultSet.mockResolvedValue(undefined);
+    mockVaultHas.mockResolvedValue(false);
+    for (const name of [
+      'DATABASE_URL',
+      'POSTGRES_PASSWORD',
+      'SECUREYEOMAN_ADMIN_PASSWORD',
+      'SECUREYEOMAN_TOKEN',
+      'SECUREYEOMAN_URL',
+      'VAULT_ADDR',
+      'VAULT_TOKEN',
+    ]) {
+      vi.stubEnv(name, undefined);
+    }
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    process.chdir(startDir);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('documents every option', async () => {
+    const { code, out } = await init(['--help']);
+    expect(code).toBe(0);
+    for (const flag of ['--url', '--token', '--non-interactive', '--env-only', '--vault-token']) {
+      expect(out).toContain(flag);
+    }
+  });
+
+  describe('config files', () => {
+    it('writes a configuration that start accepts, with the defaults', async () => {
+      const { code } = await init(['--non-interactive']);
+      expect(code).toBe(0);
+      const config = loadConfig({ configPath: 'secureyeoman.yaml' });
+      expect(config.model).toMatchObject({ provider: 'anthropic', apiKeyEnv: 'ANTHROPIC_API_KEY' });
+      expect(config.gateway.port).toBe(18789);
+      expect(config.security).toMatchObject({
+        allowCodeEditor: true,
+        allowIntentEditor: true,
+        allowAdvancedEditor: false,
+        allowNetworkTools: false,
+      });
     });
-    mockExtractFlag.mockImplementation((argv: string[], long: string) => {
-      const idx = argv.findIndex((a) => a === `--${long}`);
-      if (idx !== -1 && argv[idx + 1]) {
-        const value = argv[idx + 1];
-        const rest = [...argv.slice(0, idx), ...argv.slice(idx + 2)];
-        return { value, rest };
+
+    it('writes only settings that the configuration has', async () => {
+      await init(['--non-interactive']);
+      const yaml = readFileSync('secureyeoman.yaml', 'utf-8');
+      for (const unknown of ['storage', 'soul', 'allowFileSystemAccess']) {
+        expect(yaml).not.toContain(unknown);
       }
-      return { value: undefined, rest: argv };
+    });
+
+    it('writes the database URL that the server connects with', async () => {
+      // The URL wins over the parts, which stay for whoever put them there.
+      writeFileSync('.env', 'DATABASE_URL=postgresql://old@old/old\nDATABASE_HOST=old\n');
+      answer({
+        'PostgreSQL URL': 'postgresql://yeo@db.internal:6543/agents?sslmode=require',
+        'PostgreSQL password': "p@s:s/w%41 #$HOME'x",
+      });
+      expect((await init([])).code).toBe(0);
+      expect(env().match(/DATABASE_URL/g)).toHaveLength(1);
+      vi.stubEnv('DATABASE_URL', parseEnv(env()).DATABASE_URL);
+      // The pool connects with its first query only.
+      const pool = initPoolFromConfig(
+        loadConfig({ configPath: 'secureyeoman.yaml' }).core.database
+      );
+      await closePool();
+      expect(pool.options).toMatchObject({
+        host: 'db.internal',
+        port: 6543,
+        database: 'agents',
+        user: 'yeo',
+        password: "p@s:s/w%41 #$HOME'x",
+        ssl: { rejectUnauthorized: true },
+      });
+    });
+
+    it('asks again for a database URL that the server refuses, and for a missing password', async () => {
+      const questions = answer({
+        'PostgreSQL URL': [
+          'mysql://localhost/x',
+          'postgres://yeo:100%@localhost/yeo',
+          'postgres://yeo@localhost/yeo',
+        ],
+        'PostgreSQL password': 'secret',
+      });
+      expect((await init([])).code).toBe(0);
+      expect(questions.filter((q) => q.includes('PostgreSQL URL'))).toHaveLength(3);
+      expect(env()).toContain('DATABASE_URL=postgres://yeo:secret@localhost/yeo\n');
+    });
+
+    it('stores the provider key under the name that the configuration points to', async () => {
+      answer({ 'AI provider?': '3', 'gemini API key': 'AIza-1' });
+      await init([]);
+      expect(env()).toContain('GOOGLE_GENERATIVE_AI_API_KEY=AIza-1\n');
+      expect(loadConfig({ configPath: 'secureyeoman.yaml' }).model).toMatchObject({
+        provider: 'gemini',
+        model: 'gemini-2.0-flash',
+        apiKeyEnv: 'GOOGLE_GENERATIVE_AI_API_KEY',
+      });
+    });
+
+    it('asks for the address of Ollama instead of a key', async () => {
+      answer({ 'AI provider?': '4', 'Ollama base URL': 'http://gpu:11434' });
+      await init([]);
+      expect(loadConfig({ configPath: 'secureyeoman.yaml' }).model).toMatchObject({
+        provider: 'ollama',
+        baseUrl: 'http://gpu:11434',
+      });
+    });
+
+    it('quotes values that would change the meaning of the YAML', async () => {
+      answer({ 'Model name': 'my "model" \\ #1: x' });
+      await init([]);
+      expect(loadConfig({ configPath: 'secureyeoman.yaml' }).model.model).toBe(
+        'my "model" \\ #1: x'
+      );
+    });
+
+    it('takes the port and the security answers', async () => {
+      answer({ 'Gateway port': '80', 'Network Tools': 'y', 'Code Editor': 'n' });
+      await init([]);
+      const config = loadConfig({ configPath: 'secureyeoman.yaml' });
+      expect(config.gateway.port).toBe(1024);
+      expect(config.security).toMatchObject({ allowNetworkTools: true, allowCodeEditor: false });
+    });
+
+    it('does not ask for a personality, which only a running server can store', async () => {
+      const questions = answer({});
+      await init([]);
+      expect(questions.join()).not.toContain('Agent name');
+    });
+
+    it('refuses to drop the answers when a config file exists', async () => {
+      writeFileSync('secureyeoman.yaml', 'gateway:\n  port: 9000\n');
+      const questions = answer({});
+      const { code, err, out } = await init([]);
+      expect(code).toBe(1);
+      expect(err).toContain('secureyeoman.yaml already exists');
+      expect(out).not.toContain('Next steps');
+      expect(questions).toEqual([]);
+      expect(readFileSync('secureyeoman.yaml', 'utf-8')).toContain('9000');
+    });
+
+    it('says how the other commands find a server on another port', async () => {
+      expect((await init(['--non-interactive'])).out).not.toContain('export SECUREYEOMAN_URL');
+      rmSync('secureyeoman.yaml');
+      answer({ 'Gateway port': '9000' });
+      expect((await init([])).out).toContain('export SECUREYEOMAN_URL=http://127.0.0.1:9000');
     });
   });
 
-  it('has correct name', () => {
-    expect(initCommand.name).toBe('init');
-  });
+  describe('.env', () => {
+    it('can only be read by its owner, also when it existed before', async () => {
+      await init(['--non-interactive']);
+      expect(statSync('.env').mode & 0o777).toBe(0o600);
 
-  describe('--help', () => {
-    it('prints help and returns 0', async () => {
-      const ctx = makeCtx(['--help']);
-      const code = await initCommand.run(ctx as any);
+      rmSync('secureyeoman.yaml');
+      chmodSync('.env', 0o644);
+      await init(['--non-interactive']);
+      expect(statSync('.env').mode & 0o777).toBe(0o600);
+    });
+
+    it('keeps comments, order and other variables', async () => {
+      writeFileSync('.env', '# mine\nFOO=1\nOPENAI_API_KEY=old\n\n# end\nBAR="a b"\n');
+      answer({ 'AI provider?': '2', 'openai API key': 'new' });
+      await init([]);
+      expect(env()).toMatch(
+        /^# mine\nFOO=1\nOPENAI_API_KEY=new\n\n# end\nBAR="a b"\nDATABASE_URL=/
+      );
+    });
+
+    it('keeps the admin password that the database is encrypted with', async () => {
+      writeFileSync('.env', 'SECUREYEOMAN_ADMIN_PASSWORD=mine\n');
+      const { out } = await init(['--non-interactive']);
+      expect(env()).toBe('SECUREYEOMAN_ADMIN_PASSWORD=mine\n');
+      expect(out).toContain('SECUREYEOMAN_ADMIN_PASSWORD is already set');
+    });
+
+    it.each(['', '""', '  # set me'])('fills in an empty admin password: %s', async (empty) => {
+      writeFileSync('.env', `SECUREYEOMAN_ADMIN_PASSWORD=${empty}\n`);
+      await init(['--non-interactive']);
+      expect(env()).toMatch(/^SECUREYEOMAN_ADMIN_PASSWORD=[0-9a-f]{32}\n$/);
+    });
+
+    it('does not print the secrets that it stores', async () => {
+      const { out } = await init(['--non-interactive']);
+      const password = /ADMIN_PASSWORD=(.*)/.exec(env())![1]!;
+      expect(password).toHaveLength(32);
+      expect(out).not.toContain(password);
+      expect(out).not.toContain('SECUREYEOMAN_SIGNING_KEY');
+    });
+
+    it('quotes values with characters that .env files give a meaning', async () => {
+      answer({ 'anthropic API key': 'a#b $HOME "c"' });
+      await init([]);
+      expect(parseEnv(env()).ANTHROPIC_API_KEY).toBe('a#b $HOME "c"');
+      // Bun reads a backslash before the $, and would replace the name without one.
+      vi.stubGlobal('Bun', {});
+      await init(['--env-only']);
+      vi.unstubAllGlobals();
+      expect(env()).toContain(`ANTHROPIC_API_KEY='a#b \\$HOME "c"'\n`);
+    });
+
+    it('prints the settings when the user wants no file', async () => {
+      answer({ 'Write .env file?': 'n', 'anthropic API key': 'sk-ant-1' });
+      const { code, out } = await init([]);
       expect(code).toBe(0);
-      expect(ctx.out.join('')).toContain('Usage:');
+      expect(existsSync('.env')).toBe(false);
+      expect(out).toMatch(/SECUREYEOMAN_ADMIN_PASSWORD=[0-9a-f]{32}/);
+      expect(out).toContain('ANTHROPIC_API_KEY=sk-ant-1');
     });
 
-    it('includes non-interactive flag in help', async () => {
-      const ctx = makeCtx(['--help']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('non-interactive');
-    });
-  });
-
-  describe('--non-interactive', () => {
-    it('returns 0 without prompting', async () => {
-      const ctx = makeCtx(['--non-interactive']);
-      const code = await initCommand.run(ctx as any);
-      expect(code).toBe(0);
-      expect(mockPrompt).not.toHaveBeenCalled();
-    });
-
-    it('generates security keys', async () => {
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(mockGenerateSecretKey).toHaveBeenCalled();
-    });
-
-    it('writes .env file when it does not exist', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        '.env',
-        expect.stringContaining('SECUREYEOMAN_ADMIN_PASSWORD'),
-        'utf-8'
-      );
-    });
-
-    it('outputs generated key names', async () => {
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('SECUREYEOMAN_SIGNING_KEY');
-      expect(ctx.out.join('')).toContain('SECUREYEOMAN_TOKEN_SECRET');
-    });
-
-    it('writes secureyeoman.yaml when config does not exist', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        'secureyeoman.yaml',
-        expect.stringContaining('SecureYeoman Configuration'),
-        'utf-8'
-      );
-    });
-
-    it('skips yaml write when secureyeoman.yaml already exists', async () => {
-      mockExistsSync.mockImplementation((p: string) => p === 'secureyeoman.yaml');
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCalls = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.filter(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      expect(yamlCalls).toHaveLength(0);
-      expect(ctx.out.join('')).toContain('already exists');
-    });
-
-    it('merges existing .env when file present', async () => {
-      mockExistsSync.mockImplementation((p: string) => p === '.env');
-      mockReadFileSync.mockReturnValue('EXISTING_VAR=value\n');
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const envWrite = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === '.env'
-      );
-      expect(envWrite?.[1]).toContain('EXISTING_VAR=value');
-      expect(envWrite?.[1]).toContain('SECUREYEOMAN_ADMIN_PASSWORD');
-    });
-
-    it('calls onboarding API if server is running', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValueOnce({ ok: true }); // onboarding
-      const ctx = makeCtx(['--non-interactive']);
-      const code = await initCommand.run(ctx as any);
-      expect(code).toBe(0);
-      expect(ctx.out.join('')).toContain('Onboarding completed');
-    });
-
-    it('falls back to config file when server not running', async () => {
-      mockApiCall.mockRejectedValue(new Error('ECONNREFUSED'));
-      const ctx = makeCtx(['--non-interactive']);
-      const code = await initCommand.run(ctx as any);
-      expect(code).toBe(0);
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        'secureyeoman.yaml',
-        expect.any(String),
-        'utf-8'
-      );
-    });
-
-    it('prints setup complete message', async () => {
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('Setup complete');
-    });
-
-    it('prints next steps after config file write', async () => {
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('Next steps');
-    });
-
-    it('prints next steps after successful API onboarding', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValueOnce({ ok: true }); // onboarding
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('Next steps');
+    it('still writes the other settings when the user sets a password', async () => {
+      answer({ 'Generate an admin password?': 'n', 'anthropic API key': 'sk-ant-1' });
+      await init([]);
+      expect(env()).toContain('ANTHROPIC_API_KEY=sk-ant-1');
+      expect(env()).not.toContain('SECUREYEOMAN_ADMIN_PASSWORD');
     });
   });
 
   describe('--env-only', () => {
-    it('skips yaml write and API call', async () => {
-      const ctx = makeCtx(['--non-interactive', '--env-only']);
-      const code = await initCommand.run(ctx as any);
+    it('writes the model and port as variables, and no config file', async () => {
+      answer({ 'AI provider?': '2', 'openai API key': 'sk-1', 'Gateway port': '9000' });
+      const { code, out, requests } = await init(['--env-only', '--token', 'jwt']);
       expect(code).toBe(0);
-      const yamlCalls = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.filter(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      expect(yamlCalls).toHaveLength(0);
-    });
-
-    it('still generates .env', async () => {
-      const ctx = makeCtx(['--non-interactive', '--env-only']);
-      await initCommand.run(ctx as any);
-      expect(mockWriteFileSync).toHaveBeenCalledWith('.env', expect.any(String), 'utf-8');
+      expect(requests).toEqual([]);
+      expect(existsSync('secureyeoman.yaml')).toBe(false);
+      for (const line of [
+        'SECUREYEOMAN_PROVIDER=openai',
+        'SECUREYEOMAN_MODEL=gpt-4o',
+        'SECUREYEOMAN_PORT=9000',
+        'OPENAI_API_KEY=sk-1',
+      ]) {
+        expect(env().split('\n')).toContain(line);
+      }
+      expect(out).toContain('model.apiKeyEnv: OPENAI_API_KEY');
     });
   });
 
-  describe('--help', () => {
-    it('includes env-only flag in help text', async () => {
-      const ctx = makeCtx(['--help']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('env-only');
-    });
+  it('fails instead of ending silently when the input ends', async () => {
+    answer({}, 'Gateway port');
+    const { code, err } = await init([]);
+    expect(code).toBe(1);
+    expect(err).toContain('Use --non-interactive without a terminal');
+    expect(existsSync('.env')).toBe(false);
+  });
 
-    it('uses -h alias for help', async () => {
-      const ctx = makeCtx(['-h']);
-      const code = await initCommand.run(ctx as any);
+  describe('a running server', () => {
+    it('writes config files when there is no token to change the server with', async () => {
+      const { code, out, requests } = await init(['--non-interactive'], () => ({ status: 'ok' }));
       expect(code).toBe(0);
-      expect(ctx.out.join('')).toContain('Usage:');
-    });
-  });
-
-  describe('server detection', () => {
-    it('prints server detected message when health check passes', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValueOnce({ ok: true }); // onboarding
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('Server detected');
+      expect(out).toContain('pass --token or set SECUREYEOMAN_TOKEN');
+      expect(requests).toHaveLength(1);
+      expect(existsSync('secureyeoman.yaml')).toBe(true);
     });
 
-    it('prints server not running message when health check fails', async () => {
-      mockApiCall.mockResolvedValue({ ok: false });
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('not running');
-    });
-
-    it('prints server not running message when health check throws', async () => {
-      mockApiCall
-        .mockRejectedValueOnce(new Error('ECONNREFUSED')) // health check
-        .mockResolvedValue({ ok: false }); // subsequent calls
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('not running');
-    });
-  });
-
-  describe('non-interactive with server running and onboarding API failure', () => {
-    it('falls back to config file when onboarding API fails', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockRejectedValueOnce(new Error('API error')); // onboarding fails
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      const code = await initCommand.run(ctx as any);
+    it('sends the token and the shapes that the routes take', async () => {
+      answer({
+        'Agent name': 'Jo',
+        'AI provider?': '2',
+        'openai API key': 'sk-1',
+        'Network Tools': 'y',
+        'Create an API key?': 'y',
+        'Role?': '1',
+      });
+      const { code, out, requests } = await init(['--token', 'jwt'], ({ path }) =>
+        path === '/api/v1/auth/api-keys' ? { id: 'k', key: 'sck_once' } : {}
+      );
       expect(code).toBe(0);
-      // Should write config file as fallback
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        'secureyeoman.yaml',
-        expect.any(String),
-        'utf-8'
-      );
-    });
-
-    it('falls back to config file when onboarding API returns not ok', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValueOnce({ ok: false }); // onboarding not ok
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      const code = await initCommand.run(ctx as any);
-      expect(code).toBe(0);
-      expect(mockWriteFileSync).toHaveBeenCalledWith(
-        'secureyeoman.yaml',
-        expect.any(String),
-        'utf-8'
-      );
-    });
-  });
-
-  describe('yaml config file content', () => {
-    it('includes default provider and model in yaml', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('provider: "anthropic"');
-      expect(yaml).toContain('model: "claude-sonnet-4-6"');
-    });
-
-    it('includes gateway port in yaml', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('port: 18789');
-    });
-
-    it('includes security defaults in yaml', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('allowCodeEditor: true');
-      expect(yaml).toContain('allowAdvancedEditor: false');
-    });
-
-    it('includes soul personality traits in yaml', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('formality: "balanced"');
-      expect(yaml).toContain('humor: "subtle"');
-      expect(yaml).toContain('verbosity: "balanced"');
-    });
-
-    it('includes generated timestamp comment', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('# Generated:');
-    });
-
-    it('includes agent name FRIDAY by default', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('name: "FRIDAY"');
-    });
-
-    it('includes storage backend sqlite by default', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      const yaml = yamlCall?.[1] as string;
-      expect(yaml).toContain('backend: "sqlite"');
-    });
-  });
-
-  describe('.env file handling', () => {
-    it('skips comment lines and empty lines when parsing existing .env', async () => {
-      mockExistsSync.mockImplementation((p: string) => p === '.env');
-      mockReadFileSync.mockReturnValue('# This is a comment\n\nEXISTING_VAR=value\n  \n');
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const envWrite = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === '.env'
-      );
-      const content = envWrite?.[1] as string;
-      expect(content).toContain('EXISTING_VAR=value');
-      expect(content).not.toContain('# This is a comment');
-    });
-
-    it('generates all 5 security keys and displays masked values', async () => {
-      mockGenerateSecretKey.mockImplementation((n: number) => `secret-value-${n}-abcdef`);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      expect(mockGenerateSecretKey).toHaveBeenCalledWith(32);
-      expect(mockGenerateSecretKey).toHaveBeenCalledWith(16); // admin password
-      const out = ctx.out.join('');
-      expect(out).toContain('SECUREYEOMAN_SIGNING_KEY');
-      expect(out).toContain('SECUREYEOMAN_TOKEN_SECRET');
-      expect(out).toContain('SECUREYEOMAN_ENCRYPTION_KEY');
-      expect(out).toContain('SECUREYEOMAN_ADMIN_PASSWORD');
-      expect(out).toContain('SECUREYEOMAN_WEBHOOK_SECRET');
-      // Full secret values must NOT appear in stdout
-      expect(out).not.toContain('secret-value-32-abcdef');
-      expect(out).not.toContain('secret-value-16-abcdef');
-      // Masked format should be present
-      expect(out).toContain('…');
-      expect(out).toContain('not displayed for security');
-    });
-
-    it('only writes ADMIN_PASSWORD to .env (crypto keys are auto-managed)', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx(['--non-interactive']);
-      await initCommand.run(ctx as any);
-      const envWrite = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === '.env'
-      );
-      const content = envWrite?.[1] as string;
-      expect(content).toContain('SECUREYEOMAN_ADMIN_PASSWORD');
-      expect(content).not.toContain('SECUREYEOMAN_SIGNING_KEY');
-      expect(content).not.toContain('SECUREYEOMAN_TOKEN_SECRET');
-      expect(content).not.toContain('SECUREYEOMAN_ENCRYPTION_KEY');
-    });
-  });
-
-  describe('interactive mode', () => {
-    it('prompts for agent name, description, formality, humor, verbosity', async () => {
-      const ctx = makeCtx([]);
-      mockExistsSync.mockReturnValue(false);
-      await initCommand.run(ctx as any);
-      // prompt is called multiple times for different fields
-      expect(mockPrompt).toHaveBeenCalled();
-      expect(mockPromptChoice).toHaveBeenCalled();
-    });
-
-    it('closes readline interface after completing', async () => {
-      const closeFn = vi.fn();
-      mockCreateInterface.mockReturnValue({ close: closeFn });
-      const ctx = makeCtx([]);
-      mockExistsSync.mockReturnValue(false);
-      await initCommand.run(ctx as any);
-      expect(closeFn).toHaveBeenCalled();
-    });
-
-    it('truncates agent name to 50 chars', async () => {
-      const longName = 'A'.repeat(60);
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Agent name')) return Promise.resolve(longName);
-        return Promise.resolve(def);
+      expect(requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+        'GET /health',
+        'PUT /api/v1/secrets/OPENAI_API_KEY',
+        'PATCH /api/v1/security/policy',
+        'POST /api/v1/auth/api-keys',
+        'POST /api/v1/soul/onboarding/complete',
+      ]);
+      const [, secret, policy, apiKey, onboarding] = requests;
+      expect(secret!.body).toEqual({ value: 'sk-1' });
+      expect(policy!.body).toEqual({
+        allowCodeEditor: true,
+        allowAdvancedEditor: false,
+        allowIntentEditor: true,
+        allowNetworkTools: true,
       });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      if (yamlCall) {
-        const yaml = yamlCall[1] as string;
-        // Name in yaml should be truncated to 50 chars
-        expect(yaml).toContain('A'.repeat(50));
-        expect(yaml).not.toContain('A'.repeat(51));
+      expect(apiKey!.body).toEqual({ name: 'Jo-cli', role: 'viewer' });
+      expect(onboarding!.body).toMatchObject({
+        agentName: 'Jo',
+        defaultModel: { provider: 'openai', model: 'gpt-4o' },
+      });
+      for (const { headers } of requests.slice(1)) {
+        expect(headers.Authorization).toBe('Bearer jwt');
       }
+      expect(out).toContain('sck_once');
+      expect(existsSync('.env')).toBe(false);
+      expect(existsSync('secureyeoman.yaml')).toBe(false);
     });
 
-    it('prompts for API key creation when server is reachable', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValue({ ok: true }); // all subsequent calls
-      const ctx = makeCtx([]);
-      mockExistsSync.mockReturnValue(false);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).toContain('Server detected');
+    it('does not ask for settings that a running server does not take', async () => {
+      const questions = answer({});
+      await init(['--token', 'jwt'], () => ({}));
+      expect(questions.join()).toContain('Agent name');
+      expect(questions.join()).not.toMatch(/Gateway port|PostgreSQL/);
     });
 
-    it('creates dashboard API key when user answers y', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValueOnce({ ok: true, data: { key: 'test-key-123' } }) // API key creation
-        .mockResolvedValue({ ok: true }); // subsequent calls
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Create a dashboard API key')) return Promise.resolve('y');
-        if (q.includes('Key name')) return Promise.resolve('my-key');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).toContain('test-key-123');
-    });
-
-    it('handles API key creation failure gracefully', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockRejectedValueOnce(new Error('Failed')) // API key creation fails
-        .mockResolvedValue({ ok: true }); // subsequent calls
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Create a dashboard API key')) return Promise.resolve('y');
-        if (q.includes('Key name')) return Promise.resolve('my-key');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).toContain('Could not create dashboard API key');
-    });
-
-    it('skips API key creation when user answers n', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValue({ ok: true }); // subsequent calls
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Create a dashboard API key')) return Promise.resolve('n');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).toContain('Skipping dashboard API key');
-    });
-
-    it('applies security policy via API when server reachable and policy changed', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValue({ ok: true }); // all subsequent calls including PATCH
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Allow File System Access')) return Promise.resolve('y');
-        if (q.includes('Apply these settings')) return Promise.resolve('y');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).toContain('Security policy updated');
-    });
-
-    it('skips security policy when user answers skip', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockResolvedValue({ ok: true }); // all subsequent calls
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Allow File System Access')) return Promise.resolve('y');
-        if (q.includes('Apply these settings')) return Promise.resolve('skip');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).not.toContain('Security policy updated');
-    });
-
-    it('handles security policy API failure gracefully', async () => {
-      mockApiCall
-        .mockResolvedValueOnce({ ok: true }) // health check
-        .mockRejectedValueOnce(new Error('PATCH failed')) // security policy fails
-        .mockResolvedValue({ ok: true }); // subsequent calls
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Allow Network')) return Promise.resolve('y');
-        if (q.includes('Apply these settings')) return Promise.resolve('y');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      expect(out).toContain('Could not update security policy');
-    });
-
-    it('prompts for ollama base URL when provider is ollama', async () => {
-      mockPromptChoice.mockImplementation(
-        (_rl: any, q: string, choices: string[], defIdx: number) => {
-          if (q.includes('AI provider')) return Promise.resolve('ollama');
-          return Promise.resolve(choices[defIdx]);
-        }
+    it('says why a step failed, and fails', async () => {
+      answer({});
+      const { code, out, err } = await init(['--token', 'jwt'], ({ path }) =>
+        path === '/health' ? {} : gatewayError(403, 'Forbidden', 'Admin role required')
       );
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      // Should have prompted for Ollama base URL
-      const ollamaPrompt = mockPrompt.mock.calls.find((c: unknown[]) =>
-        (c[1] as string).includes('Ollama base URL')
-      );
-      expect(ollamaPrompt).toBeTruthy();
-    });
-
-    it('prompts for API key when provider has apiKeyEnv', async () => {
-      mockPromptChoice.mockImplementation(
-        (_rl: any, q: string, choices: string[], defIdx: number) => {
-          if (q.includes('AI provider')) return Promise.resolve('openai');
-          return Promise.resolve(choices[defIdx]);
-        }
-      );
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const apiKeyPrompt = mockPrompt.mock.calls.find((c: unknown[]) =>
-        (c[1] as string).includes('openai API key')
-      );
-      expect(apiKeyPrompt).toBeTruthy();
-    });
-
-    it('does not write provider API key to .env (stored via secrets API)', async () => {
-      mockPromptChoice.mockImplementation(
-        (_rl: any, q: string, choices: string[], defIdx: number) => {
-          if (q.includes('AI provider')) return Promise.resolve('openai');
-          return Promise.resolve(choices[defIdx]);
-        }
-      );
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('openai API key')) return Promise.resolve('sk-test123');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const envWrite = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === '.env'
-      );
-      // Provider key should NOT be in .env — it's stored via secrets API
-      expect(envWrite?.[1]).not.toContain('sk-test123');
-    });
-
-    it('prompts for postgresql DATABASE_URL when postgresql is selected', async () => {
-      mockPromptChoice.mockImplementation(
-        (_rl: any, q: string, choices: string[], defIdx: number) => {
-          if (q.includes('Database backend')) return Promise.resolve('postgresql');
-          return Promise.resolve(choices[defIdx]);
-        }
-      );
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const dbPrompt = mockPrompt.mock.calls.find((c: unknown[]) =>
-        (c[1] as string).includes('DATABASE_URL')
-      );
-      expect(dbPrompt).toBeTruthy();
-    });
-
-    it('writes DATABASE_URL to .env when postgresql is selected', async () => {
-      mockPromptChoice.mockImplementation(
-        (_rl: any, q: string, choices: string[], defIdx: number) => {
-          if (q.includes('Database backend')) return Promise.resolve('postgresql');
-          return Promise.resolve(choices[defIdx]);
-        }
-      );
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('DATABASE_URL')) return Promise.resolve('postgresql://user:pass@db:5432/sy');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const envWrite = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === '.env'
-      );
-      expect(envWrite?.[1]).toContain('DATABASE_URL=postgresql://user:pass@db:5432/sy');
-    });
-
-    it('skips .env file write when user declines', async () => {
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Write .env file')) return Promise.resolve('n');
-        return Promise.resolve(def);
-      });
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const envCalls = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.filter(
-        (c: string[]) => c[0] === '.env'
-      );
-      expect(envCalls).toHaveLength(0);
-    });
-
-    it('skips key generation when user declines', async () => {
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Generate security keys')) return Promise.resolve('n');
-        return Promise.resolve(def);
-      });
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      expect(mockGenerateSecretKey).not.toHaveBeenCalled();
-    });
-
-    it('clamps port to valid range', async () => {
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Gateway port')) return Promise.resolve('999');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      if (yamlCall) {
-        const yaml = yamlCall[1] as string;
-        // Port should be clamped to minimum 1024
-        expect(yaml).toContain('port: 1024');
-      }
-    });
-
-    it('clamps port to max 65535', async () => {
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Gateway port')) return Promise.resolve('99999');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      if (yamlCall) {
-        const yaml = yamlCall[1] as string;
-        expect(yaml).toContain('port: 65535');
-      }
-    });
-
-    it('uses default port on non-numeric input', async () => {
-      mockPrompt.mockImplementation((_rl: any, q: string, def: string) => {
-        if (q.includes('Gateway port')) return Promise.resolve('abc');
-        return Promise.resolve(def);
-      });
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      if (yamlCall) {
-        const yaml = yamlCall[1] as string;
-        expect(yaml).toContain('port: 18789');
-      }
-    });
-
-    it('env-only interactive mode uses 2 steps', async () => {
-      const ctx = makeCtx(['--env-only']);
-      mockExistsSync.mockReturnValue(false);
-      await initCommand.run(ctx as any);
-      const out = ctx.out.join('');
-      // Should show step 1/2 and 2/2 (not 1/5 and 2/5)
-      expect(out).toContain('[1/2]');
-      expect(out).toContain('[2/2]');
-    });
-
-    it('writes ollama baseUrl in yaml when ollama is selected', async () => {
-      mockPromptChoice.mockImplementation(
-        (_rl: any, q: string, choices: string[], defIdx: number) => {
-          if (q.includes('AI provider')) return Promise.resolve('ollama');
-          return Promise.resolve(choices[defIdx]);
-        }
-      );
-      mockExistsSync.mockReturnValue(false);
-      const ctx = makeCtx([]);
-      await initCommand.run(ctx as any);
-      const yamlCall = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.find(
-        (c: string[]) => c[0] === 'secureyeoman.yaml'
-      );
-      if (yamlCall) {
-        const yaml = yamlCall[1] as string;
-        expect(yaml).toContain('baseUrl: "http://localhost:11434"');
-      }
+      expect(code).toBe(1);
+      expect(err).toContain('Security policy failed: Admin role required (HTTP 403)');
+      expect(err).toContain('Agent "FRIDAY" failed: Admin role required (HTTP 403)');
+      expect(out).not.toContain('Setup complete');
     });
   });
 
   describe('--vault', () => {
-    beforeEach(() => {
-      mockVaultSet.mockResolvedValue(undefined);
-    });
-
-    it('requires --vault-token or VAULT_TOKEN', async () => {
-      delete process.env.VAULT_TOKEN;
-      const ctx = makeCtx(['--non-interactive', '--vault']);
-      const code = await initCommand.run(ctx as any);
+    it('needs a token, and says so before it asks anything', async () => {
+      const questions = answer({});
+      const { code, err } = await init(['--vault']);
       expect(code).toBe(1);
-      expect(ctx.out.join('')).toContain('requires a token');
+      expect(err).toContain('--vault requires a token');
+      expect(questions).toEqual([]);
     });
 
-    it('pushes all keys to Vault when token is provided', async () => {
-      process.env.VAULT_TOKEN = 'test-token';
-      const ctx = makeCtx(['--non-interactive', '--vault']);
-      const code = await initCommand.run(ctx as any);
+    it('stores the secrets under the names of their variables', async () => {
+      answer({ 'openai API key': 'sk-1', 'AI provider?': '2', 'PostgreSQL password': 'pw' });
+      const { code, out } = await init(['--vault', '--vault-token', 'hvs.1']);
       expect(code).toBe(0);
-      expect(mockVaultSet).toHaveBeenCalledTimes(5);
-      expect(mockVaultSet).toHaveBeenCalledWith(
-        'secureyeoman/SECUREYEOMAN_ADMIN_PASSWORD',
-        expect.any(String)
+      const stored = Object.fromEntries(mockVaultSet.mock.calls as [string, string][]);
+      expect(Object.keys(stored).sort()).toEqual(
+        [
+          'DATABASE_URL',
+          'OPENAI_API_KEY',
+          'SECUREYEOMAN_ADMIN_PASSWORD',
+          'SECUREYEOMAN_ENCRYPTION_KEY',
+          'SECUREYEOMAN_SIGNING_KEY',
+          'SECUREYEOMAN_TOKEN_SECRET',
+          'SECUREYEOMAN_WEBHOOK_SECRET',
+        ].map((name) => `secureyeoman/${name}`)
       );
-      expect(mockVaultSet).toHaveBeenCalledWith(
-        'secureyeoman/SECUREYEOMAN_SIGNING_KEY',
-        expect.any(String)
-      );
-      expect(mockVaultSet).toHaveBeenCalledWith(
-        'secureyeoman/SECUREYEOMAN_WEBHOOK_SECRET',
-        expect.any(String)
-      );
-      delete process.env.VAULT_TOKEN;
+      expect(existsSync('.env')).toBe(false);
+      expect(out).toContain('The server does not fetch these from Vault');
+      expect(out).not.toMatch(/sk-1|:pw@/);
     });
 
-    it('does not write .env when --vault is used', async () => {
-      process.env.VAULT_TOKEN = 'test-token';
-      const ctx = makeCtx(['--non-interactive', '--vault']);
-      await initCommand.run(ctx as any);
-      const envCalls = (mockWriteFileSync as ReturnType<typeof vi.fn>).mock.calls.filter(
-        (c: string[]) => c[0] === '.env'
-      );
-      expect(envCalls).toHaveLength(0);
-      delete process.env.VAULT_TOKEN;
+    it('keeps the generated keys that Vault has, and replaces what the user entered', async () => {
+      mockVaultHas.mockResolvedValue(true);
+      answer({ 'anthropic API key': 'sk-2' });
+      const { code, out } = await init(['--vault', '--vault-token', 'hvs.1']);
+      expect(code).toBe(0);
+      expect(mockVaultSet.mock.calls.map(([key]) => key as string)).toEqual([
+        'secureyeoman/DATABASE_URL',
+        'secureyeoman/ANTHROPIC_API_KEY',
+      ]);
+      expect(out).toContain('secureyeoman/SECUREYEOMAN_ADMIN_PASSWORD is already set');
     });
 
-    it('reports error when Vault write fails', async () => {
-      process.env.VAULT_TOKEN = 'test-token';
-      mockVaultSet.mockRejectedValue(new Error('Vault unreachable'));
-      const ctx = makeCtx(['--non-interactive', '--vault']);
-      const code = await initCommand.run(ctx as any);
+    it('fails when a key cannot be stored', async () => {
+      mockVaultSet.mockRejectedValue(new Error('permission denied'));
+      const { code, err } = await init(['--non-interactive', '--vault', '--vault-token', 'hvs.1']);
       expect(code).toBe(1);
-      expect(ctx.out.join('')).toContain('Vault unreachable');
-      delete process.env.VAULT_TOKEN;
-    });
-
-    it('includes --vault in help text', async () => {
-      const ctx = makeCtx(['--help']);
-      await initCommand.run(ctx as any);
-      expect(ctx.out.join('')).toContain('--vault');
-      expect(ctx.out.join('')).toContain('--vault-addr');
-      expect(ctx.out.join('')).toContain('--vault-token');
+      expect(err).toContain('permission denied');
     });
   });
 });

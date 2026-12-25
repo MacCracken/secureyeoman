@@ -11,28 +11,16 @@ export function registerConfigResources(server: McpServer, client: CoreApiClient
     'secureyeoman://config/current',
     { description: 'Current config (secrets redacted)', mimeType: 'application/json' },
     async () => {
-      try {
-        const result = await client.get('/api/v1/soul/config');
-        return {
-          contents: [
-            {
-              uri: 'secureyeoman://config/current',
-              mimeType: 'application/json',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      } catch {
-        return {
-          contents: [
-            {
-              uri: 'secureyeoman://config/current',
-              mimeType: 'application/json',
-              text: JSON.stringify({ error: 'Config unavailable' }),
-            },
-          ],
-        };
-      }
+      const result = await client.get('/api/v1/soul/config');
+      return {
+        contents: [
+          {
+            uri: 'secureyeoman://config/current',
+            mimeType: 'application/json',
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
     }
   );
 }

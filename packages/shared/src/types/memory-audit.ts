@@ -73,7 +73,7 @@ export type MaintenanceSummary = z.infer<typeof MaintenanceSummarySchema>;
 // ─── Report & Archive ──────────────────────────────────────────
 
 export const MemoryAuditReportSchema = z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   tenantId: z.string(),
   personalityId: z.string().nullable(),
   scope: MemoryAuditScopeSchema,
@@ -92,13 +92,15 @@ export const MemoryAuditReportSchema = z.object({
 export type MemoryAuditReport = z.infer<typeof MemoryAuditReportSchema>;
 
 export const MemoryArchiveEntrySchema = z.object({
-  id: z.string().uuid(),
-  originalMemoryId: z.string().uuid(),
+  id: z.guid(),
+  originalMemoryId: z.guid(),
+  /** Whose memory it was; null for one that all personalities share */
+  personalityId: z.string().nullable(),
   originalContent: z.string(),
   originalImportance: z.number(),
   originalContext: z.record(z.string(), z.unknown()).default({}),
   transformType: MemoryTransformTypeSchema,
-  auditReportId: z.string().uuid().nullable(),
+  auditReportId: z.guid().nullable(),
   archivedAt: z.number(),
   tenantId: z.string(),
 });
@@ -121,7 +123,7 @@ export const MemoryAuditPolicySchema = z
     maxMemoriesPerPersonality: z.number().int().min(100).max(100000).default(10000),
     model: z.string().nullable().default(null),
   })
-  .default({});
+  .prefault({});
 export type MemoryAuditPolicy = z.infer<typeof MemoryAuditPolicySchema>;
 
 // ─── Health Metrics ────────────────────────────────────────────
@@ -133,9 +135,14 @@ export const MemoryHealthMetricsSchema = z.object({
   avgImportance: z.number(),
   expiringWithin7Days: z.number(),
   lowImportanceRatio: z.number(),
+  /** Memories whose text the same personality holds already, but for case and spaces */
   duplicateEstimate: z.number(),
   lastAuditAt: z.number().nullable(),
   lastAuditScope: MemoryAuditScopeSchema.nullable(),
+  /**
+   * Memories that audits replaced by a summary, as far as the originals are kept. Those of
+   * audits by 0.5.5 and before do not say whose they were, and only count in the figure for all
+   */
   compressionSavings: z.number(),
 });
 export type MemoryHealthMetrics = z.infer<typeof MemoryHealthMetricsSchema>;

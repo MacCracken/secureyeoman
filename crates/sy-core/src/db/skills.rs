@@ -379,12 +379,24 @@ pub async fn reject_skill(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> 
     Ok(result.rows_affected() > 0)
 }
 
+/// Delete a skill. `false` if it does not exist. The last copy of a catalog
+/// item takes the catalog's installed flag with it.
 pub async fn delete_skill(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM brain.skills WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
+    let mut tx = pool.begin().await?;
+    super::marketplace::lock_items_of_skill(&mut tx, id).await?;
+    let deleted: Option<(String, String)> =
+        sqlx::query_as("DELETE FROM brain.skills WHERE id = $1 RETURNING name, source")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((name, source)) = deleted else {
+        return Ok(false);
+    };
+    if matches!(source.as_str(), "marketplace" | "community") {
+        super::marketplace::clear_flag_if_unused(&mut tx, &name, &source).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 fn now_ms() -> i64 {

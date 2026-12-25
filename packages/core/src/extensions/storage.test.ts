@@ -16,7 +16,6 @@ const extRow = {
   version: '1.0.0',
   hooks: JSON.stringify([{ point: 'message.received', semantics: 'observe', priority: 100 }]),
   created_at: '2024-01-01T00:00:00Z',
-  updated_at: '2024-01-01T00:00:00Z',
 };
 
 const hookRow = {
@@ -35,7 +34,6 @@ const webhookRow = {
   secret: null,
   enabled: true,
   created_at: '2024-01-01T00:00:00Z',
-  updated_at: '2024-01-01T00:00:00Z',
 };
 
 describe('ExtensionStorage', () => {

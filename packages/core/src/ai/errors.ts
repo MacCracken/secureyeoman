@@ -59,6 +59,18 @@ export class TokenLimitError extends AIProviderError {
   }
 }
 
+/** The provider answered, but its safety system declined the request. */
+export class RefusalError extends AIProviderError {
+  constructor(provider: string, reason?: string) {
+    super(`The model declined to answer this request${reason ? `: ${reason}` : ''}`, {
+      provider,
+      code: 'REFUSED',
+      recoverable: false,
+    });
+    this.name = 'RefusalError';
+  }
+}
+
 export class InvalidResponseError extends AIProviderError {
   constructor(provider: string, detail: string, cause?: Error) {
     super(`Invalid response from ${provider}: ${detail}`, {

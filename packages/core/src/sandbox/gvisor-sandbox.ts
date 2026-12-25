@@ -1,120 +1,55 @@
 /**
- * GVisorSandbox — gVisor (runsc) based sandbox execution.
+ * GVisorSandbox — runs a task in a gVisor (`runsc`) container.
  *
- * Executes task functions inside a gVisor sandbox via `runsc` OCI runtime.
- * Provides hardware-level isolation by intercepting system calls in userspace.
+ * gVisor answers the system calls of the task with a kernel of its own in user space, so the
+ * task does not reach the kernel of the host. The container has the interpreter of the gateway,
+ * the system libraries and the paths of the options, and nothing else of the host.
  *
- * Requirements:
- * - `runsc` binary installed and accessible in PATH
- * - Linux only (gVisor does not support macOS/Windows)
- * - Root or appropriate capabilities for container runtime
- *
- * Falls back to NoopSandbox if runsc is not available.
+ * Linux only. Without root, or where the cgroups are out of reach, as in most containers, runsc
+ * cannot limit the memory. A task is refused when runsc is missing; it never runs without gVisor
+ * instead.
  */
 
-import { execFileSync, execFile } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
-import type {
-  Sandbox,
-  SandboxCapabilities,
-  SandboxOptions,
-  SandboxResult,
-  SandboxViolation,
-} from './types.js';
+import {
+  buildTaskScript,
+  canUseCgroups,
+  findProgram,
+  hostInterpreter,
+  refused,
+  runTaskProcess,
+  taskEnvironment,
+} from './task-process.js';
+import type { Sandbox, SandboxCapabilities, SandboxOptions, SandboxResult } from './types.js';
 
 export interface GVisorSandboxOptions {
   /** Path to runsc binary. Default: auto-detect from PATH. */
   runscPath?: string;
-  /** gVisor platform: ptrace or kvm. Default: ptrace. */
-  platform?: 'ptrace' | 'kvm';
-  /** Enable network inside the sandbox. Default: false. */
+  /** gVisor platform. Default: the default of the installed runsc. */
+  platform?: 'systrap' | 'ptrace' | 'kvm';
+  /** Set to false to keep every task off the network, whatever its options say. */
   networkEnabled?: boolean;
-  /** Root directory for gVisor container state. Default: /tmp/secureyeoman-gvisor. */
-  stateRoot?: string;
 }
 
+const LIBRARY_DIRS = ['/lib', '/lib64', '/usr/lib', '/usr/lib64'];
+const NETWORK_FILES = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf'];
+
 export class GVisorSandbox implements Sandbox {
-  private logger: SecureLogger | null = null;
-  private runscBinary: string | null = null;
-  private available: boolean | null = null;
   private readonly opts: GVisorSandboxOptions;
 
   constructor(opts?: GVisorSandboxOptions) {
     this.opts = opts ?? {};
   }
 
-  private getLogger(): SecureLogger {
-    if (!this.logger) {
-      try {
-        this.logger = getLogger().child({ component: 'GVisorSandbox' });
-      } catch {
-        return createNoopLogger();
-      }
-    }
-    return this.logger;
-  }
-
-  /**
-   * Detect the runsc binary path.
-   */
-  private detectRunsc(): string | null {
-    if (this.runscBinary !== null) return this.runscBinary;
-
-    const explicit = this.opts.runscPath;
-    if (explicit) {
-      try {
-        execFileSync(explicit, ['--version'], { stdio: 'pipe', timeout: 5000 });
-        this.runscBinary = explicit;
-        return explicit;
-      } catch {
-        this.runscBinary = '';
-        return null;
-      }
-    }
-
-    try {
-      const which = execFileSync('which', ['runsc'], {
-        encoding: 'utf-8',
-        stdio: 'pipe',
-        timeout: 5000,
-      }).trim();
-      if (which) {
-        this.runscBinary = which;
-        return which;
-      }
-    } catch {
-      // not in PATH
-    }
-
-    // Common install locations
-    const candidates = ['/usr/local/bin/runsc', '/usr/bin/runsc'];
-    for (const c of candidates) {
-      try {
-        execFileSync(c, ['--version'], { stdio: 'pipe', timeout: 5000 });
-        this.runscBinary = c;
-        return c;
-      } catch {
-        continue;
-      }
-    }
-
-    this.runscBinary = '';
-    return null;
+  private findRunsc(): string | null {
+    return findProgram(this.opts.runscPath ?? 'runsc');
   }
 
   isAvailable(): boolean {
-    if (this.available !== null) return this.available;
-
-    if (process.platform !== 'linux') {
-      this.available = false;
-      return false;
-    }
-
-    this.available = this.detectRunsc() !== null;
-    return this.available;
+    return process.platform === 'linux' && this.findRunsc() !== null;
   }
 
   getCapabilities(): SandboxCapabilities {
@@ -129,301 +64,123 @@ export class GVisorSandbox implements Sandbox {
   }
 
   async run<T>(fn: () => Promise<T>, opts?: SandboxOptions): Promise<SandboxResult<T>> {
-    const runsc = this.detectRunsc();
-    if (!runsc) {
-      this.getLogger().warn('runsc not found, executing without gVisor isolation');
-      return this.runFallback(fn, opts);
-    }
+    const runsc = this.findRunsc();
+    if (process.platform !== 'linux' || !runsc) return refused('gVisor', 'runsc is not installed');
 
-    const startTime = Date.now();
-    const violations: SandboxViolation[] = [];
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'sy-gvisor-'));
-    const containerId = `sy-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const bundle = mkdtempSync(path.join(os.tmpdir(), 'sy-gvisor-'));
+    const containerId = path.basename(bundle);
+    const network = this.opts.networkEnabled !== false && opts?.network?.allowed === true;
+    const globalArgs = [
+      // root uses the state directory of runsc, others cannot write there
+      ...(process.getuid?.() === 0 ? [] : ['--rootless', `--root=${path.join(bundle, 'state')}`]),
+      ...(this.opts.platform ? [`--platform=${this.opts.platform}`] : []),
+      `--network=${network ? 'host' : 'none'}`,
+      ...(canUseCgroups() ? [] : ['--ignore-cgroups']),
+    ];
 
-    try {
-      // Build the OCI bundle
-      const rootfsDir = path.join(tmpDir, 'rootfs');
-      mkdirSync(rootfsDir, { recursive: true });
-
-      // Write the task script
-      const taskScript = `
-const fn = ${fn.toString()};
-(async () => {
-  try {
-    const result = await fn();
-    process.stdout.write(JSON.stringify({ success: true, result }));
-  } catch (err) {
-    process.stdout.write(JSON.stringify({
-      success: false,
-      error: err instanceof Error ? err.message : String(err),
-    }));
-  }
-})();
-`;
-      const scriptPath = path.join(rootfsDir, 'task.mjs');
-      writeFileSync(scriptPath, taskScript);
-
-      // Build OCI config
-      const ociConfig = this.buildOCIConfig(opts, scriptPath);
-      writeFileSync(path.join(tmpDir, 'config.json'), JSON.stringify(ociConfig, null, 2));
-
-      const stateRoot = this.opts.stateRoot ?? path.join(os.tmpdir(), 'secureyeoman-gvisor');
-      // Validate stateRoot is absolute and under tmpdir to prevent path manipulation
-      if (!path.isAbsolute(stateRoot) || stateRoot.includes('..')) {
-        return {
-          success: false,
-          error: new Error('stateRoot must be an absolute path without traversal'),
-          resourceUsage: { memoryPeakMb: 0, cpuTimeMs: 0 },
-          violations: [],
-        };
-      }
-      mkdirSync(stateRoot, { recursive: true });
-
-      const timeoutMs = opts?.timeoutMs ?? 30000;
-
-      // Execute via runsc
-      const result = await new Promise<SandboxResult<T>>((resolve) => {
-        const args = [
-          `--root=${stateRoot}`,
-          `--platform=${this.opts.platform ?? 'ptrace'}`,
-          ...(this.opts.networkEnabled === false || !opts?.network?.allowed
-            ? ['--network=none']
-            : []),
-          'run',
-          '--bundle',
-          tmpDir,
-          containerId,
-        ];
-
-        const timer = setTimeout(() => {
-          // Kill the container on timeout
-          try {
-            execFileSync(runsc, [`--root=${stateRoot}`, 'kill', containerId, 'SIGKILL'], {
-              stdio: 'pipe',
-              timeout: 5000,
-            });
-          } catch {
-            // container may already be gone
-          }
-          resolve({
-            success: false,
-            error: new Error(`gVisor execution timed out after ${timeoutMs}ms`),
-            resourceUsage: { memoryPeakMb: 0, cpuTimeMs: timeoutMs },
-            violations: [
-              { type: 'resource', description: 'Execution timeout', timestamp: Date.now() },
-            ],
-          });
-        }, timeoutMs);
-
-        let stdout = '';
-        let _stderr = '';
-
-        const child = execFile(
-          runsc,
-          args,
-          {
-            timeout: timeoutMs + 5000, // buffer beyond our manual timeout
-            maxBuffer: 10 * 1024 * 1024,
-          },
-          (err, stdoutBuf, stderrBuf) => {
-            clearTimeout(timer);
-            stdout = stdoutBuf;
-            _stderr = stderrBuf;
-
-            const endTime = Date.now();
-            const cpuTimeMs = endTime - startTime;
-
-            if (err) {
-              this.getLogger().warn(`gVisor execution failed: ${err.message}`);
-              violations.push({
-                type: 'syscall',
-                description: `gVisor execution error: ${err.message}`,
-                timestamp: Date.now(),
-              });
-              resolve({
-                success: false,
-                error: new Error(err.message),
-                resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                violations,
-              });
-              return;
-            }
-
-            try {
-              const parsed = JSON.parse(stdout);
-              if (parsed.success) {
-                resolve({
-                  success: true,
-                  result: parsed.result as T,
-                  resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                  violations,
-                });
-              } else {
-                resolve({
-                  success: false,
-                  error: new Error(parsed.error ?? 'Task failed in gVisor sandbox'),
-                  resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                  violations,
-                });
-              }
-            } catch {
-              resolve({
-                success: false,
-                error: new Error(`Failed to parse gVisor output: ${stdout.slice(0, 200)}`),
-                resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                violations,
-              });
-            }
-          }
-        );
-
-        // Log stderr violations (gVisor security events)
-        child.stderr?.on('data', (chunk: Buffer) => {
-          const line = chunk.toString();
-          if (line.includes('DENIED') || line.includes('violation')) {
-            violations.push({
-              type: 'syscall',
-              description: line.trim(),
-              timestamp: Date.now(),
-            });
-          }
-        });
-      });
-
-      // Cleanup container state
+    const cleanUp = () => {
       try {
-        execFileSync(runsc, [`--root=${stateRoot}`, 'delete', '--force', containerId], {
+        // Also ends a container that ran into its time limit: it is not a child of `runsc run`
+        execFileSync(runsc, [...globalArgs, 'delete', '--force', containerId], {
           stdio: 'pipe',
           timeout: 10000,
         });
       } catch {
-        // Best effort cleanup
+        // The container was never created
       }
+      rmSync(bundle, { recursive: true, force: true });
+    };
 
-      return result;
+    try {
+      mkdirSync(path.join(bundle, 'rootfs'));
+      writeFileSync(path.join(bundle, 'rootfs', 'task.mjs'), buildTaskScript(fn));
+      writeFileSync(
+        path.join(bundle, 'config.json'),
+        JSON.stringify(this.buildOCIConfig(containerId, network, opts))
+      );
+      return await runTaskProcess<T>({
+        technology: 'gVisor',
+        command: runsc,
+        args: [...globalArgs, 'run', '--bundle', bundle, containerId],
+        timeoutMs: opts?.timeoutMs ?? 30000,
+        onGatewayExit: cleanUp,
+      });
     } finally {
-      // Cleanup temp directory
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // best effort
-      }
+      cleanUp();
     }
   }
 
   /**
    * Build a minimal OCI runtime config for the task.
    */
-  private buildOCIConfig(opts?: SandboxOptions, scriptPath?: string): Record<string, unknown> {
-    const readPaths = opts?.filesystem?.readPaths ?? ['/usr', '/lib', '/lib64', '/etc/ssl'];
-    const writePaths = opts?.filesystem?.writePaths ?? ['/tmp'];
-    const maxMemoryBytes = (opts?.resources?.maxMemoryMb ?? 512) * 1024 * 1024;
-
-    const mounts = [
-      { destination: '/proc', type: 'proc', source: 'proc' },
-      {
-        destination: '/tmp',
-        type: 'tmpfs',
-        source: 'tmpfs',
-        options: ['nosuid', 'nodev', 'size=64m'],
-      },
-      // Mount node binary read-only
-      {
-        destination: '/usr/local/bin/node',
-        type: 'bind',
-        source: process.execPath,
-        options: ['rbind', 'ro'],
-      },
-    ];
-
-    // Add read-only mounts for allowed paths
-    for (const rp of readPaths) {
-      mounts.push({
-        destination: rp,
-        type: 'bind',
-        source: rp,
-        options: ['rbind', 'ro'],
-      });
-    }
-
-    // Add writable mounts
-    for (const wp of writePaths) {
-      mounts.push({
-        destination: wp,
-        type: 'bind',
-        source: wp,
-        options: ['rbind', 'rw'],
-      });
-    }
+  private buildOCIConfig(
+    containerId: string,
+    network: boolean,
+    opts?: SandboxOptions
+  ): Record<string, unknown> {
+    const { readPaths = [], writePaths = [], execPaths = [] } = opts?.filesystem ?? {};
+    const interpreter = hostInterpreter();
+    const memoryBytes = (opts?.resources?.maxMemoryMb ?? 512) * 1024 * 1024;
+    const fileBytes = Math.floor((opts?.resources?.maxFileSizeMb ?? 0) * 1024 * 1024);
+    const bind = (source: string, mode: 'ro' | 'rw', destination = source) => ({
+      destination,
+      type: 'bind',
+      source,
+      options: ['rbind', mode],
+    });
+    // runsc refuses to start when the source of a mount does not exist
+    const present = (paths: string[]) => paths.map((p) => path.resolve(p)).filter(existsSync);
 
     return {
       ociVersion: '1.0.2',
       process: {
         terminal: false,
-        user: { uid: 65534, gid: 65534 }, // nobody
-        args: ['/usr/local/bin/node', '--experimental-vm-modules', scriptPath ?? '/task.mjs'],
-        env: ['PATH=/usr/local/bin:/usr/bin:/bin', 'NODE_ENV=production', 'HOME=/tmp'],
-        cwd: '/tmp',
+        // Outside the container this is the user of the gateway: root in here owns the files
+        // of that user and has no capabilities
+        user: { uid: 0, gid: 0 },
+        args: ['/usr/local/bin/node', '/task.mjs'],
+        env: Object.entries(taskEnvironment(interpreter.env)).map(([k, v]) => `${k}=${v}`),
+        cwd: '/',
+        noNewPrivileges: true,
         rlimits: [
-          { type: 'RLIMIT_AS', hard: maxMemoryBytes, soft: maxMemoryBytes },
           { type: 'RLIMIT_NOFILE', hard: 256, soft: 256 },
-          { type: 'RLIMIT_NPROC', hard: 64, soft: 64 },
+          ...(fileBytes ? [{ type: 'RLIMIT_FSIZE', hard: fileBytes, soft: fileBytes }] : []),
         ],
       },
       root: { path: 'rootfs', readonly: true },
       hostname: 'sandbox',
-      mounts,
+      mounts: [
+        { destination: '/proc', type: 'proc', source: 'proc' },
+        {
+          destination: '/tmp',
+          type: 'tmpfs',
+          source: 'tmpfs',
+          options: ['nosuid', 'nodev', 'size=64m'],
+        },
+        ...present(LIBRARY_DIRS).map((p) => bind(p, 'ro')),
+        ...present([...readPaths, ...execPaths]).map((p) => bind(p, 'ro')),
+        ...present(writePaths).map((p) => bind(p, 'rw')),
+        ...(network ? present(NETWORK_FILES).map((p) => bind(p, 'ro')) : []),
+        bind(interpreter.path, 'ro', '/usr/local/bin/node'),
+      ],
       linux: {
+        // Without a path runsc creates no cgroup, and the limits below have no effect
+        cgroupsPath: `/secureyeoman/${containerId}`,
         namespaces: [
           { type: 'pid' },
           { type: 'ipc' },
           { type: 'uts' },
           { type: 'mount' },
-          ...(opts?.network?.allowed ? [] : [{ type: 'network' }]),
+          ...(network ? [] : [{ type: 'network' }]),
         ],
         resources: {
-          memory: { limit: maxMemoryBytes },
+          // "swap" is the sum of both: the same value keeps the task from swapping instead
+          memory: { limit: memoryBytes, swap: memoryBytes },
           cpu: opts?.resources?.maxCpuPercent
             ? { quota: opts.resources.maxCpuPercent * 1000, period: 100000 }
             : undefined,
         },
       },
     };
-  }
-
-  /**
-   * Fallback: run in-process with basic resource tracking when runsc is unavailable.
-   */
-  private async runFallback<T>(
-    fn: () => Promise<T>,
-    _opts?: SandboxOptions
-  ): Promise<SandboxResult<T>> {
-    const startTime = Date.now();
-    const memBefore = process.memoryUsage().heapUsed;
-
-    try {
-      const result = await fn();
-      const endTime = Date.now();
-      const memAfter = process.memoryUsage().heapUsed;
-      return {
-        success: true,
-        result,
-        resourceUsage: {
-          memoryPeakMb: Math.max(memBefore, memAfter) / 1024 / 1024,
-          cpuTimeMs: endTime - startTime,
-        },
-        violations: [],
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-        resourceUsage: {
-          memoryPeakMb: process.memoryUsage().heapUsed / 1024 / 1024,
-          cpuTimeMs: Date.now() - startTime,
-        },
-        violations: [],
-      };
-    }
   }
 }

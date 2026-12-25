@@ -1,14 +1,25 @@
 # Content Guardrails Guide
 
-Content Guardrails enforce output-side content policies on AI responses. They run after ResponseGuard in the chat pipeline, catching PII, off-topic content, toxicity, blocked terms, and unverified citations before responses reach users.
+Content Guardrails enforce content policies on AI responses: PII, blocked terms, off-topic content, toxicity, and unverified citations.
+
+| Guardrail | TypeScript gateway | `sy-core` |
+|-----------|--------------------|-----------|
+| PII detection and redaction | In responses | In requests to the model and in responses |
+| Block list | In responses | In requests to the model and in responses |
+| Topic restrictions, toxicity, grounding | In responses | No: shown as off, and changing them answers 501 |
+
+`sy-core` checks a streamed response before it passes it on. The gateway checks it when it is complete: the reader has already seen it by then, and the checked text is what is saved.
 
 ## Enabling
 
-Set `security.contentGuardrails.enabled: true` in your configuration or toggle it on via the dashboard Security page under "Content Guardrails".
+Use **Administration → Security → Content Guardrails** in the dashboard, or the [API](#api).
+
+- On the gateway they are on by default: PII is redacted, and responses with unverified citations are blocked if [vector memory](#grounding-verification) is on. The defaults can be changed under `security.contentGuardrails` in the config file, as in the examples below.
+- On `sy-core` they are off until you switch them on. They cannot be set in its config file.
 
 ## PII Detection & Redaction
 
-Detects five PII types in AI responses:
+Detects five PII types:
 
 | Type | Example | Redacted As |
 |------|---------|-------------|
@@ -32,7 +43,7 @@ security:
 
 ## Topic Restrictions
 
-Block responses that touch specified topics using keyword-based Jaccard overlap.
+Gateway only. Block responses whose words are nearly the same as those of a topic. The words of the topic are compared with those of the **whole** response, so only very short responses are caught: a response of ten different words that contains "nuclear weapons" has an overlap of 0.2. To keep a phrase out of every response, use the [block list](#custom-block-lists).
 
 ```yaml
 security:
@@ -43,25 +54,22 @@ security:
     topicThreshold: 0.75
 ```
 
-Per-personality additions can extend the global list:
+Per-personality additions, in the `body` of the personality, extend the global list:
 
-```yaml
-body:
-  contentGuardrails:
-    blockedTopicAdditions:
-      - "competitor analysis"
+```json
+{ "body": { "contentGuardrails": { "blockedTopicAdditions": ["competitor analysis"] } } }
 ```
 
 ## Toxicity Filtering
 
-Uses an external HTTP classifier to detect toxic content. Expects `POST` with `{ text }` body and `{ score, categories? }` response.
+Gateway only. Uses an external HTTP classifier to detect toxic content. Without a classifier URL nothing is checked. Expects `POST` with `{ text }` body and `{ score, categories? }` response.
 
 ```yaml
 security:
   contentGuardrails:
     toxicityEnabled: true
     toxicityMode: block      # block | warn | audit_only
-    toxicityClassifierUrl: "https://your-classifier.example.com/classify"   # optional — system operates without it (fail-open)
+    toxicityClassifierUrl: "https://your-classifier.example.com/classify"
     toxicityThreshold: 0.7
 ```
 
@@ -69,7 +77,7 @@ The filter is **fail-open** — if the classifier is unreachable or returns an e
 
 ## Custom Block Lists
 
-Block specific terms or patterns in responses.
+Block specific terms or patterns. A response that contains one is not delivered. On `sy-core`, a request is refused if the last message contains one; in earlier messages it is masked with `[BLOCKED]`.
 
 ```yaml
 security:
@@ -80,13 +88,15 @@ security:
 ```
 
 - Plain strings use word-boundary matching (case-insensitive)
-- Prefix with `regex:` for regex patterns (max 200 characters)
-- Invalid regex patterns are silently skipped
-- Per-personality additions via `blockListAdditions`
+- Prefix with `regex:` for regex patterns
+- Entries can have up to 200 characters on `sy-core`, and patterns up to 200 on the gateway
+- `sy-core` refuses a list with a pattern it cannot use. The gateway silently skips the pattern
+- Per-personality additions via `blockListAdditions` in `body.contentGuardrails`
+- The gateway applies a changed list after a restart
 
 ## Grounding Verification
 
-Verify that quoted citations and "according to" claims exist in the knowledge base.
+Gateway only. Verify that quoted citations and "according to" claims exist in the knowledge base.
 
 ```yaml
 security:
@@ -96,27 +106,25 @@ security:
 ```
 
 - `flag` — appends `[unverified]` to unverified citations
-- `block` — rejects responses containing unverified citations
+- `block` — rejects responses containing unverified citations (default)
 
-Requires a populated knowledge base (see [Knowledge & Memory Guide](./knowledge-memory.md)).
+Requires a populated knowledge base and vector memory (`brain.vector.enabled`, off by default; see [Knowledge & Memory Guide](../ai-and-llm/knowledge-memory.md)). Without vector memory nothing is checked.
 
 ## Audit Trail
 
-All guardrail findings are recorded in the audit chain with:
-- Finding type (pii, block_list, topic, toxicity, grounding)
-- Action taken (block, warn, redact, flag)
-- Content hash (SHA-256) of the triggering text segment
-- Source and personality context
+Findings are recorded in the audit log as `content_guardrail_sync` (PII and block list) and `content_guardrail_async` (topics, toxicity and grounding) events. An entry has the types of the findings, never the text.
 
 ## Dashboard Configuration
 
-The Security page includes a "Content Guardrails" card with:
+**Administration → Security** has a "Content Guardrails" card with:
 - Master enable/disable toggle
 - PII mode selector
 - Toxicity controls (toggle, mode, classifier URL, threshold slider)
 - Block list editor (textarea, one entry per line)
 - Blocked topics editor (textarea, one per line)
 - Grounding controls (toggle, mode selector)
+
+What the server cannot do is shown as not available.
 
 ## API
 

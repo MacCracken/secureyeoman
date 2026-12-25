@@ -21,7 +21,8 @@ vi.mock('../api/client', async (importOriginal) => {
   };
 });
 
-vi.mock('./IntentDocEditor', () => ({
+vi.mock('./IntentDocEditor', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./IntentDocEditor')>()),
   IntentDocEditor: ({ intentId }: { intentId: string }) => (
     <div data-testid="intent-doc-editor">{intentId}</div>
   ),

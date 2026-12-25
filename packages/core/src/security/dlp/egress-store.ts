@@ -40,6 +40,20 @@ export class EgressStore extends PgBaseStorage {
         event.tenantId,
       ]
     );
+    if (event.actionTaken !== 'allowed') {
+      this.publish?.(
+        event.actionTaken === 'blocked' ? 'dlp.blocked' : 'dlp.warned',
+        {
+          egressId: id,
+          destinationType: event.destinationType,
+          classificationLevel: event.classificationLevel,
+          policyId: event.policyId,
+          userId: event.userId,
+          personalityId: event.personalityId,
+        },
+        event.tenantId
+      );
+    }
     return id;
   }
 

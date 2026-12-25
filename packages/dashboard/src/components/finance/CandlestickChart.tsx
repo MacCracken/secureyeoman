@@ -14,6 +14,7 @@ import {
   ResponsiveContainer,
   Cell,
 } from 'recharts';
+import { seriesOrder } from '../../utils/chart-order';
 
 export interface OhlcvPoint {
   date: string;
@@ -33,10 +34,10 @@ interface CandlestickChartProps {
 
 interface ChartRow {
   date: string;
-  bodyLow: number;
-  bodyHeight: number;
-  wickLow: number;
-  wickHigh: number;
+  open: number;
+  close: number;
+  /** Lowest and highest price: what the bar of this row spans on the price axis. */
+  range: [number, number];
   isUp: boolean;
   volume?: number;
   [key: string]: unknown;
@@ -58,7 +59,8 @@ function computeSMA(data: OhlcvPoint[], period: number): (number | null)[] {
 
 const MA_COLORS = ['#f59e0b', '#8b5cf6', '#06b6d4', '#ec4899'];
 
-// Custom bar shape rendering a candle body + wicks
+// Custom bar shape rendering a candle body + wicks. The bar spans low to high, which gives the
+// scale to place open and close on.
 function CandleShape(props: Record<string, unknown>) {
   const { x, y, width, height, payload } = props as {
     x: number;
@@ -70,17 +72,18 @@ function CandleShape(props: Record<string, unknown>) {
   if (!payload) return null;
   const color = payload.isUp ? '#22c55e' : '#ef4444';
   const cx = x + width / 2;
-  // Y-axis maps values via the bodyLow + bodyHeight stacked bars.
-  // But we also need wick lines from high to low.
-  // Since Recharts doesn't natively support this, we draw custom SVG.
+  const [low, high] = payload.range;
+  const yOf = (price: number) => (high > low ? y + ((high - price) / (high - low)) * height : y);
+  const bodyTop = yOf(Math.max(payload.open, payload.close));
+  const bodyBottom = yOf(Math.min(payload.open, payload.close));
   return (
-    <g>
+    <g className="candle">
       <line x1={cx} y1={y} x2={cx} y2={y + height} stroke={color} strokeWidth={1} />
       <rect
         x={x + 1}
-        y={y}
+        y={bodyTop}
         width={Math.max(1, width - 2)}
-        height={Math.max(1, height)}
+        height={Math.max(1, bodyBottom - bodyTop)}
         fill={color}
         rx={1}
       />
@@ -101,10 +104,9 @@ export function CandlestickChart({
       const isUp = d.close >= d.open;
       const row: ChartRow = {
         date: d.date,
-        bodyLow: Math.min(d.open, d.close),
-        bodyHeight: Math.abs(d.close - d.open) || 0.01,
-        wickLow: d.low,
-        wickHigh: d.high,
+        open: d.open,
+        close: d.close,
+        range: [d.low, d.high],
         isUp,
         volume: d.volume,
       };
@@ -124,7 +126,7 @@ export function CandlestickChart({
   return (
     <ResponsiveContainer width="100%" height={height}>
       <ComposedChart data={chartData} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
-        <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+        <CartesianGrid strokeDasharray="3 3" className="stroke-muted" yAxisId="price" />
         <XAxis
           dataKey="date"
           tick={{ fontSize: 10 }}
@@ -139,20 +141,21 @@ export function CandlestickChart({
             borderRadius: '6px',
             fontSize: '12px',
           }}
-          formatter={(value: number, name: string) => {
-            if (name === 'bodyHeight') return [value.toFixed(2), 'Range'];
-            return [value.toFixed(2), name];
+          itemSorter={seriesOrder([
+            'range',
+            'volume',
+            ...movingAverages.map((period) => `sma${period}`),
+          ])}
+          formatter={(value, name) => {
+            if (Array.isArray(value)) {
+              return [value.map((v) => Number(v).toFixed(2)).join(' – '), 'Range'];
+            }
+            return [Number(value).toFixed(2), name];
           }}
         />
 
-        {/* Candle bodies */}
-        <Bar
-          dataKey="bodyHeight"
-          stackId="candle"
-          yAxisId="price"
-          shape={<CandleShape />}
-          isAnimationActive={false}
-        >
+        {/* Candles */}
+        <Bar dataKey="range" yAxisId="price" shape={<CandleShape />} isAnimationActive={false}>
           {chartData.map((row, i) => (
             <Cell key={i} fill={row.isUp ? '#22c55e' : '#ef4444'} />
           ))}

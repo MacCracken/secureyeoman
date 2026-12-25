@@ -1,53 +1,48 @@
-import { describe, it, expect, vi } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { connect, fakeCore } from '../test-support/fake-core.js';
 import { registerKnowledgeResources } from './knowledge-resources.js';
-import type { CoreApiClient } from '../core-client.js';
 
-function mockClient(): CoreApiClient {
-  return {
-    get: vi.fn().mockResolvedValue({ entries: [{ id: '1', content: 'test knowledge' }] }),
-    post: vi.fn().mockResolvedValue({}),
-    delete: vi.fn().mockResolvedValue({}),
-    put: vi.fn().mockResolvedValue({}),
-    healthCheck: vi.fn().mockResolvedValue(true),
-  } as unknown as CoreApiClient;
-}
+const read = async (uri: string, routes: Record<string, unknown>) => {
+  const { client: core, requests } = fakeCore(routes);
+  const { client } = await connect((server) => registerKnowledgeResources(server, core));
+  const { contents } = await client.readResource({ uri });
+  return { content: contents[0] as { mimeType: string; text: string }, requests };
+};
 
-describe('knowledge-resources', () => {
-  it('should register knowledge-all resource', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerKnowledgeResources(server, mockClient())).not.toThrow();
+describe('knowledge resources', () => {
+  afterEach(() => void vi.unstubAllGlobals());
+
+  it('reads the whole knowledge', async () => {
+    const { content } = await read('secureyeoman://knowledge/all', {
+      'GET /api/v1/brain/knowledge': { knowledge: [{ id: 'k1' }] },
+    });
+    expect(content.mimeType).toBe('application/json');
+    expect(JSON.parse(content.text)).toEqual({ knowledge: [{ id: 'k1' }] });
   });
 
-  it('should register knowledge-entry resource template', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    registerKnowledgeResources(server, mockClient());
-    expect(true).toBe(true);
+  it('reads one entry by its id', async () => {
+    const { content } = await read('secureyeoman://knowledge/k1', {
+      'GET /api/v1/brain/knowledge/k1': { knowledge: { id: 'k1', content: 'tea' } },
+    });
+    expect(JSON.parse(content.text)).toEqual({ knowledge: { id: 'k1', content: 'tea' } });
   });
 
-  it('should register both resources without errors', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerKnowledgeResources(server, mockClient())).not.toThrow();
+  it('does not let an id lead to another route', async () => {
+    await expect(
+      read('secureyeoman://knowledge/..%2F..%2Fmcp%2Fservers', {
+        'GET /api/v1/mcp/servers': { servers: ['secret'] },
+      })
+    ).rejects.toThrow('This core does not offer this function');
   });
 
-  it('should set correct metadata for knowledge-all', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    registerKnowledgeResources(server, mockClient());
-    // Resource registered successfully with mimeType: application/json
-    expect(true).toBe(true);
-  });
-
-  it('should handle core client errors', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    const client = mockClient();
-    (client.get as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('Not found'));
-    registerKnowledgeResources(server, client);
-    expect(true).toBe(true);
-  });
-
-  it('should use application/json mimeType', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    registerKnowledgeResources(server, mockClient());
-    expect(true).toBe(true);
+  it('passes the refusal of core on', async () => {
+    await expect(
+      read('secureyeoman://knowledge/k9', {
+        'GET /api/v1/brain/knowledge/k9': Response.json(
+          { error: 'Knowledge entry not found' },
+          { status: 404 }
+        ),
+      })
+    ).rejects.toThrow('Knowledge entry not found');
   });
 });

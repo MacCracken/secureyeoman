@@ -171,4 +171,19 @@ describe('DeveloperPage', () => {
       ).toBeTruthy();
     });
   });
+
+  it('does not call training switched off when the settings could not be loaded', async () => {
+    mockFetchSecurityPolicy.mockRejectedValue(new Error('Too many requests'));
+    render(
+      <MemoryRouter initialEntries={['/developers?tab=training']}>
+        <QueryClientProvider client={createQueryClient()}>
+          <DeveloperPage />
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+    expect(
+      await screen.findByText('Could not load the security settings: Too many requests')
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Training export is disabled/)).not.toBeInTheDocument();
+  });
 });

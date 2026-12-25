@@ -19,13 +19,13 @@ import { dirname, join } from 'node:path';
 import Fastify, { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import fastifyCompress from '@fastify/compress';
 import fastifyMultipart from '@fastify/multipart';
-import fastifyWebsocket from '@fastify/websocket';
+import fastifyWebsocket, { type WebSocket as ServerSocket } from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { WebSocket } from 'ws';
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
 import { type SecureYeoman } from '../secureyeoman.js';
 import type { GatewayConfig } from '@secureyeoman/shared';
-import type { AuthService } from '../security/auth.js';
+import type { AuthService, AuthUser } from '../security/auth.js';
 import { ConnectionLimiter } from '../security/connection-limiter.js';
 import { IpReputationManager, createIpReputationHook } from '../security/ip-reputation.js';
 import { RequestFingerprinter, createFingerprintHook } from '../security/request-fingerprint.js';
@@ -33,10 +33,12 @@ import { LowRateDetector, createLowRateDetectorHook } from '../security/low-rate
 import { BackpressureManager, createBackpressureHook } from '../security/backpressure.js';
 import { createBodyLimitHook } from '../security/body-limit.js';
 import { AdaptiveRateLimiter } from '../security/adaptive-rate-limiter.js';
+import { createRateLimitHook } from '../security/rate-limiter.js';
 import { isPrivateIp, normalizeIp } from '../utils/ip.js';
 import { createAuthHook, createRbacHook } from './auth-middleware.js';
 import { registerAuthRoutes } from './auth-routes.js';
 import { registerOAuthRoutes, OAuthService } from './oauth-routes.js';
+import { OAuthStateStorage } from './oauth-state-storage.js';
 import { OAuthTokenStorage } from './oauth-token-storage.js';
 import { OAuthTokenService } from './oauth-token-service.js';
 import { registerSoulRoutes } from '../soul/soul-routes.js';
@@ -56,10 +58,11 @@ import { registerInlineCompleteRoutes } from '../ai/inline-complete-routes.js';
 import { _clearDynamicCache as clearModelCache } from '../ai/cost-calculator.js';
 import { uuidv7, sha256 } from '../utils/crypto.js';
 import { runWithCorrelationId } from '../utils/correlation-context.js';
-import { Task, TaskType, TaskStatus } from '@secureyeoman/shared';
+import { Task, TaskCreateSchema, TaskType, TaskStatus } from '@secureyeoman/shared';
 import { registerMcpRoutes } from '../mcp/mcp-routes.js';
+import { createActingPersonalityHook } from '../mcp/acting-personality.js';
 import { McpCredentialManager } from '../mcp/credential-manager.js';
-import { requireSecret } from '../config/loader.js';
+import { getDataSecret } from '../security/token-encryption.js';
 // registerReportRoutes, registerDashboardRoutes, registerWorkspaceRoutes — dynamic import (startup optimization)
 import { registerSsoRoutes } from './sso-routes.js';
 // registerExperimentRoutes, registerMarketplaceRoutes — dynamic import (startup optimization)
@@ -94,6 +97,9 @@ import { registerNotificationRoutes } from '../notifications/notification-routes
 // registerAthiRoutes, registerSraRoutes, registerConstitutionalRoutes — dynamic import (startup optimization)
 import { registerTeeRoutes } from '../security/tee-routes.js';
 import { registerDlpRoutes } from '../security/dlp/dlp-routes.js';
+import { PermissionDeniedError } from '../security/rbac.js';
+import { TaskRefusedError } from '../task/executor.js';
+import { EgressMonitor } from '../security/dlp/egress-monitor.js';
 import { registerRotationRoutes } from '../security/rotation/rotation-routes.js';
 import { TeeAttestationVerifier } from '../security/tee-attestation.js';
 import { registerAuditExportRoutes } from '../logging/audit-export-routes.js';
@@ -136,18 +142,23 @@ import { registerWebhookTimelineRoutes } from '../integrations/cicd/webhook-time
 import { registerArtifactoryRoutes } from '../integrations/forge/artifactory/index.js';
 import { registerAdminSettingsRoutes } from './admin-settings-routes.js';
 import { registerAnalyticsRoutes } from '../analytics/analytics-routes.js';
+import type { SandboxManagerConfig } from '../sandbox/manager.js';
 import { registerScanningRoutes } from '../sandbox/scanning/scanning-routes.js';
 import { parsePagination } from '../utils/pagination.js';
 
 interface WebSocketClient {
-  ws: WebSocket;
+  ws: ServerSocket;
   channels: Set<string>;
+  user?: AuthUser;
   userId?: string;
   role?: string;
   lastPong: number;
 }
 
-/** Channel → minimum required RBAC resource:action for WebSocket subscriptions */
+/**
+ * Channel → minimum required RBAC resource:action for WebSocket subscriptions, the one that the
+ * REST route with the same data asks for. A channel that is not here cannot be subscribed to.
+ */
 const CHANNEL_PERMISSIONS: Record<string, { resource: string; action: string }> = {
   metrics: { resource: 'metrics', action: 'read' },
   audit: { resource: 'audit', action: 'read' },
@@ -158,8 +169,38 @@ const CHANNEL_PERMISSIONS: Record<string, { resource: string; action: string }> 
   soul: { resource: 'soul', action: 'read' },
   group_chat: { resource: 'integrations', action: 'read' },
   notifications: { resource: 'notifications', action: 'read' },
-  video_stream: { resource: 'capture', action: 'read' },
+  video_stream: { resource: 'capture.screen', action: 'capture' },
+  gpu: { resource: 'ai', action: 'read' },
+  excalidraw: { resource: 'brain', action: 'read' },
 };
+
+/**
+ * Settings of the security policy that are stored, but that nothing in the gateway reads.
+ * The dashboard shows them as not available instead of a switch without effect.
+ */
+const NOT_ENFORCED_POLICIES = [
+  'sandboxDynamicTools',
+  'sandboxGvisor',
+  'sandboxFirecracker',
+  'sandboxWasm',
+  'sandboxCredentialProxy',
+  'allowAnomalyDetection',
+];
+
+/** What the sandbox can be switched to while the server runs. */
+const SANDBOX_TECHNOLOGIES: readonly SandboxManagerConfig['technology'][] = [
+  'auto',
+  'seccomp',
+  'landlock',
+  'gvisor',
+  'wasm',
+  'sgx',
+  'sev',
+  'firecracker',
+  'agnos',
+  'sy-agnos',
+  'none',
+];
 
 export interface GatewayServerOptions {
   config: GatewayConfig;
@@ -316,6 +357,27 @@ export class GatewayServer {
     return this.logger;
   }
 
+  /**
+   * Where browsers reach this server. `callbacks` is what identity and OAuth providers send
+   * them back to; it differs where the dashboard is served by something else (Vite, a proxy).
+   */
+  private async publicUrls(): Promise<{ base: string; callbacks: string }> {
+    const scheme = this.config.tls.enabled ? 'https' : 'http';
+    const host = this.config.host === '0.0.0.0' ? 'localhost' : this.config.host;
+
+    // System preference → env var → computed default
+    let base = this.config.externalUrl || `${scheme}://${host}:${this.config.port}`;
+    let callbacks = this.config.oauthRedirectBaseUrl ?? '';
+    try {
+      const prefs = this.secureYeoman.getSystemPreferences();
+      base = (await prefs?.get('external_url')) || base;
+      callbacks = (await prefs?.get('oauth_redirect_base_url')) || callbacks;
+    } catch {
+      // System preferences may not be initialized yet — use env/defaults
+    }
+    return { base, callbacks: callbacks || base };
+  }
+
   private async setupMiddleware(): Promise<void> {
     // Register OpenTelemetry tracing plugin (spans + X-Trace-Id header)
     await this.app.register(otelFastifyPlugin);
@@ -396,7 +458,8 @@ export class GatewayServer {
       // CSP (below) is the correct defence against XSS.
       reply.header('X-XSS-Protection', '0');
       reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
-      reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+      // The dashboard, served from here too, records voice.
+      reply.header('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
 
       // Content-Security-Policy — defence-in-depth against XSS.
       // Per-request nonce + 'strict-dynamic' replaces 'unsafe-inline' for script-src.
@@ -487,25 +550,21 @@ export class GatewayServer {
     // the composite pressure score into the backpressure manager.
     {
       const rateLimiter = this.secureYeoman.getRateLimiter();
-      if (rateLimiter && 'createFastifyHook' in rateLimiter) {
-        const securityConfig = this.secureYeoman.getConfig?.()?.security;
-        const adaptiveConfig = securityConfig?.rateLimiting?.adaptive;
-        if (adaptiveConfig?.enabled) {
-          this.adaptiveRateLimiter = new AdaptiveRateLimiter(rateLimiter, adaptiveConfig);
-          // Periodically feed pressure into backpressure manager
-          this.pressureInterval = setInterval(() => {
-            const pressure = this.adaptiveRateLimiter?.getPressure();
-            if (pressure) {
-              this.backpressureManager.setPressure(pressure.composite);
-            }
-          }, adaptiveConfig.sampleIntervalMs ?? 5000);
-          this.pressureInterval.unref();
-        }
-        this.app.addHook(
-          'onRequest',
-          (rateLimiter as import('../security/rate-limiter.js').RateLimiter).createFastifyHook()
-        );
+      const securityConfig = this.secureYeoman.getConfig?.()?.security;
+      const adaptiveConfig = securityConfig?.rateLimiting?.adaptive;
+      if (adaptiveConfig?.enabled) {
+        this.adaptiveRateLimiter = new AdaptiveRateLimiter(rateLimiter, adaptiveConfig);
+        // Periodically feed pressure into backpressure manager
+        this.pressureInterval = setInterval(() => {
+          const pressure = this.adaptiveRateLimiter?.getPressure();
+          if (pressure) {
+            this.backpressureManager.setPressure(pressure.composite);
+          }
+        }, adaptiveConfig.sampleIntervalMs ?? 5000);
+        this.pressureInterval.unref();
       }
+      // It adjusts the rules that are added through it
+      this.app.addHook('onRequest', createRateLimitHook(this.adaptiveRateLimiter ?? rateLimiter));
     }
 
     // Auth + RBAC hooks (after CORS, before routes)
@@ -524,6 +583,9 @@ export class GatewayServer {
         })
       );
     }
+
+    // What a personality starts through a tool of the MCP service runs with its tools
+    this.app.addHook('preHandler', createActingPersonalityHook(this.secureYeoman));
 
     // IP reputation violation recording — feed rate-limit and auth failure signals
     if (this.ipReputationManager) {
@@ -566,7 +628,7 @@ export class GatewayServer {
 
     // Prevent caching of auth responses (tokens, credentials, session data)
     this.app.addHook('onSend', async (request, reply) => {
-      if (request.url.startsWith('/api/v1/auth')) {
+      if (request.routeOptions.url?.startsWith('/api/v1/auth')) {
         void reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, private');
         void reply.header('Pragma', 'no-cache');
       }
@@ -586,13 +648,10 @@ export class GatewayServer {
       const ssoManager = this.secureYeoman.getSsoManager();
       const ssoStorage = this.secureYeoman.getSsoStorage();
       if (ssoManager && ssoStorage) {
-        const scheme = this.config.tls.enabled ? 'https' : 'http';
-        const host = this.config.host === '0.0.0.0' ? 'localhost' : this.config.host;
-        const dashboardUrl = `${scheme}://${host}:${this.config.port}`;
         registerSsoRoutes(this.app, {
           ssoManager,
           ssoStorage,
-          dashboardUrl,
+          dashboardUrl: (await this.publicUrls()).callbacks,
           secureYeoman: this.secureYeoman,
         });
       }
@@ -602,51 +661,21 @@ export class GatewayServer {
 
     // OAuth routes
     if (this.authService) {
-      const oauthService = new OAuthService();
-      const scheme = this.config.tls.enabled ? 'https' : 'http';
-      const defaultBaseUrl = `${scheme}://${this.config.host === '0.0.0.0' ? 'localhost' : this.config.host}:${this.config.port}`;
-
-      // Resolve external URL: system preference → env var → computed default
-      let baseUrl = this.config.externalUrl || defaultBaseUrl;
-      let oauthPublicUrl = this.config.oauthRedirectBaseUrl || undefined;
-      try {
-        const prefs = this.secureYeoman.getSystemPreferences();
-        if (prefs) {
-          const storedExternalUrl = await prefs.get('external_url');
-          if (storedExternalUrl) baseUrl = storedExternalUrl;
-          const storedOauthUrl = await prefs.get('oauth_redirect_base_url');
-          if (storedOauthUrl) oauthPublicUrl = storedOauthUrl;
-        }
-      } catch {
-        // System preferences may not be initialized yet — use env/defaults
-      }
+      const oauthService = new OAuthService({}, new OAuthStateStorage());
+      const urls = await this.publicUrls();
 
       // Unified OAuth token service — persists Google tokens across restarts
-      const oauthTokenStorage = new OAuthTokenStorage();
-      const googleClientId =
-        process.env.GOOGLE_OAUTH_CLIENT_ID ?? process.env.GMAIL_OAUTH_CLIENT_ID;
-      const googleClientSecret =
-        process.env.GOOGLE_OAUTH_CLIENT_SECRET ?? process.env.GMAIL_OAUTH_CLIENT_SECRET;
-      const githubClientId = process.env.GITHUB_OAUTH_CLIENT_ID;
-      const githubClientSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET;
       const oauthTokenService = new OAuthTokenService({
-        storage: oauthTokenStorage,
+        storage: new OAuthTokenStorage(),
         logger: this.logger ?? createNoopLogger(),
-        googleCredentials:
-          googleClientId && googleClientSecret
-            ? { clientId: googleClientId, clientSecret: googleClientSecret }
-            : undefined,
-        githubCredentials:
-          githubClientId && githubClientSecret
-            ? { clientId: githubClientId, clientSecret: githubClientSecret }
-            : undefined,
+        credentials: (provider) => oauthService.getCredentials(provider),
       });
 
       registerOAuthRoutes(this.app, {
         authService: this.authService,
         oauthService,
-        baseUrl,
-        publicUrl: oauthPublicUrl,
+        baseUrl: urls.base,
+        publicUrl: urls.callbacks,
         oauthTokenService,
       });
 
@@ -1035,11 +1064,10 @@ export class GatewayServer {
       const mcpClient = this.secureYeoman.getMcpClientManager();
       const mcpServer = this.secureYeoman.getMcpServer();
       if (mcpStorage && mcpClient && mcpServer) {
-        const tokenSecret = requireSecret(this.config.auth.tokenSecret);
         const credentialManager = new McpCredentialManager(
           mcpStorage,
           this.getLogger(),
-          tokenSecret
+          getDataSecret()
         );
         registerMcpRoutes(this.app, {
           mcpStorage,
@@ -1049,8 +1077,6 @@ export class GatewayServer {
           getNetBoxWriteAllowed: () =>
             this.secureYeoman.getConfig().security.allowNetBoxWrite ?? false,
         });
-        // Register credential manager with security module for TOKEN_SECRET rotation re-encryption
-        this.secureYeoman.setMcpCredentialManager(credentialManager);
         this.getLogger().info('MCP routes registered');
       } else {
         this.getLogger().warn('MCP routes skipped — MCP system not initialized');
@@ -1123,7 +1149,9 @@ export class GatewayServer {
     });
 
     // Terminal routes (always available)
-    registerTerminalRoutes(this.app);
+    registerTerminalRoutes(this.app, {
+      isExecutionAllowed: () => this.secureYeoman.getConfig().security.allowExecution,
+    });
     registerSearchRoutes(this.app);
     registerAnnotationRoutes(this.app, { storage: new InMemoryAnnotationStorage() });
     registerWorktreeRoutes(this.app);
@@ -1415,6 +1443,12 @@ export class GatewayServer {
           classificationStore,
           dlpManager: dlpManager ?? undefined,
           dlpPolicyStore: dlpPolicyStore ?? undefined,
+          egressMonitor: dlpManager
+            ? new EgressMonitor({
+                egressStore: dlpManager.getEgressStore(),
+                logger: this.getLogger(),
+              })
+            : undefined,
           watermarkEngine: watermarkEngine ?? undefined,
           watermarkStore: watermarkStore ?? undefined,
           retentionStore: retentionStore ?? undefined,
@@ -1521,7 +1555,8 @@ export class GatewayServer {
       if (multimodalManager) {
         // Security policy gate: block multimodal requests when disabled
         this.app.addHook('onRequest', async (request, reply) => {
-          if (request.url.startsWith('/api/v1/multimodal/')) {
+          // The route, not the URL as sent, which can be written with escapes
+          if (request.routeOptions.url?.startsWith('/api/v1/multimodal/')) {
             const config = this.secureYeoman.getConfig();
             if (!config.security.allowMultimodal) {
               return sendError(
@@ -1620,7 +1655,7 @@ export class GatewayServer {
       if (browserSessionStorage) {
         // Security policy gate: block browser session requests when disabled
         this.app.addHook('onRequest', async (request, reply) => {
-          if (request.url.startsWith('/api/v1/browser/')) {
+          if (request.routeOptions.url?.startsWith('/api/v1/browser/')) {
             const currentMcpStorage = this.secureYeoman.getMcpStorage();
             const currentCfg = currentMcpStorage ? await currentMcpStorage.getConfig() : null;
             if (!currentCfg?.exposeBrowser) {
@@ -1656,7 +1691,11 @@ export class GatewayServer {
         }
       })();
       if (groupChatStorage && integrationManager) {
-        registerGroupChatRoutes(this.app, { groupChatStorage, integrationManager });
+        registerGroupChatRoutes(this.app, {
+          groupChatStorage,
+          integrationManager,
+          integrationStorage: this.secureYeoman.getIntegrationStorage(),
+        });
         this.getLogger().info('Group chat routes registered');
       }
     } catch (err) {
@@ -1908,16 +1947,16 @@ export class GatewayServer {
       const { registerBreakGlassRoutes } = await import('../security/break-glass-routes.js');
       const { BreakGlassManager } = await import('../security/break-glass.js');
       const { BreakGlassStorage } = await import('../security/break-glass-storage.js');
-      const tokenSecret =
-        this.secureYeoman.getConfig().gateway?.auth?.tokenSecret ?? 'secureyeoman-default';
-      const bgManager = new BreakGlassManager(
-        { tokenSecret },
-        {
-          storage: new BreakGlassStorage(),
-          auditChain: this.secureYeoman.getAuditChain(),
-          logger: this.getLogger(),
-        }
-      );
+      const authService = this.authService;
+      if (!authService) return;
+      const bgManager = new BreakGlassManager({
+        storage: new BreakGlassStorage(),
+        auditChain: this.secureYeoman.getAuditChain(),
+        logger: this.getLogger(),
+        issueToken: (sessionId, expiresAt) =>
+          authService.issueBreakGlassToken(sessionId, expiresAt),
+      });
+      authService.setBreakGlassSessions(bgManager);
       registerBreakGlassRoutes(this.app, {
         breakGlassManager: bgManager,
         secureYeoman: this.secureYeoman,
@@ -1944,15 +1983,23 @@ export class GatewayServer {
       const { registerWebAuthnRoutes } = await import('../security/webauthn-routes.js');
       const { WebAuthnManager } = await import('../security/webauthn.js');
       const { WebAuthnStorage } = await import('../security/webauthn-storage.js');
-      const hostname = this.config.host ?? 'localhost';
-      const port = this.config.port ?? 3000;
+      if (!this.authService) return;
+      // The address in the browser. A passkey belongs to a domain name: browsers refuse an IP
+      // address, so without a public address it is localhost.
+      const { callbacks } = await this.publicUrls();
+      const address = new URL(callbacks);
+      if (address.hostname === '127.0.0.1') address.hostname = 'localhost';
       const webAuthnManager = new WebAuthnManager({
         storage: new WebAuthnStorage(),
         rpName: 'SecureYeoman',
-        rpId: hostname,
-        origin: `http://${hostname}:${port}`,
+        rpId: process.env.SECUREYEOMAN_RP_ID || address.hostname,
+        origin: process.env.SECUREYEOMAN_RP_ORIGIN || address.origin,
       });
-      registerWebAuthnRoutes(this.app, { webAuthnManager, secureYeoman: this.secureYeoman });
+      registerWebAuthnRoutes(this.app, {
+        webAuthnManager,
+        authService: this.authService,
+        secureYeoman: this.secureYeoman,
+      });
     });
 
     // Simulation engine routes — enterprise feature
@@ -1962,9 +2009,7 @@ export class GatewayServer {
       const { TickDriver } = await import('../simulation/tick-driver.js');
       const { MoodEngine } = await import('../simulation/mood-engine.js');
       const { SpatialEngine } = await import('../simulation/spatial-engine.js');
-      const { ExperimentRunner } = await import('../simulation/experiment-runner.js');
-      const { InMemoryExperimentStore } = await import('../simulation/experiment-store.js');
-      const { TrainingExecutor } = await import('../simulation/training-executor.js');
+      const { createExperimentRunner } = await import('../simulation/training-experiments.js');
       const simStore = new SimulationStore();
       const moodEngine = new MoodEngine({ store: simStore, logger: this.getLogger() });
 
@@ -1987,69 +2032,7 @@ export class GatewayServer {
         moodEngine,
       });
 
-      // Bridge autoresearch experiment runner to real training infrastructure
-      const finetuneManager = this.secureYeoman.getFinetuneManager();
-      const evalManager = this.secureYeoman.getEvaluationManager();
-      const registryManager = this.secureYeoman.getExperimentRegistryManager();
-
-      const trainingExecutor = new TrainingExecutor({
-        logger: this.getLogger(),
-        jobLauncher: finetuneManager
-          ? {
-              createJob: (config) => finetuneManager.createJob(config),
-              waitForCompletion: async (jobId, timeoutMs) => {
-                const deadline = Date.now() + timeoutMs;
-                while (Date.now() < deadline) {
-                  const job = await finetuneManager.getJob(jobId);
-                  if (!job) return { status: 'failed', errorMessage: 'Job not found' };
-                  if (job.status === 'complete')
-                    return { status: 'complete', adapterPath: job.adapterPath };
-                  if (job.status === 'failed')
-                    return { status: 'failed', errorMessage: job.errorMessage };
-                  if (job.status === 'cancelled')
-                    return { status: 'failed', errorMessage: 'Job cancelled' };
-                  await new Promise((r) => setTimeout(r, 5000));
-                }
-                return { status: 'failed', errorMessage: 'Timeout waiting for training job' };
-              },
-            }
-          : undefined,
-        evaluator: evalManager
-          ? {
-              evaluate: async (config) => {
-                const result = await evalManager.runEvaluation(config);
-                return { metrics: result.metrics as unknown as Record<string, number> };
-              },
-            }
-          : undefined,
-        tracker: registryManager
-          ? {
-              createExperiment: async (data) => {
-                const exp = await registryManager.createExperiment({
-                  ...data,
-                  status:
-                    (data.status as 'draft' | 'running' | 'completed' | 'failed' | 'archived') ??
-                    'draft',
-                });
-                return { id: exp.id };
-              },
-              updateExperiment: (id, updates) =>
-                registryManager.updateExperiment(id, {
-                  ...updates,
-                  status: updates.status as
-                    'draft' | 'running' | 'completed' | 'failed' | 'archived' | undefined,
-                }),
-              linkEvalRun: (expId, evalRunId, metrics) =>
-                registryManager.linkEvalRun(expId, evalRunId, metrics),
-            }
-          : undefined,
-      });
-
-      const experimentRunner = new ExperimentRunner({
-        store: new InMemoryExperimentStore(),
-        logger: this.getLogger(),
-        executeExperiment: trainingExecutor.createExecutor(),
-      });
+      const experimentRunner = createExperimentRunner(this.secureYeoman, this.getLogger());
       const tickDriver = new TickDriver({ store: simStore, logger: this.getLogger(), moodEngine });
       tickDriver.onTick(spatialEngine.createTickHandler());
       tickDriver.onTick(experimentRunner.createTickHandler());
@@ -2065,27 +2048,27 @@ export class GatewayServer {
       });
     });
 
-    // Standard Prometheus scrape endpoint /metrics (unauthenticated, public)
-    this.app.get('/metrics', async (_request, reply) => {
+    // Prometheus scrape endpoint, and its legacy path. Without a login, as scrapers
+    // expect, and so only for private addresses that connect directly: behind a
+    // reverse proxy every client has the proxy's address.
+    const scrape = async (request: FastifyRequest, reply: FastifyReply) => {
+      const { headers } = request;
+      const proxied = 'x-forwarded-for' in headers || 'forwarded' in headers;
+      if (proxied || !isPrivateIp(request.ip)) {
+        return sendError(reply, 403, 'Metrics are only available from a private network');
+      }
       try {
         const metrics = await this.secureYeoman.getMetrics();
         const text = formatPrometheusMetrics(metrics);
-        return reply.header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8').send(text);
+        return await reply
+          .header('Content-Type', 'text/plain; version=0.0.4; charset=utf-8')
+          .send(text);
       } catch {
         return reply.code(500).send('# Error collecting metrics\n');
       }
-    });
-
-    // Prometheus metrics endpoint (legacy path — also unauthenticated)
-    this.app.get('/prom/metrics', async (_request, reply) => {
-      try {
-        const metrics = await this.secureYeoman.getMetrics();
-        const text = formatPrometheusMetrics(metrics);
-        return reply.type('text/plain; version=0.0.4; charset=utf-8').send(text);
-      } catch {
-        return reply.code(500).send('# Error collecting metrics\n');
-      }
-    });
+    };
+    this.app.get('/metrics', scrape);
+    this.app.get('/prom/metrics', scrape);
 
     // ── Health probes ──────────────────────────────────────────────────────────
     // Three levels following Kubernetes probe conventions:
@@ -2555,22 +2538,31 @@ export class GatewayServer {
             return sendError(reply, 400, 'Task name is required');
           }
 
+          const checked = TaskCreateSchema.safeParse({
+            type,
+            name,
+            description,
+            input,
+            timeoutMs,
+            correlationId,
+            parentTaskId,
+          });
+          if (!checked.success) {
+            const issue = checked.error.issues[0]!;
+            return sendError(reply, 400, `${issue.path.join('.')}: ${issue.message}`);
+          }
+
           if (taskExecutor) {
             try {
-              const executorTask = await taskExecutor.submit(
-                {
-                  type: type as TaskType,
-                  name,
-                  description,
-                  input,
-                  timeoutMs,
-                  correlationId,
-                  parentTaskId,
-                },
-                { userId: 'api', role: 'operator' }
-              );
+              const executorTask = await taskExecutor.submit(checked.data, {
+                userId: request.authUser?.userId ?? 'api',
+                role: request.authUser?.role ?? 'operator',
+                ipAddress: request.ip,
+              });
               return reply.code(201).send(executorTask);
             } catch (err) {
+              if (err instanceof TaskRefusedError) return sendError(reply, err.status, err.message);
+              if (err instanceof PermissionDeniedError) return sendError(reply, 403, err.message);
               this.getLogger().warn({ error: String(err) }, 'Task execution failed');
               return sendError(reply, 500, 'Task execution failed');
             }
@@ -2621,31 +2613,36 @@ export class GatewayServer {
       }
     });
 
-    // Sandbox config — PATCH to update sandbox settings (supports live switching)
+    // Sandbox config — PATCH switches the technology of the running server. The other
+    // settings are read from the config file alone, so a request for one is refused.
     this.app.patch('/api/v1/sandbox/config', async (request, reply) => {
+      const { technology, ...others } = (request.body ?? {}) as Record<string, unknown>;
+      const fixed = Object.keys(others);
+      if (fixed.length > 0) {
+        return sendError(
+          reply,
+          400,
+          'Nothing was changed: only the technology can be switched while the server runs. ' +
+            `Set ${fixed.join(', ')} in security.sandbox of the config file and restart the server.`
+        );
+      }
+      const known = SANDBOX_TECHNOLOGIES.find((t) => t === technology);
+      if (!known) {
+        return sendError(
+          reply,
+          400,
+          `technology must be one of: ${SANDBOX_TECHNOLOGIES.join(', ')}`
+        );
+      }
       try {
-        const body = request.body as Record<string, unknown> | null;
-        if (!body || typeof body !== 'object') {
-          return sendError(reply, 400, 'Request body required');
-        }
         const sandboxManager = this.secureYeoman.getSandboxManager();
-
-        // Live technology switching
-        if (typeof body.technology === 'string') {
-          sandboxManager.switchTechnology(body.technology as any);
-          return {
-            ok: true,
-            message: `Sandbox technology switched to '${body.technology}'. Active immediately.`,
-            status: sandboxManager.getStatus(),
-          };
-        }
-
-        const currentConfig = sandboxManager.getConfig();
+        sandboxManager.switchTechnology(known);
         return {
           ok: true,
-          message: 'Sandbox configuration updated. Restart required for non-technology changes.',
-          current: currentConfig,
-          requested: body,
+          message:
+            `Sandbox technology switched to '${known}'. Active immediately, until the server ` +
+            'restarts: set security.sandbox.technology in the config file to keep it.',
+          status: sandboxManager.getStatus(),
         };
       } catch {
         return sendError(reply, 500, 'Failed to update sandbox config');
@@ -2793,26 +2790,39 @@ export class GatewayServer {
             'secret_access',
             'ai_request',
             'ai_response',
+            // Emergency access is the first thing to look for
+            'break_glass_activated',
+            'break_glass_activation_failed',
+            'autonomy_emergency_stop',
           ];
 
           // Allow the caller to narrow by specific event types; fall back to
           // all known security types when the parameter is omitted.
-          const eventFilter = q.type
-            ? q.type.split(',').filter((t) => SECURITY_EVENT_TYPES.includes(t))
-            : SECURITY_EVENT_TYPES;
+          const list = (value: string) =>
+            value
+              .split(',')
+              .map((v) => v.trim())
+              .filter(Boolean);
+          const eventFilter =
+            q.type === undefined
+              ? SECURITY_EVENT_TYPES
+              : list(q.type).filter((t) => SECURITY_EVENT_TYPES.includes(t));
+          const page = parsePagination(q, { defaultLimit: 50 });
+          // To the query an empty list means "no filter", and that would be the whole audit log
+          if (eventFilter.length === 0) return { events: [], total: 0, ...page };
 
           // Map the optional severity query param to audit "level" values.
           // The audit chain uses levels (warn, error, security) rather than
           // the SecurityEvent severity enum, so this provides a useful filter
           // without requiring a schema change.
-          const levelFilter = q.severity ? q.severity.split(',') : undefined;
+          const levelFilter = q.severity ? list(q.severity) : undefined;
 
           const result = await this.secureYeoman.queryAuditLog({
             event: eventFilter,
             level: levelFilter,
             from: q.from ? Number(q.from) : undefined,
             to: q.to ? Number(q.to) : undefined,
-            ...parsePagination(q, { defaultLimit: 50 }),
+            ...page,
           });
 
           // Return with "events" key for semantic clarity — the dashboard
@@ -2856,6 +2866,7 @@ export class GatewayServer {
         allowDynamicTools: config.security.allowDynamicTools,
         sandboxDynamicTools: config.security.sandboxDynamicTools,
         allowAnomalyDetection: config.security.allowAnomalyDetection,
+        allowSimulation: config.security.allowSimulation,
         sandboxGvisor: config.security.sandboxGvisor,
         sandboxWasm: config.security.sandboxWasm,
         sandboxCredentialProxy: config.security.sandboxCredentialProxy,
@@ -2891,6 +2902,7 @@ export class GatewayServer {
         contentGuardrailsGroundingEnabled:
           config.security.contentGuardrails?.groundingEnabled ?? false,
         contentGuardrailsGroundingMode: config.security.contentGuardrails?.groundingMode ?? 'flag',
+        notEnforced: NOT_ENFORCED_POLICIES,
       };
     });
 
@@ -2915,6 +2927,7 @@ export class GatewayServer {
             allowDynamicTools?: boolean;
             sandboxDynamicTools?: boolean;
             allowAnomalyDetection?: boolean;
+            allowSimulation?: boolean;
             sandboxGvisor?: boolean;
             sandboxWasm?: boolean;
             sandboxCredentialProxy?: boolean;
@@ -2967,6 +2980,7 @@ export class GatewayServer {
             allowDynamicTools,
             sandboxDynamicTools,
             allowAnomalyDetection,
+            allowSimulation,
             sandboxGvisor,
             sandboxWasm,
             sandboxCredentialProxy,
@@ -3015,6 +3029,7 @@ export class GatewayServer {
             allowDynamicTools === undefined &&
             sandboxDynamicTools === undefined &&
             allowAnomalyDetection === undefined &&
+            allowSimulation === undefined &&
             sandboxGvisor === undefined &&
             sandboxWasm === undefined &&
             sandboxCredentialProxy === undefined &&
@@ -3065,6 +3080,7 @@ export class GatewayServer {
             allowDynamicTools,
             sandboxDynamicTools,
             allowAnomalyDetection,
+            allowSimulation,
             sandboxGvisor,
             sandboxWasm,
             sandboxCredentialProxy,
@@ -3130,6 +3146,7 @@ export class GatewayServer {
             allowDynamicTools: config.security.allowDynamicTools,
             sandboxDynamicTools: config.security.sandboxDynamicTools,
             allowAnomalyDetection: config.security.allowAnomalyDetection,
+            allowSimulation: config.security.allowSimulation,
             sandboxGvisor: config.security.sandboxGvisor,
             sandboxWasm: config.security.sandboxWasm,
             sandboxCredentialProxy: config.security.sandboxCredentialProxy,
@@ -3382,10 +3399,15 @@ export class GatewayServer {
           if (maxEntries !== undefined && (maxEntries < 100 || maxEntries > 10_000_000)) {
             return sendError(reply, 400, 'maxEntries must be between 100 and 10,000,000');
           }
-          const deleted = this.secureYeoman.enforceAuditRetention({ maxAgeDays, maxEntries });
+          const deletedCount = await this.secureYeoman.enforceAuditRetention({
+            maxAgeDays,
+            maxEntries,
+            appliedBy: request.authUser?.userId,
+          });
           const stats = await this.secureYeoman.getAuditStats();
-          return { deleted, ...stats };
-        } catch {
+          return { deletedCount, remainingCount: stats.totalEntries, ...stats };
+        } catch (err) {
+          this.getLogger().error({ error: errorToString(err) }, 'Failed to enforce retention');
           return sendError(reply, 500, 'Failed to enforce retention');
         }
       }
@@ -3614,29 +3636,6 @@ export class GatewayServer {
       }
     );
 
-    // ── MCP bootstrap — unauthenticated, internal-network-only ─────────────
-    // MCP service polls this on startup to retrieve its auto-provisioned API key.
-    // The endpoint is in PUBLIC_ROUTES (no auth) but restricted to loopback
-    // and RFC-1918 private networks (Docker bridge / overlay).
-    this.app.get('/api/v1/internal/mcp-bootstrap', async (request, reply) => {
-      const ip = request.ip;
-      if (!isPrivateIp(ip)) {
-        return sendError(reply, 403, 'Bootstrap endpoint is internal-network-only');
-      }
-      try {
-        const { loadAutoSecret } = await import('../security/auto-secret-store.js');
-        const { MCP_SERVICE_API_KEY_SECRET } = await import('../modules/security-module.js');
-        const apiKey = await loadAutoSecret(MCP_SERVICE_API_KEY_SECRET);
-        if (!apiKey) {
-          return sendError(reply, 503, 'MCP service API key not yet provisioned');
-        }
-        return { apiKey };
-      } catch (err) {
-        this.getLogger().error({ error: errorToString(err) }, 'Failed to serve MCP bootstrap key');
-        return sendError(reply, 500, 'Failed to retrieve bootstrap key');
-      }
-    });
-
     // ── Phase 42: TLS Certificate Routes ────────────────────────────────────
 
     // GET /api/v1/security/tls — TLS cert status for dashboard display
@@ -3723,10 +3722,16 @@ export class GatewayServer {
     }
 
     // WebSocket endpoint — auth via Sec-WebSocket-Protocol header (token.* subprotocol)
-    this.app.get('/ws/metrics', { websocket: true }, async (socket, request) => {
+    const socketRoute = {
+      websocket: true,
+      // Browsers can send a token only as a subprotocol, which the login hook does not read:
+      // each handler checks it, and the permission, before anything else.
+      config: { access: 'public' },
+    } as const;
+    this.app.get('/ws/metrics', socketRoute, async (socket, request) => {
       // Extract token from Sec-WebSocket-Protocol subprotocol (e.g. "token.<jwt>")
       // Note: ?token= query param auth was removed — it leaks tokens in logs/history/referrers
-      let authUser: { userId: string; role: string } | undefined;
+      let authUser: AuthUser | undefined;
       if (this.authService) {
         const protocols = request.headers['sec-websocket-protocol'];
         const token =
@@ -3742,12 +3747,15 @@ export class GatewayServer {
           socket.close(4401, 'Missing authentication token');
           return;
         }
+        // Clients subscribe as soon as the socket is open: let that wait until it can be read
+        socket.pause();
         try {
-          const user = await this.authService.validateToken(token);
-          authUser = { userId: user.userId, role: user.role };
+          authUser = await this.authService.validateToken(token);
         } catch {
           socket.close(4401, 'Invalid authentication token');
           return;
+        } finally {
+          socket.resume();
         }
       }
 
@@ -3780,6 +3788,7 @@ export class GatewayServer {
       const client: WebSocketClient = {
         ws: socket,
         channels: new Set(),
+        user: authUser,
         userId: authUser?.userId,
         role: authUser?.role,
         lastPong: Date.now(),
@@ -3807,12 +3816,8 @@ export class GatewayServer {
             const subscribed: string[] = [];
             for (const channel of channelsToProcess) {
               const perm = CHANNEL_PERMISSIONS[channel];
-              if (perm) {
-                // Fail-secure: if channel requires a permission and client has no role, deny
-                if (!client.role) continue;
-                const result = this.secureYeoman.getRBAC().checkPermission(client.role, perm);
-                if (!result.granted) continue;
-              }
+              // Fail-secure: an unknown channel, or a client without a role, is denied
+              if (!perm || !this.roleMay(client.role, perm)) continue;
               client.channels.add(channel);
               subscribed.push(channel);
             }
@@ -3832,11 +3837,6 @@ export class GatewayServer {
             for (const channel of data.payload.channels) {
               // Only unsubscribe from channels the client is actually subscribed to
               if (client.channels.has(channel)) {
-                const perm = CHANNEL_PERMISSIONS[channel];
-                if (perm && client.role) {
-                  const result = this.secureYeoman.getRBAC().checkPermission(client.role, perm);
-                  if (!result.granted) continue;
-                }
                 client.channels.delete(channel);
                 unsubscribed.push(channel);
               }
@@ -3883,7 +3883,7 @@ export class GatewayServer {
     // docId format: "personality:<uuid>" | "skill:<uuid>"
     this.app.get(
       '/ws/collab/:docId',
-      { websocket: true },
+      socketRoute,
       async (socket, request: FastifyRequest<{ Params: { docId: string } }>) => {
         const { docId } = request.params;
 
@@ -3924,6 +3924,12 @@ export class GatewayServer {
         } else {
           // No auth service configured (dev mode) — allow with placeholder identity
           authUser = { userId: 'dev', role: 'admin', displayName: 'Dev' };
+        }
+
+        // Taking part means sending edits, so it needs what saving the document over REST needs
+        if (!this.roleMay(authUser.role, { resource: 'soul', action: 'write' })) {
+          socket.close(4403, 'Insufficient permissions');
+          return;
         }
 
         // Validate docId format
@@ -3990,7 +3996,7 @@ export class GatewayServer {
     // Path: /ws/video/:sessionId — subscribe to real-time video frames
     this.app.get(
       '/ws/video/:sessionId',
-      { websocket: true },
+      socketRoute,
       async (socket, request: FastifyRequest<{ Params: { sessionId: string } }>) => {
         // Auth via Sec-WebSocket-Protocol subprotocol (same pattern as /ws/metrics)
         // Note: ?token= query param auth was removed — it leaks tokens in logs/history/referrers
@@ -4016,6 +4022,15 @@ export class GatewayServer {
             socket.close(4401, 'Invalid authentication token');
             return;
           }
+        }
+
+        // The frames show the screen: seeing them needs what the session's REST route needs
+        if (
+          this.authService &&
+          !this.roleMay(authUser?.role, { resource: 'capture.screen', action: 'capture' })
+        ) {
+          socket.close(4403, 'Insufficient permissions');
+          return;
         }
 
         // Security: video streaming must be enabled
@@ -4097,6 +4112,8 @@ export class GatewayServer {
       this.dashboardDist,
       this.config.dashboardDist,
       join(dirname(fileURLToPath(import.meta.url)), '../../../dashboard/dist'),
+      // Beside a released binary, where the installer unpacks it
+      join(dirname(process.execPath), 'secureyeoman-dashboard'),
       '/usr/share/secureyeoman/dashboard',
     ].filter(Boolean) as string[];
 
@@ -4106,6 +4123,10 @@ export class GatewayServer {
       }
     }
     return null;
+  }
+
+  private roleMay(role: string | undefined, perm: { resource: string; action: string }): boolean {
+    return !!role && this.secureYeoman.getRBAC().checkPermission(role, perm).granted;
   }
 
   /**
@@ -4159,12 +4180,15 @@ export class GatewayServer {
     this.metricsInterval = setInterval(() => {
       void (async () => {
         try {
-          // Skip when no clients are subscribed to metrics
-          if (!this.hasSubscribers('metrics')) {
-            return;
-          }
+          const alertManager = this.secureYeoman.getAlertManager?.();
+          const watched = (await alertManager?.watchesMetrics()) ?? false;
+          const subscribed = this.hasSubscribers('metrics');
+          if (!watched && !subscribed) return;
 
           const metrics = await this.secureYeoman.getMetrics();
+          // Whether anyone looks at the dashboard or not
+          if (watched) void alertManager!.evaluate(metrics);
+          if (!subscribed) return;
           const json = JSON.stringify(metrics);
 
           // Skip re-broadcast if payload hasn't changed
@@ -4174,12 +4198,6 @@ export class GatewayServer {
           this.lastMetricsJson = json;
 
           this.broadcast('metrics', metrics);
-
-          // Evaluate alert rules against current snapshot (fire-and-forget)
-          const alertManager = this.secureYeoman.getAlertManager?.();
-          if (alertManager) {
-            void alertManager.evaluate(metrics);
-          }
         } catch (error) {
           this.getLogger().error(
             {
@@ -4192,6 +4210,17 @@ export class GatewayServer {
     }, intervalMs);
 
     this.metricsInterval.unref();
+  }
+
+  /** The channels were checked on subscribing. Whoever lost their rights since gets no more. */
+  private async closeIfAccessLost({ ws, user }: WebSocketClient): Promise<void> {
+    if (!user || !this.authService) return;
+    try {
+      if (!(await this.authService.isUnchanged(user))) ws.close(4401, 'Access has changed');
+    } catch (error) {
+      // Nobody is cut off because the database is down for a moment
+      this.getLogger().debug({ error: errorToString(error) }, 'WebSocket access check failed');
+    }
   }
 
   /**
@@ -4274,6 +4303,7 @@ export class GatewayServer {
               this.clients.delete(id);
             } else {
               client.ws.ping();
+              void this.closeIfAccessLost(client);
             }
           } catch {
             // Socket may already be closed/invalid — clean up silently

@@ -75,10 +75,9 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
   const queryClient = useQueryClient();
   const [step, setStep] = useState<Step>('personality');
   const [agentName, setAgentName] = useState('FRIDAY');
-  const [personality, setPersonality] = useState<PersonalityCreate>({
+  const [personality, setPersonality] = useState<Omit<PersonalityCreate, 'systemPrompt'>>({
     name: 'FRIDAY',
     description: 'Friendly, Reliable, Intelligent Digitally Adaptable Yeoman',
-    systemPrompt: '',
     traits: { formality: 'casual', humor: 'dry', verbosity: 'concise' },
     sex: 'unspecified',
     voice: '',
@@ -152,6 +151,8 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
       completeOnboarding({
         ...personality,
         agentName,
+        // The wizard has no field for the prompt, so it follows the name
+        systemPrompt: `You are ${agentName}, a helpful and security-conscious AI assistant. You are direct, technically precise, and proactive about identifying risks.`,
         defaultModel: resolvedDefaultModel,
       }),
     onSuccess: () => {
@@ -179,18 +180,12 @@ export function OnboardingWizard({ onComplete }: OnboardingWizardProps) {
   });
 
   const securityMutation = useMutation({
-    mutationFn: (data: Record<string, boolean>) => updateSecurityPolicy(data as any),
+    mutationFn: (data: Record<string, boolean>) => updateSecurityPolicy(data),
   });
 
   const handleNameChange = (name: string) => {
     setAgentName(name);
-    setPersonality((p) => ({
-      ...p,
-      name,
-      systemPrompt:
-        p.systemPrompt ||
-        `You are ${name}, a helpful and security-conscious AI assistant. You are direct, technically precise, and proactive about identifying risks.`,
-    }));
+    setPersonality((p) => ({ ...p, name }));
   };
 
   const handleProviderChange = (p: Provider) => {

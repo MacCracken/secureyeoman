@@ -33,6 +33,7 @@ import {
   type TrainingExperimentItem,
   type ExperimentDiffItem,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 function StatusBadge({ status }: { status: string }) {
   const map: Record<string, { cls: string; icon: React.ReactNode }> = {
@@ -65,24 +66,29 @@ function StatusBadge({ status }: { status: string }) {
 export function ExperimentsTab() {
   const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [diffIds, setDiffIds] = useState<[string, string] | null>(null);
+  const [idA, setIdA] = useState('');
+  const [idB, setIdB] = useState('');
   const [newName, setNewName] = useState('');
 
-  const { data: listData, isLoading } = useQuery({
+  const {
+    data: listData,
+    isLoading,
+    error: listError,
+  } = useQuery({
     queryKey: ['training-experiments'],
     queryFn: () => fetchTrainingExperiments(),
   });
 
-  const { data: selectedExp } = useQuery({
+  const { data: selectedExp, error: selectedError } = useQuery({
     queryKey: ['training-experiment', selectedId],
     queryFn: () => (selectedId ? getTrainingExperiment(selectedId) : null),
     enabled: !!selectedId,
   });
 
-  const { data: diffData } = useQuery({
-    queryKey: ['training-experiment-diff', diffIds],
-    queryFn: () => (diffIds ? diffTrainingExperiments(diffIds[0], diffIds[1]) : null),
-    enabled: !!diffIds,
+  const { data: diffData, error: diffError } = useQuery({
+    queryKey: ['training-experiment-diff', idA, idB],
+    queryFn: () => diffTrainingExperiments(idA, idB),
+    enabled: !!idA && !!idB,
   });
 
   const createMutation = useMutation({
@@ -95,9 +101,13 @@ export function ExperimentsTab() {
 
   const deleteMutation = useMutation({
     mutationFn: deleteTrainingExperiment,
-    onSuccess: () => {
+    onSuccess: (_, deleted) => {
       void queryClient.invalidateQueries({ queryKey: ['training-experiments'] });
-      if (selectedId) setSelectedId(null);
+      // It is neither shown nor compared any more.
+      const unlessDeleted = (id: string) => (id === deleted ? '' : id);
+      setSelectedId((id) => (id === deleted ? null : id));
+      setIdA(unlessDeleted);
+      setIdB(unlessDeleted);
     },
   });
 
@@ -128,13 +138,16 @@ export function ExperimentsTab() {
           <Plus className="w-3.5 h-3.5" /> Create
         </button>
       </div>
+      <ErrorNote prefix="Could not create the experiment" error={createMutation.error} />
+      <ErrorNote prefix="Could not delete the experiment" error={deleteMutation.error} />
+      <ErrorNote prefix="Could not load the experiments" error={listError} />
 
       {isLoading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground py-4">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading experiments...
         </div>
       ) : experiments.length === 0 ? (
-        <p className="text-sm text-muted-foreground py-4">No experiments yet.</p>
+        !listError && <p className="text-sm text-muted-foreground py-4">No experiments yet.</p>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* Experiment list */}
@@ -166,6 +179,7 @@ export function ExperimentsTab() {
                         e.stopPropagation();
                         deleteMutation.mutate(exp.id);
                       }}
+                      aria-label={`Delete ${exp.name}`}
                       className="text-muted-foreground hover:text-destructive p-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -181,9 +195,10 @@ export function ExperimentsTab() {
                 <div className="flex items-center gap-2">
                   <select
                     className="text-xs bg-muted rounded-sm px-2 py-1 flex-1"
+                    aria-label="First experiment"
+                    value={idA}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      setDiffIds((prev) => (val ? [val, prev?.[1] ?? ''] : null));
+                      setIdA(e.target.value);
                     }}
                   >
                     <option value="">Select A</option>
@@ -196,9 +211,10 @@ export function ExperimentsTab() {
                   <GitCompare className="w-4 h-4 text-muted-foreground" />
                   <select
                     className="text-xs bg-muted rounded-sm px-2 py-1 flex-1"
+                    aria-label="Second experiment"
+                    value={idB}
                     onChange={(e) => {
-                      const val = e.target.value;
-                      setDiffIds((prev) => (val && prev?.[0] ? [prev[0], val] : null));
+                      setIdB(e.target.value);
                     }}
                   >
                     <option value="">Select B</option>
@@ -215,8 +231,12 @@ export function ExperimentsTab() {
 
           {/* Detail / Diff view */}
           <div>
-            {diffData ? (
+            {diffError ? (
+              <ErrorNote prefix="Could not compare the experiments" error={diffError} />
+            ) : diffData ? (
               <DiffView diff={diffData} />
+            ) : selectedError ? (
+              <ErrorNote prefix="Could not load the experiment" error={selectedError} />
             ) : selectedExp ? (
               <ExperimentDetail exp={selectedExp} />
             ) : (
@@ -232,7 +252,6 @@ export function ExperimentsTab() {
 }
 
 function ExperimentDetail({ exp }: { exp: TrainingExperimentItem }) {
-  // Experiments served by the Rust gateway carry none of these fields yet.
   const hyperparameters = exp.hyperparameters ?? {};
   const lossCurve = exp.lossCurve ?? [];
   const metricsData = Object.entries(exp.evalMetrics ?? {}).map(([key, value]) => ({

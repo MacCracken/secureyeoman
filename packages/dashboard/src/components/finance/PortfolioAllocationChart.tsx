@@ -49,7 +49,7 @@ export function PortfolioAllocationChart({
           outerRadius="80%"
           paddingAngle={2}
           isAnimationActive={false}
-          label={({ name, percent }) => `${name} ${(percent * 100).toFixed(1)}%`}
+          label={({ name, percent }) => `${name} ${((percent ?? 0) * 100).toFixed(1)}%`}
           labelLine={{ strokeWidth: 1 }}
         >
           {allocations.map((entry, i) => (
@@ -66,12 +66,16 @@ export function PortfolioAllocationChart({
             borderRadius: '6px',
             fontSize: '12px',
           }}
-          formatter={(value: number) => [
-            `$${value.toLocaleString()} (${((value / total) * 100).toFixed(1)}%)`,
-            'Value',
-          ]}
+          formatter={(value) => {
+            const amount = Number(value);
+            return [
+              `$${amount.toLocaleString()} (${((amount / total) * 100).toFixed(1)}%)`,
+              'Value',
+            ];
+          }}
         />
-        <Legend />
+        {/* Slices in allocation order; Recharts 3 would sort them by name */}
+        <Legend itemSorter={null} />
       </PieChart>
     </ResponsiveContainer>
   );

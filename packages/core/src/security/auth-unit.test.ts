@@ -13,6 +13,8 @@ const mockStorage = vi.hoisted(() => ({
   findApiKeyByHash: vi.fn(),
   listApiKeys: vi.fn(),
   revokeApiKey: vi.fn(),
+  revokeApiKeysOf: vi.fn(),
+  getUserStanding: vi.fn(),
   updateLastUsed: vi.fn(),
   listUsers: vi.fn(),
   getUserById: vi.fn(),
@@ -34,6 +36,7 @@ const mockAuditChain = vi.hoisted(() => ({
 
 const mockRbac = vi.hoisted(() => ({
   getRole: vi.fn(),
+  getUserRole: vi.fn(),
 }));
 
 const mockRateLimiter = vi.hoisted(() => ({
@@ -125,6 +128,9 @@ describe('AuthService (unit)', () => {
     mockStorage.findApiKeyByHash.mockResolvedValue(null);
     mockStorage.updateLastUsed.mockResolvedValue(undefined);
     mockStorage.revokeApiKey.mockResolvedValue(true);
+    mockStorage.revokeApiKeysOf.mockResolvedValue(0);
+    mockStorage.getUserStanding.mockResolvedValue({ known: true, active: true });
+    mockRbac.getUserRole.mockReturnValue(undefined);
     mockStorage.listApiKeys.mockResolvedValue([]);
     mockStorage.cleanupExpiredTokens.mockResolvedValue(5);
     mockStorage.listUsers.mockResolvedValue([]);
@@ -514,7 +520,7 @@ describe('AuthService (unit)', () => {
   describe('createUserSession', () => {
     it('issues tokens for any userId/role', async () => {
       const svc = makeService();
-      const result = await svc.createUserSession('sso-user-1', 'operator');
+      const result = await svc.createUserSession('sso-user-1', 'operator', 'oidc');
 
       expect(result.accessToken).toBeTruthy();
       expect(result.refreshToken).toBeTruthy();
@@ -522,13 +528,37 @@ describe('AuthService (unit)', () => {
       expect(result.tokenType).toBe('Bearer');
     });
 
-    it('defaults to viewer role', async () => {
+    it('issues none to a user who is gone or deactivated, and says so in the audit log', async () => {
       const svc = makeService();
-      const result = await svc.createUserSession('sso-user-2');
+      for (const standing of [
+        { known: false, active: true },
+        { known: true, active: false },
+      ]) {
+        mockStorage.getUserStanding.mockResolvedValue(standing);
+        await expect(svc.createUserSession('sso-user-1', 'viewer', 'oidc')).rejects.toThrow(
+          AuthError
+        );
+      }
+      expect(mockAuditChain.record).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'auth_failure' })
+      );
+    });
 
-      // The token is issued — we can validate it
-      const user = await svc.validateToken(result.accessToken);
-      expect(user.role).toBe('viewer');
+    it('stops to accept the token once its user is deactivated', async () => {
+      const svc = makeService();
+      const { accessToken, refreshToken } = await svc.createUserSession('u1', 'viewer', 'oidc');
+      expect((await svc.validateToken(accessToken)).userId).toBe('u1');
+
+      mockStorage.getUserStanding.mockResolvedValue({ known: true, active: false });
+      await expect(svc.validateToken(accessToken)).rejects.toThrow(AuthError);
+      await expect(svc.refresh(refreshToken)).rejects.toThrow(AuthError);
+    });
+
+    it('uses the role that an administrator has assigned rather than the one in the token', async () => {
+      const svc = makeService();
+      const { accessToken } = await svc.createUserSession('u1', 'viewer', 'oidc');
+      mockRbac.getUserRole.mockReturnValue('role_operator');
+      expect((await svc.validateToken(accessToken)).role).toBe('operator');
     });
   });
 
@@ -570,6 +600,7 @@ describe('AuthService (unit)', () => {
       const svc = makeService();
       await svc.deleteUser('u1');
       expect(mockStorage.deleteUser).toHaveBeenCalledWith('u1');
+      expect(mockStorage.revokeApiKeysOf).toHaveBeenCalledWith('u1');
     });
   });
 
@@ -825,7 +856,7 @@ describe('AuthService (unit)', () => {
       mockRbac.getRole.mockReturnValue(null);
 
       const svc = makeService();
-      const result = await svc.createUserSession('u1', 'viewer');
+      const result = await svc.createUserSession('u1', 'viewer', 'oidc');
 
       // Validate to extract AuthUser and check permissions
       // getRole returns null -> permissions should be empty

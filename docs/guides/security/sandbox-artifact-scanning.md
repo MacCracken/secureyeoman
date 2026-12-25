@@ -1,62 +1,65 @@
 # Sandbox Artifact Scanning Guide
 
-Phase 116 adds mandatory scanning and an externalization gate for sandbox outputs. This guide covers configuration, scanners, quarantine workflow, CLI usage, and threat patterns.
+SecureYeoman can scan a text or a file for malicious code, secrets and dangerous data. This guide covers the configuration, the scanners, CLI usage, and the API.
 
-## Overview
-
-The **Externalization Gate** sits between sandbox execution and result delivery. Every artifact produced by the sandbox is scanned before being returned to the caller. The gate can:
-
-- **Pass** — clean artifact, returned as-is
-- **Redact** — secrets found, redacted before delivery
-- **Quarantine** — suspicious artifact, stored for human review
-- **Block** — critical threat, artifact rejected
+> **Nothing is scanned by itself.** The output of code that the server runs is returned without a scan. You start each scan over the CLI or the API.
+>
+> Only the TypeScript gateway can scan. `sy-core` shows the scans that the gateway recorded; scanning answers 501.
 
 ## Configuration
 
-The externalization policy is configured in the security config:
+The policy decides which verdict a scan gets. It is part of the security config:
 
-```json
-{
-  "security": {
-    "sandboxArtifactScanning": {
-      "enabled": true,
-      "maxArtifactSizeBytes": 10000000,
-      "redactSecrets": true
-    }
-  }
-}
+```yaml
+security:
+  sandboxArtifactScanning:
+    blockThreshold: critical
+    quarantineThreshold: high
+    maxFindingsBeforeQuarantine: 50
 ```
 
-- `enabled` — Master toggle for scanning (default: `true`)
-- `maxArtifactSizeBytes` — Maximum artifact size before automatic blocking (default: 10MB)
-- `redactSecrets` — Whether to redact detected secrets in `warn` verdicts (default: `true`)
+- `blockThreshold` — Severity from which the verdict is `block` (default: `critical`)
+- `quarantineThreshold` — Severity from which the verdict is `quarantine` (default: `high`)
+- `maxFindingsBeforeQuarantine` — Number of findings from which the verdict is `quarantine`, whatever their severity (default: `50`)
+- `failOpen` — Verdict when the scan itself fails: `pass` if `true`, `quarantine` if `false` (default: `false`)
+
+`enabled`, `maxArtifactSizeBytes`, `redactSecrets` and `intentScoreQuarantineThreshold` are accepted, but do not change the result of a scan.
+
+## Verdicts
+
+- **pass** — nothing found, or only notes
+- **warn** — findings below the quarantine threshold
+- **quarantine** — suspicious
+- **block** — critical
+
+The verdict is information for you. SecureYeoman does not store, change or delete what you scanned, whatever the verdict.
 
 ## Scanners
 
+The code scanner and the secrets scanner read the first 10,000 characters of each line. What comes after them, for example in minified code, is not checked.
+
 ### Code Scanner
 
-Static analysis for 24 threat patterns across 8 categories:
+Static analysis for 23 threat patterns across 8 categories:
 
 - Command injection (`eval`, `exec`, backticks)
 - Data exfiltration (network calls with sensitive data)
-- Privilege escalation (`sudo`, `chmod 777`, SUID)
-- Supply chain attacks (typosquatting, postinstall scripts)
-- Obfuscation (base64 decode + eval, `String.fromCharCode`)
-- SQL injection (UNION, DROP, template literals)
-- Filesystem access (sensitive paths)
-- Reverse shells (bash, python, netcat)
+- Privilege escalation (`sudo`, `chmod`, `/proc`)
+- Supply chain attacks (package installation, dynamic `require`, `curl` piped into a shell)
+- Obfuscation (hex escapes, `String.fromCharCode`, `atob`)
+- SQL injection (concatenated and template queries)
+- Filesystem access (sensitive paths, startup files)
+- Reverse and bind shells
 
 ### Secrets Scanner
 
-Detects 18 types of secrets and PII:
+18 patterns for secrets and PII:
 
 - API keys: AWS, GCP, GitHub, Stripe, Slack
 - Credentials: passwords, Bearer tokens, JWTs
 - Private keys (PEM format)
 - PII: email, SSN, credit card numbers
 - Connection strings (database URLs)
-
-The `redact()` method replaces detected secrets with `[REDACTED:type]` labels.
 
 ### Data Scanner
 
@@ -65,43 +68,10 @@ Binary and structural analysis:
 - Embedded executables (ELF, PE, Mach-O, Java, WebAssembly)
 - Polyglot file detection (magic bytes vs. declared type)
 - Serialization attacks (Python pickle, Java, PHP, YAML `!!python/`)
-- Oversized payloads
-- Formula injection in CSV/JSONL (`=`, `+@`, `-@`, `|`)
+- Payloads over 50 MB
+- Formula injection in CSV/JSONL, if the type says that it is one of these
 
-## Threat Classification
-
-The threat classifier analyzes scan findings using 17 built-in patterns organized by MITRE ATT&CK kill chain stages:
-
-| Category | Patterns | Kill Chain Stage |
-|----------|----------|-----------------|
-| Reverse shells | bash, python, node.js | Command & Control |
-| Web shells | PHP eval, JSP | Installation |
-| Cryptominers | stratum protocol, Coinhive | Actions on Objectives |
-| Ransomware | bulk encryption, ransom notes | Actions on Objectives |
-| Credential harvesters | keyloggers, phishing forms | Exploitation |
-| Supply chain | typosquatting, postinstall | Delivery |
-| Data exfiltration | DNS exfil | Actions on Objectives |
-| Privilege escalation | sudo, SUID | Exploitation |
-
-**Intent scoring**: 0.0–1.0, combining pattern weight (60%) and finding severity weight (40%), amplified by co-occurrence patterns. Classifications: benign (<0.2), suspicious (0.2–0.5), likely_malicious (0.5–0.8), malicious (0.8–1.0).
-
-## Escalation Tiers
-
-| Tier | Action |
-|------|--------|
-| `tier1_log` | Audit log only |
-| `tier2_alert` | Log + fire AlertManager |
-| `tier3_suspend` | Log + alert + personality suspension |
-| `tier4_revoke` | Log + alert + privilege revocation + risk register entry |
-
-The **OffenderTracker** automatically escalates response tiers for repeat offenders using a rolling time window with configurable thresholds and decay.
-
-## Quarantine Workflow
-
-1. Artifact flagged by scanning pipeline → stored in quarantine
-2. Alert fired via AlertManager
-3. Admin reviews via dashboard (Security → Sandbox tab) or CLI
-4. Admin approves (releases artifact) or deletes (permanent removal)
+The CLI and the API take text. Binary files are read as text, so executables and pickles in them are not recognized reliably.
 
 ## CLI Usage
 
@@ -112,19 +82,13 @@ secureyeoman sandbox scan myfile.js
 # Scan from stdin
 cat suspicious.py | secureyeoman sandbox scan -
 
-# List quarantined items
-secureyeoman sandbox quarantine list
-
-# Approve a quarantined item
-secureyeoman sandbox quarantine approve <id>
-
-# Delete a quarantined item
-secureyeoman sandbox quarantine delete <id>
+# Say what it is, and where it came from
+secureyeoman sandbox scan report.csv --type text/csv --source import
 
 # Show current policy
 secureyeoman sandbox policy
 
-# View threat intelligence
+# List the built-in threat patterns
 secureyeoman sandbox threats
 
 # View scan statistics
@@ -134,38 +98,31 @@ secureyeoman sandbox stats
 secureyeoman sandbox stats --json
 ```
 
+`secureyeoman sandbox quarantine list|approve|delete` manages quarantined items. The list is empty, because no scan puts anything into quarantine.
+
 ## Dashboard
 
-Navigate to **Security → Sandbox** tab to see:
+**Security → Risk → Sandbox Scanning** shows:
 
 - **Stats Cards** — Total scans, quarantined, blocked, passed counts
-- **Policy Banner** — Current externalization policy settings
-- **Quarantine Table** — Approve or delete quarantined artifacts
-- **Threat Intelligence Panel** — Built-in pattern categories and kill chain stages
-- **Recent Scans Table** — Paginated scan history with verdict and severity badges
+- **Policy Banner** — The current policy
+- **Quarantine Table** — Always empty, see above
+- **Threat Intelligence Panel** — The built-in threat patterns. They are a reference; scans do not use them
+- **Recent Scans** — Scan history with verdict and severity
 
 ## API Endpoints
 
-| Method | Path | Purpose |
-|--------|------|---------|
-| GET | `/api/v1/sandbox/scans` | List scan history |
-| GET | `/api/v1/sandbox/scans/stats` | Aggregated statistics |
-| GET | `/api/v1/sandbox/scans/:id` | Scan record details |
-| GET | `/api/v1/sandbox/quarantine` | List quarantined items |
-| GET | `/api/v1/sandbox/quarantine/:id` | Quarantine entry details |
-| POST | `/api/v1/sandbox/quarantine/:id/approve` | Approve and release |
-| DELETE | `/api/v1/sandbox/quarantine/:id` | Permanently delete |
-| GET | `/api/v1/sandbox/threats` | Threat intelligence |
-| POST | `/api/v1/sandbox/scan` | Manual scan (admin) |
-| GET | `/api/v1/sandbox/policy` | Current policy |
+| Method | Path | Purpose | `sy-core` |
+|--------|------|---------|-----------|
+| POST | `/api/v1/sandbox/scan` | Scan `{ content, type, sourceContext }` | 501 |
+| GET | `/api/v1/sandbox/scans` | List scan history | Yes |
+| GET | `/api/v1/sandbox/scans/stats` | Aggregated statistics | Yes |
+| GET | `/api/v1/sandbox/scans/:id` | Scan record details | Yes |
+| GET | `/api/v1/sandbox/quarantine` | List quarantined items | 501 |
+| GET | `/api/v1/sandbox/quarantine/:id` | Quarantine entry details | No |
+| POST | `/api/v1/sandbox/quarantine/:id/approve` | Mark as approved | 501 |
+| DELETE | `/api/v1/sandbox/quarantine/:id` | Permanently delete | 501 |
+| GET | `/api/v1/sandbox/threats` | Built-in threat patterns | Empty |
+| GET | `/api/v1/sandbox/policy` | Current policy | Says that scanning is off |
 
-All endpoints require `sandbox:read` or `sandbox:write`/`sandbox:execute` permissions.
-
-## Runtime Guards
-
-The `RuntimeGuard` monitors sandbox behavior during execution:
-
-- **Network** — Host allowlist (empty = all blocked)
-- **Filesystem** — Sensitive path blocklist (`/etc/shadow`, `/root/.ssh`, etc.)
-- **Process** — Fork bomb detection (configurable max, default 10)
-- **Time** — Duration anomaly flagging (>2x expected)
+The endpoints need the permission `sandbox:read`, `sandbox:write` or, for a scan, `sandbox:execute`. Of the built-in roles only `admin` has them.

@@ -132,8 +132,8 @@ describe('intent-tools', () => {
       const handler = globalToolRegistry.get('intent_signal_read');
       const result = await handler!({ signalId: 'nonexistent' });
 
-      const parsed = JSON.parse((result.content[0] as { text: string }).text);
-      expect(parsed.error).toContain('Signal not found');
+      expect(result.isError).toBe(true);
+      expect((result.content[0] as { text: string }).text).toContain('Signal not found');
     });
   });
 

@@ -36,9 +36,8 @@ describe('enrichEntry', () => {
     const mapping = getComplianceMappings('nist-800-53').find((m) => m.controlId === 'AC-2')!;
     const entry = enrichEntry(mapping);
 
-    // The hand-written NARRATIVE_MAP entry for AC-2 mentions RBAC
-    expect(entry.narrativeEvidence).toContain('role-based access control');
-    expect(entry.narrativeEvidence).toContain('RBAC');
+    // From the hand-written entry for AC-2
+    expect(entry.narrativeEvidence).toContain('assigns roles over the API');
   });
 
   it('falls back to generated narrative when no NARRATIVE_MAP entry exists', () => {
@@ -128,6 +127,32 @@ describe('generateSoAMarkdown', () => {
     expect(md).toContain('## Coverage Summary');
     expect(md).toContain('| Framework |');
     expect(md).toContain('Coverage');
+  });
+
+  it('tells an auditor what is partly there and what is not', () => {
+    const md = generateSoAMarkdown();
+
+    expect(md).toContain('| **Status** | ⚠️ Partial |');
+    expect(md).toContain('| **Status** | Not implemented |');
+    expect(md).toContain(
+      'Outgoing messages, webhooks, e-mails and AI requests are not intercepted.'
+    );
+  });
+
+  it('does not claim protections that the program does not have', () => {
+    const md = generateSoAMarkdown();
+
+    for (const claim of [
+      /intercepts all outbound/i,
+      /real[- ]time/i,
+      /automatic(ally)? (failover|rotat|quarantin|block)/i,
+      /(?<!not )every (API )?(request|action|data access) is (logged|recorded|audited)/i,
+      /leader election/i,
+      /immutable/i,
+      /SAML 2\.0/,
+    ]) {
+      expect(md).not.toMatch(claim);
+    }
   });
 
   it('scopes to HIPAA framework when passed hipaa', () => {

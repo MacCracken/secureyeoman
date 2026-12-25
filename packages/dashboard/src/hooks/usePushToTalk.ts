@@ -62,6 +62,10 @@ export function usePushToTalk(
   onTranscript?: (transcript: string) => void
 ): UsePushToTalkReturn {
   const resolvedConfig = { ...DEFAULT_CONFIG, ...config };
+  const { hotkey } = resolvedConfig;
+  // Callers pass new objects on every render; a running capture must not notice.
+  const latest = useRef({ ...resolvedConfig, onTranscript });
+  latest.current = { ...resolvedConfig, onTranscript };
 
   const [isActive, setIsActive] = useState(false);
   const [transcript, setTranscript] = useState('');
@@ -78,6 +82,8 @@ export function usePushToTalk(
   const maxDurationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const lastVoiceActivityRef = useRef(0);
   const hasVoicedRef = useRef(false);
+  /** Whether the hotkey is held down. */
+  const heldRef = useRef(false);
 
   const isSupported = typeof window !== 'undefined' && !!getRecognitionConstructor();
 
@@ -100,10 +106,9 @@ export function usePushToTalk(
       animationFrameRef.current = 0;
     }
 
-    if (recognitionRef.current) {
-      recognitionRef.current.abort();
-      recognitionRef.current = null;
-    }
+    // Not abort(): what was said until now is still to be recognised.
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
 
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((track) => {
@@ -139,6 +144,13 @@ export function usePushToTalk(
         },
       });
 
+      if (!heldRef.current || mediaStreamRef.current) {
+        // Released, or pressed again, while the browser asked for the microphone
+        stream.getTracks().forEach((track) => {
+          track.stop();
+        });
+        return;
+      }
       mediaStreamRef.current = stream;
 
       const audioContext = new AudioContext();
@@ -154,7 +166,7 @@ export function usePushToTalk(
       lastVoiceActivityRef.current = Date.now();
       hasVoicedRef.current = false;
 
-      const { silenceTimeoutMs, vadThreshold } = resolvedConfig;
+      const { silenceTimeoutMs, vadThreshold, maxDurationMs } = latest.current;
 
       const updateAudioLevel = () => {
         if (!analyserRef.current) return;
@@ -191,7 +203,7 @@ export function usePushToTalk(
 
       maxDurationTimeoutRef.current = setTimeout(() => {
         stopCapture();
-      }, resolvedConfig.maxDurationMs);
+      }, maxDurationMs);
 
       const SpeechRec = getRecognitionConstructor();
       if (!SpeechRec) {
@@ -215,7 +227,7 @@ export function usePushToTalk(
 
         if (finalTranscript) {
           setTranscript(finalTranscript.trim());
-          onTranscript?.(finalTranscript.trim());
+          latest.current.onTranscript?.(finalTranscript.trim());
         }
       };
 
@@ -228,9 +240,8 @@ export function usePushToTalk(
       };
 
       recognition.onend = () => {
-        if (isActive) {
-          stopCapture();
-        }
+        // The browser ends it by itself after a pause.
+        if (recognitionRef.current === recognition) stopCapture();
       };
 
       recognitionRef.current = recognition;
@@ -241,19 +252,11 @@ export function usePushToTalk(
       setError(message);
       stopCapture();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    isSupported,
-    resolvedConfig.maxDurationMs,
-    resolvedConfig.silenceTimeoutMs,
-    resolvedConfig.vadThreshold,
-    onTranscript,
-    stopCapture,
-    isActive,
-  ]);
+  }, [isSupported, stopCapture]);
 
   useEffect(() => {
     if (!isSupported) return;
+    const hotkeyParts = hotkey.toLowerCase().split('+');
 
     const handleKeyDown = (event: KeyboardEvent) => {
       const key = [
@@ -265,42 +268,47 @@ export function usePushToTalk(
       ]
         .filter(Boolean)
         .join('+');
+      if (key !== hotkeyParts.join('+')) return;
 
-      if (key === resolvedConfig.hotkey.toLowerCase() && !isActive) {
-        event.preventDefault();
-        void startCapture();
-      }
+      event.preventDefault();
+      // Holding the key down repeats the event.
+      if (heldRef.current) return;
+      heldRef.current = true;
+      void startCapture();
     };
 
     const handleKeyUp = (event: KeyboardEvent) => {
-      const key = [
-        event.ctrlKey ? 'ctrl' : '',
-        event.shiftKey ? 'shift' : '',
-        event.altKey ? 'alt' : '',
-        event.metaKey ? 'meta' : '',
-        event.key.toLowerCase(),
-      ]
-        .filter(Boolean)
-        .join('+');
+      const key = event.key.toLowerCase();
+      // Whichever key of the combination is released first
+      if (!heldRef.current || !hotkeyParts.includes(key === 'control' ? 'ctrl' : key)) return;
+      event.preventDefault();
+      heldRef.current = false;
+      stopCapture();
+    };
 
-      if (key === resolvedConfig.hotkey.toLowerCase() && isActive) {
-        event.preventDefault();
-        stopCapture();
-      }
+    // A key that is released in another window sends no keyup here.
+    const handleBlur = () => {
+      if (!heldRef.current) return;
+      heldRef.current = false;
+      stopCapture();
     };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
 
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
-      stopCapture();
+      window.removeEventListener('blur', handleBlur);
     };
-  }, [isSupported, resolvedConfig.hotkey, isActive, startCapture, stopCapture]);
+  }, [isSupported, hotkey, startCapture, stopCapture]);
 
   useEffect(() => {
     return () => {
+      heldRef.current = false;
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
       stopCapture();
     };
   }, [stopCapture]);

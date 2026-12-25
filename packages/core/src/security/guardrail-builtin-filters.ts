@@ -116,13 +116,15 @@ export class ResponseGuardFilter implements GuardrailFilter {
     }
 
     // System prompt leak check
+    let redacted = text;
     if (this.options.strictConfidentiality && this.options.systemPrompt) {
       const leakResult = this.guard.checkSystemPromptLeak(text, this.options.systemPrompt);
       if (leakResult.hasLeak) {
+        redacted = leakResult.redacted;
         findings.push({
           filterId: this.id,
           type: 'system_prompt_leak',
-          action: 'warn',
+          action: 'redact',
           detail: `System prompt overlap ratio: ${leakResult.overlapRatio.toFixed(3)}`,
         });
       }
@@ -130,7 +132,7 @@ export class ResponseGuardFilter implements GuardrailFilter {
 
     return {
       passed: result.passed,
-      text,
+      text: redacted,
       findings,
     };
   }

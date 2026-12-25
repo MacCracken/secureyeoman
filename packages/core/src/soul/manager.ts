@@ -48,11 +48,12 @@ import type {
   UserProfileUpdate,
 } from './types.js';
 import { applySkillTrustFilter } from './skill-trust.js';
-import { getCreationTools } from './creation-tools.js';
+import { getCreationTools, isCreationTool } from './creation-tools.js';
 import { PersonalityMarkdownSerializer } from './personality-serializer.js';
 import type { MoodEngine } from '../simulation/mood-engine.js';
 import { composeTraitDisposition } from './trait-descriptions.js';
 import * as bhava from '../native/bhava.js';
+import { errorToString } from '../utils/errors.js';
 
 export interface DistillationMetadata {
   activeSkills: { count: number; names: string[] };
@@ -735,6 +736,7 @@ export class SoulManager {
     });
   }
 
+  /** A message asked for the skill. */
   async incrementSkillUsage(skillId: string): Promise<void> {
     if (this.brain) {
       await this.brain.incrementSkillUsage(skillId);
@@ -743,7 +745,12 @@ export class SoulManager {
     await this.storage.incrementUsage(skillId);
   }
 
+  /** The instructions of the skill were given to the model. */
   async incrementSkillInvoked(skillId: string): Promise<void> {
+    if (this.brain) {
+      await this.brain.incrementSkillInvoked(skillId);
+      return;
+    }
     await this.storage.incrementInvoked(skillId);
   }
 
@@ -998,12 +1005,17 @@ export class SoulManager {
   async composeSoulPrompt(
     input?: string,
     personalityId?: string,
-    clientContext?: { viewportHint?: 'mobile' | 'tablet' | 'desktop' },
+    clientContext?: {
+      viewportHint?: 'mobile' | 'tablet' | 'desktop';
+      /** Somebody writes whom the operator does not know: nothing about the owner goes in. */
+      stranger?: boolean;
+    },
     strategyId?: string | null
   ): Promise<string> {
     if (!this.config.enabled) {
       return '';
     }
+    const forStranger = clientContext?.stranger ?? false;
 
     const parts: string[] = [];
 
@@ -1141,7 +1153,7 @@ export class SoulManager {
     }
 
     // User context injection
-    const owner = await this.storage.getOwner();
+    const owner = forStranger ? null : await this.storage.getOwner();
     if (owner) {
       const userParts: string[] = [`Owner: ${owner.name}`];
       if (owner.nickname) userParts.push(`Nickname: ${owner.nickname}`);
@@ -1173,7 +1185,7 @@ export class SoulManager {
     }
 
     // Brain context injection
-    if (this.brain && input) {
+    if (this.brain && input && !forStranger) {
       const context = await this.brain.getRelevantContext(input);
       if (context) {
         parts.push(context);
@@ -1181,13 +1193,13 @@ export class SoulManager {
     }
 
     // Body vital signs injection
-    const bodyPrompt = this.composeBodyPrompt(personality);
+    const bodyPrompt = forStranger ? null : this.composeBodyPrompt(personality);
     if (bodyPrompt) {
       parts.push(bodyPrompt);
     }
 
     // Connected Integrations — inject named integrations + OAuth accounts with permission modes
-    if (this.integrationManager) {
+    if (this.integrationManager && !forStranger) {
       const integrationAccess = personality?.body?.integrationAccess ?? [];
       const oauthTokens = await this.integrationManager.getOAuthTokens();
       const entries: { name: string; platform: string; mode: string }[] = [];
@@ -1409,7 +1421,17 @@ export class SoulManager {
       if (skill.successCriteria) section += `\n\nSuccess criteria: ${skill.successCriteria}`;
       if (prompt.length + section.length > maxChars) break;
       prompt += section;
-      void this.incrementSkillInvoked(skill.id);
+      // Without a message this is a preview, or all skills are given: nobody asked for one
+      if (input) {
+        const counted = [this.incrementSkillInvoked(skill.id)];
+        if (isSkillInContext(skill, input)) counted.push(this.incrementSkillUsage(skill.id));
+        void Promise.all(counted).catch((err: unknown) => {
+          this.deps.logger.warn(
+            { skillId: skill.id, error: errorToString(err) },
+            'Skill not counted'
+          );
+        });
+      }
     }
 
     // Viewport hint — appended after skills so it doesn't inflate skill budget
@@ -1466,7 +1488,12 @@ export class SoulManager {
     const dynamicTools =
       bodyEnabled && this.dynamicToolManager ? this.dynamicToolManager.getSchemas() : [];
 
-    return [...skillTools, ...creationTools, ...dynamicTools];
+    // A creation tool comes with its toggle alone, not with another tool of that name
+    return [
+      ...skillTools.filter(({ name }) => !isCreationTool(name)),
+      ...creationTools,
+      ...dynamicTools.filter(({ name }) => !isCreationTool(name)),
+    ];
   }
 
   // ── Config ──────────────────────────────────────────────────

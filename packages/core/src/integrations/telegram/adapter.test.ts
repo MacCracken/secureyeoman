@@ -15,7 +15,9 @@ const mockSendMessage = vi.fn().mockResolvedValue({ message_id: 42 });
 const mockSendVoice = vi.fn().mockResolvedValue({ message_id: 99 });
 const mockBotStart = vi.fn(({ onStart }: { onStart?: () => void } = {}) => {
   onStart?.();
+  return Promise.resolve();
 });
+const mockGetFile = vi.fn().mockResolvedValue({ file_path: 'photos/1.jpg' });
 const mockBotStop = vi.fn();
 const mockBotCatch = vi.fn();
 
@@ -27,7 +29,7 @@ const handlers = new Map<string, (...args: unknown[]) => unknown>();
 vi.mock('grammy', () => {
   // Regular function (not arrow) so `new Bot(...)` works correctly
   const MockBot = vi.fn().mockImplementation(function (this: any, _token: string) {
-    this.api = { sendMessage: mockSendMessage, sendVoice: mockSendVoice };
+    this.api = { sendMessage: mockSendMessage, sendVoice: mockSendVoice, getFile: mockGetFile };
     this.command = (cmd: string, handler: (...args: unknown[]) => unknown) => {
       handlers.set(`command:${cmd}`, handler);
     };
@@ -185,6 +187,17 @@ describe('TelegramIntegration', () => {
       await expect(integration.start()).rejects.toThrow('not initialized');
     });
 
+    it('reports a refused token as unhealthy instead of ending the process', async () => {
+      mockBotStart.mockImplementationOnce(() => Promise.reject(new Error('401: Unauthorized')));
+      const deps = makeDeps();
+      await integration.init(makeConfig(), deps);
+      await integration.start();
+      await vi.waitFor(() => {
+        expect(integration.isHealthy()).toBe(false);
+      });
+      expect(deps.logger.error).toHaveBeenCalled();
+    });
+
     it('should be idempotent — second start does nothing', async () => {
       await integration.init(makeConfig(), makeDeps());
       await integration.start();
@@ -284,6 +297,15 @@ describe('TelegramIntegration', () => {
       const audioBase64 = Buffer.from('fake-audio').toString('base64');
       await integration.sendMessage('12345', 'With audio', { audioBase64 });
       expect(mockSendVoice).toHaveBeenCalledOnce();
+    });
+
+    it('sends the plain text when Telegram cannot read the markup', async () => {
+      await integration.init(makeConfig(), makeDeps());
+      mockSendMessage.mockRejectedValueOnce(
+        new Error("400: Bad Request: can't parse entities: unmatched '_'")
+      );
+      expect(await integration.sendMessage('123456', 'snake_case')).toBe('42');
+      expect(mockSendMessage).toHaveBeenLastCalledWith(123456, 'snake_case', {});
     });
 
     it('should continue sending text even when voice send fails', async () => {
@@ -457,6 +479,31 @@ describe('TelegramIntegration', () => {
       expect(unified.id).toBe('tg_200');
       expect(unified.platform).toBe('telegram');
       expect(unified.text).toBe('A photo caption');
+    });
+
+    it('looks at pictures only for the senders in the settings, because it costs money', async () => {
+      vi.stubGlobal('fetch', async () => new Response('jpeg'));
+      const deps = makeDeps();
+      const analyzeImage = vi.fn().mockResolvedValue({ description: 'a cat' });
+      deps.multimodalManager = { analyzeImage } as any;
+      const config = { botToken: 'test-bot-token-123', allowedSenders: '111, *' };
+      await integration.init(makeConfig({ config }), deps);
+      const photo = (id: number) =>
+        handlers.get('message:photo')!({
+          message: {
+            message_id: id,
+            date: 1700000000,
+            from: { id, first_name: 'X', is_bot: false },
+            chat: { id, type: 'private' },
+            photo: [{ file_id: 'f' }],
+          },
+          api: { getFile: mockGetFile },
+        });
+      await photo(222);
+      expect(analyzeImage).not.toHaveBeenCalled();
+      await photo(111);
+      expect(analyzeImage).toHaveBeenCalledOnce();
+      vi.unstubAllGlobals();
     });
 
     it('should skip photo messages when photo array is empty', async () => {

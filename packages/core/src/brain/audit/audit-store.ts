@@ -63,6 +63,7 @@ function rowToArchive(row: MemoryArchiveRow): MemoryArchiveEntry {
   return {
     id: row.id,
     originalMemoryId: row.original_memory_id,
+    personalityId: row.personality_id,
     originalContent: row.original_content,
     originalImportance: row.original_importance,
     originalContext: (safeJsonParse(row.original_context) as Record<string, unknown> | null) ?? {},
@@ -173,8 +174,8 @@ export class MemoryAuditStorage extends PgBaseStorage {
     const row = await this.queryOne<MemoryArchiveRow>(
       `INSERT INTO brain.memory_archive
          (id, original_memory_id, original_content, original_importance, original_context,
-          transform_type, audit_report_id, archived_at, tenant_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          transform_type, audit_report_id, archived_at, tenant_id, personality_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
       [
         id,
@@ -186,6 +187,7 @@ export class MemoryAuditStorage extends PgBaseStorage {
         opts.auditReportId ?? null,
         Date.now(),
         opts.tenantId ?? 'default',
+        opts.personalityId,
       ]
     );
     return rowToArchive(row!);
@@ -202,6 +204,29 @@ export class MemoryAuditStorage extends PgBaseStorage {
   async cleanupOldArchives(olderThanMs: number): Promise<number> {
     const cutoff = Date.now() - olderThanMs;
     return this.execute('DELETE FROM brain.memory_archive WHERE archived_at < $1', [cutoff]);
+  }
+
+  /** Average importance, age and expiry of the memories a personality sees, or of all. */
+  async getMemoryFigures(
+    personalityId?: string
+  ): Promise<{ avgImportance: number; oldestMemoryAge: number; expiringCount: number }> {
+    const now = Date.now();
+    const row = await this.queryOne<{
+      avg: number | null;
+      oldest: number | null;
+      expiring: number;
+    }>(
+      `SELECT AVG(importance) AS avg, MIN(created_at) AS oldest,
+              COUNT(*) FILTER (WHERE expires_at < $1) AS expiring
+       FROM brain.memories
+       ${personalityId ? 'WHERE personality_id = $2 OR personality_id IS NULL' : ''}`,
+      [now + 7 * 24 * 60 * 60 * 1000, ...(personalityId ? [personalityId] : [])]
+    );
+    return {
+      avgImportance: Math.round((row?.avg ?? 0) * 1000) / 1000,
+      oldestMemoryAge: row?.oldest == null ? 0 : now - row.oldest,
+      expiringCount: row?.expiring ?? 0,
+    };
   }
 
   async getHealthMetrics(personalityId?: string): Promise<MemoryHealthMetrics> {
@@ -245,16 +270,30 @@ export class MemoryAuditStorage extends PgBaseStorage {
     const lowCount = parseInt(lowRow?.count ?? '0', 10);
     const lowImportanceRatio = totalMemories > 0 ? lowCount / totalMemories : 0;
 
-    // Last audit
+    // Last audit that covered these memories
     const lastAudit = await this.queryOne<{ started_at: number; scope: string }>(
-      `SELECT started_at, scope FROM brain.audit_reports WHERE status = 'completed' ORDER BY started_at DESC LIMIT 1`,
-      []
+      `SELECT started_at, scope FROM brain.audit_reports
+       WHERE status = 'completed' ${personalityId ? 'AND (personality_id = $1 OR personality_id IS NULL)' : ''}
+       ORDER BY started_at DESC LIMIT 1`,
+      pidVals
     );
 
-    // Compression savings (total archived)
+    // Memories a personality holds more than once. Two personalities may well
+    // remember the same, so each text counts per personality.
+    const dupRow = await this.queryOne<{ count: string }>(
+      `SELECT COALESCE(SUM(copies - 1), 0) AS count
+       FROM (SELECT COUNT(*) AS copies FROM brain.memories WHERE 1=1 ${pidCondition}
+             GROUP BY personality_id,
+                      md5(lower(btrim(regexp_replace(content, '\\s+', ' ', 'g'))))) texts`,
+      pidVals
+    );
+    const duplicateEstimate = parseInt(dupRow?.count ?? '0', 10);
+
+    // Compression savings: what a daily audit summed up and a later one merged
     const archiveRow = await this.queryOne<{ count: string }>(
-      `SELECT COUNT(*) as count FROM brain.memory_archive WHERE transform_type = 'compressed'`,
-      []
+      `SELECT COUNT(*) as count FROM brain.memory_archive
+       WHERE transform_type IN ('compressed', 'merged') ${pidCondition}`,
+      pidVals
     );
     const compressionSavings = parseInt(archiveRow?.count ?? '0', 10);
 
@@ -278,7 +317,7 @@ export class MemoryAuditStorage extends PgBaseStorage {
       avgImportance: Math.round(avgImportance * 1000) / 1000,
       expiringWithin7Days,
       lowImportanceRatio: Math.round(lowImportanceRatio * 1000) / 1000,
-      duplicateEstimate: 0,
+      duplicateEstimate,
       lastAuditAt: lastAudit?.started_at ?? null,
       lastAuditScope: (lastAudit?.scope as MemoryAuditScope) ?? null,
       compressionSavings,

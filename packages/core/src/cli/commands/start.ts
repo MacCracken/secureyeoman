@@ -6,9 +6,11 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { createSecureYeoman } from '../../secureyeoman.js';
 import type { SecureYeoman } from '../../secureyeoman.js';
+import { loadConfig } from '../../config/loader.js';
 import { isOpenSSLAvailable, generateDevCerts } from '../../security/cert-gen.js';
 import type { Command, CommandContext } from '../router.js';
 import { extractFlag, extractBoolFlag } from '../utils.js';
+import { errorToString } from '../../utils/errors.js';
 import { VERSION } from '../../version.js';
 import { resolveAgnosticPath, compose } from './agnostic.js';
 
@@ -35,11 +37,12 @@ Usage: secureyeoman [start] [options]
 Start the SecureYeoman gateway server.
 
 Options:
-  -p, --port <number>      Gateway port (default: 3000)
-  -H, --host <string>      Gateway host (default: 127.0.0.1)
+  -p, --port <number>      Gateway port (default: gateway.port of the config, else 18789)
+  -H, --host <string>      Gateway host (default: gateway.host of the config, else 127.0.0.1)
   -c, --config <path>      Config file path (YAML)
-  -l, --log-level <level>  Log level: trace|debug|info|warn|error|fatal
-      --tls                Enable TLS (auto-generates dev certs if needed)
+  -l, --log-level <level>  Log level: trace|debug|info|warn|error
+      --dashboard-dist <path>  Directory of the dashboard build to serve
+      --tls                Enable TLS (generates dev certs unless the config names a certificate)
   -v, --version            Show version
   -h, --help               Show this help
 
@@ -95,7 +98,21 @@ export const startCommand: Command = {
     argv = dashboardDistResult.rest;
     const tlsResult = extractBoolFlag(argv, 'tls');
 
-    const port = portResult.value ? Number(portResult.value) : undefined;
+    // "secureyeoman --url X status" ends here too, and must not start a server.
+    const [unknown] = tlsResult.rest;
+    if (unknown !== undefined) {
+      ctx.stderr.write(
+        `Unknown option, or one without its value: ${unknown}\n` +
+          'Run "secureyeoman start --help" for the options, "secureyeoman help" for the commands.\n'
+      );
+      return 1;
+    }
+
+    const port = portResult.value === undefined ? undefined : Number(portResult.value);
+    if (port !== undefined && !Number.isInteger(port)) {
+      ctx.stderr.write(`--port needs a number, got: ${String(portResult.value)}\n`);
+      return 1;
+    }
     const host = hostResult.value;
     const configPath = configResult.value;
     const logLevel = logLevelResult.value;
@@ -104,9 +121,9 @@ export const startCommand: Command = {
 
     // Build config overrides
     const overrides: Record<string, unknown> = {};
-    if (port || host) {
+    if (port !== undefined || host) {
       overrides.gateway = {
-        ...(port ? { port } : {}),
+        ...(port !== undefined ? { port } : {}),
         ...(host ? { host } : {}),
       };
     }
@@ -114,12 +131,19 @@ export const startCommand: Command = {
       overrides.logging = { level: logLevel };
     }
 
-    // --tls: enable TLS, auto-generating dev certs if no paths configured
+    // --tls: enable TLS, auto-generating dev certs if the config names none
     if (tls) {
       const gw = (overrides.gateway ?? {}) as Record<string, unknown>;
       const tlsConfig: Record<string, unknown> = { enabled: true };
 
-      if (!gw.tls || !(gw.tls as Record<string, unknown>).certPath) {
+      let configured;
+      try {
+        configured = loadConfig({ configPath }).gateway.tls;
+      } catch (err) {
+        ctx.stderr.write(`${errorToString(err)}\n`);
+        return 1;
+      }
+      if (!configured.certPath && !configured.autoGenerate) {
         if (!isOpenSSLAvailable()) {
           ctx.stderr.write('Error: --tls requires openssl on PATH to generate dev certs\n');
           return 1;
@@ -129,7 +153,6 @@ export const startCommand: Command = {
         const certs = generateDevCerts(certDir);
         tlsConfig.certPath = certs.serverCert;
         tlsConfig.keyPath = certs.serverKey;
-        tlsConfig.caPath = certs.caCert;
       }
 
       gw.tls = tlsConfig;
@@ -173,11 +196,9 @@ export const startCommand: Command = {
       const config = instance.getConfig();
       const actualHost = host ?? config.gateway.host;
       const actualPort = port ?? config.gateway.port;
-      printBanner(ctx.stdout, actualHost, actualPort, tls);
+      printBanner(ctx.stdout, actualHost, actualPort, config.gateway.tls.enabled);
     } catch (error) {
-      ctx.stderr.write(
-        `Failed to start SecureYeoman: ${error instanceof Error ? error.message : String(error)}\n`
-      );
+      ctx.stderr.write(`Failed to start SecureYeoman: ${errorToString(error)}\n`);
       return 1;
     }
 

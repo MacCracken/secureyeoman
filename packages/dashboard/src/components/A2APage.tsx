@@ -5,11 +5,9 @@ import {
   Loader2,
   Plus,
   Trash2,
-  Search,
   Shield,
   ShieldCheck,
   ShieldAlert,
-  Send,
   Radio,
   ArrowRightLeft,
   ChevronDown,
@@ -23,13 +21,12 @@ import {
   addA2APeer,
   removeA2APeer,
   updateA2ATrust,
-  discoverA2APeers,
   fetchA2ACapabilities,
-  delegateA2ATask,
   fetchA2AMessages,
   fetchA2AConfig,
   fetchSecurityPolicy,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 type TabId = 'peers' | 'capabilities' | 'messages' | 'network';
 
@@ -51,21 +48,16 @@ const STATUS_COLORS: Record<string, string> = {
   unknown: 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20',
 };
 
+/** sy-core has no A2A transport: it neither discovers peers nor delegates to them. */
 export function A2APage({ embedded }: { embedded?: boolean } = {}) {
   const [activeTab, setActiveTab] = useState<TabId>('peers');
-  const [showDelegate, setShowDelegate] = useState(false);
-  const [delegatePeerId, setDelegatePeerId] = useState('');
-  const [delegateTask, setDelegateTask] = useState('');
-  const [delegateError, setDelegateError] = useState('');
-  const [delegateResult, setDelegateResult] = useState<Record<string, unknown> | null>(null);
-  const queryClient = useQueryClient();
 
-  const { data: configData } = useQuery({
+  const { data: configData, error: configError } = useQuery({
     queryKey: ['a2aConfig'],
     queryFn: fetchA2AConfig,
   });
 
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
@@ -80,30 +72,11 @@ export function A2APage({ embedded }: { embedded?: boolean } = {}) {
 
   const enabled = configData?.config?.enabled === true || securityPolicy?.allowA2A === true;
 
-  const discoverMut = useMutation({
-    mutationFn: discoverA2APeers,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['a2aPeers'] });
-    },
-  });
-
-  const delegateMut = useMutation({
-    mutationFn: delegateA2ATask,
-    onSuccess: (response) => {
-      setDelegateResult(response.message);
-      void queryClient.invalidateQueries({ queryKey: ['a2aMessages'] });
-    },
-    onError: (err) => {
-      setDelegateError(err instanceof Error ? err.message : 'Delegation failed');
-    },
-  });
-
-  const clearDelegateForm = () => {
-    setDelegatePeerId('');
-    setDelegateTask('');
-    setDelegateError('');
-    setDelegateResult(null);
-  };
+  // Without an answer it is not known whether the protocol is enabled
+  const settingsError = policyError ?? configError;
+  if (!enabled && settingsError) {
+    return <ErrorNote error={settingsError} prefix="Could not load the A2A settings" />;
+  }
 
   if (!enabled) {
     return (
@@ -115,13 +88,8 @@ export function A2APage({ embedded }: { embedded?: boolean } = {}) {
           <Network className="w-10 h-10 sm:w-12 sm:h-12 mx-auto text-muted-foreground mb-3 sm:mb-4" />
           <h2 className="text-base sm:text-lg font-semibold mb-2">A2A Protocol Not Enabled</h2>
           <p className="text-muted-foreground text-xs sm:text-sm">
-            Enable the Agent-to-Agent protocol in your configuration to manage peers and delegate
-            tasks.
+            Turn on A2A Networks in Settings → Security to manage peers.
           </p>
-          <pre className="mt-4 text-xs bg-muted p-3 rounded-sm text-left inline-block">
-            {`a2a:
-  enabled: true`}
-          </pre>
         </div>
       </div>
     );
@@ -136,103 +104,7 @@ export function A2APage({ embedded }: { embedded?: boolean } = {}) {
 
   return (
     <div className="space-y-3 sm:space-y-6 min-w-0 overflow-hidden">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
-        {!embedded && (
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight">A2A Protocol</h1>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            onClick={() => {
-              discoverMut.mutate();
-            }}
-            disabled={discoverMut.isPending}
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs sm:text-sm font-medium border rounded-lg hover:bg-muted/50 transition-colors disabled:opacity-50"
-          >
-            {discoverMut.isPending ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Search className="w-3.5 h-3.5" />
-            )}
-            Discover
-          </button>
-          <button
-            onClick={() => {
-              setShowDelegate(!showDelegate);
-            }}
-            className="btn btn-ghost flex items-center gap-1.5 text-xs sm:text-sm! px-2.5 sm:px-3! py-1.5"
-          >
-            <Send className="w-3.5 h-3.5" />
-            Delegate Task
-          </button>
-        </div>
-      </div>
-
-      {showDelegate && (
-        <div className="card p-3 sm:p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="font-medium text-sm">Delegate Task to Peer</span>
-            <button
-              onClick={() => {
-                setShowDelegate(false);
-                clearDelegateForm();
-              }}
-              className="btn-ghost p-1 rounded-sm"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div>
-            <label className="text-sm font-medium block mb-1">Peer</label>
-            <select
-              value={delegatePeerId}
-              onChange={(e) => {
-                setDelegatePeerId(e.target.value);
-              }}
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm"
-            >
-              <option value="">Select a peer...</option>
-              {peers.map((peer) => (
-                <option key={peer.id} value={peer.id}>
-                  {peer.name} ({peer.trustLevel})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-sm font-medium block mb-1">Task</label>
-            <textarea
-              value={delegateTask}
-              onChange={(e) => {
-                setDelegateTask(e.target.value);
-              }}
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm min-h-[100px] resize-y"
-              placeholder="Describe the task to delegate..."
-            />
-          </div>
-          {delegateError && <p className="text-xs text-destructive">{delegateError}</p>}
-          {delegateResult && (
-            <div>
-              <p className="text-xs font-medium text-green-500 mb-1">Task delegated successfully</p>
-              <pre className="text-xs bg-muted p-2 rounded-sm whitespace-pre-wrap wrap-break-word max-h-32 overflow-y-auto font-mono">
-                {JSON.stringify(delegateResult, null, 2)}
-              </pre>
-            </div>
-          )}
-          {!delegateResult && (
-            <button
-              className="btn btn-ghost"
-              disabled={!delegatePeerId || !delegateTask.trim() || delegateMut.isPending}
-              onClick={() => {
-                setDelegateError('');
-                setDelegateResult(null);
-                delegateMut.mutate({ peerId: delegatePeerId, task: delegateTask });
-              }}
-            >
-              {delegateMut.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Delegate'}
-            </button>
-          )}
-        </div>
-      )}
+      {!embedded && <h1 className="text-xl sm:text-2xl font-bold tracking-tight">A2A Protocol</h1>}
 
       {/* Tabs */}
       <div className="flex overflow-x-auto scrollbar-hide gap-0.5 sm:gap-1 border-b border-border -mx-1 px-1">
@@ -271,7 +143,7 @@ function PeersTab() {
   const [peerName, setPeerName] = useState('');
   const [peerError, setPeerError] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['a2aPeers'],
     queryFn: fetchA2APeers,
     refetchInterval: 10000,
@@ -386,13 +258,15 @@ function PeersTab() {
         </div>
       )}
 
-      {peers.length === 0 && (
+      <ErrorNote error={error} prefix="Could not load the peers" />
+      <ErrorNote error={removeMut.error} prefix="Could not remove the peer" />
+      <ErrorNote error={updateTrustMut.error} prefix="Could not change the trust level" />
+
+      {data && peers.length === 0 && (
         <div className="card p-8 text-center">
           <Network className="w-8 h-8 mx-auto text-muted-foreground mb-2" />
           <p className="text-muted-foreground text-sm">No peers connected</p>
-          <p className="text-muted-foreground text-xs mt-1">
-            Add a peer manually or use discovery to find agents on your network.
-          </p>
+          <p className="text-muted-foreground text-xs mt-1">Add a peer by the URL of its agent.</p>
         </div>
       )}
 
@@ -487,7 +361,11 @@ function CapabilitiesTab() {
   const [queryPeerId, setQueryPeerId] = useState('');
   const [expandedCap, setExpandedCap] = useState<string | null>(null);
 
-  const { data: localData, isLoading: localLoading } = useQuery({
+  const {
+    data: localData,
+    isLoading: localLoading,
+    error: localError,
+  } = useQuery({
     queryKey: ['a2aCapabilities'],
     queryFn: fetchA2ACapabilities,
   });
@@ -517,7 +395,9 @@ function CapabilitiesTab() {
           <p className="card-description text-xs">Capabilities advertised by this agent</p>
         </div>
         <div className="card-content">
-          {localCapabilities.length === 0 ? (
+          {localError && !localData ? (
+            <ErrorNote error={localError} prefix="Could not load the capabilities" />
+          ) : localCapabilities.length === 0 ? (
             <p className="text-sm text-muted-foreground">No capabilities registered</p>
           ) : (
             <div className="space-y-2">
@@ -621,7 +501,7 @@ function MessagesTab() {
     queryFn: fetchA2APeers,
   });
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['a2aMessages', peerFilter],
     queryFn: () =>
       fetchA2AMessages({
@@ -666,7 +546,9 @@ function MessagesTab() {
         </div>
       )}
 
-      {!isLoading && messages.length === 0 && (
+      <ErrorNote error={error} prefix="Could not load the messages" />
+
+      {data && messages.length === 0 && (
         <div className="card p-8 text-center">
           <p className="text-muted-foreground text-sm">No messages</p>
         </div>

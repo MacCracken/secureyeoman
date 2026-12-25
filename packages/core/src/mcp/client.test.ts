@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { jwtVerify } from 'jose';
 import { McpClientManager } from './client.js';
 
 // ─── Mocks ────────────────────────────────────────────────────
@@ -9,6 +10,7 @@ const mockStorage = {
   loadTools: vi.fn(),
   deleteTools: vi.fn(),
   listServers: vi.fn(),
+  getConfig: vi.fn(),
 };
 
 const mockLogger = {
@@ -101,6 +103,57 @@ describe('McpClientManager', () => {
     });
   });
 
+  it('offers nothing of a server that is disabled, but remembers what it registers', async () => {
+    await manager.registerTools('srv-1', 'Test Server', toolManifests);
+    expect(manager.getAllTools()).toHaveLength(2);
+
+    mockStorage.getServer.mockResolvedValue({ ...enabledServer, enabled: false });
+    await manager.registerTools('srv-1', 'Test Server', toolManifests);
+    expect(manager.getAllTools()).toEqual([]);
+
+    // Enabling it brings back what was saved
+    const saved = mockStorage.saveTools.mock.calls.at(-1)!;
+    expect(saved[2]).toHaveLength(2);
+    mockStorage.getServer.mockResolvedValue(enabledServer);
+    mockStorage.loadTools.mockResolvedValue(toolDefs);
+    await manager.restoreTools('srv-1');
+    expect(manager.getAllTools()).toHaveLength(2);
+  });
+
+  describe('input schemas', () => {
+    const tool = {
+      name: 'tool_a',
+      description: '',
+      inputSchema: {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        properties: { url: { type: 'string', format: 'uri' } },
+      },
+    };
+    const forModels = { type: 'object', properties: { url: { type: 'string' } } };
+
+    it('are stored as they came and offered as the providers accept them', async () => {
+      await manager.registerTools('srv-1', 'Test Server', [tool]);
+      expect(mockStorage.saveTools).toHaveBeenCalledWith('srv-1', 'Test Server', [tool]);
+      expect(manager.getAllTools()[0]!.inputSchema).toEqual(forModels);
+    });
+
+    it.each(['discoverTools', 'restoreTools'] as const)(
+      'are converted when %s takes them from the storage',
+      async (load) => {
+        mockStorage.loadTools.mockResolvedValue([{ ...tool, serverId: 'srv-1', serverName: 'T' }]);
+        await manager[load]('srv-1');
+        expect(manager.getAllTools()[0]!.inputSchema).toEqual(forModels);
+      }
+    );
+  });
+
+  it('forgets a tool that its server no longer registers', async () => {
+    await manager.registerTools('srv-1', 'Test Server', toolManifests);
+    await manager.registerTools('srv-1', 'Test Server', [toolManifests[1]!]);
+    expect(manager.getAllTools().map(({ name }) => name)).toEqual(['tool_b']);
+  });
+
   describe('discoverTools', () => {
     it('returns empty array if server is disabled', async () => {
       mockStorage.getServer.mockResolvedValue(disabledServer);
@@ -181,6 +234,43 @@ describe('McpClientManager', () => {
       expect(result).toEqual(
         expect.objectContaining({ result: expect.stringContaining('tool_a') })
       );
+    });
+
+    it('does not run a YEOMAN tool that the operator has switched off', async () => {
+      mockStorage.getServer.mockResolvedValue({ ...enabledServer, name: 'YEOMAN MCP' });
+      mockStorage.getConfig.mockResolvedValue({});
+      await expect(manager.callTool('srv-1', 'docker_ps', {})).rejects.toThrow('switched off');
+      expect(fetch).not.toHaveBeenCalled();
+      await manager.callTool('srv-1', 'brain_search', {});
+      expect(fetch).toHaveBeenCalledOnce();
+
+      mockStorage.getConfig.mockResolvedValue({ exposeDockerTools: true });
+      await manager.callTool('srv-1', 'docker_ps', {});
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      // The tools of other servers have no switches here
+      mockStorage.getServer.mockResolvedValue(enabledServer);
+      mockStorage.getConfig.mockResolvedValue({});
+      await manager.callTool('srv-1', 'docker_ps', {});
+      expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('sends a token to its own MCP service only, and one that can do no more than run tools', async () => {
+      const authorizationOf = (call: number) =>
+        (vi.mocked(fetch).mock.calls[call]![1]!.headers as Record<string, string>).Authorization;
+
+      mockStorage.getServer.mockResolvedValue({ ...enabledServer, name: 'YEOMAN MCP' });
+      mockStorage.getConfig.mockResolvedValue({});
+      await manager.callTool('srv-1', 'brain_search', {});
+      const { payload } = await jwtVerify(
+        authorizationOf(0)!.replace('Bearer ', ''),
+        new TextEncoder().encode('test-secret')
+      );
+      expect(payload).toMatchObject({ role: 'service', permissions: ['mcp:execute'] });
+
+      mockStorage.getServer.mockResolvedValue(enabledServer);
+      await manager.callTool('srv-1', 'tool_a', {});
+      expect(authorizationOf(1)).toBeUndefined();
     });
 
     it('injects credentials via credentialManager when available', async () => {

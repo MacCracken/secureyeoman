@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { gatewayError, runCommand, type SentRequest } from '../__tests__/run-command.js';
 import { statusCommand } from './status.js';
 
 function createStreams() {
@@ -113,7 +114,7 @@ describe('status command — unreachable server', () => {
     const { stdout, stderr, getStderr } = createStreams();
     const code = await statusCommand.run({ argv: [], stdout, stderr });
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Cannot reach server');
+    expect(getStderr()).toContain('No status from');
   });
 
   it('returns 1 when health call throws', async () => {
@@ -121,8 +122,7 @@ describe('status command — unreachable server', () => {
     const { stdout, stderr, getStderr } = createStreams();
     const code = await statusCommand.run({ argv: [], stdout, stderr });
     expect(code).toBe(1);
-    // health .catch(() => null) returns null → Cannot reach server
-    expect(getStderr()).toContain('Cannot reach server');
+    expect(getStderr()).toContain('connection refused');
   });
 });
 
@@ -141,5 +141,75 @@ describe('status command — partial responses', () => {
     const code = await statusCommand.run({ argv: [], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('None');
+  });
+});
+
+describe('status command — against the answers of the gateway', () => {
+  const health = { status: 'ok', version: '1.0.0', uptime: 1000, checks: { database: true } };
+  const gateway = ({ path, headers }: SentRequest) => {
+    if (path === '/health') return health;
+    if (path === '/health/deep') {
+      return Response.json(
+        {
+          status: 'partial',
+          components: {
+            database: { ok: true, detail: '2ms' },
+            intent: { ok: false, detail: 'not configured' },
+          },
+          memory: { rss: 2048, heapUsed: 1024, heapTotal: 1024, external: 0 },
+        },
+        { status: 207 }
+      );
+    }
+    if (headers.Authorization !== 'Bearer jwt') {
+      return gatewayError(401, 'Unauthorized', 'Missing authentication credentials');
+    }
+    if (path === '/api/v1/soul/personality') return { personality: { id: 'p-1', name: 'Aria' } };
+    if (path === '/api/v1/security/policy') return { allowSubAgents: true };
+    return { config: {}, allowedBySecurityPolicy: true };
+  };
+
+  it('sends the token to the routes that need one', async () => {
+    const { out, err } = await runCommand(statusCommand, ['--token', 'jwt'], gateway);
+    expect(out).toContain('Aria');
+    expect(out).toMatch(/Sub-Agents:\s+Enabled/);
+    expect(err).toBe('');
+  });
+
+  it('does not present settings that it may not read as switched off', async () => {
+    const { code, out, err } = await runCommand(statusCommand, [], gateway);
+    expect(code).toBe(0);
+    expect(out).toMatch(/Sub-Agents:\s+unknown/);
+    expect(out).toMatch(/Policy:\s+unknown/);
+    expect(out).toMatch(/Personality:\s+unknown/);
+    expect(err).toContain('Pass --token or set SECUREYEOMAN_TOKEN');
+  });
+
+  it('shows the components of the profile', async () => {
+    const { out } = await runCommand(statusCommand, ['--profile', '--token', 'jwt'], gateway);
+    expect(out).toMatch(/database\s+ok — 2ms/);
+    expect(out).toMatch(/intent\s+failed — not configured/);
+    expect(out).toContain('2.0 KB');
+    expect(out).not.toContain('undefined');
+  });
+
+  it('has the profile in the JSON', async () => {
+    const { out } = await runCommand(
+      statusCommand,
+      ['--profile', '--json', '--token', 'jwt'],
+      gateway
+    );
+    expect(JSON.parse(out).profile.components.database.ok).toBe(true);
+  });
+
+  it('shows an unhealthy server, which answers 503, as reached', async () => {
+    const { code, out } = await runCommand(statusCommand, ['--token', 'jwt'], (request) =>
+      request.path === '/health'
+        ? Response.json({ ...health, status: 'error', version: '9.9.9' }, { status: 503 })
+        : gateway(request)
+    );
+    expect(code).toBe(1);
+    expect(out).toContain('9.9.9');
+    expect(out).toMatch(/Status:\s+ERROR/);
   });
 });

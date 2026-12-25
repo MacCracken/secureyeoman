@@ -40,6 +40,7 @@ import {
   fetchSimRelationships,
   fetchSimGroups,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 type SimTab = 'tick' | 'mood' | 'spatial' | 'relationships';
 
@@ -70,6 +71,16 @@ function listItems<T>(data: unknown): T[] {
   return Array.isArray(items) ? (items as T[]) : [];
 }
 
+/** The server has nothing at this address: no simulation yet (404), or no such feature (501). */
+function isMissing(error: Error | null): boolean {
+  const status = (error as { status?: number } | null)?.status;
+  return status === 404 || status === 501;
+}
+
+/** Poll every 3 seconds, unless there is nothing to poll. */
+const poll = (query: { state: { error: Error | null } }) =>
+  isMissing(query.state.error) ? (false as const) : 3000;
+
 export function SimulationPanel() {
   const queryClient = useQueryClient();
   const [personalityId, setPersonalityId] = useState('');
@@ -94,7 +105,7 @@ export function SimulationPanel() {
     queryKey: ['sim-tick', pid],
     queryFn: () => fetchSimTickConfig(pid),
     enabled,
-    refetchInterval: 3000,
+    refetchInterval: poll,
   });
 
   const startMut = useMutation({
@@ -107,23 +118,9 @@ export function SimulationPanel() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['sim-tick', pid] }),
   });
 
-  const pauseMut = useMutation({
-    mutationFn: () => pauseSimTick(pid),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['sim-tick', pid] }),
-  });
-
-  const resumeMut = useMutation({
-    mutationFn: () => resumeSimTick(pid),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['sim-tick', pid] }),
-  });
-
-  const advanceMut = useMutation({
-    mutationFn: () => advanceSimTick(pid),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['sim-tick', pid] }),
-  });
-
-  const deleteMut = useMutation({
-    mutationFn: () => deleteSimTick(pid),
+  /** Pause, resume, advance or stop */
+  const tickMut = useMutation({
+    mutationFn: (action: (id: string) => Promise<unknown>) => action(pid),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['sim-tick', pid] }),
   });
 
@@ -133,7 +130,7 @@ export function SimulationPanel() {
     queryKey: ['sim-mood', pid],
     queryFn: () => fetchSimMoodState(pid),
     enabled,
-    refetchInterval: 3000,
+    refetchInterval: poll,
   });
 
   const moodHistoryQuery = useQuery({
@@ -191,9 +188,20 @@ export function SimulationPanel() {
     enabled,
   });
 
+  // ── Errors ────────────────────────────────────────────────────────
+
+  // No simulation or no mood yet is not an error: the tabs offer to start one
+  const tickError = isMissing(tickQuery.error) ? null : tickQuery.error;
+  const moodError = (isMissing(moodQuery.error) ? null : moodQuery.error) ?? moodHistoryQuery.error;
+  const spatialError = entitiesQuery.error ?? zonesQuery.error;
+  const relationshipsError = relationshipsQuery.error ?? groupsQuery.error;
+
   // ── Derived data ──────────────────────────────────────────────────
 
-  const tickConfig: TickConfig | undefined = tickQuery.data;
+  // After a simulation was stopped, the query still holds its last state
+  const tickConfig: TickConfig | undefined = isMissing(tickQuery.error)
+    ? undefined
+    : tickQuery.data;
   const moodState: MoodState | undefined = moodQuery.data;
   const moodEvents: MoodEvent[] = useMemo(
     () => listItems<MoodEvent>(moodHistoryQuery.data),
@@ -245,6 +253,10 @@ export function SimulationPanel() {
           value={personalityId}
           onChange={(e) => {
             setPersonalityId(e.target.value);
+            // Their errors belong to the personality they were for
+            [startMut, tickMut, submitMoodMut, resetMoodMut].forEach((m) => {
+              m.reset();
+            });
           }}
           placeholder="Enter personality ID to monitor..."
           className="w-full px-3 py-2 border rounded-md bg-background text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/30"
@@ -253,14 +265,14 @@ export function SimulationPanel() {
       </div>
 
       {/* Tab navigation */}
-      <div className="flex gap-1 border-b pb-px">
+      <div className="flex gap-1 border-b pb-px overflow-x-auto scrollbar-hide">
         {TAB_ITEMS.map((tab) => (
           <button
             key={tab.key}
             onClick={() => {
               setActiveTab(tab.key);
             }}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors ${
+            className={`px-3 py-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab.key
                 ? 'bg-primary text-primary-foreground'
                 : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'
@@ -281,6 +293,13 @@ export function SimulationPanel() {
       )}
 
       {enabled && activeTab === 'tick' && (
+        <div className="space-y-2 empty:hidden">
+          <ErrorNote error={startMut.error} prefix="Could not start the simulation" />
+          <ErrorNote error={tickMut.error} prefix="Could not control the simulation" />
+          <ErrorNote error={tickError} prefix="Could not load the simulation" />
+        </div>
+      )}
+      {enabled && activeTab === 'tick' && !tickError && (
         <TickTab
           tickConfig={tickConfig}
           isLoading={tickQuery.isLoading}
@@ -295,22 +314,29 @@ export function SimulationPanel() {
             startMut.mutate();
           }}
           onPause={() => {
-            pauseMut.mutate();
+            tickMut.mutate(pauseSimTick);
           }}
           onResume={() => {
-            resumeMut.mutate();
+            tickMut.mutate(resumeSimTick);
           }}
           onAdvance={() => {
-            advanceMut.mutate();
+            tickMut.mutate(advanceSimTick);
           }}
           onDelete={() => {
-            deleteMut.mutate();
+            tickMut.mutate(deleteSimTick);
           }}
           isStarting={startMut.isPending}
         />
       )}
 
       {enabled && activeTab === 'mood' && (
+        <div className="space-y-2 empty:hidden">
+          <ErrorNote error={submitMoodMut.error} prefix="Could not submit the event" />
+          <ErrorNote error={resetMoodMut.error} prefix="Could not reset the mood" />
+          <ErrorNote error={moodError} prefix="Could not load the mood" />
+        </div>
+      )}
+      {enabled && activeTab === 'mood' && !moodError && (
         <MoodTab
           moodState={moodState}
           moodEvents={moodEvents}
@@ -343,6 +369,9 @@ export function SimulationPanel() {
       )}
 
       {enabled && activeTab === 'spatial' && (
+        <ErrorNote error={spatialError} prefix="Could not load the entities and zones" />
+      )}
+      {enabled && activeTab === 'spatial' && !spatialError && (
         <SpatialTab
           entities={entities}
           zones={zones}
@@ -355,6 +384,12 @@ export function SimulationPanel() {
       )}
 
       {enabled && activeTab === 'relationships' && (
+        <ErrorNote
+          error={relationshipsError}
+          prefix="Could not load the relationships and groups"
+        />
+      )}
+      {enabled && activeTab === 'relationships' && !relationshipsError && (
         <RelationshipsTab
           relationships={relationships}
           groups={groups}

@@ -16,8 +16,6 @@ export interface RoutingRulesManagerDeps {
   storage: RoutingRulesStorage;
   integrationManager: IntegrationManager;
   logger: SecureLogger;
-  /** Called when a 'personality' action rule matches — allows overriding active personality. */
-  onPersonalityOverride?: (personalityId: string, message: UnifiedMessage) => Promise<void>;
 }
 
 /** Simple Mustache-style template renderer: {{text}}, {{senderName}}, {{platform}}, {{chatId}} */
@@ -137,8 +135,12 @@ export class RoutingRulesManager {
    * Execute the action for a matched rule against the given message.
    * Errors are logged but not rethrown — routing failure must not drop the message.
    */
-  async applyRule(rule: RoutingRule, message: UnifiedMessage): Promise<void> {
-    const { logger, integrationManager, onPersonalityOverride } = this.deps;
+  async applyRule(
+    rule: RoutingRule,
+    message: UnifiedMessage,
+    mayReply: () => boolean = () => true
+  ): Promise<void> {
+    const { logger, integrationManager } = this.deps;
 
     try {
       switch (rule.actionType) {
@@ -146,6 +148,14 @@ export class RoutingRulesManager {
         case 'reply': {
           const targetIntegrationId = rule.actionTargetIntegrationId ?? message.integrationId;
           const targetChatId = rule.actionTargetChatId ?? message.chatId;
+          if (
+            targetIntegrationId === message.integrationId &&
+            targetChatId === message.chatId &&
+            !mayReply()
+          ) {
+            logger.info(`Routing rule "${rule.name}" (${rule.id}): no answer to this message`);
+            break;
+          }
           const text = rule.actionMessageTemplate
             ? renderTemplate(rule.actionMessageTemplate, message)
             : message.text;
@@ -163,15 +173,10 @@ export class RoutingRulesManager {
         }
 
         case 'personality': {
-          if (rule.actionPersonalityId && onPersonalityOverride) {
-            await onPersonalityOverride(rule.actionPersonalityId, message);
-            logger.info(
-              `Routing rule "${rule.name}" (${rule.id}): personality override → ${rule.actionPersonalityId}`
-            );
-          } else {
+          // processMessage() hands the personality to the router, which lets it answer
+          if (!rule.actionPersonalityId) {
             logger.warn(
-              `Routing rule "${rule.name}" (${rule.id}): personality action requires ` +
-                `actionPersonalityId and onPersonalityOverride callback`
+              `Routing rule "${rule.name}" (${rule.id}): personality action requires actionPersonalityId`
             );
           }
           break;
@@ -229,14 +234,22 @@ export class RoutingRulesManager {
   }
 
   /**
-   * Handle all matched rules for an inbound message.
-   * Called from MessageRouter.handleInbound() after the message is stored.
+   * Handle all matched rules for an inbound message. Returns the personality that the
+   * first of them (in priority order) names for the answer, if one does.
+   * `mayReply` tells whether a rule may write back into the chat of the message.
    */
-  async processMessage(message: UnifiedMessage): Promise<void> {
+  async processMessage(
+    message: UnifiedMessage,
+    mayReply?: () => boolean
+  ): Promise<string | undefined> {
     const matched = await this.evaluateRules(message);
     for (const rule of matched) {
-      await this.applyRule(rule, message);
+      await this.applyRule(rule, message, mayReply);
     }
+    return (
+      matched.find((rule) => rule.actionType === 'personality' && rule.actionPersonalityId)
+        ?.actionPersonalityId ?? undefined
+    );
   }
 
   /**

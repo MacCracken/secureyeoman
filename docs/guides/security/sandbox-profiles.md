@@ -1,62 +1,59 @@
 # Sandbox Profiles Guide
 
-Sandbox profiles provide named configurations for different deployment environments. Instead of manually tuning individual sandbox parameters, select a profile that matches your security requirements.
+Sandbox profiles are sets of sandbox values for different deployment environments. Instead of finding values for the individual sandbox parameters, start from the profile that matches your security requirements.
+
+> No server applies a profile by name or offers profiles over its API. The gateway accepts `security.sandbox.activeProfile`, but does not act on it. Copy the values of a profile into your config, as shown below. There are no custom profiles either.
 
 ## Built-in Profiles
 
-| Profile | Network | Memory | CPU | Credential Proxy | Technology |
-|---------|---------|--------|-----|-------------------|------------|
-| **dev** | Unrestricted | 4 GB | 90% | Not required | auto |
-| **staging** | Ports 80/443/5432/6379 | 2 GB | 70% | Not required | auto |
-| **prod** | Port 443 only | 1 GB | 50% | Required | auto |
-| **high-security** | Disabled | 512 MB | 25% | Required | landlock |
+| Profile | Network | Memory | CPU | Max. file size |
+|---------|---------|--------|-----|----------------|
+| **dev** | Allowed | 4 GB | 90% | 1 GB |
+| **staging** | Allowed | 2 GB | 70% | 256 MB |
+| **prod** | Allowed | 1 GB | 50% | 100 MB |
+| **high-security** | Disabled | 512 MB | 25% | 50 MB |
 
 ### Dev
-Permissive sandbox for local development. Broad filesystem access (`/tmp`, `/home`, `/var`, `/usr`, `/etc`), unrestricted network, generous resource limits. No tool restrictions.
+Permissive sandbox for local development. Broad filesystem access (`/tmp`, `/home`, `/var`, `/usr`, `/etc`), network, generous resource limits.
 
 ### Staging
-Simulates production constraints with moderate restrictions. Network limited to common ports. Filesystem narrowed to `/tmp`, `/var/lib`, `/usr`.
+Simulates production constraints with moderate restrictions. Filesystem narrowed to `/tmp`, `/var/lib`, `/usr`.
 
 ### Prod
-Locked-down for production. Credential proxy required for all external calls. Tool blocklist includes `shell_exec`, `file_delete`, `docker_exec`. Network limited to HTTPS only.
+Locked-down for production: 1 GB of memory and half of the CPU time, read access to `/tmp`, `/usr/lib` and `/usr/share`, write access to `/tmp`.
 
 ### High Security
-Maximum isolation. Landlock enforcement, no network access, minimal filesystem (`/tmp` only), 512 MB memory cap, 15-second timeout. Extended tool blocklist covers shell, file write, Docker, and browser operations.
+Maximum isolation. No network access, minimal filesystem (`/tmp` only), 512 MB memory cap.
 
-> **`prod` vs `high-security`:** Use `prod` when the agent needs HTTPS outbound access for API calls (e.g., calling external services via the credential proxy). Use `high-security` when the agent must be fully air-gapped with no network access at all.
+> **`prod` vs `high-security`:** Use `prod` when the agent needs outbound access for API calls. Use `high-security` when the agent must be fully air-gapped with no network access at all.
 
 ## Configuration
 
-Set the active profile in your config:
+The values belong in the config file of the TypeScript gateway. `sy-core` has no sandbox settings, because it does not run code in a sandbox yet.
+
+This is `prod`:
 
 ```yaml
 security:
   sandbox:
-    activeProfile: prod
+    technology: auto
+    allowedReadPaths: [/tmp, /usr/lib, /usr/share]
+    allowedWritePaths: [/tmp]
+    maxMemoryMb: 1024
+    maxCpuPercent: 50
+    maxFileSizeMb: 100
+    networkAllowed: true
 ```
 
-## API
+The other profiles differ in these values:
 
-```bash
-# List all profiles
-curl /api/v1/sandbox/profiles
+| Key | `dev` | `staging` | `high-security` |
+|-----|-------|-----------|-----------------|
+| `allowedReadPaths` | `[/tmp, /home, /var, /usr, /etc]` | `[/tmp, /var/lib, /usr]` | `[/tmp]` |
+| `allowedWritePaths` | `[/tmp, /home]` | `[/tmp]` | `[/tmp]` |
+| `maxMemoryMb` | `4096` | `2048` | `512` |
+| `maxCpuPercent` | `90` | `70` | `25` |
+| `maxFileSizeMb` | `1024` | `256` | `50` |
+| `networkAllowed` | `true` | `true` | `false` |
 
-# Get a specific profile
-curl /api/v1/sandbox/profiles/high-security
-
-# Get the SandboxManager config for a profile
-curl /api/v1/sandbox/profiles/prod/config
-
-# Create a custom profile
-curl -X POST /api/v1/sandbox/profiles \
-  -d '{"label": "My Custom", "technology": "wasm", "network": {"allowed": false}}'
-
-# Delete a custom profile
-curl -X DELETE /api/v1/sandbox/profiles/My%20Custom
-```
-
-## Custom Profiles
-
-Create custom profiles for specific use cases. Custom profiles use the `custom` name type and are identified by their `label`.
-
-Custom profiles support all the same options as built-in profiles: filesystem paths, resource limits, network rules, credential proxy settings, and tool allow/blocklists.
+There are no settings for single ports or for tool lists. [security.sandbox](../../configuration.md#securitysandbox) says which technology enforces which value.

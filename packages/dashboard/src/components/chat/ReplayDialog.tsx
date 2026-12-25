@@ -1,21 +1,18 @@
-import { useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
-import { Play, X, Loader2, ExternalLink } from 'lucide-react';
-import { replayConversation } from '../../api/client';
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Play, X, Loader2 } from 'lucide-react';
+import { fetchReplayJob, replayConversation } from '../../api/client';
 
 interface ReplayDialogProps {
   conversationId: string;
   open: boolean;
   onClose: () => void;
-  onReplayCreated?: (replayConversationId: string) => void;
+  /** The replies are all there. Until then the new conversation is empty or half done. */
+  onReplayDone?: (replayConversationId: string) => void;
 }
 
-export function ReplayDialog({
-  conversationId,
-  open,
-  onClose,
-  onReplayCreated,
-}: ReplayDialogProps) {
+export function ReplayDialog({ conversationId, open, onClose, onReplayDone }: ReplayDialogProps) {
+  const queryClient = useQueryClient();
   const [model, setModel] = useState('');
   const [provider, setProvider] = useState('');
   const [personalityId, setPersonalityId] = useState('');
@@ -27,10 +24,30 @@ export function ReplayDialog({
         provider,
         personalityId: personalityId || undefined,
       }),
-    onSuccess: (data) => {
-      onReplayCreated?.(data.replayConversationId);
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['conversations'] });
     },
   });
+
+  // The server answers at once and asks the questions afterwards.
+  const { replayJobId, replayConversationId } = replayMutation.data ?? {};
+  const { data: job, error: jobError } = useQuery({
+    queryKey: ['replay-job', replayJobId],
+    queryFn: () => fetchReplayJob(replayJobId!),
+    enabled: !!replayJobId,
+    refetchInterval: ({ state }) =>
+      state.data?.status === 'completed' || state.data?.status === 'failed' ? false : 2_000,
+  });
+  const isDone = job?.status === 'completed';
+  useEffect(() => {
+    if (isDone && replayConversationId) onReplayDone?.(replayConversationId);
+  }, [isDone, replayConversationId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const failure =
+    replayMutation.error?.message ??
+    jobError?.message ??
+    (job?.status === 'failed' ? (job.errorMessage ?? 'Replay failed') : null);
+  const isRunning = replayMutation.isPending || (!!replayJobId && !isDone && !failure);
 
   if (!open) return null;
 
@@ -56,7 +73,7 @@ export function ReplayDialog({
               onChange={(e) => {
                 setModel(e.target.value);
               }}
-              placeholder="e.g., gpt-4, claude-3-opus"
+              placeholder="e.g., gpt-4o, claude-sonnet-4-6"
               className="w-full border rounded-sm px-3 py-2 text-sm bg-background"
               data-testid="replay-model-input"
             />
@@ -89,21 +106,16 @@ export function ReplayDialog({
             />
           </div>
 
-          {replayMutation.isError && (
-            <div className="text-sm text-destructive" data-testid="replay-error">
-              {replayMutation.error instanceof Error
-                ? replayMutation.error.message
-                : 'Replay failed'}
+          {failure && (
+            <div role="alert" className="text-sm text-destructive" data-testid="replay-error">
+              {failure}
             </div>
           )}
 
-          {replayMutation.isSuccess && (
-            <div
-              className="text-sm text-success flex items-center gap-2"
-              data-testid="replay-success"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              Replay started — conversation created
+          {isRunning && replayJobId && (
+            <div className="text-sm text-muted-foreground" data-testid="replay-running">
+              The questions are being asked again. The replay opens when it is complete; if you
+              close this, it goes on and is among the conversations.
             </div>
           )}
         </div>
@@ -113,17 +125,17 @@ export function ReplayDialog({
             onClick={onClose}
             className="px-4 py-2 text-sm border rounded-sm hover:bg-muted/50"
           >
-            Cancel
+            {isRunning && replayJobId ? 'Close' : 'Cancel'}
           </button>
           <button
             onClick={() => {
               replayMutation.mutate();
             }}
-            disabled={!model || !provider || replayMutation.isPending}
+            disabled={!model || !provider || isRunning}
             className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-sm hover:bg-primary/90 disabled:opacity-50 flex items-center gap-2"
             data-testid="replay-submit"
           >
-            {replayMutation.isPending ? (
+            {isRunning ? (
               <Loader2 className="w-4 h-4 animate-spin" />
             ) : (
               <Play className="w-4 h-4" />

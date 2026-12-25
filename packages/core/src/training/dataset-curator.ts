@@ -1,8 +1,8 @@
 /**
- * DatasetCuratorManager — filtered, deduplicated dataset snapshots.
+ * DatasetCuratorManager — filtered dataset snapshots.
  *
- * Builds training datasets from conversation data with quality filtering,
- * token length bounds, deduplication, and tool-error exclusion.
+ * Builds training datasets from conversation data with quality filtering
+ * and token length bounds.
  */
 
 import type { Pool } from 'pg';
@@ -11,10 +11,30 @@ import type { CurationRules, CuratedDataset, CuratedDatasetPreview } from '@secu
 import { createHash } from 'node:crypto';
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathInside } from './output-path.js';
 
 export interface DatasetCuratorManagerDeps {
   pool: Pool;
   logger: SecureLogger;
+  /** The directory that all datasets lie in. */
+  outputRoot: string;
+}
+
+/** A rule that is malformed (400) or that nothing stored can answer (501). */
+export class CurationRuleError extends Error {
+  constructor(
+    readonly statusCode: 400 | 501,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+/** The rules give dates as ISO 8601, conversations keep them as Unix ms. */
+function toMillis(rule: 'fromTs' | 'toTs', date: string): number {
+  const ms = new Date(date).getTime();
+  if (Number.isNaN(ms)) throw new CurationRuleError(400, `${rule} is not a date`);
+  return ms;
 }
 
 export class DatasetCuratorManager {
@@ -33,14 +53,15 @@ export class DatasetCuratorManager {
     rules: CurationRules,
     outputDir: string
   ): Promise<CuratedDataset> {
+    const directory = pathInside(this.deps.outputRoot, outputDir);
     const { rows } = await this.buildFilteredQuery(rules, false);
     const sampleCount = rows.length;
     const totalTokens = rows.reduce((sum, r) => sum + (Number(r.token_estimate) || 0), 0);
 
     // Write JSONL file
-    mkdirSync(outputDir, { recursive: true });
+    mkdirSync(directory, { recursive: true });
     const filename = `${name.replace(/[^a-zA-Z0-9_-]/g, '_')}_${Date.now()}.jsonl`;
-    const filePath = join(outputDir, filename);
+    const filePath = join(directory, filename);
 
     const lines: string[] = [];
     for (const row of rows) {
@@ -122,11 +143,19 @@ export class DatasetCuratorManager {
     rules: CurationRules,
     previewOnly: boolean
   ): Promise<{ rows: Record<string, unknown>[] }> {
+    if (rules.excludeToolErrors || rules.dedupThreshold != null) {
+      throw new CurationRuleError(
+        501,
+        'excludeToolErrors and dedupThreshold cannot be applied: failed tool calls are not ' +
+          'recorded with a conversation, and there is no duplicate detection'
+      );
+    }
+
     // Build a query that joins conversations with quality scores
     // and applies all curation rules
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-    let idx = 1;
+    const conditions = ['t.token_estimate BETWEEN $1 AND $2'];
+    const params: unknown[] = [rules.minTokens ?? 0, rules.maxTokens ?? 1000000];
+    let idx = 3;
 
     if (rules.qualityThreshold != null) {
       conditions.push(`COALESCE(cq.quality_score, 0.5) >= $${idx++}`);
@@ -140,23 +169,15 @@ export class DatasetCuratorManager {
 
     if (rules.fromTs) {
       conditions.push(`c.created_at >= $${idx++}`);
-      params.push(rules.fromTs);
+      params.push(toMillis('fromTs', rules.fromTs));
     }
 
     if (rules.toTs) {
       conditions.push(`c.created_at <= $${idx++}`);
-      params.push(rules.toTs);
+      params.push(toMillis('toTs', rules.toTs));
     }
 
-    if (rules.excludeToolErrors) {
-      conditions.push(`c.id NOT IN (
-        SELECT DISTINCT conversation_id FROM chat.messages
-        WHERE role = 'tool' AND content LIKE '%error%'
-      )`);
-    }
-
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const limit = Math.min(rules.maxSamples ?? 1000, 5000);
+    const limit = Math.max(1, Math.min(rules.maxSamples ?? 1000, 5000));
 
     // Estimate tokens as char count / 4
     // Use separate constant SQL strings to avoid template literal SQL construction
@@ -172,23 +193,20 @@ export class DatasetCuratorManager {
         c.id AS conversation_id,
         c.personality_id,
         COALESCE(cq.quality_score, 0.5) AS quality_score,
-        COALESCE(
-          (SELECT SUM(LENGTH(m.content)) / 4 FROM chat.messages m WHERE m.conversation_id = c.id),
-          0
-        ) AS token_estimate,
+        t.token_estimate,
         ${messagesCol}
       FROM chat.conversations c
       LEFT JOIN training.conversation_quality cq ON cq.conversation_id = c.id
-      ${where}
-      HAVING COALESCE(
-        (SELECT SUM(LENGTH(m2.content)) / 4 FROM chat.messages m2 WHERE m2.conversation_id = c.id),
-        0
-      ) BETWEEN $${idx++} AND $${idx++}
-      ORDER BY COALESCE(cq.quality_score, 0.5) DESC
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(SUM(LENGTH(m.content)) / 4, 0) AS token_estimate
+        FROM chat.messages m WHERE m.conversation_id = c.id
+      ) t
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY COALESCE(cq.quality_score, 0.5) DESC, c.id
       LIMIT $${idx}
     `;
 
-    params.push(rules.minTokens ?? 0, rules.maxTokens ?? 1000000, limit);
+    params.push(limit);
 
     const result = await this.deps.pool.query<Record<string, unknown>>(sql, params);
     return { rows: result.rows };

@@ -26,7 +26,7 @@ export interface TlsManagerConfig {
   certPath?: string;
   /** Path to the PEM private key file */
   keyPath?: string;
-  /** Optional CA cert path (enables mTLS when set) */
+  /** CA of the clients: when set, every client needs a certificate of it (mTLS) */
   caPath?: string;
   /** Auto-generate a self-signed cert when certPath/keyPath are missing */
   autoGenerate: boolean;
@@ -37,6 +37,7 @@ export interface TlsManagerConfig {
 export interface TlsCertPaths {
   certPath: string;
   keyPath: string;
+  /** The configured one, never that of a generated certificate: browsers have none of it. */
   caPath?: string;
 }
 
@@ -115,7 +116,7 @@ export class TlsManager {
       return {
         certPath: this.generatedPaths.serverCert,
         keyPath: this.generatedPaths.serverKey,
-        caPath: this.generatedPaths.caCert,
+        caPath,
       };
     }
 
@@ -136,7 +137,7 @@ export class TlsManager {
         return {
           certPath: expectedCert,
           keyPath: expectedKey,
-          caPath: existsSync(expectedCa) ? expectedCa : undefined,
+          caPath,
         };
       }
       this.getLogger().info({ certDir }, 'Auto-generated TLS cert expired — regenerating');
@@ -153,7 +154,7 @@ export class TlsManager {
     return {
       certPath: this.generatedPaths.serverCert,
       keyPath: this.generatedPaths.serverKey,
-      caPath: this.generatedPaths.caCert,
+      caPath,
     };
   }
 

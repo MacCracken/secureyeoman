@@ -84,6 +84,28 @@ describe('GpuStatusPanel', () => {
     expect(screen.getByText('~4GB')).toBeInTheDocument();
   });
 
+  it('promises no privacy routing, which nothing enforces', async () => {
+    mockFetchGpuStatus.mockResolvedValue({
+      available: true,
+      devices: [],
+      localInferenceViable: true,
+    } as any);
+    mockFetchLocalModels.mockResolvedValue({ models: [] } as any);
+    renderPanel();
+    await screen.findByText(/No local models detected/);
+    expect(screen.queryByText(/privacy|on-device|local only/i)).not.toBeInTheDocument();
+  });
+
+  it('does not show failed requests as a machine without GPU and models', async () => {
+    mockFetchGpuStatus.mockRejectedValue(new Error('probe failed'));
+    mockFetchLocalModels.mockRejectedValue(new Error('no answer'));
+    renderPanel();
+    expect(await screen.findByText(/probe failed/)).toBeInTheDocument();
+    expect(await screen.findByText(/no answer/)).toBeInTheDocument();
+    expect(screen.queryByText('No GPU detected')).not.toBeInTheDocument();
+    expect(screen.queryByText(/No local models detected/)).not.toBeInTheDocument();
+  });
+
   it('shows the empty state when no models are listed', async () => {
     mockFetchLocalModels.mockResolvedValue({ models: [] } as any);
     renderPanel();

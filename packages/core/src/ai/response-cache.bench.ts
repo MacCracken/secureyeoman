@@ -6,7 +6,7 @@
  * Run:  cd packages/core && npx vitest bench
  */
 
-import { bench, describe } from 'vitest';
+import { test } from 'vitest';
 import { ResponseCache } from './response-cache.js';
 import type { AIResponse } from '@secureyeoman/shared';
 
@@ -27,44 +27,46 @@ const RESPONSE: AIResponse = {
 
 // ── Benchmarks ────────────────────────────────────────────────────────────────
 
-describe('ResponseCache — hit/miss', () => {
+test('ResponseCache — hit/miss', async ({ bench }) => {
   const cache = makeCache();
   cache.set('existing-key', RESPONSE);
 
-  bench('cache hit', () => {
-    cache.get('existing-key');
-  });
-
-  bench('cache miss', () => {
-    cache.get('nonexistent-key-that-will-not-match');
-  });
+  await bench.compare(
+    bench('cache hit', () => {
+      cache.get('existing-key');
+    }),
+    bench('cache miss', () => {
+      cache.get('nonexistent-key-that-will-not-match');
+    })
+  );
 });
 
-describe('ResponseCache — set operations', () => {
-  bench('set under capacity (100 entries)', () => {
-    const cache = makeCache(10_000);
-    for (let i = 0; i < 100; i++) {
-      cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
-    }
-  });
-
-  bench('set at capacity (100 evictions)', () => {
-    const cache = makeCache(100);
-    for (let i = 0; i < 100; i++) {
-      cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
-    }
-    for (let i = 100; i < 200; i++) {
-      cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
-    }
-  });
+test('ResponseCache — set operations', async ({ bench }) => {
+  await bench.compare(
+    bench('set under capacity (100 entries)', () => {
+      const cache = makeCache(10_000);
+      for (let i = 0; i < 100; i++) {
+        cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
+      }
+    }),
+    bench('set at capacity (100 evictions)', () => {
+      const cache = makeCache(100);
+      for (let i = 0; i < 100; i++) {
+        cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
+      }
+      for (let i = 100; i < 200; i++) {
+        cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
+      }
+    })
+  );
 });
 
-describe('ResponseCache — evictExpired', () => {
-  bench('evict all expired (200 entries, 1ms TTL)', () => {
+test('ResponseCache — evictExpired', async ({ bench }) => {
+  await bench('evict all expired (200 entries, 1ms TTL)', () => {
     const cache = makeCache(200, 1);
     for (let i = 0; i < 200; i++) {
       cache.set(`prompt-${i}`, { ...RESPONSE, content: `resp-${i}` });
     }
     cache.evictExpired();
-  });
+  }).run();
 });

@@ -120,7 +120,10 @@ describe('Batch Inference Routes', () => {
           name: 'Test batch',
           model: 'claude-sonnet-4-20250514',
           provider: 'anthropic',
-          prompts: ['Hello', 'World'],
+          prompts: [
+            { id: 'a', prompt: 'Hello' },
+            { id: 'b', prompt: 'World' },
+          ],
         },
       });
 
@@ -145,7 +148,7 @@ describe('Batch Inference Routes', () => {
     });
 
     it('limits to 10000 prompts', async () => {
-      const prompts = Array.from({ length: 10001 }, (_, i) => `Prompt ${i}`);
+      const prompts = Array.from({ length: 10001 }, (_, i) => ({ id: `${i}`, prompt: 'Hi' }));
       const res = await app.inject({
         method: 'POST',
         url: '/api/v1/ai/batch',

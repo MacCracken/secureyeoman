@@ -7,29 +7,32 @@
  *   disable   Disable one or more agent features
  *
  * All writes use PATCH /api/v1/security/policy and take effect immediately
- * in the running server (no restart required). Config files are not modified;
- * changes persist only for the lifetime of the running process unless the
- * config file is also updated separately.
+ * in the running server (no restart required). The server keeps them in its
+ * database, where they outlast a restart and win over the config file.
  */
 
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, colorContext, apiCall } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  colorContext,
+  apiCall,
+  apiErrorMessage,
+} from '../utils.js';
 
-const FEATURES = ['sub-agents', 'a2a', 'swarms', 'binary-agents'] as const;
+const FEATURES = ['sub-agents', 'a2a', 'swarms'] as const;
 type Feature = (typeof FEATURES)[number];
 
 const FEATURE_KEYS: Record<Feature, string> = {
   'sub-agents': 'allowSubAgents',
   a2a: 'allowA2A',
   swarms: 'allowSwarms',
-  'binary-agents': 'allowBinaryAgents',
 };
 
 const FEATURE_DESCRIPTIONS: Record<Feature, string> = {
   'sub-agents': 'Sub-agent delegation (AI spawning child agents)',
   a2a: 'Agent-to-Agent (A2A) protocol networking',
   swarms: 'Swarm orchestration (multi-agent coordination)',
-  'binary-agents': 'Binary agents (spawn OS child processes)',
 };
 
 const USAGE = `
@@ -44,18 +47,17 @@ Features:
   sub-agents          Sub-agent delegation (default: disabled)
   a2a                 Agent-to-Agent (A2A) protocol (default: disabled)
   swarms              Swarm orchestration (default: disabled)
-  binary-agents       Binary agent process spawning (default: disabled)
 
 Options:
-      --url <url>     Server URL (default: http://127.0.0.1:3000)
-      --token <token> Auth token
+      --url <url>     Server URL (default: http://127.0.0.1:18789)
+      --token <token> Auth token (default: SECUREYEOMAN_TOKEN)
       --json          Output raw JSON
   -h, --help          Show this help
 
 Notes:
-  Changes take effect immediately in the running server but are not persisted
-  to the config file. To make changes permanent, update security.allow* fields
-  in secureyeoman.yaml and restart the server.
+  Changes take effect immediately and are kept in the database of the server,
+  where they win over security.allow* in secureyeoman.yaml. Binary agents can
+  only be allowed there (security.allowBinaryAgents), which needs a restart.
 `;
 
 export const agentsCommand: Command = {
@@ -107,7 +109,7 @@ async function runStatus(
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/policy', { token });
   if (!res.ok) {
-    ctx.stderr.write(`Cannot reach server at ${baseUrl} (HTTP ${String(res.status)})\n`);
+    ctx.stderr.write(`Failed to read the feature flags: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -132,13 +134,6 @@ async function runStatus(
     ctx.stdout.write(`    ${label}  ${feature.padEnd(14)}  ${FEATURE_DESCRIPTIONS[feature]}\n`);
   }
 
-  ctx.stdout.write('\n');
-  ctx.stdout.write(
-    c.dim(
-      '  Note: changes via enable/disable are runtime-only.\n' +
-        '  Edit security.allow* in secureyeoman.yaml to persist.\n'
-    )
-  );
   ctx.stdout.write('\n');
   return 0;
 }
@@ -168,9 +163,8 @@ async function runToggle(
   });
 
   if (!res.ok) {
-    const errData = res.data as Record<string, unknown>;
     ctx.stderr.write(
-      `Failed to ${enable ? 'enable' : 'disable'} ${feature}: ${String(errData.error ?? res.status)}\n`
+      `Failed to ${enable ? 'enable' : 'disable'} ${feature}: ${apiErrorMessage(res)}\n`
     );
     return 1;
   }
@@ -183,7 +177,5 @@ async function runToggle(
   const c = colorContext(ctx.stdout);
   const label = enable ? c.green('enabled') : c.red('disabled');
   ctx.stdout.write(`  ${feature} ${label}\n`);
-  ctx.stdout.write(c.dim('  (runtime only — edit secureyeoman.yaml to persist across restarts)\n'));
-  ctx.stdout.write('\n');
   return 0;
 }

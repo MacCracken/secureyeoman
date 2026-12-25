@@ -10,6 +10,7 @@ import { resolve as resolvePath, join } from 'node:path';
 import { getLogger, type SecureLogger } from '../logging/logger.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { buildSafeEnv } from '../utils/process-env.js';
+import { isWorkspacePath } from './workspace-path.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -107,9 +108,6 @@ function parseCommand(command: string): string[] {
   return tokens;
 }
 
-// Sensitive absolute paths that must not be the cwd
-const SENSITIVE_PATH_PREFIXES = ['/etc', '/root', '/boot', '/proc', '/sys', '/dev'];
-
 // Check if command is potentially dangerous
 function isBlockedCommand(command: string): boolean {
   const lower = command.toLowerCase();
@@ -187,12 +185,28 @@ const COMMON_COMMANDS = [
   'jq',
 ];
 
-export function registerTerminalRoutes(app: FastifyInstance): void {
+export interface TerminalRoutesOptions {
+  /** Whether the security policy allows running code on the host; asked for every command. */
+  isExecutionAllowed: () => boolean;
+}
+
+export function registerTerminalRoutes(
+  app: FastifyInstance,
+  { isExecutionAllowed }: TerminalRoutesOptions
+): void {
   const logger: SecureLogger = getLogger().child({ component: 'TerminalRoutes' });
 
   app.post(
     '/api/v1/terminal/execute',
     async (request: FastifyRequest<{ Body: ExecuteCommandBody }>, reply: FastifyReply) => {
+      if (!isExecutionAllowed()) {
+        return sendError(
+          reply,
+          403,
+          'The terminal is off: code execution is switched off in the security policy (allowExecution)'
+        );
+      }
+
       const { command, cwd, allowedCommands } = request.body;
 
       if (!command || typeof command !== 'string') {
@@ -221,28 +235,7 @@ export function registerTerminalRoutes(app: FastifyInstance): void {
       // Validate working directory
       const workingDir = cwd && typeof cwd === 'string' ? cwd : process.cwd();
 
-      // Reject sensitive system path prefixes first (fast path, before allowlist check)
-      if (SENSITIVE_PATH_PREFIXES.some((p) => workingDir === p || workingDir.startsWith(p + '/'))) {
-        logger.warn(
-          {
-            command,
-            cwd: workingDir,
-            ip: request.ip,
-          },
-          'Blocked command with sensitive working directory'
-        );
-        return sendError(reply, 403, 'Working directory is not allowed.');
-      }
-
-      // Ensure working directory is within allowed paths (prevent directory traversal)
-      const allowedPrefixes = [process.cwd(), '/home', '/tmp', '/var/tmp'];
-
-      const isAllowedPath =
-        allowedPrefixes.some(
-          (prefix) => workingDir === prefix || workingDir.startsWith(prefix + '/')
-        ) || workingDir.startsWith(process.cwd() + '/');
-
-      if (!isAllowedPath) {
+      if (!isWorkspacePath(workingDir)) {
         logger.warn(
           {
             command,
@@ -286,21 +279,8 @@ export function registerTerminalRoutes(app: FastifyInstance): void {
 
         const target = resolvePath(workingDir, expanded);
 
-        // Apply the same security checks to the target directory
-        if (SENSITIVE_PATH_PREFIXES.some((p) => target === p || target.startsWith(p + '/'))) {
-          return {
-            output: '',
-            error: `cd: ${target}: Permission denied`,
-            exitCode: 1,
-            cwd: workingDir,
-          } satisfies ExecuteCommandResponse;
-        }
-
-        const targetAllowed =
-          allowedPrefixes.some((prefix) => target === prefix || target.startsWith(prefix + '/')) ||
-          target.startsWith(process.cwd() + '/');
-
-        if (!targetAllowed) {
+        // Apply the same security check to the target directory
+        if (!isWorkspacePath(target)) {
           return {
             output: '',
             error: `cd: ${target}: Permission denied`,
@@ -404,14 +384,7 @@ export function registerTerminalRoutes(app: FastifyInstance): void {
       const dir = request.query.cwd ?? process.cwd();
 
       // Apply same path validation as the execute endpoint
-      if (SENSITIVE_PATH_PREFIXES.some((p) => dir === p || dir.startsWith(p + '/'))) {
-        return { stacks: [], allowedCommands: Array.from(COMMON_COMMANDS) };
-      }
-      const techAllowedPrefixes = [process.cwd(), '/home', '/tmp', '/var/tmp'];
-      const isDirAllowed =
-        techAllowedPrefixes.some((prefix) => dir === prefix || dir.startsWith(prefix + '/')) ||
-        dir.startsWith(process.cwd() + '/');
-      if (!isDirAllowed) {
+      if (!isWorkspacePath(dir)) {
         return { stacks: [], allowedCommands: Array.from(COMMON_COMMANDS) };
       }
 

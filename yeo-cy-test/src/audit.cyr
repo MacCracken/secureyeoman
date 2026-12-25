@@ -1,109 +1,355 @@
-# src/audit.cyr — SecureYeoman `audit` module, ported onto libro (PERSISTENT).
+# audit.cyr — the server's audit trail: its signing key, the events it records, the routes.
 #
-# The first sy-core module grown into the probe. sy-core's audit module
-# (crates/sy-core/src/audit/mod.rs) is an append-only, hash-LINKED cryptographic
-# audit log; libro is its purpose-built Cyrius counterpart. This bite makes it
-# DURABLE: entries persist to a patra-backed store (libro's `patrastore_*`), so the
-# audit chain survives a restart — a proper audit log, not an in-memory one.
-#
-# Every note mutation (create/update/delete) appends a SHA-256 hash-linked entry;
-# `GET /api/audit` returns `{entries, verified, head, persistent}`, where `verified`
-# is a live verification of the ON-DISK chain.
-#
-# Why libro's patrastore is now safe for arbitrary field content: it used to build
-# the INSERT by raw string interpolation, so a `'` in a value silently dropped the
-# record (patra P1). Fixed in libro 2.8.1 (bound INSERT via patra_prepare +
-# patra_bind_text) and patra 1.12.10 (standard `''` escaping) — both adopted by the
-# pin bump this bite. So the audit chain can store any note content, quotes and all.
-#
-# CONCURRENCY: a hash-linked chain is inherently serial (each entry links the
-# previous head's hash), so `g_audit_lock` serializes every append and read. That
-# lock also serializes access to the single shared audit patra handle (opened once
-# on the main thread) — safe by construction, and correct for an append-only log
-# (unlike the notes DB, which is per-thread for parallel reads). The store is a
-# SEPARATE patra file from the notes DB.
-#
-# libro API used (grounded against the 2.8.1 dist):
-#   ed25519_init()                        — sigil crypto init (entry hashing/signing)
-#   patrastore_open(str) -> store         — patra-backed audit store (own handle)
-#   entry_new(sev, source, action, details, prev_hash) -> entry
-#   patrastore_append(store, entry)       — persist one linked entry
-#   patrastore_load_all(store) -> vec<entry>   (in chain/insertion order)
-#   patrastore_len(store) -> i64
-#   entry_hash(entry) -> hash str
-#   verify_chain(entries_vec, 0) -> 0 on OK (non-zero error object on tamper)
-#     NB patrastore_load_and_verify returns entries-OR-error (both non-zero) — not a
-#     boolean — so the verified check uses verify_chain(...) == 0 directly.
+# Port of `AuditTrail` (crates/sy-core/src/audit/mod.rs) and routes/audit.rs on src/audit_chain.cyr.
+# Not ported: the two export routes, which stream server-sent events. Entries are written by the
+# request that causes them; sy-core queues them for a writer task and drops events once 4,096 wait.
+# patra syncs each one to disk, which is what an entry costs a request here.
 
-var g_audit_lock  = 0;                 # serializes append + read (chain is serial)
-var g_audit_head  = 0;                 # current chain head hash (str) for linking
-var g_audit_path  = "yeo-audit.patra"; # audit store file (separate from notes DB)
-# Thread-local slot for THIS worker's audit patrastore handle. patra is
-# connection-per-thread: a handle must be used on the thread that opened it (the
-# notes DB uses db()/slot 15 for the same reason). Per lib/thread_local.cyr's slot
-# registry: 0-4 patra, 8 sigil, 15 notes (TLS_DB) — 14 is claimed here from FREE.
-var TLS_AUDIT = 14;
+var AUDIT_KEY_LABEL = "secureyeoman/audit-chain/v1";
 
-# This worker thread's audit store handle (connection-per-thread), opened lazily on
-# first use. Each worker gets its own patra fd to the shared audit file; appends are
-# still serialized by g_audit_lock (the chain is serial) and by patra's per-fd write
-# flock, and a reader sees other workers' committed entries via patra's cross-handle
-# commit-gen visibility. Returns 0 only on open failure.
-fn audit_store(): i64 {
-    var s = thread_local_get(TLS_AUDIT);
-    if (s == 0) {
-        s = patrastore_open(str_from(g_audit_path));
-        thread_local_set(TLS_AUDIT, s);
+var g_audit_key: Str = 0;                 # set once by audit_init, read-only after
+var g_audit_last: *Verification = 0;      # the last verification; replaced whole, never edited
+
+# Walks the chain now and remembers the outcome. 0 when it could not be read.
+fn audit_verify_now(d): *Verification {
+    var v: *Verification = audit_verify_chain(d, g_audit_key);
+    if (v == 0) { return 0; }
+    if (v.valid == 0) {
+        var where = v.broken_at;
+        if (str_len(where) == 0) { where = str_lit("no one entry"); }
+        str_println(str_cat(str_cat(str_lit("error: audit chain broken at "), where), str_cat(str_lit(": "), v.error)));
     }
-    return s;
+    g_audit_last = v;
+    return v;
 }
 
-# One-time init on the main thread, before any worker spawns. Ensures the store
-# (and its table) exist and reconstructs the head hash from any entries already on
-# disk, so appends after a restart link onto the existing chain (the whole chain
-# then still verifies across the restart boundary). Uses a throwaway main-thread
-# handle for reconstruction — workers open their own via audit_store().
-fn audit_init(): i64 {
-    ed25519_init();
-    g_audit_lock = mutex_new();
-    var s = patrastore_open(str_from(g_audit_path));
-    if (s == 0) { return 0; }
-    var loaded = patrastore_load_all(s);
-    var n = vec_len(loaded);
-    if (n > 0) { g_audit_head = entry_hash(vec_get(loaded, n - 1)); }
-    else       { g_audit_head = str_from(""); }
-    patrastore_close(s);
-    return 1;
+# The last verification, or one run now if none has.
+fn audit_last_or_verify(d): *Verification {
+    if (g_audit_last != 0) { return g_audit_last; }
+    return audit_verify_now(d);
 }
 
-# Append an audit event, linked onto the current head, and persist it. `source`
-# and `action` are static cstr labels; `details` is a `str` (e.g. the note id).
-# Values are stored via a bound INSERT (libro 2.8.1) — quote/metachar-safe.
-fn audit_log(source, action, details) {
-    mutex_lock(g_audit_lock);
-    var e = entry_new(SEV_INFO, str_from(source), str_from(action), details, g_audit_head);
-    patrastore_append(audit_store(), e);
-    g_audit_head = entry_hash(e);
-    mutex_unlock(g_audit_lock);
+# The chain's key is SECUREYEOMAN_SIGNING_KEY, or derived from the JWT secret when that is unset or
+# under 32 bytes. Verifies the chain once, so that a break shows at startup.
+fn audit_init(jwt_key: Str): i64 {
+    var d = db();
+    if (audit_chain_init(d) == 0) { return 0; }
+    var env = getenv("SECUREYEOMAN_SIGNING_KEY");
+    if (env != 0) {
+        if (strlen(env) >= 32) { g_audit_key = str_from(env); }
+        else {
+            println("warning: SECUREYEOMAN_SIGNING_KEY is shorter than 32 bytes; "
+              + "deriving the audit chain key from the JWT secret instead");
+        }
+    } else {
+        println("warning: SECUREYEOMAN_SIGNING_KEY is not set; the audit chain key is derived from the JWT secret, "
+          + "so entries verify only while that secret stays the same");
+    }
+    if (g_audit_key == 0) { g_audit_key = crypto_hmac_sha256(str_lit(AUDIT_KEY_LABEL), jwt_key); }
+    return audit_verify_now(d) != 0;
 }
 
-# Build the GET /api/audit JSON from the ON-DISK chain: { entries, verified, head,
-# persistent }. `verified` re-verifies the whole persisted chain (a torn or
-# tampered on-disk entry — or a broken restart link — flips it false).
-fn audit_json(): i64 {
-    mutex_lock(g_audit_lock);
-    var loaded = patrastore_load_all(audit_store());
+# Records an event. `user_id` and `metadata` may be 0. The request goes on when the entry cannot be
+# stored, as in sy-core; the failure is printed.
+fn audit_event(event, level, message: Str, user_id: Str, metadata): i64 {
+    if (audit_append(db(), g_audit_key, str_lit(event), str_lit(level), message, user_id, 0, 0, metadata) != 0) {
+        return 1;
+    }
+    str_println(str_cat(str_lit("error: audit event not recorded: "), str_lit(event)));
+    return 0;
+}
+
+# {"ip": <the peer's address>}, or "unknown".
+fn audit_peer(conn): i64 {
+    var ip = sandhi_server_conn_peer_ip(conn);
+    var text = str_lit("unknown");
+    if (ip != 0) {
+        var sb = str_builder_new();
+        var i = 0;
+        while (i < 4) {
+            if (i > 0) { str_builder_putc(sb, '.'); }
+            str_builder_add_int(sb, (ip >> (i * 8)) & 255);
+            i = i + 1;
+        }
+        text = str_builder_build(sb);
+    }
     var o = json_v_obj_new();
-    json_v_obj_set(o, str_lit("entries"),    json_v_int_new(vec_len(loaded)));
-    json_v_obj_set(o, str_lit("verified"),   json_v_bool_new(verify_chain(loaded, 0) == 0));
-    var head = g_audit_head;
-    if (head == 0) { head = str_lit(""); }
-    json_v_obj_set(o, str_lit("head"),       json_v_str_new(head));
-    # head_sig: an Ed25519 signature (crypto module → sigil) over the head hash, so a
-    # client with GET /api/pubkey can verify the chain head is authentically from this
-    # server — authenticity layered on libro's tamper-evidence. Signed under the lock.
-    json_v_obj_set(o, str_lit("head_sig"),   json_v_str_new(crypto_sign_hex(str_data(head), str_len(head))));
-    json_v_obj_set(o, str_lit("persistent"), json_v_bool_new(1));
-    mutex_unlock(g_audit_lock);
+    json_v_obj_set(o, str_lit("ip"), json_v_str_new(text));
     return o;
+}
+
+# ── routes ──
+
+fn _audit_fault(conn): i64 {
+    println("error: audit query failed");
+    return resp_json_err(conn, "500 Internal Server Error", "Internal server error");
+}
+
+# A query parameter, decoded, in `a`: (1, its value), "" when it has no '='; (1, 0) when it is absent; and
+# (0, 0) when it is given twice, which sy-core refuses too.
+fn _query_a(a, path, name): (i64, Str) {
+    var text = str_from_a(a, path);
+    var start = str_index_of(text, '?') + 1;
+    if (start == 0) { return (1, 0); }
+    var found: Str = 0;
+    var parts = str_split_a(a, str_sub_a(a, text, start, str_len(text) - start), '&');
+    var i = 0;
+    while (i < vec_len(parts)) {
+        var part: Str = vec_get(parts, i);
+        var eq = str_index_of(part, '=');
+        if (eq < 0) { eq = str_len(part); }
+        var value = str_len(part) - eq - 1;
+        if (value < 0) { value = 0; }
+        if (str_eq_cstr(_decoded_a(a, part, 0, eq), name) == 1) {
+            if (found != 0) { return (0, 0); }
+            found = _decoded_a(a, part, str_len(part) - value, value);
+        }
+        i = i + 1;
+    }
+    return (1, found);
+}
+
+# `n` bytes of `s` from `at`, percent-decoded, '+' being a space.
+fn _decoded_a(a, s: Str, at, n): Str {
+    var raw = alloc_via(a, n + 1);
+    memcpy(raw, str_data(s) + at, n);
+    store8(raw + n, 0);
+    return str_from_a(a, sandhi_server_url_decode_a(a, raw));
+}
+
+# The whole of `s` as an i64, with an optional sign: (1, n), or (0, 0) for other text or a larger number.
+fn _parse_int(s: Str): (i64, i64) {
+    var p = str_data(s);
+    var len = str_len(s);
+    if (len == 0) { return (0, 0); }
+    var negative = load8(p) == '-';
+    var i = (negative == 1) || (load8(p) == '+');
+    if (i == len) { return (0, 0); }
+    # Counted downwards, as the lowest i64 has no positive.
+    var lowest = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+    var n = 0;
+    while (i < len) {
+        var digit = load8(p + i) - '0';
+        if ((digit < 0) || (digit > 9)) { return (0, 0); }
+        if (n < (lowest + digit) / 10) { return (0, 0); }
+        n = n * 10 - digit;
+        i = i + 1;
+    }
+    if (negative == 1) { return (1, n); }
+    if (n == lowest) { return (0, 0); }
+    return (1, 0 - n);
+}
+
+# An integer query parameter: (1, value), (1, `absent`) without one, or (0, 0).
+fn _query_int_a(a, path, name, absent): (i64, i64) {
+    var once, text = _query_a(a, path, name);
+    if (once == 0) { return (0, 0); }
+    if (text == 0) { return (1, absent); }
+    var ok, n = _parse_int(text);
+    return (ok, n);
+}
+
+# A comma-separated query parameter's items, trimmed of spaces, tabs and line ends: (1, a vec), or (0, 0).
+fn _query_list_a(a, path, name): (i64, i64) {
+    var out = vec_new_a(a);
+    var once, text = _query_a(a, path, name);
+    if (once == 0) { return (0, 0); }
+    if (text == 0) { return (1, out); }
+    var parts = str_split_a(a, text, ',');
+    var i = 0;
+    while (i < vec_len(parts)) {
+        var item = str_trim_a(a, vec_get(parts, i));
+        if (str_len(item) > 0) { vec_push_a(a, out, item); }
+        i = i + 1;
+    }
+    return (1, out);
+}
+
+# GET /api/v1/audit (and /entries) ?from&to&level&event&userId&taskId&limit&offset → {entries, total,
+# limit, offset}, newest first; `total` counts every match, not the page.
+fn handle_audit_list(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "GET", "/api/v1/audit") == 0) { return 0; }
+    var a = mem_new();
+    var rc = _audit_list(a, conn, sandhi_server_get_path_a(a, buf, blen));
+    mem_free(a);
+    return rc;
+}
+
+fn _audit_list(a, conn, path): i64 {
+    var f: *AuditFilter = audit_filter_new();
+    var ok1, since = _query_int_a(a, path, "from", f.since);
+    var ok2, until = _query_int_a(a, path, "to", f.until);
+    var ok3, limit = _query_int_a(a, path, "limit", 50);
+    var ok4, offset = _query_int_a(a, path, "offset", 0);
+    var ok5, levels = _query_list_a(a, path, "level");
+    var ok6, events = _query_list_a(a, path, "event");
+    var ok7, user_id = _query_a(a, path, "userId");
+    var ok8, task_id = _query_a(a, path, "taskId");
+    if ((ok1 & ok2 & ok3 & ok4 & ok5 & ok6 & ok7 & ok8) == 0) {
+        return resp_json_err(conn, "400 Bad Request",
+          "each parameter may be given once, and 'from', 'to', 'limit' and 'offset' must be integers");
+    }
+    f.since = since;
+    f.until = until;
+    f.levels = levels;
+    f.events = events;
+    f.user_id = user_id;
+    f.task_id = task_id;
+    if (limit < 1) { limit = 50; }
+    if (limit > 1000) { limit = 1000; }
+    if (offset < 0) { offset = 0; }
+    var rows, total = audit_list_a(a, db(), f, limit, offset);
+    if (total < 0) { return _audit_fault(conn); }
+    var arr = bayan_json_v_arr_new_a(a);
+    var i = 0;
+    while (i < vec_len(rows)) {
+        bayan_json_v_arr_push_a(a, arr, audit_entry_json_a(a, vec_get(rows, i)));
+        i = i + 1;
+    }
+    var o = bayan_json_v_obj_new_a(a);
+    put_a(a, o, "entries", arr);
+    put_a(a, o, "total", bayan_json_v_int_new_a(a, total));
+    put_a(a, o, "limit", bayan_json_v_int_new_a(a, limit));
+    put_a(a, o, "offset", bayan_json_v_int_new_a(a, offset));
+    return resp_json_a(a, conn, "200 OK", o);
+}
+
+fn handle_audit_get(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "GET", "/api/v1/audit/entries/{id}") == 0) { return 0; }
+    var a = mem_new();
+    var id = str_from_a(a, sandhi_server_url_decode_a(a, sandhi_route_param_a(a, params, 0)));
+    var e, found = audit_get_a(a, db(), g_audit_key, id);
+    var rc = 0;
+    if (found == 0 - 1) { rc = _audit_fault(conn); }
+    elif (found == 0 - 2) {
+        println("error: an audit entry does not match its signature");
+        rc = resp_json_err(conn, "500 Internal Server Error", "The entry does not match its signature");
+    }
+    elif (found == 0) { rc = resp_json_err(conn, "404 Not Found", "Entry not found"); }
+    else { rc = resp_json_a(a, conn, "200 OK", audit_entry_json_a(a, e)); }
+    mem_free(a);
+    return rc;
+}
+
+# GET /api/v1/audit/stats — the chain's size and its last verification.
+fn handle_audit_stats(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "GET", "/api/v1/audit/stats") == 0) { return 0; }
+    var d = db();
+    var total = audit_count(d);
+    var v: *Verification = audit_last_or_verify(d);
+    if ((total < 0) || (v == 0)) { return _audit_fault(conn); }
+    var oldest = bayan_json_v_null();
+    if (total > 0) { oldest = json_v_int_new(audit_oldest_timestamp(d)); }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("totalEntries"), json_v_int_new(total));
+    json_v_obj_set(o, str_lit("oldestEntry"), oldest);
+    json_v_obj_set(o, str_lit("chainValid"), json_v_bool_new(v.valid));
+    json_v_obj_set(o, str_lit("lastVerification"), json_v_int_new(v.verified_at));
+    json_v_obj_set(o, str_lit("chainError"), _str_or_null(v.error));
+    json_v_obj_set(o, str_lit("chainBrokenAt"), _str_or_null(v.broken_at));
+    json_v_obj_set(o, str_lit("dbSizeEstimateMb"), bayan_json_v_null());      # what Rust sends when it cannot tell
+    return resp_json(conn, "200 OK", o);
+}
+
+# A time in ms as chrono's to_rfc3339 writes it: "2025-01-02T03:04:05.678+00:00".
+fn audit_rfc3339(ms): Str {
+    var sb = str_builder_new();
+    rfc3339_fmt(sb, ms / 1000, (ms % 1000) * 1000000);
+    var z = str_builder_build(sb);
+    return str_cat(str_sub(z, 0, str_len(z) - 1), str_lit("+00:00"));
+}
+
+# GET /api/v1/audit/chain/status — the chain's size and whether it last verified.
+fn handle_audit_status(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "GET", "/api/v1/audit/chain/status") == 0) { return 0; }
+    var d = db();
+    var total = audit_count(d);
+    var v: *Verification = audit_last_or_verify(d);
+    if ((total < 0) || (v == 0)) { return _audit_fault(conn); }
+    var integrity = str_lit("broken");
+    if (v.valid == 1) { integrity = str_lit("valid"); }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("status"), json_v_str_new(str_lit("healthy")));
+    json_v_obj_set(o, str_lit("chainIntegrity"), json_v_str_new(integrity));
+    json_v_obj_set(o, str_lit("totalEntries"), json_v_int_new(total));
+    json_v_obj_set(o, str_lit("lastVerifiedAt"), json_v_str_new(audit_rfc3339(v.verified_at)));
+    json_v_obj_set(o, str_lit("brokenAt"), _str_or_null(v.broken_at));
+    return resp_json(conn, "200 OK", o);
+}
+
+# POST /api/v1/audit/verify — walks the whole chain now.
+fn handle_audit_verify(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "POST", "/api/v1/audit/verify") == 0) { return 0; }
+    var v: *Verification = audit_verify_now(db());
+    if (v == 0) { return _audit_fault(conn); }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("valid"), json_v_bool_new(v.valid));
+    json_v_obj_set(o, str_lit("entriesChecked"), json_v_int_new(v.entries_checked));
+    if (v.valid == 0) {
+        json_v_obj_set(o, str_lit("brokenAt"), json_v_str_new(v.broken_at));
+        json_v_obj_set(o, str_lit("error"), json_v_str_new(v.error));
+    }
+    json_v_obj_set(o, str_lit("verifiedAt"), json_v_int_new(v.verified_at));
+    return resp_json(conn, "200 OK", o);
+}
+
+# POST /api/v1/audit/repair — not offered: re-signing the chain would make tampered entries verify.
+fn handle_audit_repair(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "POST", "/api/v1/audit/repair") == 0) { return 0; }
+    return resp_json_err(conn, "501 Not Implemented",
+      "Audit chain repair is not supported: re-signing entries would hide tampering");
+}
+
+# An optional integer field: (1, value), (1, `absent`) when missing or null, (0, 0) for another type.
+fn _body_int(o, name, absent): (i64, i64) {
+    var v = _field(o, name, 0);
+    if ((v == 0) || bayan_json_v_is_null(v)) { return (1, absent); }
+    if (bayan_json_v_is_int(v) == false) { return (0, 0); }
+    return (1, bayan_json_v_int(v));
+}
+
+# POST /api/v1/audit/retention {"maxAgeDays"?, "maxEntries"?} — deletes old entries, and records where
+# the chain now starts so that it still verifies.
+fn handle_audit_retention(ctx, conn, buf, blen, params): i64 {
+    var auth: *AuthContext = auth_require(conn, buf, blen, "POST", "/api/v1/audit/retention");
+    if (auth == 0) { return 0; }
+    var body = _json_request(conn, buf, blen);
+    if (body == 0) { return 0; }
+    var ok1, days = _body_int(body, "maxAgeDays", 90);
+    var ok2, entries = _body_int(body, "maxEntries", 1000000);
+    if ((ok1 & ok2) == 0) {
+        return resp_json_err(conn, "422 Unprocessable Entity", "maxAgeDays and maxEntries must be integers");
+    }
+    if ((days < 1) || (days > 3650)) {
+        return resp_json_err(conn, "400 Bad Request", "maxAgeDays must be between 1 and 3650");
+    }
+    if ((entries < 100) || (entries > 10000000)) {
+        return resp_json_err(conn, "400 Bad Request", "maxEntries must be between 100 and 10,000,000");
+    }
+    var deleted, remaining = audit_enforce_retention(db(), g_audit_key, days, entries, auth.user_id);
+    if (deleted < 0) { return _audit_fault(conn); }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("deletedCount"), json_v_int_new(deleted));
+    json_v_obj_set(o, str_lit("remainingCount"), json_v_int_new(remaining));
+    json_v_obj_set(o, str_lit("deleted"), json_v_int_new(deleted));
+    json_v_obj_set(o, str_lit("totalEntries"), json_v_int_new(remaining));
+    return resp_json(conn, "200 OK", o);
+}
+
+# GET /api/audit — the probe's own public summary. head_sig is the server's Ed25519 signature over
+# the head hash (GET /api/pubkey verifies it): whoever keeps a signed head and its count can later
+# show that entries were cut off the end, which the 1.0.0 format alone cannot.
+fn handle_audit(ctx, conn, buf, blen, params): i64 {
+    var d = db();
+    var total = audit_count(d);
+    var head = audit_head(d);
+    var v: *Verification = audit_last_or_verify(d);
+    if ((total < 0) || (head == 0) || (v == 0)) { return _audit_fault(conn); }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("entries"), json_v_int_new(total));
+    json_v_obj_set(o, str_lit("verified"), json_v_bool_new(v.valid));
+    json_v_obj_set(o, str_lit("head"), json_v_str_new(head));
+    json_v_obj_set(o, str_lit("head_sig"), json_v_str_new(crypto_sign_hex(str_data(head), str_len(head))));
+    json_v_obj_set(o, str_lit("persistent"), json_v_bool_new(1));
+    return resp_json(conn, "200 OK", o);
 }

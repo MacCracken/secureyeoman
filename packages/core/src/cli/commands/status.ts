@@ -8,13 +8,14 @@ import {
   extractCommonFlags,
   formatUptime,
   apiCall,
+  apiErrorMessage,
   colorContext,
 } from '../utils.js';
 
 export const statusCommand: Command = {
   name: 'status',
   description: 'Show server status overview',
-  usage: 'secureyeoman status [--url URL] [--json]',
+  usage: 'secureyeoman status [--url URL] [--token TOKEN] [--profile] [--json]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -27,7 +28,8 @@ Usage: ${this.usage}
 Display a summary of a running SecureYeoman instance.
 
 Options:
-      --url <url>    Server URL (default: http://127.0.0.1:3000)
+      --url <url>    Server URL (default: http://127.0.0.1:18789)
+      --token <tok>  Auth token (default: SECUREYEOMAN_TOKEN), for the agent and the security policy
       --profile      Show memory/resource profiling data
       --json         Output raw JSON
   -h, --help         Show this help
@@ -40,34 +42,42 @@ Options:
     argv = profileResult.rest;
     const showProfile = profileResult.value;
 
-    const { baseUrl, json: jsonOutput } = extractCommonFlags(argv);
+    const { baseUrl, token, json: jsonOutput } = extractCommonFlags(argv);
 
     try {
-      // Fetch all endpoints in parallel
-      const [healthRes, personalityRes, policyRes, agentConfigRes] = await Promise.all([
-        apiCall(baseUrl, '/health').catch(() => null),
-        apiCall(baseUrl, '/api/v1/soul/personality').catch(() => null),
-        apiCall(baseUrl, '/api/v1/security/policy').catch(() => null),
-        apiCall(baseUrl, '/api/v1/agents/config').catch(() => null),
-      ]);
-
-      if (!healthRes?.ok) {
-        ctx.stderr.write(`Cannot reach server at ${baseUrl}\n`);
+      // The server answers 503 with the same body when a check fails.
+      const healthRes = await apiCall(baseUrl, '/health');
+      const health = healthRes.data as Record<string, unknown>;
+      if (typeof health?.status !== 'string') {
+        ctx.stderr.write(`No status from ${baseUrl}: ${apiErrorMessage(healthRes)}\n`);
         return 1;
       }
 
-      const health = healthRes.data as Record<string, unknown>;
-      const personality = personalityRes?.ok
-        ? (personalityRes.data as Record<string, unknown>)
-        : null;
-      const policy = policyRes?.ok ? (policyRes.data as Record<string, unknown>) : null;
-      const agentConfig = agentConfigRes?.ok
-        ? (agentConfigRes.data as Record<string, unknown>)
-        : null;
+      const [personalityRes, policyRes, agentConfigRes, profileRes] = await Promise.all([
+        apiCall(baseUrl, '/api/v1/soul/personality', { token }).catch(() => null),
+        apiCall(baseUrl, '/api/v1/security/policy', { token }).catch(() => null),
+        apiCall(baseUrl, '/api/v1/agents/config', { token }).catch(() => null),
+        showProfile ? apiCall(baseUrl, '/health/deep').catch(() => null) : null,
+      ]);
+      const data = (res: typeof healthRes | null) =>
+        res?.ok ? (res.data as Record<string, unknown>) : null;
+      const personality = data(personalityRes);
+      const policy = data(policyRes);
+      const agentConfig = data(agentConfigRes);
+      const profile = data(profileRes);
+
+      const refused = [personalityRes, policyRes, agentConfigRes, profileRes].find(
+        (res) => res && !res.ok
+      );
+      if (refused) ctx.stderr.write(`Some of the status is missing: ${apiErrorMessage(refused)}\n`);
 
       if (jsonOutput) {
         ctx.stdout.write(
-          JSON.stringify({ health, personality, policy, agentConfig }, null, 2) + '\n'
+          JSON.stringify(
+            { health, personality, policy, agentConfig, ...(showProfile && { profile }) },
+            null,
+            2
+          ) + '\n'
         );
         return health.status === 'ok' ? 0 : 1;
       }
@@ -79,17 +89,11 @@ Options:
       const uptime = formatUptime((health.uptime as number) ?? 0);
 
       const activePersonality = personality?.personality as Record<string, unknown> | null;
-      const agentName = activePersonality?.name ?? 'Unknown';
-      const personalityId = activePersonality?.id
-        ? String(activePersonality.id).slice(0, 8)
-        : 'n/a';
-
-      const allowSubAgents = policy?.allowSubAgents ?? false;
-      const allowedByPolicy = agentConfig?.allowedBySecurityPolicy ?? false;
+      // Without an answer the setting is unknown, not off.
+      const setting = (value: unknown, on: string, off: string): string =>
+        typeof value === 'boolean' ? (value ? c.green(on) : c.red(off)) : 'unknown';
 
       const statusLabel = statusStr === 'OK' ? c.green('OK') : c.red('ERROR');
-      const subAgentsLabel = allowSubAgents ? c.green('Enabled') : c.red('Disabled');
-      const policyLabel = allowedByPolicy ? c.green('Allowed') : c.red('Restricted');
 
       ctx.stdout.write(`
   SecureYeoman Status
@@ -99,45 +103,32 @@ Options:
     Version:      ${version}
     Uptime:       ${uptime}
 
-    Agent:        ${agentName as string}
-    Personality:  ${activePersonality ? `Active (id: ${personalityId})` : 'None'}
+    Agent:        ${activePersonality ? String(activePersonality.name) : 'unknown'}
+    Personality:  ${activePersonality ? `Active (id: ${String(activePersonality.id)})` : personality ? 'None' : 'unknown'}
 
     Security:
-      Sub-Agents:   ${subAgentsLabel}
-      Policy:       ${policyLabel}
+      Sub-Agents:   ${setting(policy?.allowSubAgents, 'Enabled', 'Disabled')}
+      Policy:       ${setting(agentConfig?.allowedBySecurityPolicy, 'Allowed', 'Restricted')}
 \n`);
 
-      // Memory/resource profiling
-      if (showProfile) {
-        const metricsRes = await apiCall(baseUrl, '/health/deep').catch(() => null);
-        if (metricsRes?.ok) {
-          const deep = metricsRes.data as Record<string, unknown>;
-          const components = deep.components as Record<string, Record<string, unknown>> | undefined;
-
-          if (jsonOutput) {
-            ctx.stdout.write(JSON.stringify({ profile: deep }, null, 2) + '\n');
-          } else {
-            ctx.stdout.write(`    Resource Profile:\n`);
-            const _mem = process.memoryUsage ? process.memoryUsage() : null;
-            if (components) {
-              for (const [name, check] of Object.entries(components)) {
-                const status =
-                  check.status === 'ok' ? c.green('ok') : c.yellow(String(check.status));
-                const details = check.message ? ` — ${check.message}` : '';
-                ctx.stdout.write(`      ${name.padEnd(24)} ${status}${details}\n`);
-              }
-            }
-            // Server-reported metrics
-            if (deep.memory) {
-              const m = deep.memory as Record<string, number>;
-              ctx.stdout.write(`\n      ${c.dim('RSS:')}        ${formatBytes(m.rss ?? 0)}\n`);
-              ctx.stdout.write(`      ${c.dim('Heap Used:')}  ${formatBytes(m.heapUsed ?? 0)}\n`);
-              ctx.stdout.write(`      ${c.dim('Heap Total:')} ${formatBytes(m.heapTotal ?? 0)}\n`);
-              ctx.stdout.write(`      ${c.dim('External:')}   ${formatBytes(m.external ?? 0)}\n`);
-            }
-            ctx.stdout.write('\n');
-          }
+      if (profile) {
+        ctx.stdout.write('    Resource Profile:\n');
+        const components = (profile.components ?? {}) as Record<
+          string,
+          { ok: boolean; detail?: string }
+        >;
+        for (const [name, { ok, detail }] of Object.entries(components)) {
+          const label = ok ? c.green('ok') : c.yellow('failed');
+          ctx.stdout.write(`      ${name.padEnd(24)} ${label}${detail ? ` — ${detail}` : ''}\n`);
         }
+        const m = profile.memory as Record<string, number> | undefined;
+        if (m) {
+          ctx.stdout.write(`\n      ${c.dim('RSS:')}        ${formatBytes(m.rss ?? 0)}\n`);
+          ctx.stdout.write(`      ${c.dim('Heap Used:')}  ${formatBytes(m.heapUsed ?? 0)}\n`);
+          ctx.stdout.write(`      ${c.dim('Heap Total:')} ${formatBytes(m.heapTotal ?? 0)}\n`);
+          ctx.stdout.write(`      ${c.dim('External:')}   ${formatBytes(m.external ?? 0)}\n`);
+        }
+        ctx.stdout.write('\n');
       }
 
       return statusStr === 'OK' ? 0 : 1;

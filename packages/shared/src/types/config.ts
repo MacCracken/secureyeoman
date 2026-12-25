@@ -27,114 +27,114 @@ import { FederatedLearningConfigSchema } from './federated-learning.js';
 import { SandboxProfileNameSchema } from './sandbox-profiles.js';
 import { PretrainingConfigSchema } from './pretrain.js';
 import { ExternalizationPolicySchema } from './sandbox-scanning.js';
-import { z as zz } from 'zod';
+import { deepPartial } from './deep-partial.js';
 
 // ─── History Compression Config ─────────────────────────────────
-export const HistoryCompressionConfigSchema = zz
+export const HistoryCompressionConfigSchema = z
   .object({
-    enabled: zz.boolean().default(false),
-    tiers: zz
+    enabled: z.boolean().default(false),
+    tiers: z
       .object({
-        messagePct: zz.number().min(0).max(100).default(50),
-        topicPct: zz.number().min(0).max(100).default(30),
-        bulkPct: zz.number().min(0).max(100).default(20),
+        messagePct: z.number().min(0).max(100).default(50),
+        topicPct: z.number().min(0).max(100).default(30),
+        bulkPct: z.number().min(0).max(100).default(20),
       })
-      .default({}),
-    maxMessageChars: zz.number().int().positive().default(100000),
-    topicSummaryTokens: zz.number().int().positive().default(200),
-    bulkSummaryTokens: zz.number().int().positive().default(300),
-    bulkMergeSize: zz.number().int().positive().default(5),
-    topicBoundary: zz
+      .prefault({}),
+    maxMessageChars: z.number().int().positive().default(100000),
+    topicSummaryTokens: z.number().int().positive().default(200),
+    bulkSummaryTokens: z.number().int().positive().default(300),
+    bulkMergeSize: z.number().int().positive().default(5),
+    topicBoundary: z
       .object({
-        keywords: zz
-          .array(zz.string())
+        keywords: z
+          .array(z.string())
           .default(['new topic', "let's move on", 'moving on', 'anyway', 'switching to']),
-        silenceMinutes: zz.number().positive().default(15),
-        tokenThreshold: zz.number().int().positive().default(2000),
+        silenceMinutes: z.number().positive().default(15),
+        tokenThreshold: z.number().int().positive().default(2000),
       })
-      .default({}),
-    model: zz.string().nullable().default(null),
+      .prefault({}),
+    model: z.string().nullable().default(null),
   })
-  .default({});
+  .prefault({});
 
-export type HistoryCompressionConfig = zz.infer<typeof HistoryCompressionConfigSchema>;
+export type HistoryCompressionConfig = z.infer<typeof HistoryCompressionConfigSchema>;
 
-export const ConversationConfigSchema = zz
+export const ConversationConfigSchema = z
   .object({
     compression: HistoryCompressionConfigSchema,
   })
-  .default({});
+  .prefault({});
 
-export type ConversationConfig = zz.infer<typeof ConversationConfigSchema>;
+export type ConversationConfig = z.infer<typeof ConversationConfigSchema>;
 import { McpConfigSchema } from './mcp.js';
 import { DelegationConfigSchema } from './delegation.js';
 import { ProactiveConfigSchema } from './proactive.js';
 import { MultimodalConfigSchema } from './multimodal.js';
 
 // ─── Extension Hooks Config (Phase 6.4a) ──────────────────────────
-export const ExtensionConfigSchema = zz
+export const ExtensionConfigSchema = z
   .object({
-    enabled: zz.boolean().default(false),
-    directory: zz.string().default('./extensions'),
-    allowWebhooks: zz.boolean().default(false),
-    webhookTimeout: zz.number().int().positive().max(30000).default(5000),
-    maxHooksPerPoint: zz.number().int().positive().max(50).default(10),
+    enabled: z.boolean().default(false),
+    directory: z.string().default('./extensions'),
+    allowWebhooks: z.boolean().default(false),
+    webhookTimeout: z.number().int().positive().max(30000).default(5000),
+    maxHooksPerPoint: z.number().int().positive().max(50).default(10),
   })
-  .default({});
+  .prefault({});
 
-export type ExtensionConfig = zz.infer<typeof ExtensionConfigSchema>;
+export type ExtensionConfig = z.infer<typeof ExtensionConfigSchema>;
 
 // ─── Code Execution Config (Phase 6.4b) ───────────────────────────
-export const ExecutionConfigSchema = zz
+export const ExecutionConfigSchema = z
   .object({
-    enabled: zz.boolean().default(false),
-    allowedRuntimes: zz.array(zz.enum(['node', 'python', 'shell'])).default(['node']),
-    sessionTimeout: zz.number().int().positive().default(1800000),
-    maxConcurrent: zz.number().int().positive().max(20).default(5),
-    approvalPolicy: zz.enum(['none', 'first-time', 'always']).default('first-time'),
-    secretPatterns: zz.array(zz.string()).default([]),
+    enabled: z.boolean().default(false),
+    allowedRuntimes: z.array(z.enum(['node', 'python', 'shell'])).default(['node']),
+    sessionTimeout: z.number().int().positive().default(1800000),
+    maxConcurrent: z.number().int().positive().max(20).default(5),
+    approvalPolicy: z.enum(['none', 'first-time', 'always']).default('first-time'),
+    secretPatterns: z.array(z.string()).default([]),
   })
-  .default({});
+  .prefault({});
 
-export type ExecutionConfig = zz.infer<typeof ExecutionConfigSchema>;
+export type ExecutionConfig = z.infer<typeof ExecutionConfigSchema>;
 
 // ─── A2A Protocol Config (Phase 6.5 + Phase 137 cross-cluster) ────────
-export const A2AConfigSchema = zz
+export const A2AConfigSchema = z
   .object({
-    enabled: zz.boolean().default(false),
-    discoveryMethod: zz.enum(['mdns', 'manual', 'hybrid']).default('manual'),
-    trustedPeers: zz.array(zz.string()).default([]),
-    port: zz.number().int().min(1024).max(65535).default(18790),
-    maxPeers: zz.number().int().positive().max(100).default(20),
+    enabled: z.boolean().default(false),
+    discoveryMethod: z.enum(['mdns', 'manual', 'hybrid']).default('manual'),
+    trustedPeers: z.array(z.string()).default([]),
+    port: z.number().int().min(1024).max(65535).default(18790),
+    maxPeers: z.number().int().positive().max(100).default(20),
     /** Cross-cluster federation (Phase 137). */
-    federation: zz
+    federation: z
       .object({
         /** Enable cross-cluster agent discovery and delegation. */
-        enabled: zz.boolean().default(false),
+        enabled: z.boolean().default(false),
         /** This cluster's unique identifier. */
-        clusterId: zz.string().default(''),
+        clusterId: z.string().default(''),
         /** This cluster's region label (e.g., 'us-east-1', 'eu-west-1'). */
-        region: zz.string().default(''),
+        region: z.string().default(''),
         /** Remote cluster endpoints for federated discovery. */
-        remoteClusters: zz
+        remoteClusters: z
           .array(
-            zz.object({
-              clusterId: zz.string().min(1),
-              region: zz.string().min(1),
-              url: zz.string().min(1),
+            z.object({
+              clusterId: z.string().min(1),
+              region: z.string().min(1),
+              url: z.string().min(1),
               /** Shared secret for inter-cluster auth (env var name). */
-              secretEnv: zz.string().optional(),
+              secretEnv: z.string().optional(),
             })
           )
           .default([]),
         /** Allow conversation content to cross cluster boundaries. Default false (metadata only). */
-        allowContentReplication: zz.boolean().default(false),
+        allowContentReplication: z.boolean().default(false),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
-export type A2AConfig = zz.infer<typeof A2AConfigSchema>;
+export type A2AConfig = z.infer<typeof A2AConfigSchema>;
 
 // Safe path validation (no path traversal)
 const SafePathSchema = z
@@ -180,7 +180,7 @@ export const DatabaseConfigSchema = z
     /** Maximum acceptable replication lag in milliseconds. Replicas beyond this are skipped. Default 10s. */
     maxReplicationLagMs: z.number().int().positive().default(10_000),
   })
-  .default({});
+  .prefault({});
 
 export type DatabaseConfig = z.infer<typeof DatabaseConfigSchema>;
 
@@ -202,7 +202,7 @@ const RbacConfigSchema = z
     enabled: z.boolean().default(true),
     defaultRole: z.enum(['admin', 'operator', 'auditor', 'viewer']).default('viewer'),
   })
-  .default({});
+  .prefault({});
 
 const EncryptionConfigSchema = z
   .object({
@@ -210,7 +210,7 @@ const EncryptionConfigSchema = z
     algorithm: z.enum(['aes-256-gcm']).default('aes-256-gcm'),
     keyEnv: EnvVarRefSchema.default('SECUREYEOMAN_ENCRYPTION_KEY'),
   })
-  .default({});
+  .prefault({});
 
 export const SandboxProxyCredentialSchema = z.object({
   host: z.string().min(1),
@@ -255,7 +255,7 @@ const SandboxConfigSchema = z
         /** Enable network inside the microVM. */
         enableNetwork: z.boolean().default(false),
       })
-      .default({}),
+      .prefault({}),
     allowedReadPaths: z.array(z.string()).default([]),
     allowedWritePaths: z.array(z.string()).default([]),
     maxMemoryMb: z.number().int().positive().max(4096).default(1024),
@@ -271,9 +271,9 @@ const SandboxConfigSchema = z
         allowedHosts: z.array(z.string()).default([]),
         requestTimeoutMs: z.number().int().positive().max(60000).default(10000),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 const RateLimitingConfigSchema = z
   .object({
@@ -285,7 +285,8 @@ const RateLimitingConfigSchema = z
     /** Login rate-limit window in ms (default: 900000 = 15 min). */
     authLoginWindowMs: z.number().int().positive().max(86400000).default(900000),
     redisUrl: z.string().url().optional(),
-    redisPrefix: z.string().max(64).default('secureyeoman:rl').optional(),
+    /** Key prefix; the limiter falls back to `secureyeoman:rl` when unset. */
+    redisPrefix: z.string().max(64).optional(),
     adaptive: z
       .object({
         enabled: z.boolean().default(false),
@@ -298,9 +299,9 @@ const RateLimitingConfigSchema = z
         elevatedMultiplier: z.number().min(0.1).max(1).default(0.7),
         criticalMultiplier: z.number().min(0.1).max(1).default(0.4),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type AdaptiveRateLimitConfig = z.infer<typeof RateLimitingConfigSchema>['adaptive'];
 
@@ -323,7 +324,7 @@ const InputValidationConfigSchema = z
      */
     jailbreakAction: z.enum(['block', 'warn', 'audit_only']).default('block'),
   })
-  .default({});
+  .prefault({});
 
 // Prompt-assembly injection guard — scans the fully assembled messages array before the LLM call.
 // Catches indirect injection that survived the HTTP boundary (via memory, skills, spirit context, etc.).
@@ -337,7 +338,7 @@ const PromptGuardConfigSchema = z
      */
     mode: z.enum(['block', 'warn', 'disabled']).default('block'),
   })
-  .default({});
+  .prefault({});
 
 export type PromptGuardConfig = z.infer<typeof PromptGuardConfigSchema>;
 
@@ -352,7 +353,7 @@ const ResponseGuardConfigSchema = z
      */
     systemPromptLeakThreshold: z.number().min(0).max(1).default(0.3),
   })
-  .default({});
+  .prefault({});
 export type ResponseGuardConfig = z.infer<typeof ResponseGuardConfigSchema>;
 
 // LLMJudge configuration (Phase 54)
@@ -364,9 +365,9 @@ const LLMJudgeConfigSchema = z
       .object({
         automationLevels: z.array(z.string()).default(['supervised_auto']),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 export type LLMJudgeConfig = z.infer<typeof LLMJudgeConfigSchema>;
 
 // Confidential Computing / TEE configuration
@@ -393,14 +394,14 @@ export const TeeConfigSchema = z
             tenantUrl: z.string().default(''),
             policyName: z.string().default('default'),
           })
-          .default({}),
+          .prefault({}),
         /** NVIDIA Remote Attestation API config. */
         nvidiaRaa: z
           .object({
             enabled: z.boolean().default(false),
             endpoint: z.string().default(''),
           })
-          .default({}),
+          .prefault({}),
         /** AWS Nitro Enclaves attestation config. */
         awsNitro: z
           .object({
@@ -408,9 +409,9 @@ export const TeeConfigSchema = z
             rootCaCertPath: z.string().default(''),
             expectedPcrs: z.record(z.string(), z.string()).default({}),
           })
-          .default({}),
+          .prefault({}),
       })
-      .default({}),
+      .prefault({}),
 
     /** TEE hardware detection and encrypted model configuration. */
     teeHardware: z
@@ -425,11 +426,11 @@ export const TeeConfigSchema = z
             enabled: z.boolean().default(false),
             keySource: z.enum(['tpm', 'tee', 'keyring']).default('keyring'),
           })
-          .default({}),
+          .prefault({}),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type TeeConfig = z.infer<typeof TeeConfigSchema>;
 
@@ -472,7 +473,7 @@ export const ConstitutionalConfigSchema = z
     /** Minimum number of critique findings to trigger revision (skip if below) */
     revisionThreshold: z.number().int().min(1).default(1),
   })
-  .default({});
+  .prefault({});
 
 export type ConstitutionalConfig = z.infer<typeof ConstitutionalConfigSchema>;
 
@@ -495,11 +496,11 @@ export const DlpConfigSchema = z
               .array(z.string())
               .default(['confidential', 'proprietary', 'trade secret', 'internal only']),
           })
-          .default({}),
+          .prefault({}),
         piiAsConfidential: z.boolean().default(true),
         autoClassifyOnIngest: z.boolean().default(true),
       })
-      .default({}),
+      .prefault({}),
     scanning: z
       .object({
         enabled: z.boolean().default(true),
@@ -508,7 +509,7 @@ export const DlpConfigSchema = z
         scanWebhooks: z.boolean().default(true),
         scanEmails: z.boolean().default(true),
       })
-      .default({}),
+      .prefault({}),
     retention: z
       .object({
         enabled: z.boolean().default(false),
@@ -521,9 +522,9 @@ export const DlpConfigSchema = z
             knowledge: z.number().int().positive().default(1095),
             audit_log: z.number().int().positive().default(2555),
           })
-          .default({}),
+          .prefault({}),
       })
-      .default({}),
+      .prefault({}),
     watermarking: z
       .object({
         enabled: z.boolean().default(false),
@@ -533,9 +534,9 @@ export const DlpConfigSchema = z
         includeTimestamp: z.boolean().default(true),
         includeUserId: z.boolean().default(true),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type DlpConfig = z.infer<typeof DlpConfigSchema>;
 
@@ -653,15 +654,15 @@ export const SecurityConfigSchema = z.object({
        */
       sessionTtlMs: z.number().int().positive().default(1_800_000),
     })
-    .default({}),
+    .prefault({}),
   /** Output-side content policy enforcement: PII redaction, topic restrictions, toxicity, block lists, grounding. */
-  contentGuardrails: ContentGuardrailConfigSchema.default({}),
+  contentGuardrails: ContentGuardrailConfigSchema.prefault({}),
   /** Extensible guardrail filter pipeline (Phase 143). */
-  guardrailPipeline: GuardrailPipelineConfigSchema.default({}),
+  guardrailPipeline: GuardrailPipelineConfigSchema.prefault({}),
   /** Data Loss Prevention: content classification, egress scanning, retention, watermarking. */
   dlp: DlpConfigSchema,
   /** Sandbox artifact scanning & externalization gate policy (Phase 116). */
-  sandboxArtifactScanning: ExternalizationPolicySchema.default({}),
+  sandboxArtifactScanning: ExternalizationPolicySchema.prefault({}),
   secretBackend: z.enum(['auto', 'keyring', 'env', 'file', 'vault']).default('auto'),
   vault: z
     .object({
@@ -680,7 +681,7 @@ export const SecurityConfigSchema = z.object({
       /** Fall back to env/file backend when Vault is unreachable */
       fallback: z.boolean().default(true),
     })
-    .default({}),
+    .prefault({}),
   rotation: z
     .object({
       enabled: z.boolean().default(false),
@@ -689,7 +690,7 @@ export const SecurityConfigSchema = z.object({
       tokenRotationIntervalDays: z.number().int().positive().max(365).default(30),
       signingKeyRotationIntervalDays: z.number().int().positive().max(365).default(90),
     })
-    .default({}),
+    .prefault({}),
   /** Confidential Computing / TEE configuration for AI provider attestation. */
   tee: TeeConfigSchema,
   /** Constitutional AI — self-critique and revision loop for alignment. */
@@ -703,7 +704,7 @@ export const SecurityConfigSchema = z.object({
       blockDurationMs: z.number().int().positive().default(86400000),
       maxCacheSize: z.number().int().positive().default(10000),
     })
-    .default({}),
+    .prefault({}),
   /** Distributed low-rate attack detection — detects coordinated slow attacks across many IPs. */
   lowRateDetection: z
     .object({
@@ -714,7 +715,7 @@ export const SecurityConfigSchema = z.object({
       autoBlockParticipants: z.boolean().default(false),
       reputationPenalty: z.number().int().min(0).max(100).default(15),
     })
-    .default({}),
+    .prefault({}),
   /** Request fingerprinting — bot detection via header ordering, behavioral heuristics, and timing analysis. */
   requestFingerprinting: z
     .object({
@@ -729,7 +730,7 @@ export const SecurityConfigSchema = z.object({
     .refine((data) => data.suspiciousScoreThreshold < data.botScoreThreshold, {
       message: 'suspiciousScoreThreshold must be less than botScoreThreshold',
     })
-    .default({}),
+    .prefault({}),
 });
 
 export type SecurityConfig = z.infer<typeof SecurityConfigSchema>;
@@ -749,7 +750,7 @@ const AuditConfigSchema = z
     retentionDays: z.number().int().min(1).default(90),
     maxEntries: z.number().int().min(1000).default(1_000_000),
   })
-  .default({});
+  .prefault({});
 
 // Logging configuration
 export const LoggingConfigSchema = z.object({
@@ -778,7 +779,8 @@ export const LoggingConfigSchema = z.object({
         }),
       ])
     )
-    .default([{ type: 'stdout', format: 'pretty' }]),
+    // prefault(): parsed, so every config gets its own object
+    .prefault([{ type: 'stdout', format: 'pretty' }]),
 
   audit: AuditConfigSchema,
 });
@@ -792,7 +794,7 @@ const PrometheusConfigSchema = z
     port: z.number().int().min(1024).max(65535).default(9090),
     path: z.string().default('/metrics'),
   })
-  .default({});
+  .prefault({});
 
 const MetricsWebsocketConfigSchema = z
   .object({
@@ -800,21 +802,21 @@ const MetricsWebsocketConfigSchema = z
     port: z.number().int().min(1024).max(65535).default(18790),
     updateIntervalMs: z.number().int().positive().max(60000).default(1000),
   })
-  .default({});
+  .prefault({});
 
 const MetricsExportConfigSchema = z
   .object({
     prometheus: PrometheusConfigSchema,
     websocket: MetricsWebsocketConfigSchema,
   })
-  .default({});
+  .prefault({});
 
 const MetricsRetentionConfigSchema = z
   .object({
     rawDataHours: z.number().int().positive().max(168).default(24), // Max 1 week
     aggregatedDataDays: z.number().int().positive().max(365).default(30),
   })
-  .default({});
+  .prefault({});
 
 // SIEM configuration (Phase 139)
 const SiemConfigSchema = z
@@ -837,7 +839,7 @@ const SiemConfigSchema = z
     batchSize: z.number().int().positive().max(500).default(50),
     flushIntervalMs: z.number().int().positive().max(60_000).default(5_000),
   })
-  .default({});
+  .prefault({});
 export type SiemConfig = z.infer<typeof SiemConfigSchema>;
 
 // OTel extended configuration (Phase 139)
@@ -845,7 +847,7 @@ const OtelConfigSchema = z
   .object({
     samplingRate: z.number().min(0).max(1).default(1.0),
   })
-  .default({});
+  .prefault({});
 export type OtelConfig = z.infer<typeof OtelConfigSchema>;
 
 // Metrics configuration
@@ -871,14 +873,14 @@ const TlsConfigSchema = z
     /** Domain for TLS certificate (e.g. used by ACME / auto-generation) */
     domain: z.string().optional(),
   })
-  .default({});
+  .prefault({});
 
 const CorsConfigSchema = z
   .object({
     enabled: z.boolean().default(true),
     origins: z.array(z.string()).default(['http://localhost:3000']),
   })
-  .default({});
+  .prefault({});
 
 const AuthConfigSchema = z
   .object({
@@ -887,7 +889,7 @@ const AuthConfigSchema = z
     refreshTokenExpirySeconds: z.number().int().positive().max(604800).default(86400),
     adminPasswordEnv: EnvVarRefSchema.default('SECUREYEOMAN_ADMIN_PASSWORD'),
   })
-  .default({});
+  .prefault({});
 
 // Connection-level protection — defends against Slowloris, SYN floods, and
 // connection exhaustion even when the user is not behind a reverse proxy.
@@ -908,7 +910,7 @@ const ConnectionLimitsSchema = z
     /** New connections per IP per second. Exceeding triggers immediate RST. 0 = unlimited. */
     connectionRatePerIpPerSec: z.number().int().min(0).default(20),
   })
-  .default({});
+  .prefault({});
 
 export type ConnectionLimitsConfig = z.infer<typeof ConnectionLimitsSchema>;
 
@@ -924,7 +926,7 @@ export const BodyLimitsSchema = z
     /** Max body size for chat/inline-complete endpoints in bytes (512 KB). */
     chatBytes: z.number().int().positive().default(524_288),
   })
-  .default({});
+  .prefault({});
 
 export type BodyLimitsConfig = z.infer<typeof BodyLimitsSchema>;
 
@@ -960,7 +962,7 @@ export const GatewayConfigSchema = z.object({
       enabled: z.boolean().default(true),
       drainPeriodMs: z.number().int().positive().default(30000),
     })
-    .default({}),
+    .prefault({}),
 });
 
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>;
@@ -1007,7 +1009,7 @@ export const ResponseCacheConfigSchema = z
     /** Maximum number of cached entries before oldest is evicted. */
     maxEntries: z.number().int().positive().max(10_000).default(1000),
   })
-  .default({});
+  .prefault({});
 
 export type ResponseCacheConfig = z.infer<typeof ResponseCacheConfigSchema>;
 
@@ -1032,7 +1034,7 @@ export const ModelConfigSchema = z.object({
       'hoosh',
     ])
     .default('anthropic'),
-  model: z.string().default('claude-sonnet-4-20250514'),
+  model: z.string().default('claude-sonnet-4-6'),
   apiKeyEnv: EnvVarRefSchema.default('ANTHROPIC_API_KEY'),
   baseUrl: z.string().url().optional(),
 
@@ -1077,9 +1079,9 @@ export type ModelConfig = z.infer<typeof ModelConfigSchema>;
 export const StorageBackendConfigSchema = z
   .object({
     backend: z.enum(['pg', 'sqlite', 'auto']).default('auto'),
-    sqlite: z.object({ path: z.string().default('~/.secureyeoman/data.db') }).default({}),
+    sqlite: z.object({ path: z.string().default('~/.secureyeoman/data.db') }).prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type StorageBackendConfig = z.infer<typeof StorageBackendConfigSchema>;
 
@@ -1098,7 +1100,7 @@ export const LicensingConfigSchema = z
      */
     gracePeriodDays: z.number().int().min(0).max(365).default(30),
   })
-  .default({});
+  .prefault({});
 
 export type LicensingConfig = z.infer<typeof LicensingConfigSchema>;
 
@@ -1112,7 +1114,7 @@ export const IntentFileConfigSchema = z
     /** OPA server address for governance policy evaluation. */
     opaAddr: z.string().optional(),
   })
-  .default({});
+  .prefault({});
 
 export type IntentFileConfig = z.infer<typeof IntentFileConfigSchema>;
 
@@ -1121,7 +1123,7 @@ export const NotificationsConfigSchema = z
   .object({
     retentionDays: z.number().int().min(1).default(30),
   })
-  .default({});
+  .prefault({});
 
 export type NotificationsConfig = z.infer<typeof NotificationsConfigSchema>;
 
@@ -1144,9 +1146,9 @@ export const AdvancedTrainingConfigSchema = z
         maxTrials: z.number().int().positive().max(100).default(10),
         defaultMetric: z.string().default('eval_loss'),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type AdvancedTrainingConfig = z.infer<typeof AdvancedTrainingConfigSchema>;
 
@@ -1164,7 +1166,7 @@ export const SemanticCacheConfigSchema = z
     /** Embedding model for query vectorization. */
     embeddingModel: z.string().default('all-MiniLM-L6-v2'),
   })
-  .default({});
+  .prefault({});
 
 export type SemanticCacheConfig = z.infer<typeof SemanticCacheConfigSchema>;
 
@@ -1179,7 +1181,7 @@ export const BatchInferenceConfigSchema = z
     /** Timeout per individual prompt in milliseconds. */
     timeoutMs: z.number().int().positive().max(600_000).default(120_000),
   })
-  .default({});
+  .prefault({});
 
 export type BatchInferenceConfig = z.infer<typeof BatchInferenceConfigSchema>;
 
@@ -1193,15 +1195,15 @@ export const InferenceOptimizationConfigSchema = z
         enabled: z.boolean().default(false),
         keepAlive: z.string().default('30m'),
       })
-      .default({}),
+      .prefault({}),
     /** Speculative decoding scaffold (actual implementation deferred). */
     speculativeDecoding: z
       .object({
         enabled: z.boolean().default(false),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type InferenceOptimizationConfig = z.infer<typeof InferenceOptimizationConfigSchema>;
 
@@ -1215,7 +1217,7 @@ export const ContinualLearningConfigSchema = z
         /** Default cron schedule for refresh jobs. */
         defaultCron: z.string().default('0 2 * * *'),
       })
-      .default({}),
+      .prefault({}),
     /** Drift detection configuration. */
     driftDetection: z
       .object({
@@ -1225,7 +1227,7 @@ export const ContinualLearningConfigSchema = z
         /** Default z-score threshold for drift alerts. */
         defaultThreshold: z.number().min(0).max(1).default(0.15),
       })
-      .default({}),
+      .prefault({}),
     /** Online update configuration. */
     onlineUpdates: z
       .object({
@@ -1237,9 +1239,9 @@ export const ContinualLearningConfigSchema = z
         /** Docker image for online LoRA updates. */
         image: z.string().default('ghcr.io/secureyeoman/online-trainer:latest'),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type ContinualLearningConfig = z.infer<typeof ContinualLearningConfigSchema>;
 
@@ -1275,14 +1277,14 @@ export const BackupReplicationConfigSchema = z
     /** Number of remote backups to retain. Default 30. */
     retentionCount: z.number().int().min(1).default(30),
   })
-  .default({});
+  .prefault({});
 
 export type BackupReplicationConfig = z.infer<typeof BackupReplicationConfigSchema>;
 
 /** Infrastructure: version, core, storage, licensing, backupReplication */
 export const InfraConfigSchema = z.object({
   version: z.string().default('1.0'),
-  core: CoreConfigSchema.default({}),
+  core: CoreConfigSchema.prefault({}),
   storage: StorageBackendConfigSchema,
   licensing: LicensingConfigSchema,
   backupReplication: BackupReplicationConfigSchema,
@@ -1291,8 +1293,8 @@ export type InfraConfig = z.infer<typeof InfraConfigSchema>;
 
 /** Security domain: security, gateway (auth lives here), policyAsCode */
 export const SecurityDomainConfigSchema = z.object({
-  security: SecurityConfigSchema.default({}),
-  gateway: GatewayConfigSchema.default({}),
+  security: SecurityConfigSchema.prefault({}),
+  gateway: GatewayConfigSchema.prefault({}),
   /** Policy-as-Code: Git-backed OPA/CEL bundles with PR-based review. */
   policyAsCode: PolicyAsCodeConfigSchema,
   /** Infrastructure-as-Code: Git-backed IaC template management with validation. */
@@ -1304,7 +1306,7 @@ export type SecurityDomainConfig = z.infer<typeof SecurityDomainConfigSchema>;
 
 /** AI/Model domain: model config + delegation */
 export const AIDomainConfigSchema = z.object({
-  model: ModelConfigSchema.default({}),
+  model: ModelConfigSchema.prefault({}),
   delegation: DelegationConfigSchema,
 });
 export type AIDomainConfig = z.infer<typeof AIDomainConfigSchema>;
@@ -1328,7 +1330,7 @@ export const TrainingPipelineConfigSchema = z
     /** Pre-training from scratch configuration. */
     pretraining: PretrainingConfigSchema,
   })
-  .default({});
+  .prefault({});
 export type TrainingPipelineConfig = z.infer<typeof TrainingPipelineConfigSchema>;
 
 // ── Conversation Analytics Config ─────────────────────────────────────
@@ -1337,13 +1339,13 @@ export const ConversationAnalyticsConfigSchema = z
     /** Enable conversation analytics (sentiment, summarization, entity extraction, engagement). Default: true for backward compat. */
     enabled: z.boolean().default(true),
   })
-  .default({});
+  .prefault({});
 export type ConversationAnalyticsConfig = z.infer<typeof ConversationAnalyticsConfigSchema>;
 
 /** Operations domain: logging, metrics, notifications, intent, agentEval, training, analytics */
 export const OpsDomainConfigSchema = z.object({
-  logging: LoggingConfigSchema.default({}),
-  metrics: MetricsConfigSchema.default({}),
+  logging: LoggingConfigSchema.prefault({}),
+  metrics: MetricsConfigSchema.prefault({}),
   notifications: NotificationsConfigSchema,
   intent: IntentFileConfigSchema,
   agentEval: AgentEvalConfigSchema,
@@ -1370,16 +1372,17 @@ export const ExtensionsDomainConfigSchema = z.object({
 export type ExtensionsDomainConfig = z.infer<typeof ExtensionsDomainConfigSchema>;
 
 // Complete configuration schema (composed from domain groups)
-export const ConfigSchema = InfraConfigSchema.merge(SecurityDomainConfigSchema)
-  .merge(AIDomainConfigSchema)
-  .merge(PersonalityDomainConfigSchema)
-  .merge(OpsDomainConfigSchema)
-  .merge(ExtensionsDomainConfigSchema);
+export const ConfigSchema = InfraConfigSchema.extend(SecurityDomainConfigSchema.shape)
+  .extend(AIDomainConfigSchema.shape)
+  .extend(PersonalityDomainConfigSchema.shape)
+  .extend(OpsDomainConfigSchema.shape)
+  .extend(ExtensionsDomainConfigSchema.shape);
 
 export type Config = z.infer<typeof ConfigSchema>;
 
-// Partial config for merging (all fields optional)
-export const PartialConfigSchema = ConfigSchema.deepPartial();
+// Partial config for merging (all fields optional; absent sections stay absent,
+// so merging a partial never overwrites another source with defaults)
+export const PartialConfigSchema = deepPartial(ConfigSchema);
 export type PartialConfig = z.infer<typeof PartialConfigSchema>;
 
 /**

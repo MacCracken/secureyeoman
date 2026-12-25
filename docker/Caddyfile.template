@@ -7,13 +7,14 @@
 #     Caddy uses the supplied certificate and key files.
 #
 #   Mode B — Auto HTTPS (TLS_DOMAIN set, no cert paths):
-#     Caddy obtains and renews certificates automatically via ACME.
+#     Caddy obtains and renews certificates automatically via ACME. The domain
+#     must resolve to this host and port 443 must be reachable from the internet.
 #
 #   Mode C — HTTP passthrough (TLS_ENABLED=false):
-#     Caddy is not started; Fastify serves HTTP directly.
+#     Caddy is not started; the server serves HTTP directly.
 
-:${TLS_PORT} {
-    tls ${TLS_CERT_DIRECTIVE}
+${CADDY_SITE_ADDRESS} {
+    ${CADDY_TLS_DIRECTIVE}
 
     reverse_proxy 127.0.0.1:18789 {
         header_up X-Real-IP {remote_host}
@@ -32,12 +33,12 @@
 # (default: AGNOS binds to 127.0.0.1, not externally accessible)
 # Uncomment to expose LLM Gateway or Agent Runtime through Caddy:
 #
-# llm.{$TLS_DOMAIN}:{$TLS_PORT} {
-#     tls {$TLS_CERT_DIRECTIVE}
+# llm.${TLS_DOMAIN}:${TLS_PORT} {
+#     ${CADDY_TLS_DIRECTIVE}
 #     reverse_proxy 127.0.0.1:8088
 # }
 #
-# agent.{$TLS_DOMAIN}:{$TLS_PORT} {
-#     tls {$TLS_CERT_DIRECTIVE}
+# agent.${TLS_DOMAIN}:${TLS_PORT} {
+#     ${CADDY_TLS_DIRECTIVE}
 #     reverse_proxy 127.0.0.1:8090
 # }

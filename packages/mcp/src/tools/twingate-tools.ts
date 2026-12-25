@@ -15,7 +15,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler } from './tool-utils.js';
+import { wrapToolHandler, pathSegment } from './tool-utils.js';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -393,7 +393,7 @@ export function registerTwingateTools(
       const secretName = `TWINGATE_SVC_KEY_${serviceAccountId}`;
 
       // Store via SecretsManager — token is not included in tool response
-      await client.put(`/api/v1/secrets/${secretName}`, { value: token });
+      await client.put(`/api/v1/secrets/${pathSegment(secretName)}`, { value: token });
 
       // Emit supplemental audit event for key lifecycle
       await client.post('/api/v1/audit', {
@@ -598,7 +598,10 @@ export function registerTwingateTools(
       inputSchema: {
         sessionId: z.string().describe('Session ID from twingate_mcp_connect'),
         toolName: z.string().describe('Name of the tool to invoke on the remote MCP server'),
-        args: z.record(z.unknown()).optional().describe('Arguments to pass to the tool'),
+        args: z
+          .record(z.string(), z.unknown())
+          .optional()
+          .describe('Arguments to pass to the tool'),
       },
     },
     wrapToolHandler('twingate_mcp_call_tool', middleware, async (args) => {

@@ -7,6 +7,7 @@
 
 import { z } from 'zod';
 import { AutonomyLevelSchema } from './soul.js';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Trigger Mode ────────────────────────────────────────────────────
 
@@ -61,7 +62,7 @@ export const WorkflowStepSchema = z.object({
   type: WorkflowStepTypeSchema,
   name: z.string().min(1).max(256),
   description: z.string().max(1000).optional(),
-  config: z.record(z.unknown()),
+  config: z.record(z.string(), z.unknown()),
   dependsOn: z.array(z.string()).default([]),
   triggerMode: WorkflowTriggerModeSchema.default('all'),
   retryPolicy: z
@@ -89,7 +90,7 @@ export type WorkflowEdge = z.infer<typeof WorkflowEdgeSchema>;
 
 export const WorkflowTriggerSchema = z.object({
   type: z.enum(['manual', 'schedule', 'event', 'webhook', 'skill']),
-  config: z.record(z.unknown()).default({}),
+  config: z.record(z.string(), z.unknown()).default({}),
 });
 export type WorkflowTrigger = z.infer<typeof WorkflowTriggerSchema>;
 
@@ -122,7 +123,9 @@ export type WorkflowDefinitionCreate = z.infer<typeof WorkflowDefinitionCreateSc
 /** Input type for creating workflows — fields with `.default()` (e.g. `triggerMode`) are optional. */
 export type WorkflowDefinitionCreateInput = z.input<typeof WorkflowDefinitionCreateSchema>;
 
-export const WorkflowDefinitionUpdateSchema = WorkflowDefinitionCreateSchema.partial();
+export const WorkflowDefinitionUpdateSchema = partialWithoutDefaults(
+  WorkflowDefinitionCreateSchema
+);
 export type WorkflowDefinitionUpdate = z.infer<typeof WorkflowDefinitionUpdateSchema>;
 
 // ─── Run Status ─────────────────────────────────────────────────────
@@ -154,8 +157,8 @@ export const WorkflowRunSchema = z.object({
   workflowId: z.string(),
   workflowName: z.string(),
   status: WorkflowRunStatusSchema,
-  input: z.record(z.unknown()).nullable().optional(),
-  output: z.record(z.unknown()).nullable().optional(),
+  input: z.record(z.string(), z.unknown()).nullable().optional(),
+  output: z.record(z.string(), z.unknown()).nullable().optional(),
   error: z.string().nullable().optional(),
   triggeredBy: z.string().default('manual'),
   createdAt: z.number(),
@@ -174,8 +177,8 @@ export const WorkflowStepRunSchema = z.object({
   stepName: z.string(),
   stepType: z.string(),
   status: WorkflowStepRunStatusSchema,
-  input: z.record(z.unknown()).nullable().optional(),
-  output: z.record(z.unknown()).nullable().optional(),
+  input: z.record(z.string(), z.unknown()).nullable().optional(),
+  output: z.record(z.string(), z.unknown()).nullable().optional(),
   error: z.string().nullable().optional(),
   startedAt: z.number().nullable().optional(),
   completedAt: z.number().nullable().optional(),

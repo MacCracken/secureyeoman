@@ -330,7 +330,6 @@ export function updateBaseline(rootDir: string): void {
 
   const baselineDir = join(rootDir, '.secureyeoman');
   if (!existsSync(baselineDir)) {
-    const { mkdirSync } = require('node:fs') as typeof import('node:fs');
     mkdirSync(baselineDir, { recursive: true });
   }
 

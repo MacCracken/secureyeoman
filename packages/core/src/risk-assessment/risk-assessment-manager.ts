@@ -7,6 +7,7 @@
 
 import pg from 'pg';
 import { uuidv7 } from '../utils/crypto.js';
+import { errorToString } from '../utils/errors.js';
 import { RiskAssessmentStorage, type AssessmentResults } from './risk-assessment-storage.js';
 import { RiskReportGenerator } from './risk-assessment-report.js';
 import type { AuditChain } from '../logging/audit-chain.js';
@@ -79,6 +80,17 @@ function makeFinding(
     description,
     ...opts,
   };
+}
+
+/** A check that failed adds nothing to the score; without this it would read as "no risk". */
+function notChecked(domain: RiskDomain, what: string, err: unknown): RiskFinding {
+  return makeFinding(
+    domain,
+    'medium',
+    `Not Checked: ${what}`,
+    `This check could not run, so the score says nothing about it: ${errorToString(err)}`,
+    { recommendation: 'Resolve the error and run the assessment again.' }
+  );
 }
 
 // ─── Manager ──────────────────────────────────────────────────────────────────
@@ -256,11 +268,11 @@ export class RiskAssessmentManager {
         event_type: string;
         cnt: string;
       }>(
-        `SELECT event_type, COUNT(*) AS cnt
+        `SELECT event AS event_type, COUNT(*) AS cnt
          FROM audit.entries
-         WHERE created_at >= $1
-           AND event_type IN ('injection_attempt','sandbox_violation','anomaly_detected','auth_failure','secret_access')
-         GROUP BY event_type`,
+         WHERE "timestamp" >= $1
+           AND event IN ('injection_attempt','sandbox_violation','anomaly','auth_failure','secret_access')
+         GROUP BY event`,
         [since]
       );
 
@@ -273,7 +285,7 @@ export class RiskAssessmentManager {
           case 'sandbox_violation':
             sandboxCount = n;
             break;
-          case 'anomaly_detected':
+          case 'anomaly':
             anomalyCount = n;
             break;
           case 'auth_failure':
@@ -284,8 +296,8 @@ export class RiskAssessmentManager {
             break;
         }
       }
-    } catch {
-      // table may not have data yet — score as 0
+    } catch (err) {
+      findings.push(notChecked('security', 'Security events of the audit log', err));
     }
 
     // Check audit chain integrity
@@ -420,8 +432,8 @@ export class RiskAssessmentManager {
         if (row.autonomy_level === 'L5') l5NoStop += n;
         if (row.autonomy_level === 'L4') l4NoStop += n;
       }
-    } catch {
-      // tables may not exist yet
+    } catch (err) {
+      findings.push(notChecked('autonomy', 'Emergency stops of skills and workflows', err));
     }
 
     // Check for any completed audit runs for L3+ items
@@ -443,8 +455,9 @@ export class RiskAssessmentManager {
             : 0;
         }
       }
-    } catch {
+    } catch (err) {
       noAudit = false;
+      findings.push(notChecked('autonomy', 'Autonomy audits', err));
     }
 
     const l5Score = clamp(l5NoStop * 20, 0, 40);
@@ -530,8 +543,8 @@ export class RiskAssessmentManager {
         if (row.event_type === 'boundary_violated') boundaryViolations = n;
         if (row.event_type === 'policy_block') policyBlocks = n;
       }
-    } catch {
-      // table may not exist yet
+    } catch (err) {
+      findings.push(notChecked('governance', 'Intent enforcement log', err));
     }
 
     try {
@@ -539,8 +552,9 @@ export class RiskAssessmentManager {
         `SELECT COUNT(*) AS count FROM org_intents WHERE is_active = TRUE`
       );
       noIntent = Number(intentResult.rows[0]?.count ?? 0) === 0;
-    } catch {
+    } catch (err) {
       noIntent = false;
+      findings.push(notChecked('governance', 'Organizational intent', err));
     }
 
     const boundaryScore = clamp(boundaryViolations * 20, 0, 40);
@@ -607,36 +621,38 @@ export class RiskAssessmentManager {
         `SELECT COUNT(*) AS count FROM mcp.server_health WHERE status IN ('unhealthy', 'degraded')`
       );
       unhealthyMcp = Number(mcpResult.rows[0]?.count ?? 0);
-    } catch {
-      /* table may not exist */
+    } catch (err) {
+      findings.push(notChecked('infrastructure', 'MCP server health', err));
     }
 
     try {
+      // One that is switched off is disconnected on purpose
       const integResult = await this.pool.query<{ count: string }>(
-        `SELECT COUNT(*) AS count FROM integrations WHERE status = 'disconnected'`
+        `SELECT COUNT(*) AS count FROM integration.integrations
+         WHERE enabled = TRUE AND status IN ('disconnected', 'error')`
       );
       failedInteg = Number(integResult.rows[0]?.count ?? 0);
-    } catch {
-      /* table may not exist */
+    } catch (err) {
+      findings.push(notChecked('infrastructure', 'Integrations', err));
     }
 
     try {
       const peersResult = await this.pool.query<{ count: string }>(
-        `SELECT COUNT(*) AS count FROM a2a.peers WHERE trust_level = 'untrusted' AND is_online = TRUE`
+        `SELECT COUNT(*) AS count FROM a2a.peers WHERE trust_level = 'untrusted' AND status = 'online'`
       );
       untrustedPeers = Number(peersResult.rows[0]?.count ?? 0);
-    } catch {
-      /* table may not exist */
+    } catch (err) {
+      findings.push(notChecked('infrastructure', 'A2A peers', err));
     }
 
     try {
       const hbResult = await this.pool.query<{ count: string }>(
-        `SELECT COUNT(*) AS count FROM proactive.heartbeat_log WHERE status = 'error' AND created_at >= $1`,
+        `SELECT COUNT(*) AS count FROM proactive.heartbeat_log WHERE status = 'error' AND ran_at >= $1`,
         [since24h]
       );
       heartbeatErrors = Number(hbResult.rows[0]?.count ?? 0);
-    } catch {
-      /* table may not exist */
+    } catch (err) {
+      findings.push(notChecked('infrastructure', 'Heartbeat errors', err));
     }
 
     // Check TLS cert expiry
@@ -646,8 +662,8 @@ export class RiskAssessmentManager {
         if (certStatus.enabled && certStatus.daysUntilExpiry != null) {
           certExpiringSoon = certStatus.daysUntilExpiry <= 30;
         }
-      } catch {
-        /* ignore */
+      } catch (err) {
+        findings.push(notChecked('infrastructure', 'TLS certificate', err));
       }
     }
 
@@ -676,7 +692,7 @@ export class RiskAssessmentManager {
           'infrastructure',
           'medium',
           'Disconnected Integrations',
-          `${failedInteg} integration(s) are in disconnected state.`,
+          `${failedInteg} enabled integration(s) are disconnected or failed.`,
           { recommendation: 'Reconnect or remove stale integration configs.' }
         )
       );
@@ -734,8 +750,8 @@ export class RiskAssessmentManager {
         if (row.severity === 'high') highCount = n;
         if (row.severity === 'medium') mediumCount = n;
       }
-    } catch {
-      // table may not exist yet
+    } catch (err) {
+      findings.push(notChecked('external', 'External findings', err));
     }
 
     const critScore = clamp(criticalCount * 25, 0, 50);

@@ -1,5 +1,4 @@
 import { useState, useCallback, useEffect, lazy, Suspense } from 'react';
-import { useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   ShieldAlert,
@@ -19,6 +18,7 @@ import {
   verifyAuditChain,
   fetchSecurityPolicy,
 } from '../api/client';
+import { useTabParam } from '../hooks/useTabParam';
 import { RiskAssessmentTab } from './RiskAssessmentTab';
 import { ScopeManifestTab } from './ScopeManifestTab';
 import type { SecurityEvent } from '../types';
@@ -47,16 +47,18 @@ const CaptureTab = lazy(() => import('./capture/CaptureTab'));
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type TabType =
-  | 'overview'
-  | 'nodes'
-  | 'automations'
-  | 'autonomy'
-  | 'ml'
-  | 'reports-logs'
-  | 'risk'
-  | 'scope'
-  | 'capture';
+const TABS = [
+  'overview',
+  'nodes',
+  'automations',
+  'autonomy',
+  'ml',
+  'reports-logs',
+  'risk',
+  'scope',
+  'capture',
+] as const;
+type TabType = (typeof TABS)[number];
 
 // ─── Shared localStorage helpers ─────────────────────────────────────────────
 
@@ -102,29 +104,10 @@ function TabSkeleton() {
 // ─── SecurityPage ─────────────────────────────────────────────────────────────
 
 export function SecurityPage() {
-  const location = useLocation();
-  const getInitialTab = (): TabType => {
-    const path = location.pathname;
-    const params = new URLSearchParams(location.search);
-    const tabParam = params.get('tab');
-    if (
-      tabParam === 'audit' ||
-      tabParam === 'reports' ||
-      tabParam === 'reports-logs' ||
-      path.includes('/reports')
-    )
-      return 'reports-logs';
-    if (tabParam === 'automations') return 'automations';
-    if (tabParam === 'ml') return 'ml';
-    if (tabParam === 'nodes') return 'nodes';
-    if (tabParam === 'autonomy') return 'autonomy';
-    if (tabParam === 'risk') return 'risk';
-    if (tabParam === 'scope') return 'scope';
-    if (tabParam === 'capture') return 'capture';
-    return 'overview';
-  };
-
-  const [activeTab, setActiveTab] = useState<TabType>(getInitialTab);
+  const [activeTab, setActiveTab] = useTabParam<TabType>(TABS, 'overview', {
+    audit: 'reports-logs',
+    reports: 'reports-logs',
+  });
   const [verifying, setVerifying] = useState(false);
   const [verificationResult, setVerificationResult] = useState<{
     valid: boolean;
@@ -144,13 +127,9 @@ export function SecurityPage() {
   }, []);
 
   const markAllAuditReviewed = useCallback(async () => {
-    try {
-      const result = await fetchAuditEntries({ limit: 10000, offset: 0 });
-      const allIds = result.entries.map((e) => e.id);
-      markAuditReviewed(allIds);
-    } catch {
-      // fallback: no-op
-    }
+    // The most the server sends at once: the newest ones
+    const result = await fetchAuditEntries({ limit: 1000, offset: 0 });
+    markAuditReviewed(result.entries.map((e) => e.id));
   }, [markAuditReviewed]);
 
   const { data: policy } = useQuery({
@@ -168,7 +147,7 @@ export function SecurityPage() {
     }
   }, [policy, activeTab]);
 
-  const { data: eventsData } = useQuery({
+  const { data: eventsData, error: eventsError } = useQuery({
     queryKey: ['security-events'],
     queryFn: () => fetchSecurityEvents({ limit: 20 }),
     refetchInterval: 10000,
@@ -182,8 +161,15 @@ export function SecurityPage() {
     try {
       const result = await verifyAuditChain();
       setVerificationResult(result);
-      // Verification is an audit of the entire chain — mark all entries reviewed
-      await markAllAuditReviewed();
+      // Verification is an audit of the entire chain — mark the entries reviewed. If they cannot
+      // be loaded they stay unmarked, which takes nothing back from the result.
+      await markAllAuditReviewed().catch(() => {});
+    } catch (err) {
+      setVerificationResult({
+        valid: false,
+        entriesChecked: 0,
+        error: `The audit chain could not be checked: ${(err as Error).message}`,
+      });
     } finally {
       setVerifying(false);
     }
@@ -349,6 +335,7 @@ export function SecurityPage() {
         <Suspense fallback={<TabSkeleton />}>
           <SecurityOverviewTab
             events={visibleEvents}
+            eventsError={eventsData ? null : eventsError}
             criticalCount={criticalCount}
             warningCount={warningCount}
             verifying={verifying}

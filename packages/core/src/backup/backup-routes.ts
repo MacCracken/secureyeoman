@@ -105,8 +105,11 @@ export function registerBackupRoutes(app: FastifyInstance, opts: BackupRoutesOpt
         return sendError(reply, 400, 'Confirmation required: send { "confirm": "RESTORE" }');
       }
       try {
-        await backupManager.restoreBackup(request.params.id);
-        return reply.send({ message: 'Restore completed successfully' });
+        const kept = await backupManager.restoreBackup(request.params.id);
+        return reply.send({
+          message: 'Restore completed successfully',
+          ...(kept.length > 0 && { kept }),
+        });
       } catch (err) {
         return sendError(reply, 500, toErrorMessage(err));
       }

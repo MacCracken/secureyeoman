@@ -4,7 +4,7 @@
 
 import type { CoreApiClient } from '../core-client.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
-import { getToolManifest } from '../tools/manifest.js';
+import { describeRegisteredTools } from '../tools/tool-utils.js';
 
 export interface RegisteredServer {
   id: string;
@@ -26,15 +26,13 @@ export class AutoRegistration {
     }
 
     try {
-      const toolManifest = getToolManifest();
-
       const result = await this.client.post<{ server: RegisteredServer }>('/api/v1/mcp/servers', {
         name: 'YEOMAN MCP',
         description: 'Built-in MCP server exposing YEOMAN tools, resources, and prompts',
         transport: this.config.transport,
         url: this.config.advertiseUrl ?? `http://${this.config.host}:${this.config.port}`,
         enabled: true,
-        tools: toolManifest,
+        tools: describeRegisteredTools(),
       });
 
       this.registeredId = result.server.id;

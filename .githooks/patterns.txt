@@ -1,11 +1,9 @@
 # Secret patterns for pre-commit hook
 # One regex per line. Lines starting with # are comments.
+# POSIX extended syntax (grep -E, also on macOS): no lookahead, no \s or \d.
 
-# Anthropic API keys
-sk-ant-api[0-9a-zA-Z_-]{20,}
-
-# OpenAI / generic sk- keys
-sk-[0-9a-zA-Z]{20,}
+# Anthropic, OpenAI (sk-proj-, sk-svcacct-, legacy) and other sk- keys
+(^|[^0-9a-zA-Z_-])sk-[0-9a-zA-Z_-]*[0-9a-zA-Z]{20,}
 
 # Google OAuth client secrets
 GOCSPX-[0-9a-zA-Z_-]{20,}
@@ -15,17 +13,18 @@ AIzaSy[0-9a-zA-Z_-]{30,}
 
 # GitHub OAuth / personal access tokens
 gh[pousr]_[0-9a-zA-Z]{20,}
+github_pat_[0-9a-zA-Z_]{20,}
 
 # AWS access keys
 AKIA[0-9A-Z]{16}
 
-# AWS secret keys (40 char base64)
-[0-9a-zA-Z/+=]{40}(?=.*AWS)
+# AWS secret keys (40 char base64) after a name such as AWS_SECRET_ACCESS_KEY or awsSecretAccessKey
+[Aa][Ww][Ss][0-9a-zA-Z_]*([Ss]ecret|SECRET)[0-9a-zA-Z_]*["']?[[:space:]]*[:=][[:space:]]*["']?[0-9a-zA-Z/+]{40}([^0-9a-zA-Z/+]|$)
 
 # Generic high-entropy secret assignment in env files (key=value where value looks like a token)
-^[A-Z_]*SECRET[A-Z_]*=[0-9a-zA-Z_/+=.:-]{20,}$
-^[A-Z_]*PASSWORD[A-Z_]*=[^\s]{12,}$
-^[A-Z_]*API_KEY[A-Z_]*=[0-9a-zA-Z_-]{20,}$
+^(export[[:space:]]+)?[0-9A-Z_]*SECRET[0-9A-Z_]*=["']?[0-9a-zA-Z_/+=.:-]{20,}["']?([[:space:]]|$)
+^(export[[:space:]]+)?[0-9A-Z_]*PASSWORD[0-9A-Z_]*=["']?[^[:space:]"'$][^[:space:]]{11,}
+^(export[[:space:]]+)?[0-9A-Z_]*API_KEY[0-9A-Z_]*=["']?[0-9a-zA-Z_-]{20,}["']?([[:space:]]|$)
 
-# Private keys (PEM)
------BEGIN (RSA |EC |DSA )?PRIVATE KEY-----
+# Private keys (PEM): the header on its own line, or in a JSON string with the key after it
+-----BEGIN ((RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----([[:space:]]*$|\\+n[0-9a-zA-Z/+=]{40})

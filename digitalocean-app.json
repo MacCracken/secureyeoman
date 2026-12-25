@@ -28,6 +28,10 @@
             "value": "18789"
           },
           {
+            "key": "SECUREYEOMAN_HOST",
+            "value": "0.0.0.0"
+          },
+          {
             "key": "DATABASE_HOST",
             "scope": "RUN_TIME",
             "value": "${secureyeoman-db.HOSTNAME}"
@@ -43,7 +47,7 @@
             "value": "${secureyeoman-db.DATABASE}"
           },
           {
-            "key": "SECUREYEOMAN_DB_PASSWORD",
+            "key": "POSTGRES_PASSWORD",
             "scope": "RUN_TIME",
             "value": "${secureyeoman-db.PASSWORD}"
           },
@@ -51,6 +55,22 @@
             "key": "DATABASE_PORT",
             "scope": "RUN_TIME",
             "value": "${secureyeoman-db.PORT}"
+          },
+          {
+            "key": "PGSSLMODE",
+            "scope": "RUN_TIME",
+            "value": "require"
+          },
+          {
+            "key": "DATABASE_CA",
+            "scope": "RUN_TIME",
+            "value": "${secureyeoman-db.CA_CERT}"
+          },
+          {
+            "key": "SECUREYEOMAN_JWT_SECRET",
+            "scope": "RUN_TIME",
+            "type": "SECRET",
+            "value": ""
           },
           {
             "key": "SECUREYEOMAN_ADMIN_PASSWORD",

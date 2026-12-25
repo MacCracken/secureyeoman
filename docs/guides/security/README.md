@@ -7,30 +7,30 @@
 
 ## Authentication & Authorization
 
-- [SSO/SAML](sso-saml.md) — OIDC and SAML identity provider setup
-- [Multi-Tenancy](multi-tenancy.md) — Workspace isolation and tenant management
-- [Rate Limiting](rate-limiting.md) — Request rate limiting configuration
+- [SSO](sso-saml.md) — Signing in through an OpenID Connect provider; what is missing for SAML
+- [Multi-Tenancy](multi-tenancy.md) — Tenant records; tenants do not separate data
+- [Rate Limiting](rate-limiting.md) — Request limits and how to set them
 
 ## Data Protection
 
-- [Data Loss Prevention](data-loss-prevention.md) — PII detection, classification, watermarking
-- [Secrets Management](secrets-management.md) — Vault, keyring, and secret rotation
-- [TLS Certificates](tls-certificates.md) — TLS setup, mTLS, certificate management
-- [Confidential Computing](confidential-computing.md) — TEE-aware provider routing
+- [Data Loss Prevention](data-loss-prevention.md) — Classification, policy checks and watermarks on request
+- [Secrets Management](secrets-management.md) — Where secrets are kept, and rotation
+- [TLS Certificates](tls-certificates.md) — HTTPS setup, mTLS, certificates
+- [Confidential Computing](confidential-computing.md) — What the TEE settings do, and what they do not
 
 ## Execution Safety
 
-- [Sandbox Profiles](sandbox-profiles.md) — Landlock, seccomp, V8 isolate, gVisor, WASM
-- [Sandbox & Artifact Scanning](sandbox-artifact-scanning.md) — Build artifact security scanning
+- [Sandbox Profiles](sandbox-profiles.md) — Limits to copy into the sandbox settings
+- [Sandbox & Artifact Scanning](sandbox-artifact-scanning.md) — Scanning code and files on request
 
 ## AI Safety
 
 - [Content Guardrails](content-guardrails.md) — PII, toxicity, topic restrictions
 - [Constitutional AI](constitutional-ai.md) — Self-critique, revision, DPO training
-- [AI Governance](ai-governance.md) — Policy enforcement and compliance
-- [Responsible AI](responsible-ai.md) — Ethical AI guidelines
+- [AI Governance](ai-governance.md) — Prompt security, autonomy levels, OPA policies
+- [Responsible AI](responsible-ai.md) — Fairness, explanations, model cards
 
 ## Testing
 
-- [Security Testing](security-testing.md) — Penetration testing, vulnerability scanning
+- [Security Testing](security-testing.md) — The project's security, load and smoke tests
 - [Security Toolkit](security-toolkit.md) — Kali tools (nmap, nuclei, sqlmap, etc.)

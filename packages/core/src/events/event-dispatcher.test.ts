@@ -61,7 +61,7 @@ function makeStore(overrides?: Partial<EventSubscriptionStore>): EventSubscripti
     updateDelivery: vi.fn().mockResolvedValue(1),
     getDelivery: vi.fn().mockResolvedValue(null),
     getSubscription: vi.fn().mockResolvedValue(null),
-    getPendingRetries: vi.fn().mockResolvedValue([]),
+    claimPendingRetries: vi.fn().mockResolvedValue([]),
     ...overrides,
   } as unknown as EventSubscriptionStore;
 }
@@ -249,7 +249,7 @@ describe('EventDispatcher', () => {
     const delivery = makeDelivery({ attempts: 1, nextRetryAt: 1700000000000 });
     const sub = makeSub();
     const store = makeStore({
-      getPendingRetries: vi.fn().mockResolvedValue([delivery]),
+      claimPendingRetries: vi.fn().mockResolvedValue([delivery]),
       getSubscription: vi.fn().mockResolvedValue(sub),
       getDelivery: vi.fn().mockResolvedValue({ attempts: 1 }),
     });
@@ -259,7 +259,7 @@ describe('EventDispatcher', () => {
     const count = await dispatcher.processRetries();
 
     expect(count).toBe(1);
-    expect(store.getPendingRetries).toHaveBeenCalled();
+    expect(store.claimPendingRetries).toHaveBeenCalled();
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(store.updateDelivery).toHaveBeenCalledWith(
       'del-1',
@@ -303,7 +303,7 @@ describe('EventDispatcher', () => {
   it('processRetries marks delivery failed when subscription is disabled', async () => {
     const delivery = makeDelivery();
     const store = makeStore({
-      getPendingRetries: vi.fn().mockResolvedValue([delivery]),
+      claimPendingRetries: vi.fn().mockResolvedValue([delivery]),
       getSubscription: vi.fn().mockResolvedValue(makeSub({ enabled: false })),
     });
 

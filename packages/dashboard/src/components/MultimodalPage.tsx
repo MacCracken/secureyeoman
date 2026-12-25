@@ -22,6 +22,7 @@ import {
   updateMultimodalProvider,
   updateMultimodalModel,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 type JobType = 'vision' | 'stt' | 'tts' | 'image_gen';
 type JobStatus = 'pending' | 'running' | 'completed' | 'failed';
@@ -68,13 +69,13 @@ export function MultimodalPage({ embedded }: { embedded?: boolean } = {}) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
   });
 
-  const { data: configData } = useQuery({
+  const { data: configData, error: configError } = useQuery({
     queryKey: ['multimodalConfig'],
     queryFn: fetchMultimodalConfig,
     staleTime: 30000,
@@ -96,7 +97,7 @@ export function MultimodalPage({ embedded }: { embedded?: boolean } = {}) {
     },
   });
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['multimodalJobs', typeFilter, statusFilter, page],
     queryFn: () =>
       fetchMultimodalJobs({
@@ -117,6 +118,19 @@ export function MultimodalPage({ embedded }: { embedded?: boolean } = {}) {
   // Stats
   const completedCount = jobs.filter((j) => j.status === 'completed').length;
   const failedCount = jobs.filter((j) => j.status === 'failed').length;
+
+  if (!securityPolicy) {
+    return policyError ? (
+      <ErrorNote
+        error={policyError}
+        prefix="Whether multimodal processing is enabled could not be loaded"
+      />
+    ) : (
+      <div className="flex justify-center py-12">
+        <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
 
   if (!enabled) {
     return (
@@ -149,22 +163,27 @@ export function MultimodalPage({ embedded }: { embedded?: boolean } = {}) {
       )}
 
       {/* Provider Configuration */}
-      <ProviderCard
-        config={configData}
-        onSelectProvider={(type, provider) => {
-          providerMutation.mutate({ type, provider });
-        }}
-        onSelectModel={(type, model) => {
-          modelMutation.mutate({ type, model });
-        }}
-        isPending={providerMutation.isPending}
-      />
+      <ErrorNote error={configError} prefix="The providers could not be loaded" />
+      <ErrorNote error={providerMutation.error} prefix="The provider was not changed" />
+      <ErrorNote error={modelMutation.error} prefix="The model was not changed" />
+      {configData && (
+        <ProviderCard
+          config={configData}
+          onSelectProvider={(type, provider) => {
+            providerMutation.mutate({ type, provider });
+          }}
+          onSelectModel={(type, model) => {
+            modelMutation.mutate({ type, model });
+          }}
+          isPending={providerMutation.isPending}
+        />
+      )}
 
       {/* Stats Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
-        <StatCard label="Total Jobs" value={total} />
-        <StatCard label="Completed" value={completedCount} color="text-green-500" />
-        <StatCard label="Failed" value={failedCount} color="text-destructive" />
+        <StatCard label="Total Jobs" value={data ? total : '-'} />
+        <StatCard label="Completed" value={data ? completedCount : '-'} color="text-green-500" />
+        <StatCard label="Failed" value={data ? failedCount : '-'} color="text-destructive" />
         <StatCard
           label="Success Rate"
           value={
@@ -214,12 +233,14 @@ export function MultimodalPage({ embedded }: { embedded?: boolean } = {}) {
             </select>
           </div>
 
+          <ErrorNote error={error} prefix="The jobs could not be loaded" />
+
           {/* Table */}
           {isLoading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
             </div>
-          ) : jobs.length === 0 ? (
+          ) : !data ? null : jobs.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground text-sm">
               No multimodal jobs found.
             </div>

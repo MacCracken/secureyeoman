@@ -6,15 +6,13 @@ namespace: ""
 
 image:
   core:
-    repository: ghcr.io/maccracken/secureyeoman-core
+    repository: ghcr.io/maccracken/secureyeoman
     tag: ""  # defaults to Chart.appVersion
     pullPolicy: IfNotPresent
+  # No MCP image is published. Build docker/Dockerfile.mcp, push it to your own
+  # registry and name it here before setting mcp.enabled.
   mcp:
-    repository: ghcr.io/maccracken/secureyeoman-mcp
-    tag: ""
-    pullPolicy: IfNotPresent
-  dashboard:
-    repository: ghcr.io/maccracken/secureyeoman-dashboard
+    repository: ""
     tag: ""
     pullPolicy: IfNotPresent
 
@@ -25,7 +23,7 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# -- Core service (gateway + agent engine)
+# -- Core service (gateway, agent engine, and the dashboard when the image has it)
 core:
   replicaCount: 1
   port: 18789
@@ -42,9 +40,9 @@ core:
   podAnnotations: {}
   env: {}
 
-# -- MCP service
+# -- MCP service (needs image.mcp.repository)
 mcp:
-  enabled: true
+  enabled: false
   replicaCount: 1
   port: 3001
   resources:
@@ -65,23 +63,6 @@ mcp:
     MCP_RATE_LIMIT_PER_TOOL: "30"
     MCP_LOG_LEVEL: info
 
-# -- Dashboard (nginx serving static SPA)
-dashboard:
-  enabled: true
-  replicaCount: 1
-  port: 80
-  resources:
-    requests:
-      cpu: 10m
-      memory: 32Mi
-    limits:
-      cpu: 100m
-      memory: 64Mi
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
-  podAnnotations: {}
-
 # -- Config (non-secret env vars for core)
 config:
   nodeEnv: production
@@ -97,11 +78,16 @@ database:
 
 # -- Secrets (use sealed-secrets or external-secrets in production)
 secrets:
-  # Required application secrets
+  # Application secrets. Set all four when core.replicaCount > 1; a single
+  # replica generates the first three when they are empty and keeps them in the
+  # database, encrypted with the admin password.
   signingKey: ""           # SECUREYEOMAN_SIGNING_KEY  — audit chain signing key
   tokenSecret: ""          # SECUREYEOMAN_TOKEN_SECRET  — JWT signing secret
   encryptionKey: ""        # SECUREYEOMAN_ENCRYPTION_KEY — at-rest encryption key
-  adminPassword: ""        # SECUREYEOMAN_ADMIN_PASSWORD — initial admin password
+  adminPassword: ""        # SECUREYEOMAN_ADMIN_PASSWORD — initial admin password (required)
+  # The key the MCP service signs in to the core with, at least 32 characters
+  # (openssl rand -hex 32). Required with mcp.enabled.
+  mcpCoreApiKey: ""        # MCP_CORE_API_KEY
   # Database
   postgresPassword: ""     # POSTGRES_PASSWORD
   # LLM provider keys (at least one required)
@@ -122,8 +108,9 @@ secrets:
 migration:
   # Run a pre-install/pre-upgrade Helm hook Job (`secureyeoman migrate`) before
   # the core Deployment rolls out. Eliminates the multi-replica migration race
-  # condition when core.replicaCount > 1. Requires the core image to include
-  # the `secureyeoman migrate` subcommand (added in Phase 25).
+  # condition when core.replicaCount > 1. The published image has that command.
+  # sy-core does not: it starts a server instead and the hook times out, so set
+  # this to false for an image built from Dockerfile or Dockerfile.dev.
   hookEnabled: true
 
 # -- Ingress
@@ -136,19 +123,7 @@ ingress:
       paths:
         - path: /
           pathType: Prefix
-          service: dashboard
-        - path: /api
-          pathType: Prefix
-          service: core
-        - path: /ws
-          pathType: Prefix
-          service: core
-        - path: /health
-          pathType: Prefix
-          service: core
-        - path: /metrics
-          pathType: Prefix
-          service: core
+          service: core  # core | mcp
   tls: []
 
 # -- Autoscaling
@@ -170,12 +145,16 @@ podDisruptionBudget:
     minAvailable: 1
   mcp:
     minAvailable: 1
-  dashboard:
-    minAvailable: 1
 
 # -- Network policies
 networkPolicy:
   enabled: false
+  # Address ranges of the database, e.g. ["10.0.12.0/24"]. Empty: any address,
+  # on database.port only.
+  databaseCIDRs: []
+  # Namespaces of the ingress controller and of Prometheus (when monitoring is enabled)
+  ingressNamespace: ingress-nginx
+  monitoringNamespace: monitoring
 
 # -- Monitoring (Prometheus Operator CRDs)
 monitoring:
@@ -185,10 +164,22 @@ monitoring:
   grafana:
     enabled: false
 
-# -- External Secrets Operator
+# -- External Secrets Operator (0.16 or later). You create the ClusterSecretStore,
+# named <release fullname>-secret-store.
 externalSecrets:
   enabled: false
   provider: aws  # aws | gcp | azure
+  # Keys to copy from the store. Every key listed must exist there, or the operator
+  # creates no Secret at all; in Azure Key Vault write "-" for "_". Add the provider
+  # and OAuth keys you use, e.g. OPENAI_API_KEY or GITHUB_OAUTH_CLIENT_ID.
+  # MCP_CORE_API_KEY is added when mcp.enabled is true.
+  keys:
+    - SECUREYEOMAN_SIGNING_KEY
+    - SECUREYEOMAN_TOKEN_SECRET
+    - SECUREYEOMAN_ENCRYPTION_KEY
+    - SECUREYEOMAN_ADMIN_PASSWORD
+    - POSTGRES_PASSWORD
+    - ANTHROPIC_API_KEY
   # AWS Secrets Manager
   aws:
     region: us-east-1

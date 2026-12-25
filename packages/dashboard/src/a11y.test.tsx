@@ -56,7 +56,6 @@ vi.mock('./api/client', () => ({
   fetchWorkflowRuns: vi.fn(),
   fetchMcpConfig: vi.fn(),
   patchMcpConfig: vi.fn(),
-  repairAuditChain: vi.fn(),
   fetchRoles: vi.fn(),
   createRole: vi.fn(),
   updateRole: vi.fn(),
@@ -116,8 +115,8 @@ vi.mock('./api/client', () => ({
   fetchA2AConfig: vi.fn(),
   fetchActivePersonality: vi.fn(),
   fetchGroupChatChannels: vi.fn(),
+  fetchGroupChatDrafts: vi.fn(),
   fetchGroupChatMessages: vi.fn(),
-  sendGroupChatMessage: vi.fn(),
   fetchDepartments: vi.fn(),
   fetchDepartmentScorecard: vi.fn(),
   fetchHeatmap: vi.fn(),
@@ -250,7 +249,6 @@ beforeEach(() => {
   vi.mocked(api.fetchWorkflows).mockResolvedValue({ definitions: [], total: 0 });
   vi.mocked(api.fetchWorkflowRuns).mockResolvedValue({ runs: [] } as any);
   vi.mocked(api.fetchMcpConfig).mockResolvedValue({} as any);
-  vi.mocked(api.repairAuditChain).mockResolvedValue({} as any);
   vi.mocked(api.fetchRoles).mockResolvedValue({ roles: [] } as any);
   vi.mocked(api.fetchAssignments).mockResolvedValue({ assignments: [] } as any);
   vi.mocked(api.fetchModelDefault).mockResolvedValue(null as any);
@@ -287,6 +285,7 @@ beforeEach(() => {
   vi.mocked(api.fetchA2AConfig).mockResolvedValue({ config: {} } as any);
   vi.mocked(api.fetchActivePersonality).mockResolvedValue({ personality: null } as any);
   vi.mocked(api.fetchGroupChatChannels).mockResolvedValue({ channels: [], total: 0 } as any);
+  vi.mocked(api.fetchGroupChatDrafts).mockResolvedValue({ drafts: [], total: 0 });
   vi.mocked(api.fetchDepartments).mockResolvedValue({ departments: [], total: 0 } as any);
   vi.mocked(api.fetchHeatmap).mockResolvedValue({ cells: [] } as any);
   vi.mocked(api.fetchRiskSummary).mockResolvedValue({ summary: {} } as any);

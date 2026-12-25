@@ -7,16 +7,14 @@
 
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getAccessToken } from '../api/client';
+import { authorizedFetch } from '../api/client';
 import type { SuiteRunResult, EvalSuite } from '@secureyeoman/shared';
 
 async function apiFetch<T>(path: string, opts?: RequestInit): Promise<T> {
-  const token = getAccessToken();
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await authorizedFetch(`/api/v1${path}`, {
     ...opts,
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...opts?.headers,
     },
   });

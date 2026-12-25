@@ -4,12 +4,15 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 
+use super::respond::{db_unavailable, error, internal_error, not_implemented};
 use crate::auth::middleware::AuthContext;
+use crate::brain::manager::BrainError;
+use crate::brain::vector::EntryKind;
 use crate::db::brain;
 use crate::state::AppState;
 
@@ -23,10 +26,16 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/brain/memories/{id}", delete(delete_memory))
         // Search
         .route("/api/v1/brain/search", get(search_memories))
+        .route("/api/v1/brain/search/similar", get(search_similar))
         // Knowledge
         .route("/api/v1/brain/knowledge", post(create_knowledge))
         .route("/api/v1/brain/knowledge", get(query_knowledge))
-        .route("/api/v1/brain/knowledge/{id}", delete(delete_knowledge))
+        .route(
+            "/api/v1/brain/knowledge/{id}",
+            get(get_knowledge)
+                .put(update_knowledge)
+                .delete(delete_knowledge),
+        )
         // Documents
         .route("/api/v1/brain/documents", get(list_documents))
         .route(
@@ -46,17 +55,38 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/brain/documents/ingest-url", post(ingest_url))
         // Reindex & sync
         .route("/api/v1/brain/reindex", post(reindex_brain))
-        .route("/api/v1/brain/sync", post(sync_brain))
-        .route("/api/v1/brain/sync/config", get(get_sync_config))
-        .route("/api/v1/brain/sync/config", put(update_sync_config))
+        .route("/api/v1/brain/sync", post(no_external_sync))
+        .route("/api/v1/brain/sync/status", get(no_external_sync))
+        .route(
+            "/api/v1/brain/sync/config",
+            get(get_sync_config).put(no_external_sync),
+        )
 }
 
-async fn heartbeat_status(State(state): State<AppState>) -> impl IntoResponse {
-    let db_ok = state.db().is_some();
+/// Why the brain refused or failed, as an answer.
+pub(super) fn brain_failed(e: &BrainError) -> Response {
+    match e {
+        BrainError::ContentTooLong { .. } => error(StatusCode::BAD_REQUEST, e.to_string()),
+        BrainError::NoEmbeddings | BrainError::Embedding(_) | BrainError::VectorStore(_) => {
+            tracing::warn!(error = %e, "no semantic search");
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Semantic search is not available: {e}"),
+            )
+        }
+        BrainError::Storage(_) => {
+            tracing::error!(error = %e, "brain query failed");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        }
+    }
+}
+
+/// GET /api/v1/brain/heartbeat/status — sy-core runs no heartbeat.
+async fn heartbeat_status() -> impl IntoResponse {
     Json(serde_json::json!({
-        "running": db_ok,
-        "enabled": true,
-        "intervalMs": 30000,
+        "running": false,
+        "enabled": false,
+        "intervalMs": 0,
         "beatCount": 0,
         "lastBeat": null,
         "tasks": [],
@@ -67,34 +97,7 @@ async fn heartbeat_status(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn heartbeat_tasks() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "tasks": [
-            {
-                "name": "mood_decay",
-                "type": "mood",
-                "enabled": true,
-                "intervalMs": 30000,
-                "lastRunAt": null,
-                "config": {},
-            },
-            {
-                "name": "memory_consolidation",
-                "type": "consolidation",
-                "enabled": true,
-                "intervalMs": 300000,
-                "lastRunAt": null,
-                "config": {},
-            },
-            {
-                "name": "proactive_suggestions",
-                "type": "proactive",
-                "enabled": true,
-                "intervalMs": 60000,
-                "lastRunAt": null,
-                "config": {},
-            },
-        ]
-    }))
+    Json(serde_json::json!({ "tasks": [] }))
 }
 
 // ── Memory handlers ────────────────────────────────────────────────────────
@@ -106,20 +109,22 @@ struct CreateMemoryRequest {
     content: String,
     source: String,
     #[serde(default)]
-    context: serde_json::Value,
+    context: serde_json::Map<String, serde_json::Value>,
     #[serde(default = "default_importance")]
     importance: f64,
     personality_id: Option<String>,
 }
 
+/// The types `brain.memories` takes.
+const MEMORY_TYPES: &[&str] = &["episodic", "semantic", "procedural", "preference"];
+
 fn default_importance() -> f64 {
     0.5
 }
 
-/// Store a memory through the brain manager (embedding + vector index) when
-/// one is running, else straight into `brain.memories`. `None` when there is no
-/// database either.
-pub(crate) async fn store_memory(
+/// Store a memory and index it. `None` without a database, which the brain
+/// comes with.
+pub(super) async fn store_memory(
     state: &AppState,
     memory_type: &str,
     content: &str,
@@ -127,77 +132,66 @@ pub(crate) async fn store_memory(
     context: &serde_json::Value,
     importance: f64,
     personality_id: Option<&str>,
-) -> Option<Result<brain::MemoryRow, String>> {
-    if let Some(brain_mgr) = state.brain() {
-        return Some(
-            brain_mgr
-                .remember(
-                    memory_type,
-                    content,
-                    source,
-                    context,
-                    importance,
-                    personality_id,
-                )
-                .await
-                .map_err(|e| e.to_string()),
-        );
-    }
-    let pool = state.db()?;
-    let id = uuid::Uuid::now_v7().to_string();
+) -> Option<Result<brain::MemoryRow, BrainError>> {
+    let brain = state.brain()?;
     Some(
-        brain::insert_memory(
-            pool,
-            &id,
-            memory_type,
-            content,
-            source,
-            context,
-            importance,
-            personality_id,
-            "default",
-        )
-        .await
-        .map_err(|e| e.to_string()),
+        brain
+            .remember(
+                memory_type,
+                content,
+                source,
+                context,
+                importance,
+                personality_id,
+            )
+            .await,
     )
 }
 
+/// POST /api/v1/brain/memories — 201 `{ memory }`.
 async fn create_memory(
     State(state): State<AppState>,
     Json(body): Json<CreateMemoryRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    if !MEMORY_TYPES.contains(&body.r#type.as_str()) {
+        let types = MEMORY_TYPES.join(", ");
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("type must be one of: {types}"),
+        );
+    }
+    if body.content.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "content is required");
+    }
     let stored = store_memory(
         &state,
         &body.r#type,
         &body.content,
         &body.source,
-        &body.context,
+        &body.context.into(),
         body.importance,
-        body.personality_id.as_deref(),
+        body.personality_id.as_deref().filter(|p| !p.is_empty()),
     )
     .await;
     match stored {
         Some(Ok(row)) => (
             StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
+            Json(serde_json::json!({ "memory": row })),
         )
             .into_response(),
-        Some(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response(),
+        Some(Err(e)) => brain_failed(&e),
+        None => db_unavailable(),
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListMemoriesQuery {
+    /// Words to recall memories by; the dashboard says `search`.
+    #[serde(alias = "search")]
+    q: Option<String>,
+    /// One type, or several separated by commas.
+    #[serde(alias = "types")]
     r#type: Option<String>,
     personality_id: Option<String>,
     #[serde(default = "default_limit")]
@@ -210,6 +204,18 @@ fn default_limit() -> i64 {
     20
 }
 
+/// The types of a comma-separated list; `None` when it names none.
+fn split_types(types: Option<&str>) -> Option<Vec<&str>> {
+    let types: Vec<&str> = types?
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!types.is_empty()).then_some(types)
+}
+
+/// GET /api/v1/brain/memories — `{ memories }`: with a query the ones that
+/// match it best, without one the newest.
 async fn list_memories(
     State(state): State<AppState>,
     Query(q): Query<ListMemoriesQuery>,
@@ -221,91 +227,105 @@ async fn list_memories(
         )
             .into_response();
     };
-    match brain::list_memories(
-        pool,
-        "default",
-        q.r#type.as_deref(),
-        q.personality_id.as_deref(),
-        q.limit.clamp(1, 1000),
-        q.offset,
-    )
-    .await
-    {
-        Ok(rows) => Json(serde_json::json!({"memories": rows})).into_response(),
+    let types = split_types(q.r#type.as_deref());
+    let personality = q.personality_id.as_deref().filter(|p| !p.is_empty());
+    let limit = q.limit.clamp(1, 1000);
+    let found = match q.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(text) => recall_memories(&state, pool, text, limit, personality, types.as_deref())
+            .await
+            .map(|found| found.into_iter().map(|(row, _)| row).collect()),
+        None => brain::list_memories(
+            pool,
+            "default",
+            types.as_deref(),
+            personality,
+            limit,
+            q.offset.max(0),
+        )
+        .await
+        .map_err(|e| e.to_string()),
+    };
+    match found {
+        Ok::<Vec<_>, _>(rows) => Json(serde_json::json!({"memories": rows})).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
+            Json(serde_json::json!({"error": e})),
         )
             .into_response(),
     }
 }
 
-async fn get_memory(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+/// Memories matching `text`, best first, with the score and the way they were
+/// found when a brain manager ranked them; a plain word search without one.
+async fn recall_memories(
+    state: &AppState,
+    pool: &sqlx::PgPool,
+    text: &str,
+    limit: i64,
+    personality_id: Option<&str>,
+    types: Option<&[&str]>,
+) -> Result<Vec<(brain::MemoryRow, Option<(f64, String)>)>, String> {
+    if let Some(brain_mgr) = state.brain() {
+        let scored = brain_mgr
+            .recall(text, limit as usize, personality_id, types)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(scored
+            .into_iter()
+            .map(|sm| (sm.memory, Some((sm.score, format!("{:?}", sm.source)))))
+            .collect());
+    }
+    let rows = brain::search_memories(pool, "default", text, types, personality_id, limit)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(rows.into_iter().map(|row| (row, None)).collect())
+}
+
+/// GET /api/v1/brain/memories/{id} — `{ memory }`.
+async fn get_memory(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
     match brain::get_memory(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Memory not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Some(row)) => Json(serde_json::json!({ "memory": row })).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "Memory not found"),
+        Err(e) => internal_error(e),
     }
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct UpdateMemoryRequest {
-    content: String,
-    #[serde(default = "default_importance")]
-    importance: f64,
-    #[serde(default)]
-    context: serde_json::Value,
+    content: Option<String>,
+    importance: Option<f64>,
+    context: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+/// PUT /api/v1/brain/memories/{id} — change content, importance, context or
+/// several of them; `{ memory }`.
 async fn update_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<UpdateMemoryRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+) -> Response {
+    if body.content.as_deref().is_some_and(|c| c.trim().is_empty()) {
+        return error(StatusCode::BAD_REQUEST, "content must not be empty");
+    }
+    let Some(brain) = state.brain() else {
+        return db_unavailable();
     };
-    match brain::update_memory(
-        pool,
-        &id,
-        &body.content,
-        body.importance,
-        &body.context,
-        "default",
-    )
-    .await
+    let context = body.context.map(serde_json::Value::Object);
+    match brain
+        .revise_memory(
+            &id,
+            body.content.as_deref(),
+            body.importance,
+            context.as_ref(),
+        )
+        .await
     {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Memory not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Some(row)) => Json(serde_json::json!({ "memory": row })).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "Memory not found"),
+        Err(e) => brain_failed(&e),
     }
 }
 
@@ -349,6 +369,10 @@ async fn delete_memory(State(state): State<AppState>, Path(id): Path<String>) ->
 #[serde(rename_all = "camelCase")]
 struct SearchQuery {
     q: Option<String>,
+    /// One type, or several separated by commas.
+    #[serde(alias = "types")]
+    r#type: Option<String>,
+    personality_id: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
 }
@@ -357,37 +381,6 @@ async fn search_memories(
     State(state): State<AppState>,
     Query(q): Query<SearchQuery>,
 ) -> impl IntoResponse {
-    let query_text = q.q.as_deref().unwrap_or("");
-
-    // Use BrainManager for hybrid semantic + FTS search with ACT-R ranking
-    if let Some(brain_mgr) = state.brain() {
-        match brain_mgr
-            .recall(query_text, q.limit.clamp(1, 100) as usize, None)
-            .await
-        {
-            Ok(scored) => {
-                let results: Vec<serde_json::Value> = scored
-                    .iter()
-                    .map(|sm| {
-                        let mut val = serde_json::to_value(&sm.memory).unwrap();
-                        val["_score"] = serde_json::json!(sm.score);
-                        val["_matchSource"] = serde_json::json!(format!("{:?}", sm.source));
-                        val
-                    })
-                    .collect();
-                return Json(serde_json::to_value(results).unwrap()).into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    // Fallback: direct FTS search
     let Some(pool) = state.db() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -395,13 +388,103 @@ async fn search_memories(
         )
             .into_response();
     };
-    match brain::search_memories(pool, "default", query_text, q.limit.clamp(1, 100)).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
+    let types = split_types(q.r#type.as_deref());
+    let found = recall_memories(
+        &state,
+        pool,
+        q.q.as_deref().unwrap_or(""),
+        q.limit.clamp(1, 100),
+        q.personality_id.as_deref().filter(|p| !p.is_empty()),
+        types.as_deref(),
+    )
+    .await;
+    match found {
+        Ok(found) => {
+            let results: Vec<serde_json::Value> = found
+                .iter()
+                .map(|(memory, ranking)| {
+                    let mut val = serde_json::to_value(memory).unwrap();
+                    if let Some((score, source)) = ranking {
+                        val["_score"] = serde_json::json!(score);
+                        val["_matchSource"] = serde_json::json!(source);
+                    }
+                    val
+                })
+                .collect();
+            Json(results).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
+            Json(serde_json::json!({"error": e})),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimilarQuery {
+    #[serde(default)]
+    query: String,
+    /// `memories`, `knowledge` or `all`, the default.
+    r#type: Option<String>,
+    threshold: Option<f32>,
+    personality_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: i64,
+}
+
+/// GET /api/v1/brain/search/similar — the entries closest in meaning to
+/// `query`, best first: `{ results: [{ id, score, content, metadata }] }`. 503
+/// without an embedding provider that fits the index.
+async fn search_similar(State(state): State<AppState>, Query(q): Query<SimilarQuery>) -> Response {
+    let query = q.query.trim();
+    if query.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Query parameter \"query\" is required",
+        );
+    }
+    let kinds: &[EntryKind] = match q.r#type.as_deref() {
+        Some("memories") => &[EntryKind::Memory],
+        Some("knowledge") => &[EntryKind::Knowledge],
+        None | Some("" | "all") => &[EntryKind::Memory, EntryKind::Knowledge],
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "type must be one of: memories, knowledge, all",
+            );
+        }
+    };
+    let Some(brain) = state.brain() else {
+        return db_unavailable();
+    };
+    let found = brain
+        .semantic_search(
+            query,
+            kinds,
+            q.personality_id.as_deref().filter(|p| !p.is_empty()),
+            q.limit.clamp(1, 200) as usize,
+            q.threshold,
+        )
+        .await;
+    match found {
+        Ok(hits) => Json(serde_json::json!({ "results": hits })).into_response(),
+        Err(e) => brain_failed(&e),
+    }
+}
+
+/// Delete expired memories once an hour, for as long as the server runs. The
+/// gateway gives episodic memories an end; nothing here does so far.
+pub async fn expire_hourly(pool: sqlx::PgPool) {
+    let mut hourly = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+    loop {
+        hourly.tick().await;
+        match brain::delete_expired_memories(&pool).await {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "expired memories removed"),
+            Err(e) => tracing::error!(error = %e, "could not remove expired memories"),
+        }
     }
 }
 
@@ -410,82 +493,130 @@ async fn search_memories(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateKnowledgeRequest {
-    topic: String,
+    topic: Option<String>,
+    /// What the MCP tool files knowledge under instead of a topic.
+    r#type: Option<String>,
     content: String,
+    #[serde(default = "default_source")]
     source: String,
     #[serde(default = "default_confidence")]
     confidence: f64,
     personality_id: Option<String>,
 }
 
+/// Who taught it, when the client does not say.
+fn default_source() -> String {
+    "user".to_string()
+}
+
 fn default_confidence() -> f64 {
     0.8
 }
 
+fn knowledge_error(status: StatusCode, message: &str) -> axum::response::Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+/// POST /api/v1/brain/knowledge — 201 with the entry, as `knowledge` (the TS
+/// route) and as `entry` (what the dashboard reads).
 async fn create_knowledge(
     State(state): State<AppState>,
     Json(body): Json<CreateKnowledgeRequest>,
 ) -> impl IntoResponse {
-    // Use BrainManager for vector indexing + storage
-    if let Some(brain_mgr) = state.brain() {
-        match brain_mgr
+    let topic = body.topic.or(body.r#type).unwrap_or_default();
+    let (topic, content) = (topic.trim(), body.content.trim());
+    if topic.is_empty() || content.is_empty() {
+        return knowledge_error(StatusCode::BAD_REQUEST, "topic and content are required");
+    }
+    let personality_id = body.personality_id.as_deref().filter(|p| !p.is_empty());
+    // The brain manager also indexes the entry for vector search.
+    let stored = if let Some(brain_mgr) = state.brain() {
+        brain_mgr
             .learn(
-                &body.topic,
-                &body.content,
+                topic,
+                content,
                 &body.source,
                 body.confidence,
-                body.personality_id.as_deref(),
+                personality_id,
             )
             .await
-        {
-            Ok(row) => {
-                return (
-                    StatusCode::CREATED,
-                    Json(serde_json::to_value(row).unwrap()),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({"error": e.to_string()})),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    // Fallback: direct DB insert
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
+    } else if let Some(pool) = state.db() {
+        let id = uuid::Uuid::now_v7().to_string();
+        brain::insert_knowledge(
+            pool,
+            &id,
+            topic,
+            content,
+            &body.source,
+            body.confidence,
+            personality_id,
+            "default",
         )
-            .into_response();
+        .await
+        .map_err(|e| BrainError::Storage(e.to_string()))
+    } else {
+        return knowledge_error(StatusCode::SERVICE_UNAVAILABLE, "Database not available");
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match brain::insert_knowledge(
-        pool,
-        &id,
-        &body.topic,
-        &body.content,
-        &body.source,
-        body.confidence,
-        body.personality_id.as_deref(),
-        "default",
-    )
-    .await
-    {
+    match stored {
         Ok(row) => (
             StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
+            Json(serde_json::json!({ "knowledge": row, "entry": row })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => brain_failed(&e),
+    }
+}
+
+/// GET /api/v1/brain/knowledge/{id} — `{ knowledge }`.
+async fn get_knowledge(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let Some(pool) = state.db() else {
+        return knowledge_error(StatusCode::SERVICE_UNAVAILABLE, "Database not available");
+    };
+    match brain::get_knowledge(pool, &id, "default").await {
+        Ok(Some(row)) => Json(serde_json::json!({ "knowledge": row })).into_response(),
+        Ok(None) => knowledge_error(StatusCode::NOT_FOUND, "Knowledge entry not found"),
+        Err(e) => knowledge_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateKnowledgeRequest {
+    content: Option<String>,
+    confidence: Option<f64>,
+}
+
+/// PUT /api/v1/brain/knowledge/{id} — change content, confidence or both;
+/// `{ knowledge }`.
+async fn update_knowledge(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateKnowledgeRequest>,
+) -> impl IntoResponse {
+    let content = body.content.as_deref().map(str::trim);
+    if content == Some("") {
+        return knowledge_error(StatusCode::BAD_REQUEST, "content must not be empty");
+    }
+    if body.confidence.is_some_and(|c| !(0.0..=1.0).contains(&c)) {
+        return knowledge_error(
+            StatusCode::BAD_REQUEST,
+            "confidence must be between 0 and 1",
+        );
+    }
+    let updated = if let Some(brain_mgr) = state.brain() {
+        brain_mgr
+            .revise_knowledge(&id, content, body.confidence)
+            .await
+    } else if let Some(pool) = state.db() {
+        brain::update_knowledge(pool, &id, content, body.confidence, "default")
+            .await
+            .map_err(|e| BrainError::Storage(e.to_string()))
+    } else {
+        return knowledge_error(StatusCode::SERVICE_UNAVAILABLE, "Database not available");
+    };
+    match updated {
+        Ok(Some(row)) => Json(serde_json::json!({ "knowledge": row })).into_response(),
+        Ok(None) => knowledge_error(StatusCode::NOT_FOUND, "Knowledge entry not found"),
+        Err(e) => brain_failed(&e),
     }
 }
 
@@ -653,48 +784,49 @@ async fn delete_document(
 
 // ── Stats ──────────────────────────────────────────────────────────────────
 
-async fn get_stats(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match brain::get_stats(pool, "default").await {
-        Ok(stats) => Json(serde_json::to_value(stats).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsQuery {
+    personality_id: Option<String>,
+}
+
+impl StatsQuery {
+    fn personality(&self) -> Option<&str> {
+        self.personality_id.as_deref().filter(|p| !p.is_empty())
     }
 }
 
-async fn get_cognitive_stats(State(state): State<AppState>) -> impl IntoResponse {
+/// GET /api/v1/brain/stats — `{ stats: { memories: { total, byType },
+/// knowledge: { total }, skills: { total } } }`, with `?personalityId=` of that
+/// personality's entries and the global ones.
+async fn get_stats(State(state): State<AppState>, Query(q): Query<StatsQuery>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match brain::get_cognitive_stats(pool, "default").await {
-        Ok(stats) => Json(serde_json::to_value(stats).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match brain::get_stats(pool, "default", q.personality()).await {
+        Ok(stats) => Json(serde_json::json!({ "stats": stats })).into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
-async fn run_consolidation(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(_pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+/// GET /api/v1/brain/cognitive-stats — `{ stats: { topMemories, topDocuments,
+/// associationCount, avgAssociationWeight, accessTrend } }`.
+async fn get_cognitive_stats(
+    State(state): State<AppState>,
+    Query(q): Query<StatsQuery>,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
     };
-    // Trigger memory consolidation — currently a no-op acknowledgement
-    StatusCode::NO_CONTENT.into_response()
+    match brain::get_cognitive_stats(pool, "default", q.personality()).await {
+        Ok(stats) => Json(serde_json::json!({ "stats": stats })).into_response(),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// POST /api/v1/brain/consolidation/run — 501.
+async fn run_consolidation() -> Response {
+    not_implemented("sy-core cannot consolidate memories yet; nothing was merged or removed.")
 }
 
 // ── Document Ingestion ─────────────────────────────────────────────────
@@ -797,62 +929,42 @@ async fn ingest_url(Json(body): Json<IngestUrlRequest>) -> axum::response::Respo
 
 // ── Reindex & Sync ─────────────────────────────────────────────────────
 
-async fn reindex_brain(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(_brain) = state.brain() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Brain not available"})),
-        )
-            .into_response();
+/// POST /api/v1/brain/reindex — embed, in the background, the memories and
+/// knowledge entries that have no embedding; `{ message, memoriesCount,
+/// knowledgeCount }` says how many wait for it. 503 without an embedding
+/// provider that fits the index.
+async fn reindex_brain(State(state): State<AppState>) -> Response {
+    let Some(brain) = state.brain() else {
+        return db_unavailable();
     };
-    // Reindex is an async operation — acknowledge and return
-    Json(serde_json::json!({
-        "status": "reindex_started",
-        "message": "Brain reindex initiated",
-    }))
-    .into_response()
+    match brain.reindex().await {
+        Ok((memories, knowledge)) => {
+            let message = if memories + knowledge == 0 {
+                "Everything is indexed"
+            } else {
+                "Reindexing started"
+            };
+            Json(serde_json::json!({
+                "message": message,
+                "memoriesCount": memories,
+                "knowledgeCount": knowledge,
+            }))
+            .into_response()
+        }
+        Err(e) => brain_failed(&e),
+    }
 }
 
-async fn sync_brain(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(_brain) = state.brain() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Brain not available"})),
-        )
-            .into_response();
-    };
-    Json(serde_json::json!({
-        "status": "sync_started",
-        "message": "Brain sync initiated",
-    }))
-    .into_response()
+/// The export of the brain to a notes folder: run it, see how it went, set it
+/// up — 501.
+async fn no_external_sync() -> Response {
+    not_implemented(
+        "sy-core cannot sync the brain with an external folder yet; nothing is exported.",
+    )
 }
 
-async fn get_sync_config(State(_state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "enabled": false,
-        "intervalMs": 300000,
-        "sources": [],
-        "lastSync": null,
-    }))
-}
-
-#[derive(Deserialize)]
-struct SyncConfigUpdate {
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default, rename = "intervalMs")]
-    interval_ms: Option<u64>,
-}
-
-async fn update_sync_config(
-    State(_state): State<AppState>,
-    Json(body): Json<SyncConfigUpdate>,
-) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "enabled": body.enabled.unwrap_or(false),
-        "intervalMs": body.interval_ms.unwrap_or(300000),
-        "sources": [],
-        "lastSync": null,
-    }))
+/// GET /api/v1/brain/sync/config — what the TS gateway answered without the
+/// sync; the dashboard then says that it is not configured.
+async fn get_sync_config() -> impl IntoResponse {
+    Json(serde_json::json!({ "configured": false, "enabled": false }))
 }

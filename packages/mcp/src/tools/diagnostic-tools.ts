@@ -14,28 +14,18 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, errorResponse, pathSegment } from './tool-utils.js';
 
-const CAPABILITY_DISABLED = {
-  content: [
-    {
-      type: 'text' as const,
-      text: JSON.stringify({
-        error: 'capability_disabled',
-        reason: "'diagnostics' capability not enabled on active personality",
-      }),
-    },
-  ],
-};
+const CAPABILITY_DISABLED = errorResponse(
+  "The active personality does not have the 'diagnostics' capability."
+);
 
+/** A core that cannot be asked is reported as such, not as a missing capability. */
 async function hasDiagnosticsCapability(client: CoreApiClient): Promise<boolean> {
-  try {
-    const result = await client.get('/api/v1/soul/personality');
-    const caps: string[] = (result as any)?.personality?.body?.capabilities ?? [];
-    return caps.includes('diagnostics');
-  } catch {
-    return false;
-  }
+  const { personality } = await client.get<{
+    personality?: { body?: { capabilities?: string[] } } | null;
+  }>('/api/v1/soul/personality');
+  return personality?.body?.capabilities?.includes('diagnostics') ?? false;
 }
 
 export function registerDiagnosticTools(
@@ -99,7 +89,9 @@ export function registerDiagnosticTools(
         metadata: { tool: 'diag_query_agent', agentId: args.agentId, direction: 'query' },
       });
 
-      const result = await client.get(`/api/v1/diagnostics/agent-report/${args.agentId}`);
+      const result = await client.get(
+        `/api/v1/diagnostics/agent-report/${pathSegment(args.agentId)}`
+      );
       return jsonResponse(result);
     })
   );

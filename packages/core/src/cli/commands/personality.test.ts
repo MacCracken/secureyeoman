@@ -2,7 +2,16 @@
  * Personality CLI command tests — Phase 107-D.
  */
 
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import Fastify from 'fastify';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import type { SoulManager } from '../../soul/manager.js';
+import type { PersonalityVersionManager } from '../../soul/personality-version-manager.js';
+import { registerSoulRoutes } from '../../soul/soul-routes.js';
+import { runCommand, servedBy } from '../__tests__/run-command.js';
 import { personalityCommand } from './personality.js';
 
 function createStreams() {
@@ -1122,5 +1131,176 @@ describe('personality command', () => {
   it('has correct name and aliases', () => {
     expect(personalityCommand.name).toBe('personality');
     expect(personalityCommand.aliases).toContain('pers');
+  });
+});
+
+describe('personality against the gateway', () => {
+  const all = Array.from({ length: 130 }, (_, i) => ({
+    id: `pers-${i}`,
+    name: `P${i}`,
+    description: '',
+    systemPrompt: 'Be kind.',
+    traits: {},
+  }));
+  const version = {
+    id: '019a0000-0000-7000-8000-00000000000a',
+    versionTag: null,
+    changedFields: ['name'],
+    author: 'admin',
+    createdAt: 1000,
+  };
+  const soul = {
+    listPersonalities: vi.fn(async ({ limit, offset }: { limit: number; offset: number }) => ({
+      personalities: all.slice(offset, offset + limit),
+      total: all.length,
+    })),
+    getPersonality: vi.fn(async (id: string) => all.find((p) => p.id === id) ?? null),
+    createPersonality: vi.fn(async (data: { name: string }) => {
+      if (data.name === 'taken') throw new Error('Name is taken');
+      return { ...data, id: 'pers-new' };
+    }),
+    distillPersonality: vi.fn(async (): Promise<object> => {
+      throw new Error('No active skills');
+    }),
+  };
+  const versions = {
+    listVersions: vi.fn(async () => ({ versions: [version], total: 120 })),
+    rollback: vi.fn(async (_id: string, wanted: string) => {
+      if (wanted !== version.id) throw new Error(`Version not found: ${wanted}`);
+      return version;
+    }),
+    diffVersions: vi.fn(async () => ''),
+  };
+  const personality = async (...argv: string[]) => {
+    const app = Fastify();
+    registerSoulRoutes(app, {
+      soulManager: soul as unknown as SoulManager,
+      personalityVersionManager: versions as unknown as PersonalityVersionManager,
+    });
+    await app.ready();
+    return runCommand(personalityCommand, argv, servedBy(app));
+  };
+  const withStdin = async <T>(stdin: PassThrough, run: () => Promise<T>): Promise<T> => {
+    const real = process.stdin;
+    Object.defineProperty(process, 'stdin', { value: stdin, configurable: true });
+    try {
+      return await run();
+    } finally {
+      Object.defineProperty(process, 'stdin', { value: real, configurable: true });
+    }
+  };
+
+  it('says when there are more than it lists', async () => {
+    expect((await personality('list')).out).toContain('Personalities (100 of 130)');
+  });
+
+  it('finds a personality that is not on the first page', async () => {
+    const { code, out } = await personality('export', 'p125');
+    expect(code).toBe(0);
+    expect(out).toContain('name: "P125"');
+    const { err } = await personality('export', 'nobody');
+    expect(err).toBe('Personality not found: nobody\n');
+  });
+
+  it('exports JSON with --json, and refuses an unknown format', async () => {
+    expect(JSON.parse((await personality('export', 'P1', '--json')).out)).toMatchObject({
+      id: 'pers-1',
+    });
+    const { code, err } = await personality('export', 'P1', '--format', 'yaml');
+    expect(code).toBe(1);
+    expect(err).toContain('--format md|json');
+  });
+
+  it('writes no file and fails when the server refuses', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-personality-'));
+    try {
+      const output = join(dir, 'distilled.md');
+      const distilled = await personality('distill', 'P1', '--output', output);
+      expect(distilled.code).toBe(1);
+      expect(distilled.err).toBe('Request failed: An internal error occurred (HTTP 500)\n');
+      expect(existsSync(output)).toBe(false);
+
+      const file = join(dir, 'taken.json');
+      writeFileSync(file, '{"name":"taken"}');
+      for (const flags of [[], ['--json']]) {
+        const { code, out, err } = await personality('import', file, ...flags);
+        expect(code).toBe(1);
+        expect(out).toBe('');
+        expect(err).toContain('Name is taken (HTTP 400)');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const list = await runCommand(personalityCommand, ['list', '--json'], () =>
+      Response.json({ error: 'Unauthorized', message: 'Missing token' }, { status: 401 })
+    );
+    expect(list.code).toBe(1);
+    expect(list.err).toContain('Missing token (HTTP 401)');
+  });
+
+  it('shows the version IDs that rollback and diff need', async () => {
+    const { out } = await personality('history', 'P1');
+    expect(versions.listVersions).toHaveBeenCalledWith('pers-1', { limit: 100, offset: 0 });
+    expect(out).toContain('(1 of 120 versions)');
+    expect(out).toContain(version.id);
+    expect((await personality('rollback', 'P1', version.id)).code).toBe(0);
+    const { code, err } = await personality('rollback', 'P1', 'a/b');
+    expect(versions.rollback).toHaveBeenLastCalledWith('pers-1', 'a/b');
+    expect(code).toBe(1);
+    expect(err).toContain('Version not found: a/b');
+    await personality('diff', 'P1', 'a/b', 'c');
+    expect(versions.diffVersions).toHaveBeenCalledWith('a/b', 'c');
+  });
+
+  it('does not wait for answers without a terminal', async () => {
+    const { code, err, requests } = await withStdin(new PassThrough(), () =>
+      personality('create', '--wizard')
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('needs a terminal');
+    expect(requests).toEqual([]);
+  });
+
+  it('fails when the input ends before the last answer', async () => {
+    const stdin = Object.assign(new PassThrough(), { isTTY: true });
+    stdin.end('EDITH\n');
+    const { code, err, requests } = await withStdin(stdin, () => personality('create', '--wizard'));
+    expect(code).toBe(1);
+    expect(err).toBe('Cancelled: no personality was created\n');
+    expect(requests).toEqual([]);
+  });
+
+  it('writes the JSON of a distillation to the file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cli-personality-'));
+    try {
+      const output = join(dir, 'distilled.json');
+      const distilled = { markdown: '# P1', metadata: { skills: 2 } };
+      soul.distillPersonality.mockResolvedValueOnce(distilled);
+      const { code, out } = await personality('distill', 'P1', '--json', '--output', output);
+      expect(code).toBe(0);
+      expect(out).toContain(`written to ${output}`);
+      expect(JSON.parse(readFileSync(output, 'utf-8'))).toEqual(distilled);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the dialog of the wizard out of the JSON', async () => {
+    const stdin = Object.assign(new PassThrough(), { isTTY: true });
+    const typing = setInterval(() => stdin.write('2\n'), 1);
+    try {
+      const { code, out, err } = await withStdin(stdin, () =>
+        personality('create', '--wizard', '--json')
+      );
+      expect(code).toBe(0);
+      expect(JSON.parse(out).personality).toMatchObject({
+        id: 'pers-new',
+        name: '2',
+        traits: { formality: 'balanced', humor: 'subtle' },
+      });
+      expect(err).toContain('Personality Creation Wizard');
+    } finally {
+      clearInterval(typing);
+    }
   });
 });

@@ -67,7 +67,7 @@ describe('BatchInferenceManager', () => {
     pool = makePool();
     logger = makeLogger();
     aiClient = makeAIClient();
-    manager = new BatchInferenceManager({ pool, logger, aiClient });
+    manager = new BatchInferenceManager({ pool, logger, getAIClient: () => aiClient });
   });
 
   // ── constructor ──────────────────────────────────────────────────────────
@@ -241,14 +241,18 @@ describe('BatchInferenceManager', () => {
         return { rows: [], rowCount: 1 };
       });
 
+      let running = 0;
+      let most = 0;
       aiClient.chat = vi.fn(async () => {
+        most = Math.max(most, ++running);
         await new Promise((r) => setTimeout(r, 10));
+        running--;
         return { content: 'ok' };
       });
 
       await manager.executeJob('batch-1');
-      // All prompts processed; concurrency gating attempted via active array
       expect(aiClient.chat).toHaveBeenCalledTimes(10);
+      expect(most).toBe(2);
     });
 
     it('updates progress in DB', async () => {

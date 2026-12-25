@@ -30,6 +30,7 @@ let tmpConfigPath = '';
 
 function createTempConfig(): string {
   const dbHost = process.env.TEST_DB_HOST ?? 'localhost';
+  const dbPort = process.env.TEST_DB_PORT ?? '5432';
   const dbName = process.env.TEST_DB_NAME ?? 'secureyeoman_test';
   const dbUser = process.env.TEST_DB_USER ?? 'secureyeoman';
   const config = `
@@ -38,6 +39,7 @@ security:
 core:
   database:
     host: "${dbHost}"
+    port: ${dbPort}
     database: "${dbName}"
     user: "${dbUser}"
 `;

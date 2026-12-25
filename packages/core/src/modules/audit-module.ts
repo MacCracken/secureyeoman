@@ -10,6 +10,7 @@ import {
   type AuditChainStorage,
   type AuditQueryOptions,
   type AuditQueryResult,
+  type AuditSigningKeys,
 } from '../logging/audit-chain.js';
 import { SQLiteAuditStorage } from '../logging/sqlite-storage.js';
 import { CryptoPool } from '../utils/crypto-pool.js';
@@ -18,7 +19,9 @@ import { ComplianceReportGenerator } from '../reporting/compliance-report-genera
 import type { EgressStore } from '../security/dlp/egress-store.js';
 import type { ClassificationStore } from '../security/dlp/classification-store.js';
 import { requireSecret } from '../config/loader.js';
+import { loadAutoSecret, loadRetiredSecrets } from '../security/auto-secret-store.js';
 import { getPool } from '../storage/pg-pool.js';
+import { errorToString } from '../utils/errors.js';
 import type { AuditEntry } from '@secureyeoman/shared';
 
 /** Default cap on audit entries returned by exportAuditLog. */
@@ -54,7 +57,13 @@ export class AuditModule extends BaseModule {
   }
 
   protected async doInit(): Promise<void> {
-    const signingKey = requireSecret(this.config.logging.audit.signingKeyEnv);
+    const { signingKeyEnv } = this.config.logging.audit;
+    const signingKey = requireSecret(signingKeyEnv);
+    // Without them the entries from before a rotation look forged
+    const previousSigningKeys = await loadRetiredSecrets(signingKeyEnv).catch((err: unknown) => {
+      this.logger.warn({ error: errorToString(err) }, 'Earlier audit signing keys cannot be read');
+      return [];
+    });
     const storage = this.deps.customAuditStorage ?? new SQLiteAuditStorage();
     this.auditStorage = storage;
 
@@ -62,11 +71,25 @@ export class AuditModule extends BaseModule {
     this.auditChain = new AuditChain({
       storage,
       signingKey,
+      previousSigningKeys,
+      loadKeys: () => this.loadRotatedKeys(signingKeyEnv),
       repairOnInit: true,
       cryptoPool: this.cryptoPool,
     });
     await this.auditChain.initialize();
     this.logger.debug('Audit chain initialized');
+  }
+
+  /** The signing keys in the database, which has them once a gateway rotated the key. */
+  private async loadRotatedKeys(name: string): Promise<AuditSigningKeys | null> {
+    try {
+      const previous = await loadRetiredSecrets(name);
+      const current = previous.length > 0 ? await loadAutoSecret(name) : undefined;
+      return current ? { current, previous } : null;
+    } catch (err) {
+      this.logger.warn({ error: errorToString(err) }, 'Audit signing keys cannot be read');
+      return null;
+    }
   }
 
   /** Initialize the report generator (called after other modules are wired). */
@@ -134,11 +157,25 @@ export class AuditModule extends BaseModule {
     return this.auditChain!.repair();
   }
 
-  async enforceAuditRetention(opts: { maxAgeDays?: number; maxEntries?: number }): Promise<number> {
-    if (this.auditStorage && this.auditStorage instanceof SQLiteAuditStorage) {
-      return await this.auditStorage.enforceRetention(opts);
-    }
-    return 0;
+  async enforceAuditRetention(opts: {
+    maxAgeDays?: number;
+    maxEntries?: number;
+    appliedBy?: string;
+  }): Promise<number> {
+    if (!(this.auditStorage instanceof SQLiteAuditStorage)) return 0;
+    return this.auditChain!.applyRetention(async (storage) => {
+      if (!(storage instanceof SQLiteAuditStorage)) {
+        throw new Error('Audit retention needs the database storage');
+      }
+      return {
+        deleted: await storage.enforceRetention({
+          ...opts,
+          // Room for the record of the retention itself
+          maxEntries: opts.maxEntries && opts.maxEntries - 1,
+        }),
+        first: await storage.getFirst(),
+      };
+    }, opts);
   }
 
   async exportAuditLog(opts?: {

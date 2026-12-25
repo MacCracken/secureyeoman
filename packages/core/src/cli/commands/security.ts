@@ -37,12 +37,9 @@ function docker(args: string[]): Promise<{ stdout: string; stderr: string; code:
       args,
       { maxBuffer: 10 * 1024 * 1024, timeout: 600_000 },
       (err, stdout, stderr) => {
-        const code = (err as (NodeJS.ErrnoException & { code?: number }) | null)?.code ?? 0;
-        resolve({
-          stdout: stdout.trim(),
-          stderr: stderr.trim(),
-          code: typeof code === 'number' ? code : err ? 1 : 0,
-        });
+        // The code is a string when docker is not there, and null when the time is up.
+        const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+        resolve({ stdout: stdout.trim(), stderr: stderr.trim() || (err?.message ?? ''), code });
       }
     );
   });
@@ -121,7 +118,7 @@ Environment variables set after setup:
 
       ctx.stdout.write(`Pulling ${KALI_IMAGE} (this may take a few minutes)...\n`);
       const pull = await docker(['pull', KALI_IMAGE]);
-      if (pull.stderr?.includes('Error')) {
+      if (pull.code !== 0) {
         ctx.stderr.write(`Pull failed:\n${pull.stderr}\n`);
         return 1;
       }
@@ -163,7 +160,7 @@ Environment variables set after setup:
       ctx.stdout.write(`  MCP_SECURITY_TOOLS_MODE=docker-exec\n`);
       ctx.stdout.write(`  MCP_SECURITY_TOOLS_CONTAINER=${CONTAINER}\n`);
       ctx.stdout.write(
-        `  MCP_ALLOWED_TARGETS=<enter your targets, comma-separated CIDRs/hostnames/URLs>\n`
+        `  MCP_ALLOWED_TARGETS=<enter your targets, comma-separated CIDRs and hostnames>\n`
       );
       ctx.stdout.write(`  # SHODAN_API_KEY=<optional, enables sec_shodan tool>\n\n`);
       ctx.stdout.write(`Run 'secureyeoman security status' to verify tool availability.\n`);
@@ -191,7 +188,11 @@ Environment variables set after setup:
 
     if (subcommand === 'update') {
       if (!(await isContainerRunning())) {
-        ctx.stderr.write(`Container "${CONTAINER}" is not running. Run setup first.\n`);
+        ctx.stderr.write(
+          (await isDockerAvailable())
+            ? `Container "${CONTAINER}" is not running. Run setup first.\n`
+            : 'Error: Docker is not available. Install Docker and ensure the daemon is running.\n'
+        );
         return 1;
       }
 
@@ -217,6 +218,10 @@ Environment variables set after setup:
       const jsonOutput = argv.includes('--json');
 
       const exists = await containerExists();
+      if (!exists && !(await isDockerAvailable())) {
+        ctx.stderr.write('Error: Docker is not available, so the state is unknown.\n');
+        return 1;
+      }
       const running = exists && (await isContainerRunning());
       const state = !exists ? 'not found' : running ? 'running' : 'stopped';
 

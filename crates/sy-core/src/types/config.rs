@@ -11,6 +11,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// The value of an environment variable, unless it is empty: `VAR=` in an
+/// `.env` file and compose's `${VAR:-}` both pass on "" for a setting that
+/// nobody made.
+pub fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 /// Top-level server configuration.
 ///
 /// Fields serialize as camelCase (JSON wire format) and accept snake_case
@@ -108,6 +115,28 @@ impl From<toml::de::Error> for ConfigError {
 }
 
 impl CoreConfig {
+    /// Whether this deployment names a database. Running without one is then a
+    /// fault: revoked tokens, for one, can no longer be told from live ones.
+    pub fn database_configured(&self) -> bool {
+        self.database_url.is_some()
+            || ["DATABASE_HOST", "POSTGRES_PASSWORD"]
+                .iter()
+                .any(|name| env_value(name).is_some())
+    }
+
+    /// Settings that this server accepts but cannot honour. Ignoring them would
+    /// leave the operator believing, say, that passwords travel encrypted.
+    pub fn check_supported(&self) -> Result<(), String> {
+        if self.tls.enabled {
+            return Err(
+                "refusing to start: [tls] enabled = true is not supported, sy-core serves plain \
+                 HTTP only. Terminate TLS in a reverse proxy and remove the setting"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     /// Load config from defaults + optional TOML file + environment variable
     /// overrides. Returns defaults when no TOML file is found. Returns an
     /// error only when a file exists but fails to parse.
@@ -120,6 +149,8 @@ impl CoreConfig {
             Some(path) => Self::from_toml_file(&path)?,
             None => Self::default(),
         };
+        // An empty setting in the file is none either.
+        config.database_url = config.database_url.filter(|url| !url.is_empty());
         config.apply_env_overrides();
         Ok(config)
     }
@@ -138,22 +169,19 @@ impl CoreConfig {
     /// Recognized vars: `SECUREYEOMAN_HOST`, `SECUREYEOMAN_PORT`, `PORT`,
     /// `DATABASE_URL`, `SECUREYEOMAN_ENVIRONMENT`.
     pub fn apply_env_overrides(&mut self) {
-        if let Ok(host) = std::env::var("SECUREYEOMAN_HOST") {
+        if let Some(host) = env_value("SECUREYEOMAN_HOST") {
             self.host = host;
         }
-        if let Some(port) = std::env::var("SECUREYEOMAN_PORT")
-            .ok()
-            .or_else(|| std::env::var("PORT").ok())
+        if let Some(port) = env_value("SECUREYEOMAN_PORT")
+            .or_else(|| env_value("PORT"))
             .and_then(|v| v.parse().ok())
         {
             self.port = port;
         }
-        if let Ok(url) = std::env::var("DATABASE_URL")
-            && !url.is_empty()
-        {
+        if let Some(url) = env_value("DATABASE_URL") {
             self.database_url = Some(url);
         }
-        if let Ok(env) = std::env::var("SECUREYEOMAN_ENVIRONMENT") {
+        if let Some(env) = env_value("SECUREYEOMAN_ENVIRONMENT") {
             self.environment = env;
         }
     }
@@ -163,7 +191,7 @@ fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
-    if let Ok(p) = std::env::var("SECUREYEOMAN_CONFIG") {
+    if let Some(p) = env_value("SECUREYEOMAN_CONFIG") {
         let path = PathBuf::from(p);
         if path.is_file() {
             return Some(path);
@@ -212,6 +240,14 @@ mod tests {
         assert!(cfg.database_url.is_none());
         assert_eq!(cfg.environment, "development");
         assert!(cfg.cors.enabled);
+    }
+
+    #[test]
+    fn a_tls_setting_that_cannot_be_honoured_is_refused_by_name() {
+        assert!(CoreConfig::default().check_supported().is_ok());
+        let cfg: CoreConfig = toml::from_str("[tls]\nenabled = true").unwrap();
+        let error = cfg.check_supported().unwrap_err();
+        assert!(error.contains("[tls] enabled"), "{error}");
     }
 
     #[test]

@@ -196,6 +196,102 @@ describe('VectorMemoryManager', () => {
     });
   });
 
+  describe('what the model or the store refuses', () => {
+    const ledger = {
+      store: 's',
+      model: 'm',
+      storage: {
+        listDeletedFromIndex: vi.fn(async () => []),
+        listUnindexedMemories: vi.fn(async (_index: unknown, after: string) =>
+          after === '' ? [makeMemory({ id: 'm1', content: 'A' }), makeMemory({ id: 'm2' })] : []
+        ),
+        listUnindexedKnowledge: vi.fn(async () => []),
+        markIndexed: vi.fn(async () => {}),
+        unmarkIndexed: vi.fn(async () => {}),
+      },
+    };
+    const withLedger = () =>
+      new VectorMemoryManager({
+        embeddingProvider: embedding,
+        vectorStore: store,
+        ledger: ledger as never,
+      });
+
+    beforeEach(() => vi.clearAllMocks());
+
+    it('does not blame the texts for the rate limit of the provider', async () => {
+      vi.useFakeTimers();
+      try {
+        const embed = embedding.embed as ReturnType<typeof vi.fn>;
+        embed.mockImplementation(async (texts: string[]) => {
+          if (texts.length > 1) throw new Error('OpenAI embedding API error 429: slow down');
+          return [[1, 2, 3]];
+        });
+        const run = expect(withLedger().catchUp()).rejects.toThrow('429');
+        await vi.runAllTimersAsync();
+        await run;
+        expect(ledger.storage.markIndexed).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('skips a text that is refused with a number that looks like that', async () => {
+      const refusal = 'maximum context length is 8192 tokens, you requested 14290 tokens';
+      (embedding.embed as ReturnType<typeof vi.fn>).mockImplementation(async (texts: string[]) => {
+        if (texts.includes('A')) throw new Error(refusal);
+        return texts.map(() => [1, 2, 3]);
+      });
+      expect(await withLedger().catchUp()).toEqual({
+        indexed: 1,
+        removed: 0,
+        refused: [{ id: 'memory:m1', reason: refusal }],
+      });
+    });
+
+    it('takes a text that failed for a moment only', async () => {
+      store.insertBatch.mockRejectedValueOnce(new Error('socket hang up'));
+      ledger.storage.listUnindexedMemories.mockImplementationOnce(async () => [makeMemory()]);
+      expect(await withLedger().catchUp()).toMatchObject({ indexed: 1, refused: [] });
+    });
+
+    it('does not count an entry as indexed that got no embedding', async () => {
+      (embedding.embed as ReturnType<typeof vi.fn>).mockImplementation(async (texts: string[]) =>
+        texts.filter((text) => text !== 'A').map(() => [1, 2, 3])
+      );
+      const { indexed, refused } = await withLedger().catchUp();
+      expect(indexed).toBe(1);
+      expect(refused).toMatchObject([{ id: 'memory:m1' }]);
+      const marked = ledger.storage.markIndexed.mock.calls.flatMap((c: unknown[]) => c[1]);
+      expect(marked).toMatchObject([{ id: 'memory:m2' }]);
+    });
+
+    it('does not blame the texts when the database fails', async () => {
+      ledger.storage.markIndexed.mockRejectedValueOnce(new Error('connection terminated'));
+      ledger.storage.unmarkIndexed.mockRejectedValueOnce(new Error('connection terminated'));
+      await expect(withLedger().catchUp()).rejects.toThrow('connection terminated');
+    });
+  });
+
+  it('finds nothing for an empty question, and does not ask the model', async () => {
+    store.search.mockResolvedValue([{ id: 'memory:m1', score: 1 }]);
+    expect(await manager.searchMemories(' ', 5)).toEqual([]);
+    expect(await manager.searchKnowledge('', 5)).toEqual([]);
+    expect(embedding.embed).not.toHaveBeenCalled();
+  });
+
+  it('does not let a question wait for a model that does not answer', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(embedding.embed).mockReturnValue(new Promise(() => {}));
+      const search = expect(manager.searchMemories('query', 5)).rejects.toThrow('did not answer');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await search;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe('close', () => {
     it('delegates to vector store', async () => {
       await manager.close();

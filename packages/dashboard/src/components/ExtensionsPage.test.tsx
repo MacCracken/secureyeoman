@@ -16,11 +16,9 @@ vi.mock('../api/client', () => ({
   fetchExtensionWebhooks: vi.fn(),
   registerExtensionWebhook: vi.fn(),
   removeExtensionWebhook: vi.fn(),
-  discoverExtensions: vi.fn(),
   fetchExtensionConfig: vi.fn(),
   fetchSecurityPolicy: vi.fn(),
   fetchHookExecutionLog: vi.fn(),
-  testHookPoint: vi.fn(),
 }));
 
 import * as api from '../api/client';
@@ -31,14 +29,12 @@ const mockFetchExtensions = vi.mocked(api.fetchExtensions);
 const mockFetchExtensionHooks = vi.mocked(api.fetchExtensionHooks);
 const mockFetchExtensionWebhooks = vi.mocked(api.fetchExtensionWebhooks);
 const mockRemoveExtension = vi.mocked(api.removeExtension);
-const mockDiscoverExtensions = vi.mocked(api.discoverExtensions);
 const mockRegisterExtension = vi.mocked(api.registerExtension);
 const mockRegisterExtensionHook = vi.mocked(api.registerExtensionHook);
 const mockRemoveExtensionHook = vi.mocked(api.removeExtensionHook);
 const mockRegisterExtensionWebhook = vi.mocked(api.registerExtensionWebhook);
 const mockRemoveExtensionWebhook = vi.mocked(api.removeExtensionWebhook);
 const mockFetchHookExecutionLog = vi.mocked(api.fetchHookExecutionLog);
-const mockTestHookPoint = vi.mocked(api.testHookPoint);
 
 function createQueryClient() {
   return new QueryClient({
@@ -145,17 +141,13 @@ describe('ExtensionsPage', () => {
     mockRegisterExtensionWebhook.mockResolvedValue(undefined as never);
     mockRemoveExtensionWebhook.mockResolvedValue({ success: true } as never);
     mockFetchHookExecutionLog.mockResolvedValue({ entries: [] });
-    mockTestHookPoint.mockResolvedValue({
-      result: { vetoed: false, errors: [] },
-      durationMs: 5,
-    } as never);
   });
 
   // ── Rendering ──────────────────────────────────────────────
 
   it('renders the heading', async () => {
     renderComponent();
-    expect(await screen.findByText('Discover')).toBeInTheDocument();
+    expect(await screen.findByText('Register Extension')).toBeInTheDocument();
   });
 
   it('shows disabled state when config and security policy both disallow', async () => {
@@ -206,6 +198,8 @@ describe('ExtensionsPage', () => {
     });
     renderComponent();
     expect(await screen.findByText('Extensions Not Enabled')).toBeInTheDocument();
+    // The server has no configuration file for it
+    expect(screen.getByText(/Lifecycle Extensions in Settings → Security/)).toBeInTheDocument();
   });
 
   it('shows enabled state when only security policy allows', async () => {
@@ -255,7 +249,7 @@ describe('ExtensionsPage', () => {
       contentGuardrailsGroundingMode: 'flag' as const,
     });
     renderComponent();
-    expect(await screen.findByText('Discover')).toBeInTheDocument();
+    expect(await screen.findByText('Register Extension')).toBeInTheDocument();
     expect(screen.getByText('Hooks')).toBeInTheDocument();
   });
 
@@ -306,7 +300,7 @@ describe('ExtensionsPage', () => {
       contentGuardrailsGroundingMode: 'flag' as const,
     });
     renderComponent();
-    expect(await screen.findByText('Discover')).toBeInTheDocument();
+    expect(await screen.findByText('Register Extension')).toBeInTheDocument();
     expect(screen.getByText('Hooks')).toBeInTheDocument();
   });
 
@@ -314,7 +308,7 @@ describe('ExtensionsPage', () => {
 
   it('renders Extensions, Hooks, and Webhooks tabs', async () => {
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     expect(screen.getByText('Hooks')).toBeInTheDocument();
     expect(screen.getByText('Webhooks')).toBeInTheDocument();
   });
@@ -357,7 +351,7 @@ describe('ExtensionsPage', () => {
   it('shows hooks when Hooks tab is clicked', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Hooks'));
     expect(await screen.findByText('pre-chat')).toBeInTheDocument();
     expect(screen.getByText('observe')).toBeInTheDocument();
@@ -367,7 +361,7 @@ describe('ExtensionsPage', () => {
     const user = userEvent.setup();
     mockFetchExtensionHooks.mockResolvedValue({ hooks: [] });
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Hooks'));
     expect(await screen.findByText('No hooks registered')).toBeInTheDocument();
   });
@@ -377,7 +371,7 @@ describe('ExtensionsPage', () => {
   it('shows webhooks when Webhooks tab is clicked', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Webhooks'));
     expect(await screen.findByText('https://example.com/webhook')).toBeInTheDocument();
   });
@@ -386,22 +380,9 @@ describe('ExtensionsPage', () => {
     const user = userEvent.setup();
     mockFetchExtensionWebhooks.mockResolvedValue({ webhooks: [] });
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Webhooks'));
     expect(await screen.findByText('No webhooks registered')).toBeInTheDocument();
-  });
-
-  // ── Discover ───────────────────────────────────────────────
-
-  it('calls discover when Discover button is clicked', async () => {
-    const user = userEvent.setup();
-    mockDiscoverExtensions.mockResolvedValue(undefined as never);
-    renderComponent();
-    const discoverBtn = await screen.findByText('Discover');
-    await user.click(discoverBtn);
-    await waitFor(() => {
-      expect(mockDiscoverExtensions).toHaveBeenCalled();
-    });
   });
 
   // ── Register Extension form ───────────────────────────────────
@@ -469,7 +450,7 @@ describe('ExtensionsPage', () => {
   it('opens hook registration form', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Hooks'));
     await screen.findByText('Register Hook');
     await user.click(screen.getByText('Register Hook'));
@@ -481,7 +462,7 @@ describe('ExtensionsPage', () => {
   it('removes a hook via remove button', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Hooks'));
     await screen.findByText('pre-chat');
     const removeBtn = screen.getByLabelText('Remove hook');
@@ -496,7 +477,7 @@ describe('ExtensionsPage', () => {
   it('opens webhook registration form', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Webhooks'));
     await screen.findByText('Register Webhook');
     await user.click(screen.getByText('Register Webhook'));
@@ -506,7 +487,7 @@ describe('ExtensionsPage', () => {
   it('removes a webhook via remove button', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Webhooks'));
     await screen.findByText('https://example.com/webhook');
     const removeBtn = screen.getByLabelText('Remove webhook');
@@ -519,7 +500,7 @@ describe('ExtensionsPage', () => {
   it('displays webhook hook points as badges', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Webhooks'));
     await screen.findByText('https://example.com/webhook');
     expect(screen.getByText('pre-chat')).toBeInTheDocument();
@@ -531,85 +512,17 @@ describe('ExtensionsPage', () => {
   it('renders Debugger tab', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Debugger'));
-    expect(await screen.findByText('Test Trigger')).toBeInTheDocument();
-    expect(screen.getByText('Execution Log')).toBeInTheDocument();
+    expect(await screen.findByText('Execution Log')).toBeInTheDocument();
   });
 
   it('shows empty execution log message', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Debugger'));
     expect(await screen.findByText('No executions recorded yet')).toBeInTheDocument();
-  });
-
-  it('fires test trigger and shows OK result', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-    await screen.findByText('Discover');
-    await user.click(screen.getByText('Debugger'));
-    await screen.findByText('Fire Test');
-    await user.click(screen.getByText('Fire Test'));
-    await waitFor(() => {
-      expect(mockTestHookPoint).toHaveBeenCalled();
-    });
-    expect(await screen.findByText('OK')).toBeInTheDocument();
-    expect(screen.getByText('5ms')).toBeInTheDocument();
-  });
-
-  it('shows vetoed result from test trigger', async () => {
-    mockTestHookPoint.mockResolvedValue({
-      result: { vetoed: true, errors: [] },
-      durationMs: 12,
-    } as never);
-    const user = userEvent.setup();
-    renderComponent();
-    await screen.findByText('Discover');
-    await user.click(screen.getByText('Debugger'));
-    await screen.findByText('Fire Test');
-    await user.click(screen.getByText('Fire Test'));
-    expect(await screen.findByText('Vetoed')).toBeInTheDocument();
-  });
-
-  it('shows error result from test trigger', async () => {
-    mockTestHookPoint.mockResolvedValue({
-      result: { vetoed: false, errors: ['handler failed'] },
-      durationMs: 3,
-    } as never);
-    const user = userEvent.setup();
-    renderComponent();
-    await screen.findByText('Discover');
-    await user.click(screen.getByText('Debugger'));
-    await screen.findByText('Fire Test');
-    await user.click(screen.getByText('Fire Test'));
-    expect(await screen.findByText('1 error(s)')).toBeInTheDocument();
-  });
-
-  it('shows error when test trigger fails', async () => {
-    mockTestHookPoint.mockRejectedValue(new Error('test boom'));
-    const user = userEvent.setup();
-    renderComponent();
-    await screen.findByText('Discover');
-    await user.click(screen.getByText('Debugger'));
-    await screen.findByText('Fire Test');
-    await user.click(screen.getByText('Fire Test'));
-    expect(await screen.findByText('test boom')).toBeInTheDocument();
-  });
-
-  it('shows invalid JSON payload error', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-    await screen.findByText('Discover');
-    await user.click(screen.getByText('Debugger'));
-    await screen.findByText('Fire Test');
-
-    const textarea = screen.getByPlaceholderText('{}');
-    await user.clear(textarea);
-    await user.type(textarea, 'not json');
-    await user.click(screen.getByText('Fire Test'));
-    expect(await screen.findByText('Invalid JSON payload')).toBeInTheDocument();
   });
 
   it('renders execution log entries when present', async () => {
@@ -640,7 +553,7 @@ describe('ExtensionsPage', () => {
     mockFetchHookExecutionLog.mockImplementation(() => Promise.resolve(logEntries));
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Debugger'));
     // Multiple elements may match: hook point select options + log entries
     const afterExecElements = await screen.findAllByText('task:after-execute');
@@ -656,7 +569,7 @@ describe('ExtensionsPage', () => {
   it('has refresh button in execution log', async () => {
     const user = userEvent.setup();
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Debugger'));
     expect(await screen.findByLabelText('Refresh log')).toBeInTheDocument();
   });
@@ -665,16 +578,17 @@ describe('ExtensionsPage', () => {
 
   it('shows extensions loading spinner', async () => {
     mockFetchExtensions.mockReturnValue(new Promise(() => {}));
-    renderComponent();
-    // The heading should still be there
-    expect(await screen.findByText('Discover')).toBeInTheDocument();
+    const { container } = renderComponent();
+    expect(await screen.findByRole('heading', { name: 'Extensions' })).toBeInTheDocument();
+    expect(container.querySelector('.animate-spin')).toBeInTheDocument();
+    expect(screen.queryByText('No extensions registered')).not.toBeInTheDocument();
   });
 
   it('shows hooks loading spinner', async () => {
     const user = userEvent.setup();
     mockFetchExtensionHooks.mockReturnValue(new Promise(() => {}));
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Hooks'));
     // Should not crash — loading state displayed
     await waitFor(() => {
@@ -686,7 +600,7 @@ describe('ExtensionsPage', () => {
     const user = userEvent.setup();
     mockFetchExtensionWebhooks.mockReturnValue(new Promise(() => {}));
     renderComponent();
-    await screen.findByText('Discover');
+    await screen.findByText('Register Extension');
     await user.click(screen.getByText('Webhooks'));
     await waitFor(() => {
       expect(screen.queryByText('No webhooks registered')).not.toBeInTheDocument();

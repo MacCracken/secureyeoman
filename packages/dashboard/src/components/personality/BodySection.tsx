@@ -11,8 +11,11 @@ import {
   Box,
   Mail,
   MessageSquare,
-  Terminal,
   Cpu,
+  ListTodo,
+  TrendingUp,
+  Workflow,
+  type LucideIcon,
 } from 'lucide-react';
 import {
   fetchIntegrations,
@@ -20,11 +23,79 @@ import {
   fetchMcpServers,
   fetchOAuthTokens,
   fetchSecurityPolicy,
+  type McpConfigResponse,
 } from '../../api/client';
 import type { IntegrationAccess, IntegrationAccessMode } from '@secureyeoman/shared';
-import { CollapsibleSection } from './shared';
-import { LOCAL_MCP_NAME } from './shared';
+import { ErrorNote } from '../common/ErrorNote';
+import { CollapsibleSection, FailureNote, LOCAL_MCP_NAME } from './shared';
+import type { McpFeatureSwitches } from './mcpFeatures';
 import { VoiceLanguageSection } from './VoiceSection';
+
+/** Each needs one of its `switches` on the MCP page before a personality can have it. */
+const INFRASTRUCTURE_TOOLS: {
+  feature: keyof McpFeatureSwitches;
+  label: string;
+  icon: LucideIcon;
+  switches: (keyof McpConfigResponse)[];
+  enableFirst: string;
+}[] = [
+  {
+    feature: 'exposeDocker',
+    label: 'Docker',
+    icon: Box,
+    switches: ['exposeDockerTools'],
+    enableFirst: 'Docker',
+  },
+  {
+    feature: 'exposeCicd',
+    label: 'CI/CD Platforms',
+    icon: Workflow,
+    switches: ['exposeGithubActions', 'exposeJenkins', 'exposeGitlabCi', 'exposeNorthflank'],
+    enableFirst: 'a CI/CD platform',
+  },
+  {
+    feature: 'exposeIfran',
+    label: 'Ifran LLM',
+    icon: Cpu,
+    switches: ['exposeIfranTools'],
+    enableFirst: 'Ifran',
+  },
+  {
+    feature: 'exposeDelta',
+    label: 'Delta Forge',
+    icon: GitBranch,
+    switches: ['exposeDeltaTools'],
+    enableFirst: 'Delta',
+  },
+  {
+    feature: 'exposeVoice',
+    label: 'Voice & Speech',
+    icon: MessageSquare,
+    switches: ['exposeVoiceTools'],
+    enableFirst: 'Voice',
+  },
+  {
+    feature: 'exposeEdge',
+    label: 'Edge Fleet',
+    icon: Network,
+    switches: ['exposeEdgeTools'],
+    enableFirst: 'Edge',
+  },
+  {
+    feature: 'exposeBullshift',
+    label: 'BullShift Trading & Market Data',
+    icon: TrendingUp,
+    switches: ['exposeBullshiftTools'],
+    enableFirst: 'BullShift',
+  },
+  {
+    feature: 'exposePhotisnadi',
+    label: 'Photisnadi Tasks',
+    icon: ListTodo,
+    switches: ['exposePhotisnadiTools'],
+    enableFirst: 'Photisnadi',
+  },
+];
 
 export interface BodySectionProps {
   voice: string;
@@ -41,60 +112,8 @@ export interface BodySectionProps {
   onIntegrationAccessChange: (access: IntegrationAccess[]) => void;
   enabledCaps: Record<string, boolean>;
   onEnabledCapsChange: (caps: Record<string, boolean>) => void;
-  mcpFeatures: {
-    exposeGit: boolean;
-    exposeFilesystem: boolean;
-    exposeWeb: boolean;
-    exposeWebScraping: boolean;
-    exposeWebSearch: boolean;
-    exposeBrowser: boolean;
-    exposeDesktopControl: boolean;
-    exposeNetworkDevices: boolean;
-    exposeNetworkDiscovery: boolean;
-    exposeNetworkAudit: boolean;
-    exposeNetBox: boolean;
-    exposeNvd: boolean;
-    exposeNetworkUtils: boolean;
-    exposeTwingateTools: boolean;
-    exposeOrgIntentTools: boolean;
-    exposeOrgKnowledgeBase: boolean;
-    exposeGmail: boolean;
-    exposeTwitter: boolean;
-    exposeGithub: boolean;
-    exposeDocker: boolean;
-    exposeTerminal: boolean;
-    exposeIfran: boolean;
-    exposeDelta: boolean;
-    exposeVoice: boolean;
-    exposeEdge: boolean;
-  };
-  onMcpFeaturesChange: (features: {
-    exposeGit: boolean;
-    exposeFilesystem: boolean;
-    exposeWeb: boolean;
-    exposeWebScraping: boolean;
-    exposeWebSearch: boolean;
-    exposeBrowser: boolean;
-    exposeDesktopControl: boolean;
-    exposeNetworkDevices: boolean;
-    exposeNetworkDiscovery: boolean;
-    exposeNetworkAudit: boolean;
-    exposeNetBox: boolean;
-    exposeNvd: boolean;
-    exposeNetworkUtils: boolean;
-    exposeTwingateTools: boolean;
-    exposeOrgIntentTools: boolean;
-    exposeOrgKnowledgeBase: boolean;
-    exposeGmail: boolean;
-    exposeTwitter: boolean;
-    exposeGithub: boolean;
-    exposeDocker: boolean;
-    exposeTerminal: boolean;
-    exposeIfran: boolean;
-    exposeDelta: boolean;
-    exposeVoice: boolean;
-    exposeEdge: boolean;
-  }) => void;
+  mcpFeatures: McpFeatureSwitches;
+  onMcpFeaturesChange: (features: McpFeatureSwitches) => void;
   creationConfig: {
     skills: boolean;
     tasks: boolean;
@@ -166,17 +185,29 @@ export function BodySection({
   // These keys are shared with the Connections pages, so they must use the
   // same authenticated fetchers (an unauthenticated 401 body cached here would
   // be served to every other reader of the key).
-  const { data: serversData, isLoading: serversLoading } = useQuery({
+  const {
+    data: serversData,
+    isLoading: serversLoading,
+    error: serversError,
+  } = useQuery({
     queryKey: ['mcpServers'],
     queryFn: fetchMcpServers,
   });
   const servers = serversData?.servers ?? [];
 
-  const { data: integrationsData, isLoading: integrationsLoading } = useQuery({
+  const {
+    data: integrationsData,
+    isLoading: integrationsLoading,
+    error: integrationsError,
+  } = useQuery({
     queryKey: ['integrations'],
     queryFn: fetchIntegrations,
   });
-  const { data: oauthTokensData, isLoading: oauthTokensLoading } = useQuery({
+  const {
+    data: oauthTokensData,
+    isLoading: oauthTokensLoading,
+    error: oauthTokensError,
+  } = useQuery({
     queryKey: ['oauth-tokens'],
     queryFn: fetchOAuthTokens,
   });
@@ -201,15 +232,16 @@ export function BodySection({
     ...oauthTokens,
   ];
   const integrationsLoadingAll = integrationsLoading || oauthTokensLoading;
+  const integrationErrors = [integrationsError, oauthTokensError];
 
   // Global MCP feature config — gates per-personality feature toggles
-  const { data: globalMcpConfig } = useQuery({
+  const { data: globalMcpConfig, error: mcpConfigError } = useQuery({
     queryKey: ['mcpConfig'],
     queryFn: fetchMcpConfig,
   });
 
   // Fetch top-level security policy to gate sub-agent toggle
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
   });
@@ -489,6 +521,8 @@ export function BodySection({
 
   return (
     <CollapsibleSection title="Body - Endowments" defaultOpen={false}>
+      <ErrorNote error={policyError} prefix="Could not load the security policy" />
+
       {/* Voice & Language — physical expression layer */}
       <VoiceLanguageSection
         voice={voice}
@@ -600,10 +634,11 @@ export function BodySection({
               <p className="text-xs text-muted-foreground">
                 Select which MCP servers this personality can use:
               </p>
+              <FailureNote errors={[serversError, mcpConfigError]} />
 
               {serversLoading ? (
                 <p className="text-xs text-muted-foreground">Loading servers...</p>
-              ) : servers.length === 0 ? (
+              ) : serversError ? null : servers.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   No MCP servers configured. Add servers in Connections &gt; MCP Server.
                 </p>
@@ -852,36 +887,6 @@ export function BodySection({
                                 className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
                               />
                             </label>
-                            {/* Remote Desktop Control — standalone toggle */}
-                            <label
-                              className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                globalMcpConfig?.exposeDesktopControl
-                                  ? 'cursor-pointer hover:bg-muted/50'
-                                  : 'opacity-50 cursor-not-allowed'
-                              }`}
-                            >
-                              <Monitor className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                              <span className="text-xs flex-1">
-                                Remote Desktop Control
-                                {!globalMcpConfig?.exposeDesktopControl && (
-                                  <span className="text-[10px] text-muted-foreground ml-1">
-                                    — enable in Connections first
-                                  </span>
-                                )}
-                              </span>
-                              <input
-                                type="checkbox"
-                                checked={mcpFeatures.exposeDesktopControl}
-                                onChange={(e) => {
-                                  onMcpFeaturesChange({
-                                    ...mcpFeatures,
-                                    exposeDesktopControl: e.target.checked,
-                                  });
-                                }}
-                                disabled={!globalMcpConfig?.exposeDesktopControl}
-                                className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                              />
-                            </label>
                             {/* ── Network Tools ─────────────────────────── */}
                             <div className="mt-2 pt-2 border-t border-border/50 space-y-1">
                               <p className="text-[10px] text-muted-foreground uppercase tracking-wide mb-1 flex items-center gap-1">
@@ -900,7 +905,7 @@ export function BodySection({
                                   Device Automation (SSH)
                                   {!globalMcpConfig?.exposeNetworkTools && (
                                     <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Network Tools in Security Settings first
+                                      — enable Network Tools in Connections first
                                     </span>
                                   )}
                                 </span>
@@ -929,7 +934,7 @@ export function BodySection({
                                   Discovery & Routing Analysis
                                   {!globalMcpConfig?.exposeNetworkTools && (
                                     <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Network Tools in Security Settings first
+                                      — enable Network Tools in Connections first
                                     </span>
                                   )}
                                 </span>
@@ -958,7 +963,7 @@ export function BodySection({
                                   Security Auditing
                                   {!globalMcpConfig?.exposeNetworkTools && (
                                     <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Network Tools in Security Settings first
+                                      — enable Network Tools in Connections first
                                     </span>
                                   )}
                                 </span>
@@ -987,7 +992,7 @@ export function BodySection({
                                   NVD / CVE Assessment
                                   {!globalMcpConfig?.exposeNetworkTools && (
                                     <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Network Tools in Security Settings first
+                                      — enable Network Tools in Connections first
                                     </span>
                                   )}
                                 </span>
@@ -1016,7 +1021,7 @@ export function BodySection({
                                   Network Utilities &amp; PCAP Analysis
                                   {!globalMcpConfig?.exposeNetworkTools && (
                                     <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Network Tools in Security Settings first
+                                      — enable Network Tools in Connections first
                                     </span>
                                   )}
                                 </span>
@@ -1069,41 +1074,6 @@ export function BodySection({
                                     !globalMcpConfig?.exposeNetworkTools ||
                                     !securityPolicy?.allowNetBoxWrite
                                   }
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
-                            </div>
-                            {/* ── Twingate ───────────────────────────── */}
-                            <div className="mt-2 pt-2 border-t border-border/50 space-y-1">
-                              <p className="text-[10px] text-muted-foreground uppercase tracking-wide mb-1 flex items-center gap-1">
-                                <Globe className="w-3 h-3" />
-                                Twingate Remote Access
-                              </p>
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeTwingateTools
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <span className="text-xs flex-1">
-                                  Twingate Resources &amp; MCP Proxy
-                                  {!globalMcpConfig?.exposeTwingateTools && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Twingate in Security Settings first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeTwingateTools}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeTwingateTools: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeTwingateTools}
                                   className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
                                 />
                               </label>
@@ -1211,186 +1181,43 @@ export function BodySection({
                                 <Box className="w-3 h-3" />
                                 Infrastructure Tools
                               </p>
-                              {/* Docker */}
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeDockerTools
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <Box className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                                <span className="text-xs flex-1">
-                                  Docker
-                                  {!globalMcpConfig?.exposeDockerTools && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Docker in Connections &gt; MCP first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeDocker}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeDocker: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeDockerTools}
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
-                              {/* Terminal */}
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeTerminal
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <Terminal className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                                <span className="text-xs flex-1">
-                                  Terminal
-                                  {!globalMcpConfig?.exposeTerminal && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Terminal in Connections &gt; MCP first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeTerminal}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeTerminal: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeTerminal}
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
-                              {/* Ifran LLM Controller */}
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeIfranTools
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <Cpu className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                                <span className="text-xs flex-1">
-                                  Ifran LLM
-                                  {!globalMcpConfig?.exposeIfranTools && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Ifran in Connections &gt; MCP first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeIfran}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeIfran: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeIfranTools}
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
-                              {/* Delta Code Forge */}
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeDeltaTools
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <GitBranch className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                                <span className="text-xs flex-1">
-                                  Delta Forge
-                                  {!globalMcpConfig?.exposeDeltaTools && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Delta in Connections &gt; MCP first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeDelta}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeDelta: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeDeltaTools}
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
-                              {/* Voice & Speech */}
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeVoiceTools
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <MessageSquare className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                                <span className="text-xs flex-1">
-                                  Voice &amp; Speech
-                                  {!globalMcpConfig?.exposeVoiceTools && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Voice in Connections &gt; MCP first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeVoice}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeVoice: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeVoiceTools}
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
-                              {/* Edge Fleet */}
-                              <label
-                                className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
-                                  globalMcpConfig?.exposeEdgeTools
-                                    ? 'cursor-pointer hover:bg-muted/50'
-                                    : 'opacity-50 cursor-not-allowed'
-                                }`}
-                              >
-                                <Network className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-                                <span className="text-xs flex-1">
-                                  Edge Fleet
-                                  {!globalMcpConfig?.exposeEdgeTools && (
-                                    <span className="text-[10px] text-muted-foreground ml-1">
-                                      — enable Edge in Connections &gt; MCP first
-                                    </span>
-                                  )}
-                                </span>
-                                <input
-                                  type="checkbox"
-                                  checked={mcpFeatures.exposeEdge}
-                                  onChange={(e) => {
-                                    onMcpFeaturesChange({
-                                      ...mcpFeatures,
-                                      exposeEdge: e.target.checked,
-                                    });
-                                  }}
-                                  disabled={!globalMcpConfig?.exposeEdgeTools}
-                                  className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                                />
-                              </label>
+                              {INFRASTRUCTURE_TOOLS.map(
+                                ({ feature, label, icon: Icon, switches, enableFirst }) => {
+                                  const isExposed = switches.some((key) => globalMcpConfig?.[key]);
+                                  return (
+                                    <label
+                                      key={feature}
+                                      className={`flex items-center gap-2 p-1.5 rounded bg-muted/30 transition-colors ${
+                                        isExposed
+                                          ? 'cursor-pointer hover:bg-muted/50'
+                                          : 'opacity-50 cursor-not-allowed'
+                                      }`}
+                                    >
+                                      <Icon className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                                      <span className="text-xs flex-1">
+                                        {label}
+                                        {!isExposed && (
+                                          <span className="text-[10px] text-muted-foreground ml-1">
+                                            — enable {enableFirst} in Connections &gt; MCP first
+                                          </span>
+                                        )}
+                                      </span>
+                                      <input
+                                        type="checkbox"
+                                        checked={mcpFeatures[feature]}
+                                        onChange={(e) => {
+                                          onMcpFeaturesChange({
+                                            ...mcpFeatures,
+                                            [feature]: e.target.checked,
+                                          });
+                                        }}
+                                        disabled={!isExposed}
+                                        className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
+                                      />
+                                    </label>
+                                  );
+                                }
+                              )}
                             </div>
                           </div>
                         )}
@@ -1425,12 +1252,15 @@ export function BodySection({
             </span>
           </div>
 
+          <FailureNote errors={integrationErrors} />
           {integrationsLoadingAll ? (
             <p className="text-xs text-muted-foreground">Loading integrations...</p>
           ) : integrations.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              No integrations configured. Add integrations in Connections &gt; Integrations.
-            </p>
+            !integrationErrors.some(Boolean) && (
+              <p className="text-xs text-muted-foreground">
+                No integrations configured. Add integrations in Connections &gt; Integrations.
+              </p>
+            )
           ) : (
             <div className="space-y-2">
               {integrations.map((integration) => {

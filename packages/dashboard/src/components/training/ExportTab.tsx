@@ -140,6 +140,7 @@ export function ExportTab() {
             }}
             min={1}
             max={100000}
+            aria-label="Max conversations"
             className="w-28 px-2 py-1 text-sm border rounded-md bg-background"
           />
         </div>

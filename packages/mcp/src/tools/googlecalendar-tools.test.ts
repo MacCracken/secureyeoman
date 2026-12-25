@@ -153,15 +153,18 @@ describe('googlecalendar-tools', () => {
     const handler = globalToolRegistry.get('gcal_delete_event')!;
     const result = await handler({ eventId: 'evt-1' });
     expect(result.isError).toBeFalsy();
-    expect(client.delete).toHaveBeenCalledWith('/api/v1/integrations/googlecalendar/events/evt-1');
+    expect(client.delete).toHaveBeenCalledWith(
+      '/api/v1/integrations/googlecalendar/events/evt-1',
+      {}
+    );
   });
 
-  it('gcal_delete_event appends calendarId as query param', async () => {
+  it('gcal_delete_event sends calendarId in the query', async () => {
     const handler = globalToolRegistry.get('gcal_delete_event')!;
     await handler({ eventId: 'evt-1', calendarId: 'work' });
-    expect(client.delete).toHaveBeenCalledWith(
-      '/api/v1/integrations/googlecalendar/events/evt-1?calendarId=work'
-    );
+    expect(client.delete).toHaveBeenCalledWith('/api/v1/integrations/googlecalendar/events/evt-1', {
+      calendarId: 'work',
+    });
   });
 
   // ── gcal_list_calendars ─────────────────────────────────────────

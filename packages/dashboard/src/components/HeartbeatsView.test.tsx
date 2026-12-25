@@ -92,6 +92,32 @@ describe('HeartbeatsView', () => {
     });
   });
 
+  it('says that the monitors cannot be loaded instead of "none configured"', async () => {
+    mockFetchHeartbeatStatus.mockRejectedValue(new Error('Database not available'));
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load the heartbeat monitors: Database not available'
+    );
+    expect(screen.queryByText(/No heartbeat monitors configured/)).not.toBeInTheDocument();
+  });
+
+  it('says that the log cannot be loaded instead of "no executions"', async () => {
+    mockFetchHeartbeatStatus.mockResolvedValue({
+      running: true,
+      enabled: true,
+      intervalMs: 30000,
+      beatCount: 1,
+      lastBeat: null,
+      tasks: [MOCK_TASK],
+    });
+    mockFetchHeartbeatLog.mockRejectedValue(new Error('Log is out'));
+    renderComponent();
+    expect(await screen.findByText('Could not load the latest result: Log is out')).toBeVisible();
+    await userEvent.setup().click(screen.getByTitle('Toggle execution history'));
+    expect(await screen.findByText('Could not load the log: Log is out')).toBeInTheDocument();
+    expect(screen.queryByText('No executions recorded yet.')).not.toBeInTheDocument();
+  });
+
   it('renders a list of heartbeat tasks', async () => {
     mockFetchHeartbeatStatus.mockResolvedValue({
       tasks: [MOCK_TASK, MOCK_TASK_DISABLED],

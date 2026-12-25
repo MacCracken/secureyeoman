@@ -1,12 +1,11 @@
-/* eslint-disable react-hooks/set-state-in-effect */
 /**
  * Open Tasks Component
  *
  * Live view of active (pending + running) task executions with filtering by status/type.
- * Create, edit, and delete tasks. Used in Automation page (Tasks tab).
+ * Edit and delete tasks: sy-core has no executor, so none can be started. Used in Automation page (Tasks tab).
  */
 
-import { useState, useCallback, useEffect, useMemo } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -17,14 +16,15 @@ import {
   Loader2,
   Filter,
   Calendar,
-  Plus,
   X,
   Edit2,
   Trash2,
 } from 'lucide-react';
-import { fetchTasks, createTask, deleteTask, updateTask, fetchPersonalities } from '../api/client';
+import { fetchTasks, deleteTask, updateTask, fetchPersonalities } from '../api/client';
 import { ConfirmDialog } from './common/ConfirmDialog';
+import { ErrorNote } from './common/ErrorNote';
 import type { Task } from '../types';
+import { endOfDay, localDay, startOfDay } from '../utils/dates';
 
 const STATUS_ICONS: Record<string, React.ReactNode> = {
   completed: <CheckCircle className="w-4 h-4 text-success" />,
@@ -75,15 +75,6 @@ export function OpenTasks() {
   const dateFrom = searchParams.get('from') ?? '';
   const dateTo = searchParams.get('to') ?? '';
 
-  // Create task dialog state
-  const [showCreateDialog, setShowCreateDialog] = useState(false);
-  const [newTask, setNewTask] = useState({
-    name: '',
-    type: 'execute',
-    description: '',
-    input: '',
-  });
-
   const updateParams = useCallback(
     (updates: Record<string, string>) => {
       setSearchParams((prev) => {
@@ -101,17 +92,30 @@ export function OpenTasks() {
     [setSearchParams]
   );
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: tasksError,
+  } = useQuery({
     queryKey: ['tasks', statusFilter, typeFilter, dateFrom, dateTo],
-    queryFn: () =>
-      fetchTasks({
-        status: statusFilter || undefined,
-        type: typeFilter || undefined,
-        from: dateFrom || undefined,
-        to: dateTo || undefined,
-        limit: 200,
-        offset: 0,
-      }),
+    queryFn: async () => {
+      // A request returns 100 tasks at most, so the active ones are asked for by status.
+      const pages = await Promise.all(
+        (statusFilter ? [statusFilter] : ['pending', 'running']).map((status) =>
+          fetchTasks({
+            status,
+            type: typeFilter || undefined,
+            from: dateFrom || undefined,
+            to: dateTo || undefined,
+            limit: 100,
+          })
+        )
+      );
+      return {
+        tasks: pages.flatMap((p) => p.tasks).sort((a, b) => b.createdAt - a.createdAt),
+        total: pages.reduce((sum, p) => sum + p.total, 0),
+      };
+    },
     staleTime: 0,
     refetchInterval: (query) => {
       const tasks = (query.state.data as { tasks: Task[] } | undefined)?.tasks ?? [];
@@ -130,16 +134,6 @@ export function OpenTasks() {
       new Map<string, string>((personalitiesData?.personalities ?? []).map((p) => [p.id, p.name])),
     [personalitiesData]
   );
-
-  const createTaskMutation = useMutation({
-    mutationFn: (data: { name: string; type?: string; description?: string; input?: unknown }) =>
-      createTask(data),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['tasks'] });
-      setShowCreateDialog(false);
-      setNewTask({ name: '', type: 'execute', description: '', input: '' });
-    },
-  });
 
   const deleteTaskMutation = useMutation({
     mutationFn: (id: string) => deleteTask(id),
@@ -163,41 +157,14 @@ export function OpenTasks() {
   });
 
   const [editTask, setEditTask] = useState<Task | null>(null);
+  const closeEditDialog = () => {
+    setEditTask(null);
+    updateTaskMutation.reset();
+  };
   const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
 
-  // Handle query params for quick create from sidebar
-  useEffect(() => {
-    if (searchParams.get('create') === 'true') {
-      const pName = searchParams.get('name') || '';
-      const pType = searchParams.get('type') || 'execute';
-      const pDescription = searchParams.get('description') || '';
-      const pInput = searchParams.get('input') || '';
-      if (pName) {
-        setNewTask({ name: pName, type: pType, description: pDescription, input: pInput });
-        let parsedInput: unknown;
-        try {
-          parsedInput = pInput ? JSON.parse(pInput) : undefined;
-        } catch {
-          parsedInput = undefined;
-        }
-        setTimeout(() => {
-          createTaskMutation.mutate({
-            name: pName,
-            type: pType,
-            description: pDescription || undefined,
-            input: parsedInput,
-          });
-        }, 0);
-      }
-      setSearchParams({}, { replace: true });
-    }
-  }, [searchParams, setSearchParams, createTaskMutation]);
-
-  // Show only active tasks when no specific status filter is set
-  const allTasks = data?.tasks ?? [];
-  const tasks = statusFilter
-    ? allTasks
-    : allTasks.filter((t) => t.status === 'pending' || t.status === 'running');
+  const tasks = data?.tasks ?? [];
+  const hiddenCount = (data?.total ?? 0) - tasks.length;
 
   const hasFilters = statusFilter || typeFilter || dateFrom || dateTo;
   const resetFilters = () => {
@@ -213,115 +180,12 @@ export function OpenTasks() {
   };
 
   const handleCustomDate = (field: 'from' | 'to', value: string) => {
-    updateParams({ [field]: value ? new Date(value).toISOString() : '' });
+    updateParams({ [field]: value ? (field === 'from' ? startOfDay : endOfDay)(value) : '' });
     setDatePreset('');
   };
 
   return (
     <div className="space-y-4">
-      {/* Create Task Dialog */}
-      {showCreateDialog && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div className="bg-background border rounded-lg p-6 w-full max-w-md shadow-lg">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-semibold">Create New Task</h3>
-              <button
-                onClick={() => {
-                  setShowCreateDialog(false);
-                }}
-                className="btn-ghost p-1 rounded-sm"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium mb-1">Name *</label>
-                <input
-                  type="text"
-                  value={newTask.name}
-                  onChange={(e) => {
-                    setNewTask({ ...newTask, name: e.target.value });
-                  }}
-                  className="w-full px-3 py-2 rounded-sm border bg-background"
-                  placeholder="e.g., Run backup"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-1">Type</label>
-                <select
-                  value={newTask.type}
-                  onChange={(e) => {
-                    setNewTask({ ...newTask, type: e.target.value });
-                  }}
-                  className="w-full px-3 py-2 rounded-sm border bg-background"
-                >
-                  {TYPE_OPTIONS.map((t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-1">Description</label>
-                <input
-                  type="text"
-                  value={newTask.description}
-                  onChange={(e) => {
-                    setNewTask({ ...newTask, description: e.target.value });
-                  }}
-                  className="w-full px-3 py-2 rounded-sm border bg-background"
-                  placeholder="Optional description"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium mb-1">Input (JSON)</label>
-                <textarea
-                  value={newTask.input}
-                  onChange={(e) => {
-                    setNewTask({ ...newTask, input: e.target.value });
-                  }}
-                  className="w-full px-3 py-2 rounded-sm border bg-background font-mono text-sm"
-                  rows={3}
-                  placeholder='{"key": "value"}'
-                />
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  onClick={() => {
-                    setShowCreateDialog(false);
-                  }}
-                  className="btn btn-ghost"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={() => {
-                    let parsedInput: unknown;
-                    try {
-                      parsedInput = newTask.input ? JSON.parse(newTask.input) : undefined;
-                    } catch {
-                      return; // Invalid JSON — do not submit
-                    }
-                    createTaskMutation.mutate({
-                      name: newTask.name,
-                      type: newTask.type,
-                      description: newTask.description || undefined,
-                      input: parsedInput,
-                    });
-                  }}
-                  disabled={!newTask.name.trim() || createTaskMutation.isPending}
-                  className="btn btn-ghost"
-                >
-                  {createTaskMutation.isPending ? 'Creating...' : 'Create Task'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Delete Confirmation Dialog */}
       <ConfirmDialog
         open={deleteTarget !== null}
@@ -345,9 +209,8 @@ export function OpenTasks() {
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-lg font-semibold">Edit Task</h3>
               <button
-                onClick={() => {
-                  setEditTask(null);
-                }}
+                onClick={closeEditDialog}
+                aria-label="Close"
                 className="btn-ghost p-1 rounded-sm"
               >
                 <X className="w-4 h-4" />
@@ -392,13 +255,9 @@ export function OpenTasks() {
                   className="w-full px-3 py-2 rounded-sm border bg-background"
                 />
               </div>
+              <ErrorNote error={updateTaskMutation.error} />
               <div className="flex justify-end gap-2 pt-2">
-                <button
-                  onClick={() => {
-                    setEditTask(null);
-                  }}
-                  className="btn btn-ghost"
-                >
+                <button onClick={closeEditDialog} className="btn btn-ghost">
                   Cancel
                 </button>
                 <button
@@ -408,7 +267,8 @@ export function OpenTasks() {
                       data: {
                         name: editTask.name,
                         type: editTask.type,
-                        description: editTask.description || undefined,
+                        // Empty when the user has removed it
+                        description: editTask.description,
                       },
                     });
                   }}
@@ -425,17 +285,11 @@ export function OpenTasks() {
 
       {/* Header + Filters */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+        <div>
           <h2 className="text-lg font-semibold">Open Tasks</h2>
-          <button
-            onClick={() => {
-              setShowCreateDialog(true);
-            }}
-            className="btn btn-ghost text-sm px-3 py-1.5 flex items-center gap-1"
-          >
-            <Plus className="w-4 h-4" />
-            New Task
-          </button>
+          <p className="text-xs text-muted-foreground">
+            This server does not start tasks yet: it has no task executor.
+          </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           <Filter className="w-4 h-4 text-muted-foreground" />
@@ -504,7 +358,7 @@ export function OpenTasks() {
         <span className="text-muted-foreground text-xs">or</span>
         <input
           type="date"
-          value={dateFrom ? dateFrom.slice(0, 10) : ''}
+          value={dateFrom ? localDay(dateFrom) : ''}
           onChange={(e) => {
             handleCustomDate('from', e.target.value);
           }}
@@ -514,7 +368,7 @@ export function OpenTasks() {
         <span className="text-muted-foreground text-xs">–</span>
         <input
           type="date"
-          value={dateTo ? dateTo.slice(0, 10) : ''}
+          value={dateTo ? localDay(dateTo) : ''}
           onChange={(e) => {
             handleCustomDate('to', e.target.value);
           }}
@@ -522,6 +376,8 @@ export function OpenTasks() {
           aria-label="To date"
         />
       </div>
+
+      <ErrorNote error={deleteTaskMutation.error} prefix="Could not delete the task" />
 
       {/* Task Table */}
       <div className="card overflow-hidden">
@@ -558,6 +414,12 @@ export function OpenTasks() {
                     <p className="mt-2">Loading tasks...</p>
                   </td>
                 </tr>
+              ) : tasksError ? (
+                <tr>
+                  <td colSpan={9} className="px-2 py-8 text-center">
+                    <ErrorNote error={tasksError} prefix="Could not load the tasks" />
+                  </td>
+                </tr>
               ) : tasks.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-2 py-8 text-center text-muted-foreground">
@@ -581,6 +443,12 @@ export function OpenTasks() {
           </table>
         </div>
       </div>
+      {hiddenCount > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {hiddenCount} older tasks are not shown. Choose a status, a type or a date range to see
+          them.
+        </p>
+      )}
     </div>
   );
 }

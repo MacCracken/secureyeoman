@@ -1,20 +1,33 @@
 /**
- * LinuxSandbox — Linux sandbox with filesystem path validation and resource tracking.
+ * LinuxSandbox — runs a task under Landlock, or in the gateway process with path checks only.
  *
- * V1 implements a "soft sandbox":
- * - Filesystem access is validated against an allowlist (read/write/exec paths)
- * - Violations are detected and logged but do not kill the task by default
- * - Resource usage (memory, CPU time) is tracked
- * - Landlock kernel availability is detected and reported in capabilities
+ * With `enforceLandlock` the task runs in a process of its own that the kernel confines to the
+ * allowed paths: `setpriv` (util-linux 2.41 or later) sets up Landlock before it starts the
+ * interpreter. A host without that support refuses the task.
  *
- * V2 will add kernel-level Landlock enforcement via child process forking.
+ * What Landlock does not cover, a system call filter refuses: the network when the task must not
+ * have it, Unix sockets, permissions of files and signals (see task-seccomp.ts).
+ *
+ * Without `enforceLandlock` nothing confines the task. It runs in the gateway process, the
+ * limits are only checked, and the result says so.
  */
 
-import { readFileSync, existsSync } from 'node:fs';
-import { fork } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
+import {
+  buildTaskScript,
+  findProgram,
+  hostInterpreter,
+  refused,
+  runTaskProcess,
+  taskEnvironment,
+  treeMemoryMb,
+  unconfined,
+} from './task-process.js';
+import { buildTaskFilter } from './task-seccomp.js';
 import type {
   Sandbox,
   SandboxCapabilities,
@@ -22,11 +35,58 @@ import type {
   SandboxResult,
   SandboxViolation,
 } from './types.js';
-import type { WorkerExecMessage, WorkerResponse } from './landlock-worker.js';
 
 export interface LinuxSandboxOptions {
-  /** Enable Landlock kernel-level enforcement via forked worker. */
+  /** Confine tasks with Landlock, and refuse them where that is not possible. */
   enforceLandlock?: boolean;
+}
+
+const LANDLOCK = ['--no-new-privs', '--landlock-access', 'fs'];
+/** Landlock leaves root its capabilities, for example to load a module into the kernel. */
+const NO_CAPABILITIES = ['--bounding-set=-all', '--inh-caps=-all'];
+const NAMESPACES = ['--user', '--map-current-user', '--pid', '--fork', '--kill-child'];
+
+/** What the interpreter itself needs. /proc is left out: it shows the environment of others. */
+const RUNTIME_DIRS = ['/lib', '/lib64', '/usr/lib', '/usr/lib64'];
+const RUNTIME_FILES = [
+  '/etc/ld.so.cache',
+  '/etc/ssl/openssl.cnf',
+  '/etc/localtime',
+  '/dev/urandom',
+];
+const NETWORK_FILES = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf'];
+
+const READ = ['read-file', 'read-dir'];
+const EXECUTE = [...READ, 'execute'];
+const WRITE = [
+  ...READ,
+  'write-file',
+  'truncate',
+  'make-reg',
+  'make-dir',
+  'make-sym',
+  'remove-file',
+  'remove-dir',
+  'refer',
+];
+/** The kernel refuses a rule that gives a file one of the rights of a directory. */
+const FILE_RIGHTS = ['read-file', 'write-file', 'execute', 'truncate'];
+
+function rule(target: string, rights: string[]): string[] {
+  const applicable = statSync(target).isDirectory()
+    ? rights
+    : rights.filter((right) => FILE_RIGHTS.includes(right));
+  return ['--landlock-rule', `path-beneath:${applicable.join(',')}:${target}`];
+}
+
+function works(program: string | null, args: string[]): boolean {
+  if (!program) return false;
+  try {
+    execFileSync(program, args, { stdio: 'pipe', timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export class LinuxSandbox implements Sandbox {
@@ -50,112 +110,89 @@ export class LinuxSandbox implements Sandbox {
   }
 
   async run<T>(fn: () => Promise<T>, opts?: SandboxOptions): Promise<SandboxResult<T>> {
-    // Dispatch to Landlock worker if enforcement is enabled and kernel supports it
-    if (this.enforceLandlock && this.getCapabilities().landlock) {
-      return this.runWithLandlock(fn, opts);
-    }
-
-    return this.runV1(fn, opts);
+    return this.enforceLandlock ? this.runWithLandlock(fn, opts) : this.runV1(fn, opts);
   }
 
-  /**
-   * V2: Run function in a forked child process with Landlock enforcement.
-   * Falls back to V1 if the worker fails to start.
-   */
   private async runWithLandlock<T>(
     fn: () => Promise<T>,
     opts?: SandboxOptions
   ): Promise<SandboxResult<T>> {
-    const workerPath = path.join(
-      path.dirname(fileURLToPath(import.meta.url)),
-      'landlock-worker.js'
-    );
-
-    // Check if compiled worker exists, fall back to V1 if not
-    if (!existsSync(workerPath)) {
-      this.getLogger().warn('Landlock worker not found, falling back to V1 soft sandbox');
-      return this.runV1(fn, opts);
+    const caps = this.getCapabilities();
+    const filter = buildTaskFilter({
+      network: opts?.network?.allowed !== false,
+      ownProcesses: caps.namespaces,
+    });
+    if (!caps.landlock || !filter) {
+      return refused(
+        'Landlock',
+        'it needs Linux 6.2 or later on x64 or arm64, and setpriv of util-linux 2.41 or later'
+      );
     }
 
-    return new Promise<SandboxResult<T>>((resolve, reject) => {
-      try {
-        const child = fork(workerPath, [], {
-          stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-        });
+    const taskDir = mkdtempSync(path.join(os.tmpdir(), 'sy-landlock-'));
+    const cleanUp = () => {
+      rmSync(taskDir, { recursive: true, force: true });
+    };
+    try {
+      const scriptPath = path.join(taskDir, 'task.mjs');
+      writeFileSync(scriptPath, buildTaskScript(fn));
+      const filterPath = path.join(taskDir, 'filter');
+      writeFileSync(filterPath, filter);
+      const interpreter = hostInterpreter();
+      const setpriv = findProgram('setpriv')!;
+      const { maxFileSizeMb, maxMemoryMb } = opts?.resources ?? {};
 
-        const timeoutMs = opts?.timeoutMs ?? 30000;
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL');
-          resolve({
-            success: false,
-            error: new Error(`Sandboxed execution timed out after ${timeoutMs}ms`),
-            resourceUsage: { memoryPeakMb: 0, cpuTimeMs: timeoutMs },
-            violations: [
-              { type: 'resource', description: 'Execution timeout', timestamp: Date.now() },
-            ],
-          });
-        }, timeoutMs);
+      const args = [
+        // The outermost program, because the signal goes to a child of the gateway only
+        ...['--pdeathsig', 'KILL', '--'],
+        // Without a process namespace the filter keeps the task from signals and new groups
+        ...(caps.namespaces ? [findProgram('unshare')!, ...NAMESPACES, '--'] : []),
+        ...(maxFileSizeMb
+          ? [
+              findProgram('prlimit') ?? 'prlimit',
+              `--fsize=${Math.floor(maxFileSizeMb * 1024 * 1024)}`,
+              '--',
+            ]
+          : []),
+        ...[setpriv, ...LANDLOCK, ...this.landlockRules(taskDir, interpreter.path, opts)],
+        ...(process.getuid?.() === 0 ? NO_CAPABILITIES : []),
+        ...['--seccomp-filter', filterPath, '--', interpreter.path, scriptPath],
+      ];
 
-        child.on('message', (msg: WorkerResponse) => {
-          clearTimeout(timer);
-          if (msg.type === 'result') {
-            resolve(msg.result as SandboxResult<T>);
-          } else if (msg.type === 'error') {
-            resolve({
-              success: false,
-              error: new Error(msg.message),
-              resourceUsage: { memoryPeakMb: 0, cpuTimeMs: 0 },
-              violations: [],
-            });
-          }
-          child.kill();
-        });
+      return await runTaskProcess<T>({
+        technology: 'Landlock',
+        command: setpriv,
+        args,
+        timeoutMs: opts?.timeoutMs ?? 30000,
+        env: taskEnvironment(interpreter.env),
+        watch: (pid) =>
+          maxMemoryMb && treeMemoryMb(pid) > maxMemoryMb
+            ? `it used more than ${maxMemoryMb} MB of memory`
+            : null,
+        onGatewayExit: cleanUp,
+      });
+    } finally {
+      cleanUp();
+    }
+  }
 
-        child.on('error', (err) => {
-          clearTimeout(timer);
-          this.getLogger().warn(
-            {
-              error: err.message,
-            },
-            'Landlock worker failed to start, falling back to V1'
-          );
-          void this.runV1(fn, opts).then(resolve).catch(reject);
-        });
-
-        child.on('exit', (code) => {
-          clearTimeout(timer);
-          if (code !== 0 && code !== null) {
-            resolve({
-              success: false,
-              error: new Error(`Landlock worker exited with code ${code}`),
-              resourceUsage: { memoryPeakMb: 0, cpuTimeMs: 0 },
-              violations: [],
-            });
-          }
-        });
-
-        // SECURITY(121): Deferred — replace fn.toString() IPC with message protocol
-        // Send the function to the worker
-        const execMsg: WorkerExecMessage = {
-          type: 'exec',
-          config: {
-            fnBody: fn.toString(),
-            options: opts,
-            enforceLandlock: true,
-          },
-        };
-        child.send(execMsg);
-      } catch (err) {
-        // Fork itself failed — fall back to V1
-        this.getLogger().warn(
-          {
-            error: err instanceof Error ? err.message : 'Unknown',
-          },
-          'Failed to fork Landlock worker'
-        );
-        void this.runV1(fn, opts).then(resolve).catch(reject);
-      }
-    });
+  private landlockRules(taskDir: string, interpreter: string, opts?: SandboxOptions): string[] {
+    const system = [...RUNTIME_FILES, ...(opts?.network?.allowed === false ? [] : NETWORK_FILES)];
+    const wanted: [string[], string[]][] = [
+      [[taskDir, ...system], READ],
+      [['/dev/null'], [...READ, 'write-file']],
+      [[...RUNTIME_DIRS, interpreter], EXECUTE],
+      [opts?.filesystem?.readPaths ?? [], READ],
+      [opts?.filesystem?.writePaths ?? [], WRITE],
+      [opts?.filesystem?.execPaths ?? [], EXECUTE],
+    ];
+    return wanted.flatMap(([paths, rights]) =>
+      paths
+        .map((p) => path.resolve(p))
+        // There is nothing to allow at a path that does not exist, and setpriv would stop there
+        .filter((p) => existsSync(p))
+        .flatMap((p) => rule(p, rights))
+    );
   }
 
   private async runV1<T>(fn: () => Promise<T>, opts?: SandboxOptions): Promise<SandboxResult<T>> {
@@ -212,6 +249,7 @@ export class LinuxSandbox implements Sandbox {
       if (memAfter > peakMemoryBytes) {
         peakMemoryBytes = memAfter;
       }
+      violations.push(unconfined('Landlock is not used'));
 
       if (violations.length > 0) {
         this.getLogger().warn(
@@ -263,7 +301,8 @@ export class LinuxSandbox implements Sandbox {
   }
 
   isAvailable(): boolean {
-    return process.platform === 'linux';
+    if (process.platform !== 'linux') return false;
+    return !this.enforceLandlock || this.getCapabilities().landlock;
   }
 
   /**
@@ -312,49 +351,30 @@ export class LinuxSandbox implements Sandbox {
     }
   }
 
+  /** Tries out what the kernel and the installed programs support instead of guessing. */
   private detectCapabilities(): SandboxCapabilities {
-    const caps: SandboxCapabilities = {
-      landlock: false,
+    const setpriv = findProgram('setpriv');
+    return {
+      landlock: !!setpriv && this.confines(setpriv),
       seccomp: false,
-      namespaces: false,
-      rlimits: false,
+      namespaces: !!setpriv && works(findProgram('unshare'), [...NAMESPACES, '--', setpriv, '-V']),
+      // rlimits are always available on Linux
+      rlimits: true,
       platform: 'linux',
     };
+  }
 
-    // Detect Landlock support
+  private confines(setpriv: string): boolean {
+    const filter = buildTaskFilter({ network: false, ownProcesses: false });
+    if (!filter) return false;
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'sy-landlock-'));
     try {
-      if (existsSync('/proc/sys/kernel/landlock_restrict_self')) {
-        caps.landlock = true;
-      } else {
-        // Fallback: check kernel version (Landlock available since 5.13)
-        const version = readFileSync('/proc/version', 'utf-8');
-        const match = /Linux version (\d+)\.(\d+)/.exec(version);
-        if (match) {
-          const majorStr = match[1];
-          const minorStr = match[2];
-          if (majorStr && minorStr) {
-            const major = parseInt(majorStr, 10);
-            const minor = parseInt(minorStr, 10);
-            if (major > 5 || (major === 5 && minor >= 13)) {
-              caps.landlock = true;
-            }
-          }
-        }
-      }
-    } catch {
-      // Not on Linux or /proc not available
+      const filterPath = path.join(dir, 'filter');
+      writeFileSync(filterPath, filter);
+      const flags = [...LANDLOCK, ...rule('/', EXECUTE), '--seccomp-filter', filterPath];
+      return works(setpriv, [...flags, '--', setpriv, '--version']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-
-    // Detect namespace support
-    try {
-      caps.namespaces = existsSync('/proc/self/ns/user');
-    } catch {
-      // Ignore
-    }
-
-    // rlimits are always available on Linux
-    caps.rlimits = true;
-
-    return caps;
   }
 }

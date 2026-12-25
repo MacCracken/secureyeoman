@@ -199,10 +199,13 @@ export class SubAgentStorage extends PgBaseStorage {
     return row ? profileFromRow(row) : null;
   }
 
+  /** Case does not matter, but the name as it is written comes first. */
   async getProfileByName(name: string): Promise<AgentProfile | null> {
-    const row = await this.queryOne<ProfileRow>(`SELECT * FROM agents.profiles WHERE name = $1`, [
-      name,
-    ]);
+    const row = await this.queryOne<ProfileRow>(
+      `SELECT * FROM agents.profiles WHERE lower(name) = lower($1)
+       ORDER BY name = $1 DESC, id LIMIT 1`,
+      [name]
+    );
     return row ? profileFromRow(row) : null;
   }
 

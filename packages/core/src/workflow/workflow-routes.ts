@@ -9,6 +9,8 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { WorkflowManager } from './workflow-manager.js';
 import type { WorkflowVersionManager } from './workflow-version-manager.js';
+import type { ScheduleOwner } from './workflow-schedules.js';
+import { actingPersonality } from '../ai/mcp-tool-selection.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
 import type { WorkflowExport } from '@secureyeoman/shared';
@@ -33,6 +35,13 @@ const INTEGRATION_KEYWORDS = [
   'azure',
   'aws',
 ] as const;
+
+/** Whose rights a workflow has that is saved with this request, when it runs on a schedule. */
+function savedBy({ authUser }: FastifyRequest): ScheduleOwner | undefined {
+  if (!authUser) return undefined;
+  const { userId, role } = authUser;
+  return { userId, role, personalityId: actingPersonality.getStore()?.id };
+}
 
 export function registerWorkflowRoutes(
   app: FastifyInstance,
@@ -89,17 +98,20 @@ export function registerWorkflowRoutes(
       reply: FastifyReply
     ) => {
       try {
-        const definition = await workflowManager.createDefinition({
-          name: request.body.name,
-          description: request.body.description,
-          steps: (request.body.steps ?? []) as any,
-          edges: (request.body.edges ?? []) as any,
-          triggers: (request.body.triggers ?? []) as any,
-          isEnabled: request.body.isEnabled ?? true,
-          version: 1,
-          createdBy: 'system',
-          autonomyLevel: 'L2',
-        });
+        const definition = await workflowManager.createDefinition(
+          {
+            name: request.body.name,
+            description: request.body.description,
+            steps: (request.body.steps ?? []) as any,
+            edges: (request.body.edges ?? []) as any,
+            triggers: (request.body.triggers ?? []) as any,
+            isEnabled: request.body.isEnabled ?? true,
+            version: 1,
+            createdBy: 'system',
+            autonomyLevel: 'L2',
+          },
+          savedBy(request)
+        );
         return reply.code(201).send({ definition });
       } catch (err) {
         return sendError(reply, 400, toErrorMessage(err));
@@ -174,17 +186,20 @@ export function registerWorkflowRoutes(
       compatibility.compatible = Object.keys(compatibility.gaps).length === 0;
 
       try {
-        const definition = await workflowManager.createDefinition({
-          name: payload.workflow.name,
-          description: payload.workflow.description ?? '',
-          steps: payload.workflow.steps ?? [],
-          edges: payload.workflow.edges ?? [],
-          triggers: payload.workflow.triggers ?? [],
-          isEnabled: true,
-          version: 1,
-          createdBy: 'imported',
-          autonomyLevel: payload.workflow.autonomyLevel ?? 'L2',
-        });
+        const definition = await workflowManager.createDefinition(
+          {
+            name: payload.workflow.name,
+            description: payload.workflow.description ?? '',
+            steps: payload.workflow.steps ?? [],
+            edges: payload.workflow.edges ?? [],
+            triggers: payload.workflow.triggers ?? [],
+            isEnabled: true,
+            version: 1,
+            createdBy: 'imported',
+            autonomyLevel: payload.workflow.autonomyLevel ?? 'L2',
+          },
+          savedBy(request)
+        );
         return reply.code(201).send({ definition, compatibility });
       } catch (err) {
         return sendError(reply, 400, toErrorMessage(err));
@@ -263,7 +278,9 @@ export function registerWorkflowRoutes(
       try {
         const version = await workflowVersionManager.rollback(
           request.params.id,
-          request.params.vId
+          request.params.vId,
+          undefined,
+          savedBy(request)
         );
         return version;
       } catch (e) {
@@ -354,7 +371,11 @@ export function registerWorkflowRoutes(
         /* best-effort */
       }
 
-      const definition = await workflowManager.updateDefinition(request.params.id, request.body);
+      const definition = await workflowManager.updateDefinition(
+        request.params.id,
+        request.body,
+        savedBy(request)
+      );
       if (!definition) return sendError(reply, 404, 'Workflow not found');
 
       const warnings: string[] = [];

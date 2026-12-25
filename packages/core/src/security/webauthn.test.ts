@@ -1,7 +1,6 @@
 /**
  * Unit tests for WebAuthnManager — fully mocked storage, no DB required.
- * Tests flow and validation logic; does not test actual crypto verification
- * (that requires real authenticator-generated keys).
+ * The answers come from a passkey in software, so the signatures are real.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -17,6 +16,7 @@ vi.mock('../utils/crypto.js', () => ({
 // ── Imports ──────────────────────────────────────────────────────────
 
 import { WebAuthnManager } from './webauthn.js';
+import { Passkey } from '../__integration__/authenticator.js';
 import type {
   WebAuthnStorage,
   WebAuthnCredentialRow,
@@ -34,8 +34,7 @@ function makeMockStorage() {
     updateLastUsed: vi.fn(),
     deleteCredential: vi.fn().mockResolvedValue(1),
     storeChallenge: vi.fn(),
-    getChallenge: vi.fn(),
-    deleteChallenge: vi.fn(),
+    takeChallenge: vi.fn(),
     cleanExpiredChallenges: vi.fn().mockResolvedValue(0),
   };
 }
@@ -151,34 +150,78 @@ describe('WebAuthnManager', () => {
   // ── Verify Registration ────────────────────────────────────────
 
   describe('verifyRegistration', () => {
+    const origin = 'https://localhost';
+    const verify = (body: ReturnType<Passkey['register']>, userId = 'user-1') =>
+      mgr.verifyRegistration(userId, body.challenge, body.response);
+
+    beforeEach(() => {
+      storage.takeChallenge.mockResolvedValue(SAMPLE_CHALLENGE);
+    });
+
+    it.each(['ES256', 'RS256'] as const)('stores an %s key for its user', async (alg) => {
+      const passkey = new Passkey(alg);
+      const result = await verify(passkey.register(SAMPLE_CHALLENGE, { origin }));
+
+      expect(result).toMatchObject({ verified: true, credential: { credentialId: passkey.id } });
+      expect(storage.takeChallenge).toHaveBeenCalledWith(
+        SAMPLE_CHALLENGE.challenge,
+        'registration'
+      );
+      expect(storage.storeCredential).toHaveBeenCalledWith(
+        expect.objectContaining({
+          user_id: 'user-1',
+          credential_id: passkey.id,
+          public_key: expect.stringContaining('BEGIN PUBLIC KEY'),
+        })
+      );
+    });
+
     it('returns verified: false when challenge not found', async () => {
-      storage.getChallenge.mockResolvedValue(null);
-
-      const result = await mgr.verifyRegistration('bad-challenge', {
-        id: 'cred-1',
-        rawId: 'cred-1',
-        type: 'public-key',
-        response: { clientDataJSON: '', attestationObject: '' },
-      });
-
+      storage.takeChallenge.mockResolvedValue(null);
+      const result = await verify(new Passkey().register(SAMPLE_CHALLENGE, { origin }));
       expect(result.verified).toBe(false);
     });
 
     it('returns verified: false when challenge is expired', async () => {
-      storage.getChallenge.mockResolvedValue({
+      storage.takeChallenge.mockResolvedValue({
         ...SAMPLE_CHALLENGE,
-        expires_at: Date.now() - 1000, // expired
+        expires_at: Date.now() - 1000,
       });
-
-      const result = await mgr.verifyRegistration(SAMPLE_CHALLENGE.challenge, {
-        id: 'cred-1',
-        rawId: 'cred-1',
-        type: 'public-key',
-        response: { clientDataJSON: '', attestationObject: '' },
-      });
-
+      const result = await verify(new Passkey().register(SAMPLE_CHALLENGE, { origin }));
       expect(result.verified).toBe(false);
-      expect(storage.deleteChallenge).toHaveBeenCalledWith(SAMPLE_CHALLENGE.id);
+    });
+
+    it('refuses the challenge of another user', async () => {
+      const result = await verify(new Passkey().register(SAMPLE_CHALLENGE, { origin }), 'user-2');
+      expect(result.verified).toBe(false);
+      expect(storage.storeCredential).not.toHaveBeenCalled();
+    });
+
+    it('refuses the answer to another page, and a key that has not asked for a PIN', async () => {
+      const refused = [
+        { origin: 'https://evil.example' },
+        { origin, rpId: 'evil.example' },
+        { origin, verified: false },
+      ];
+      for (const answer of refused) {
+        const result = await verify(new Passkey().register(SAMPLE_CHALLENGE, answer));
+        expect(result.verified).toBe(false);
+      }
+      expect(storage.storeCredential).not.toHaveBeenCalled();
+    });
+
+    it('refuses what it cannot read', async () => {
+      const body = new Passkey().register(SAMPLE_CHALLENGE, { origin });
+      for (const change of [
+        { clientDataJSON: '' },
+        { clientDataJSON: 'bnVsbA' },
+        { attestationObject: '' },
+        { attestationObject: body.response.response.attestationObject.slice(0, 200) },
+      ]) {
+        const response = { ...body.response.response, ...change };
+        const result = await verify({ ...body, response: { ...body.response, response } });
+        expect(result.verified).toBe(false);
+      }
     });
   });
 
@@ -190,7 +233,7 @@ describe('WebAuthnManager', () => {
 
       expect(opts.rpId).toBe('localhost');
       expect(opts.timeout).toBe(60000);
-      expect(opts.userVerification).toBe('preferred');
+      expect(opts.userVerification).toBe('required');
     });
 
     it('stores the authentication challenge', async () => {
@@ -228,34 +271,73 @@ describe('WebAuthnManager', () => {
   // ── Verify Authentication ──────────────────────────────────────
 
   describe('verifyAuthentication', () => {
-    const fakeResponse = {
-      id: 'cred-id-abc',
-      rawId: 'cred-id-abc',
-      type: 'public-key',
-      response: {
-        clientDataJSON: '',
-        authenticatorData: '',
-        signature: '',
-      },
-    };
+    const origin = 'https://localhost';
+    const challenge = { ...SAMPLE_CHALLENGE, type: 'authentication' as const, user_id: null };
+    const verify = (body: ReturnType<Passkey['signIn']>) =>
+      mgr.verifyAuthentication(body.challenge, body.response);
+
+    /** A passkey that `user-1` has registered. */
+    async function registered(alg?: 'ES256' | 'RS256'): Promise<Passkey> {
+      const passkey = new Passkey(alg);
+      storage.takeChallenge.mockResolvedValueOnce(SAMPLE_CHALLENGE);
+      const body = passkey.register(SAMPLE_CHALLENGE, { origin });
+      await mgr.verifyRegistration('user-1', body.challenge, body.response);
+      const [credential] = storage.storeCredential.mock.lastCall!;
+      storage.getCredential.mockResolvedValue(credential);
+      storage.takeChallenge.mockResolvedValue(challenge);
+      return passkey;
+    }
+
+    it.each(['ES256', 'RS256'] as const)('says whose %s key has signed', async (alg) => {
+      const passkey = await registered(alg);
+      const result = await verify(passkey.signIn(challenge, { origin }));
+      expect(result).toEqual({ verified: true, credentialId: passkey.id, userId: 'user-1' });
+      expect(storage.takeChallenge).toHaveBeenLastCalledWith(challenge.challenge, 'authentication');
+      expect(storage.updateCounter).toHaveBeenCalledWith(passkey.id, 1);
+    });
 
     it('returns verified: false when challenge not found', async () => {
-      storage.getChallenge.mockResolvedValue(null);
-
-      const result = await mgr.verifyAuthentication('bad-challenge', fakeResponse);
-      expect(result.verified).toBe(false);
+      const passkey = await registered();
+      storage.takeChallenge.mockResolvedValue(null);
+      expect(await verify(passkey.signIn(challenge, { origin }))).toEqual({ verified: false });
     });
 
     it('returns verified: false when challenge is expired', async () => {
-      storage.getChallenge.mockResolvedValue({
-        ...SAMPLE_CHALLENGE,
-        type: 'authentication',
-        expires_at: Date.now() - 1000,
-      });
+      const passkey = await registered();
+      storage.takeChallenge.mockResolvedValue({ ...challenge, expires_at: Date.now() - 1000 });
+      expect(await verify(passkey.signIn(challenge, { origin }))).toEqual({ verified: false });
+    });
 
-      const result = await mgr.verifyAuthentication(SAMPLE_CHALLENGE.challenge, fakeResponse);
-      expect(result.verified).toBe(false);
-      expect(storage.deleteChallenge).toHaveBeenCalled();
+    it('refuses a challenge that was made for another user', async () => {
+      const passkey = await registered();
+      storage.takeChallenge.mockResolvedValue({ ...challenge, user_id: 'user-2' });
+      expect(await verify(passkey.signIn(challenge, { origin }))).toEqual({ verified: false });
+    });
+
+    it('refuses the signature of another key, a copied key and what it cannot read', async () => {
+      const passkey = await registered();
+      const other = new Passkey().signIn(challenge, { origin });
+      const own = passkey.signIn(challenge, { origin });
+      expect(await verify({ ...own, response: { ...other.response, id: passkey.id } })).toEqual({
+        verified: false,
+      });
+      expect(await verify(passkey.signIn(challenge, { origin, verified: false }))).toEqual({
+        verified: false,
+      });
+      expect(
+        await verify({
+          ...own,
+          response: { ...own.response, response: { ...own.response.response, clientDataJSON: '' } },
+        })
+      ).toEqual({ verified: false });
+
+      // A counter that goes back means that the key exists twice
+      storage.getCredential.mockResolvedValue({
+        ...(await storage.getCredential()),
+        counter: 7,
+      });
+      passkey.counter = 3;
+      expect(await verify(passkey.signIn(challenge, { origin }))).toEqual({ verified: false });
     });
   });
 

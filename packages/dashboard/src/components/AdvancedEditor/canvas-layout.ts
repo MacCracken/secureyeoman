@@ -1,5 +1,5 @@
-import type { Node, Viewport } from 'reactflow';
-import type { CanvasWidgetData } from './CanvasWidget';
+import type { Viewport } from '@xyflow/react';
+import type { CanvasNode, CanvasWidgetData } from './CanvasWidget';
 
 export const CANVAS_STORAGE_KEY = 'canvas:workspace';
 export const CANVAS_LAYOUTS_KEY = 'canvas:layouts';
@@ -7,7 +7,7 @@ export const CANVAS_ACTIVE_LAYOUT_KEY = 'canvas:activeLayout';
 
 export interface CanvasLayout {
   version: 1;
-  nodes: Node<CanvasWidgetData>[];
+  nodes: CanvasNode[];
   viewport: Viewport;
 }
 
@@ -124,7 +124,7 @@ function presetNode(
   y: number,
   w: number,
   h: number
-): Node<CanvasWidgetData> {
+): CanvasNode {
   return {
     id,
     type,

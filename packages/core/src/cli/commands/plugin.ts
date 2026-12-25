@@ -6,9 +6,12 @@
  */
 
 import { existsSync, readdirSync, statSync, copyFileSync, unlinkSync } from 'node:fs';
-import { resolve, join, basename } from 'node:path';
+import { resolve, join, basename, dirname } from 'node:path';
 import type { Command, CommandContext } from '../router.js';
 import { extractFlag, extractBoolFlag, formatTable } from '../utils.js';
+import { PluginLoader } from '../../integrations/plugin-loader.js';
+import { createNoopLogger } from '../../logging/logger.js';
+import { errorToString } from '../../utils/errors.js';
 
 const USAGE = `
 Usage: secureyeoman plugin <action> [options]
@@ -21,7 +24,7 @@ Actions:
 
 Options:
       --dir <path>   Plugin directory (default: INTEGRATION_PLUGIN_DIR env var)
-      --json         Output raw JSON
+      --json         Output raw JSON (list, info)
   -h, --help         Show this help
 
 Environment:
@@ -29,7 +32,12 @@ Environment:
 `;
 
 interface PluginEntry {
+  /** What the plugin exports, or the name of its file when the server cannot load it. */
   platform: string;
+  /** The name of the file without its extension, or of the directory. */
+  name: string;
+  /** Why the server cannot load it. */
+  error?: string;
   file: string;
   path: string;
 }
@@ -38,7 +46,17 @@ function resolvePluginDir(dirFlag: string | undefined): string | undefined {
   return dirFlag ?? process.env.INTEGRATION_PLUGIN_DIR;
 }
 
-function scanPlugins(pluginDir: string): { entries: PluginEntry[]; errors: string[] } {
+async function readPlugin(name: string, file: string, path: string): Promise<PluginEntry> {
+  try {
+    return { platform: await loadPlatform(path), name, file, path };
+  } catch (err) {
+    return { platform: name, name, error: errorToString(err), file, path };
+  }
+}
+
+async function scanPlugins(
+  pluginDir: string
+): Promise<{ entries: PluginEntry[]; errors: string[] }> {
   const entries: PluginEntry[] = [];
   const errors: string[] = [];
 
@@ -54,28 +72,25 @@ function scanPlugins(pluginDir: string): { entries: PluginEntry[]; errors: strin
     if (stat.isDirectory()) {
       const indexPath = join(fullPath, 'index.js');
       if (!existsSync(indexPath)) continue;
-      // Try to infer platform from directory name; actual name resolved on import
-      entries.push({ platform: file, file: 'index.js', path: indexPath });
+      entries.push(await readPlugin(file, 'index.js', indexPath));
       continue;
     }
 
     if (!file.endsWith('.js') && !file.endsWith('.mjs')) continue;
-    // Platform name inferred from filename (without extension) until we import it
-    const platform = file.replace(/\.(m?js)$/, '');
-    entries.push({ platform, file, path: fullPath });
+    entries.push(await readPlugin(file.replace(/\.(m?js)$/, ''), file, fullPath));
   }
 
   return { entries, errors };
 }
 
-async function loadPlatform(pluginPath: string): Promise<string | undefined> {
-  try {
-    const mod = (await import(pluginPath)) as Record<string, unknown>;
-    if (typeof mod.platform === 'string' && mod.platform) return mod.platform;
-  } catch {
-    // Ignore import errors; return undefined
-  }
-  return undefined;
+/** Load the plugin with the same checks as the server. Throws when it is not valid. */
+async function loadPlatform(pluginPath: string): Promise<string> {
+  const loader = new PluginLoader({ pluginDir: dirname(pluginPath), logger: createNoopLogger() });
+  return (await loader.loadPlugin(pluginPath)).platform;
+}
+
+function findPlugin(entries: PluginEntry[], name: string): PluginEntry | undefined {
+  return entries.find((e) => e.platform === name) ?? entries.find((e) => e.name === name);
 }
 
 export const pluginCommand: Command = {
@@ -135,7 +150,7 @@ async function listPlugins(
   }
 
   const dir = resolve(pluginDir);
-  const { entries, errors } = scanPlugins(dir);
+  const { entries, errors } = await scanPlugins(dir);
 
   if (errors.length > 0) {
     ctx.stderr.write(`${errors.join('\n')}\n`);
@@ -180,28 +195,25 @@ async function infoPlugin(
   }
 
   const dir = resolve(pluginDir);
-  const { entries, errors } = scanPlugins(dir);
+  const { entries, errors } = await scanPlugins(dir);
 
   if (errors.length > 0) {
     ctx.stderr.write(`${errors.join('\n')}\n`);
     return 1;
   }
 
-  // Match by filename-inferred name or actual exported platform
-  const entry = entries.find((e) => e.platform === platform);
+  const entry = findPlugin(entries, platform);
   if (!entry) {
     ctx.stderr.write(`Plugin not found: ${platform}\n`);
     return 1;
   }
 
-  // Try to load actual exported platform name
-  const actualPlatform = await loadPlatform(entry.path);
-
   const info = {
-    platform: actualPlatform ?? entry.platform,
+    platform: entry.platform,
     file: entry.file,
     path: entry.path,
-    loadable: actualPlatform !== undefined,
+    loadable: entry.error === undefined,
+    error: entry.error,
   };
 
   if (json) {
@@ -214,6 +226,7 @@ async function infoPlugin(
   ctx.stdout.write(`  File:      ${info.file}\n`);
   ctx.stdout.write(`  Path:      ${info.path}\n`);
   ctx.stdout.write(`  Loadable:  ${String(info.loadable)}\n`);
+  if (info.error) ctx.stdout.write(`  Error:     ${info.error}\n`);
   ctx.stdout.write('\n');
   return 0;
 }
@@ -253,11 +266,11 @@ async function addPlugin(
   }
 
   // Validate plugin exports before installing
-  const actualPlatform = await loadPlatform(resolvedSource);
-  if (!actualPlatform) {
-    ctx.stderr.write(
-      `Invalid plugin: ${fileName} must export a "platform" string and "createIntegration" function.\n`
-    );
+  let actualPlatform: string;
+  try {
+    actualPlatform = await loadPlatform(resolvedSource);
+  } catch (err) {
+    ctx.stderr.write(`Invalid plugin: ${errorToString(err)}\n`);
     return 1;
   }
 
@@ -292,21 +305,21 @@ async function removePlugin(
   }
 
   const dir = resolve(pluginDir);
-  const { entries, errors } = scanPlugins(dir);
+  const { entries, errors } = await scanPlugins(dir);
 
   if (errors.length > 0) {
     ctx.stderr.write(`${errors.join('\n')}\n`);
     return 1;
   }
 
-  const entry = entries.find((e) => e.platform === platform);
+  const entry = findPlugin(entries, platform);
   if (!entry) {
     ctx.stderr.write(`Plugin not found: ${platform}\n`);
     return 1;
   }
 
   unlinkSync(entry.path);
-  ctx.stdout.write(`Plugin removed: ${platform} (${entry.file})\n`);
+  ctx.stdout.write(`Plugin removed: ${platform} (${entry.path})\n`);
   ctx.stdout.write('Restart the server for the change to take effect.\n');
   return 0;
 }

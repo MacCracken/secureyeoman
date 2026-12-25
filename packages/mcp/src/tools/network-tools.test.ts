@@ -11,6 +11,28 @@ import {
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
 
+// ─── Mocks ───────────────────────────────────────────────────────────────────
+
+type ExecFileCallback = (err: Error | null, stdout: string, stderr: string) => void;
+
+// execFile is mocked so tests never spawn real processes
+const mockExecFile = vi.hoisted(() => vi.fn());
+vi.mock('node:child_process', () => ({ execFile: mockExecFile }));
+vi.mock('ssh2', () => ({
+  Client: vi.fn().mockImplementation(() => ({
+    on: vi.fn(),
+    connect: vi.fn(),
+    end: vi.fn(),
+  })),
+}));
+
+function execFileYields(err: Error | null, stdout: string, stderr: string): void {
+  // The callback comes last, with or without an options argument before it.
+  mockExecFile.mockImplementation((...args: unknown[]) => {
+    (args.at(-1) as ExecFileCallback)(err, stdout, stderr);
+  });
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 interface ToolEntry {
@@ -271,18 +293,7 @@ describe('subnetMaskToWildcard', () => {
 
 describe('registerNetworkTools — disabled mode', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          cb(null, '', '');
-        }
-      ),
-    }));
+    execFileYields(null, '', '');
   });
 
   afterEach(() => {
@@ -294,7 +305,7 @@ describe('registerNetworkTools — disabled mode', () => {
     const config = makeConfig({ exposeNetworkTools: false });
     await registerNetworkTools(server, config, noopMiddleware());
 
-    // Tools are registered (so the manifest is complete) even when disabled
+    // Tools are registered even when disabled
     const tool = getRegistered(server);
     expect('subnet_calculator' in tool).toBe(true);
     expect('nvd_cve_search' in tool).toBe(true);
@@ -307,19 +318,7 @@ describe('registerNetworkTools — disabled mode', () => {
 
 describe('registerNetworkTools — enabled mode', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          // Simulate tshark availability for `which tshark`
-          cb(null, '/usr/bin/tshark', '');
-        }
-      ),
-    }));
+    execFileYields(null, '/usr/bin/tshark', '');
   });
 
   afterEach(() => {
@@ -382,18 +381,7 @@ describe('registerNetworkTools — enabled mode', () => {
 
 describe('subnet_calculator tool handler', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          cb(null, '/usr/bin/tshark', '');
-        }
-      ),
-    }));
+    execFileYields(null, '/usr/bin/tshark', '');
   });
 
   afterEach(() => {
@@ -426,18 +414,7 @@ describe('subnet_calculator tool handler', () => {
 
 describe('wildcard_mask_calc tool handler', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          cb(null, '/usr/bin/tshark', '');
-        }
-      ),
-    }));
+    execFileYields(null, '/usr/bin/tshark', '');
   });
 
   afterEach(() => {
@@ -459,26 +436,7 @@ describe('wildcard_mask_calc tool handler', () => {
 
 describe('network scope enforcement', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          cb(null, '/usr/bin/tshark', '');
-        }
-      ),
-    }));
-    // Mock ssh2 dynamic import
-    vi.mock('ssh2', () => ({
-      Client: vi.fn().mockImplementation(() => ({
-        on: vi.fn(),
-        connect: vi.fn(),
-        end: vi.fn(),
-      })),
-    }));
+    execFileYields(null, '/usr/bin/tshark', '');
   });
 
   afterEach(() => {
@@ -528,18 +486,7 @@ describe('network scope enforcement', () => {
 
 describe('netbox_devices_list — missing config', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          cb(null, '/usr/bin/tshark', '');
-        }
-      ),
-    }));
+    execFileYields(null, '/usr/bin/tshark', '');
   });
 
   afterEach(() => {
@@ -562,18 +509,7 @@ describe('netbox_devices_list — missing config', () => {
 
 describe('pcap tools — tshark unavailable', () => {
   beforeEach(() => {
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: Error, stdout: string, stderr: string) => void
-        ) => {
-          cb(new Error('not found'), '', 'tshark: command not found');
-        }
-      ),
-    }));
+    execFileYields(new Error('not found'), '', 'tshark: command not found');
   });
 
   afterEach(() => {

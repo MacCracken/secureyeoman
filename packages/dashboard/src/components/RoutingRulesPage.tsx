@@ -33,6 +33,7 @@ import {
   fetchPersonalities,
   type RoutingRule,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 type ActionType = RoutingRule['actionType'];
 type Direction = RoutingRule['triggerDirection'];
@@ -111,21 +112,19 @@ function formToRule(
   };
 }
 
-// Rules served by the Rust gateway keep their trigger/action in `condition` /
-// `action` JSON and lack the flat fields: fall back to the form defaults.
 function ruleToForm(r: RoutingRule): RuleFormState {
   return {
     name: r.name,
-    description: r.description ?? '',
+    description: r.description,
     enabled: r.enabled,
     priority: r.priority,
-    triggerPlatforms: (r.triggerPlatforms ?? []).join(', '),
-    triggerIntegrationIds: (r.triggerIntegrationIds ?? []).join(', '),
+    triggerPlatforms: r.triggerPlatforms.join(', '),
+    triggerIntegrationIds: r.triggerIntegrationIds.join(', '),
     triggerChatIdPattern: r.triggerChatIdPattern ?? '',
     triggerSenderIdPattern: r.triggerSenderIdPattern ?? '',
     triggerKeywordPattern: r.triggerKeywordPattern ?? '',
-    triggerDirection: r.triggerDirection ?? EMPTY_FORM.triggerDirection,
-    actionType: r.actionType ?? EMPTY_FORM.actionType,
+    triggerDirection: r.triggerDirection,
+    actionType: r.actionType,
     actionTargetIntegrationId: r.actionTargetIntegrationId ?? '',
     actionTargetChatId: r.actionTargetChatId ?? '',
     actionPersonalityId: r.actionPersonalityId ?? '',
@@ -140,32 +139,42 @@ export function RoutingRulesPage() {
   const [form, setForm] = useState(EMPTY_FORM);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [testParams, setTestParams] = useState({ platform: '', text: '' });
-  const [testResult, setTestResult] = useState<{ matched: boolean; reason?: string } | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: rulesError,
+  } = useQuery({
     queryKey: ['routing-rules'],
-    queryFn: () => fetchRoutingRules({ limit: 200 }),
+    // The most that one request returns
+    queryFn: () => fetchRoutingRules({ limit: 100 }),
   });
 
-  const { data: integrationsData } = useQuery({
+  const { data: integrationsData, error: integrationsError } = useQuery({
     queryKey: ['integrations'],
     queryFn: () => fetchIntegrations(),
   });
 
-  const { data: personalitiesData } = useQuery({
+  const { data: personalitiesData, error: personalitiesError } = useQuery({
     queryKey: ['personalities'],
     queryFn: () => fetchPersonalities(),
   });
 
   const rules = data?.rules ?? [];
+  const hiddenCount = (data?.total ?? 0) - rules.length;
   const integrations = integrationsData?.integrations ?? [];
   const personalities = personalitiesData?.personalities ?? [];
+
+  /** Close the form of a saved rule, unless another one was opened meanwhile. */
+  const closeForm = (id: string) => {
+    setEditingId((open) => (open === id ? null : open));
+  };
 
   const createMutation = useMutation({
     mutationFn: (d: Parameters<typeof createRoutingRule>[0]) => createRoutingRule(d),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['routing-rules'] });
-      setEditingId(null);
+      closeForm('new');
     },
   });
 
@@ -179,9 +188,9 @@ export function RoutingRulesPage() {
         Omit<RoutingRule, 'id' | 'matchCount' | 'lastMatchedAt' | 'createdAt' | 'updatedAt'>
       >;
     }) => updateRoutingRule(id, d),
-    onSuccess: () => {
+    onSuccess: (_, { id }) => {
       void qc.invalidateQueries({ queryKey: ['routing-rules'] });
-      setEditingId(null);
+      closeForm(id);
     },
   });
 
@@ -197,12 +206,14 @@ export function RoutingRulesPage() {
   });
 
   const testMutation = useMutation({
-    mutationFn: ({ id, params }: { id: string; params: { platform: string; text: string } }) =>
-      testRoutingRule(id, { platform: params.platform, text: params.text, direction: 'inbound' }),
-    onSuccess: (data) => {
-      setTestResult({ matched: data.matched, reason: data.reason });
-    },
+    mutationFn: ({ rule, params }: { rule: RoutingRule; params: typeof testParams }) =>
+      testRoutingRule(rule.id, {
+        platform: params.platform,
+        text: params.text,
+        direction: rule.triggerDirection === 'outbound' ? 'outbound' : 'inbound',
+      }),
   });
+  const testResult = testMutation.data;
 
   const handleSubmit = () => {
     if (!form.name.trim()) return;
@@ -214,14 +225,17 @@ export function RoutingRulesPage() {
     }
   };
 
-  const startEdit = (rule: RoutingRule) => {
-    setForm(ruleToForm(rule));
-    setEditingId(rule.id);
+  const openForm = (id: string, values: RuleFormState) => {
+    createMutation.reset();
+    updateMutation.reset();
+    setForm(values);
+    setEditingId(id);
   };
 
-  const startNew = () => {
-    setForm(EMPTY_FORM);
-    setEditingId('new');
+  // A test result belongs to the rule it was made for
+  const toggleExpanded = (id: string) => {
+    testMutation.reset();
+    setExpandedId(expandedId === id ? null : id);
   };
 
   const setField = <K extends keyof RuleFormState>(key: K, value: RuleFormState[K]) => {
@@ -243,13 +257,19 @@ export function RoutingRulesPage() {
           </div>
         </div>
         <button
-          onClick={startNew}
+          onClick={() => {
+            openForm('new', EMPTY_FORM);
+          }}
           className="btn btn-ghost flex items-center gap-2 text-sm px-4 py-2"
         >
           <Plus className="w-4 h-4" />
           New Rule
         </button>
       </div>
+
+      <p className="text-xs text-muted-foreground">
+        This server stores and tests rules, but does not apply them to messages yet.
+      </p>
 
       {/* Rule form (create/edit) */}
       {editingId !== null && (
@@ -262,27 +282,27 @@ export function RoutingRulesPage() {
             name: p.name,
             enabled: p.isActive,
           }))}
+          integrationsError={integrationsError}
+          personalitiesError={personalitiesError}
           onSubmit={handleSubmit}
           onCancel={() => {
             setEditingId(null);
           }}
           isNew={editingId === 'new'}
           isPending={createMutation.isPending || updateMutation.isPending}
-          error={
-            createMutation.error instanceof Error
-              ? createMutation.error.message
-              : updateMutation.error instanceof Error
-                ? updateMutation.error.message
-                : null
-          }
+          error={createMutation.error ?? updateMutation.error}
         />
       )}
+
+      <ErrorNote error={toggleMutation.error} prefix="Could not change the rule" />
+      <ErrorNote error={deleteMutation.error} prefix="Could not delete the rule" />
+      <ErrorNote error={rulesError} prefix="Could not load the rules" />
 
       {/* Rule list */}
       {isLoading && (
         <div className="text-sm text-muted-foreground text-center py-8">Loading rules…</div>
       )}
-      {!isLoading && rules.length === 0 && editingId === null && (
+      {data && rules.length === 0 && editingId === null && (
         <div className="text-sm text-muted-foreground text-center py-12 border border-dashed border-border rounded-lg">
           No routing rules yet. Click <strong>New Rule</strong> to create one.
         </div>
@@ -327,7 +347,7 @@ export function RoutingRulesPage() {
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     onClick={() => {
-                      startEdit(rule);
+                      openForm(rule.id, ruleToForm(rule));
                       setExpandedId(null);
                     }}
                     className="p-1.5 rounded-sm hover:bg-muted text-muted-foreground"
@@ -337,7 +357,7 @@ export function RoutingRulesPage() {
                   </button>
                   <button
                     onClick={() => {
-                      setExpandedId(isExpanded ? null : rule.id);
+                      toggleExpanded(rule.id);
                     }}
                     className="p-1.5 rounded-sm hover:bg-muted text-muted-foreground"
                     title="Test"
@@ -357,8 +377,10 @@ export function RoutingRulesPage() {
                   </button>
                   <button
                     onClick={() => {
-                      setExpandedId(isExpanded ? null : rule.id);
+                      toggleExpanded(rule.id);
                     }}
+                    aria-label={isExpanded ? 'Collapse' : 'Expand'}
+                    aria-expanded={isExpanded}
                     className="p-1.5 rounded-sm hover:bg-muted text-muted-foreground"
                   >
                     {isExpanded ? (
@@ -397,8 +419,7 @@ export function RoutingRulesPage() {
                     />
                     <button
                       onClick={() => {
-                        setTestResult(null);
-                        testMutation.mutate({ id: rule.id, params: testParams });
+                        testMutation.mutate({ rule, params: testParams });
                       }}
                       disabled={!testParams.platform || testMutation.isPending}
                       className="px-3 py-1.5 rounded-sm bg-primary text-primary-foreground text-xs font-medium disabled:opacity-50 flex items-center gap-1.5"
@@ -412,6 +433,7 @@ export function RoutingRulesPage() {
                     </button>
                   </div>
 
+                  <ErrorNote error={testMutation.error} prefix="Could not test the rule" />
                   {testResult && (
                     <div
                       className={`flex items-center gap-2 text-sm rounded p-2 ${
@@ -438,7 +460,7 @@ export function RoutingRulesPage() {
                     <dt>Direction</dt>
                     <dd>{rule.triggerDirection}</dd>
                     <dt>Platforms</dt>
-                    <dd>{(rule.triggerPlatforms ?? []).join(', ') || 'any'}</dd>
+                    <dd>{rule.triggerPlatforms.join(', ') || 'any'}</dd>
                     <dt>Action</dt>
                     <dd>{rule.actionType}</dd>
                     {rule.triggerKeywordPattern && (
@@ -462,6 +484,11 @@ export function RoutingRulesPage() {
           );
         })}
       </div>
+      {hiddenCount > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {hiddenCount} more rules with a lower priority are not shown.
+        </p>
+      )}
     </div>
   );
 }
@@ -473,11 +500,13 @@ interface RuleFormProps {
   setField: <K extends keyof RuleFormState>(key: K, value: RuleFormState[K]) => void;
   integrations: { id: string; displayName: string; platform: string }[];
   personalities: { id: string; name: string; enabled: boolean }[];
+  integrationsError: Error | null;
+  personalitiesError: Error | null;
   onSubmit: () => void;
   onCancel: () => void;
   isNew: boolean;
   isPending: boolean;
-  error: string | null;
+  error: Error | null;
 }
 
 function RuleForm({
@@ -485,6 +514,8 @@ function RuleForm({
   setField,
   integrations,
   personalities,
+  integrationsError,
+  personalitiesError,
   onSubmit,
   onCancel,
   isNew,
@@ -665,6 +696,7 @@ function RuleForm({
                     </option>
                   ))}
                 </select>
+                <ErrorNote error={integrationsError} prefix="Could not load the integrations" />
               </div>
               <div>
                 <label className={labelClass}>Target Chat ID</label>
@@ -699,6 +731,7 @@ function RuleForm({
                   </option>
                 ))}
               </select>
+              <ErrorNote error={personalitiesError} prefix="Could not load the personalities" />
             </div>
           )}
 
@@ -739,7 +772,7 @@ function RuleForm({
       </div>
 
       {/* Footer */}
-      {error && <p className="text-xs text-destructive">{error}</p>}
+      <ErrorNote error={error} />
 
       <div className="flex items-center justify-between">
         <label className="flex items-center gap-2 text-sm cursor-pointer">

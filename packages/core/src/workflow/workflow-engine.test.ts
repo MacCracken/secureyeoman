@@ -17,10 +17,8 @@ import type {
 } from '@secureyeoman/shared';
 import type { SecureLogger } from '../logging/logger.js';
 
-const mockExecFileSync = vi.fn();
-vi.mock('node:child_process', () => ({
-  execFileSync: (...args: unknown[]) => mockExecFileSync(...args),
-}));
+const execute = vi.fn();
+const executionManager = { execute };
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -142,6 +140,10 @@ function makeEngine(
     cicdConfig?: unknown;
     alertManager?: unknown;
     councilManager?: unknown;
+    auditChain?: unknown;
+    executionManager?: unknown;
+    mcpClient?: unknown;
+    brainManager?: unknown;
   } = {}
 ): WorkflowEngine {
   return new WorkflowEngine({
@@ -158,6 +160,10 @@ function makeEngine(
     cicdConfig: (opts.cicdConfig ?? null) as never,
     alertManager: (opts.alertManager ?? null) as never,
     councilManager: (opts.councilManager ?? null) as never,
+    auditChain: (opts.auditChain ?? null) as never,
+    executionManager: (opts.executionManager ?? null) as never,
+    mcpClient: (opts.mcpClient ?? null) as never,
+    brainManager: (opts.brainManager ?? null) as never,
   });
 }
 
@@ -360,60 +366,213 @@ describe('WorkflowEngine.execute — step dispatch: condition', () => {
   });
 });
 
-describe('WorkflowEngine.execute — step dispatch: resource', () => {
-  it('logs resource step and returns resourceType + data', async () => {
+describe('WorkflowEngine.execute — the branches of a condition', () => {
+  const run = async (expression: string, more: WorkflowStep[] = []) => {
     const storage = makeStorage();
-    const logger = makeLogger();
-    const engine = makeEngine({ storage, logger });
-    const run = makeRun({ input: { data: 'payload' } });
+    const say = (id: string, dependsOn: string[], extra: Partial<WorkflowStep> = {}) =>
+      makeStep({ id, dependsOn, config: { outputTemplate: id }, ...extra });
+    const steps = [
+      makeStep({
+        id: 'check',
+        type: 'condition',
+        config: { expression, trueBranchStepId: 'yes', falseBranchStepId: 'no' },
+      }),
+      say('yes', ['check']),
+      say('no', ['check']),
+      say('after-yes', ['yes']),
+      say('after-no', ['no']),
+      say('at-the-end', ['after-yes', 'after-no']),
+      ...more,
+    ];
+    await makeEngine({ storage }).execute(makeRun({ input: { n: 1 } }), makeDefinition(steps));
+    const ended = vi.mocked(storage.updateRun).mock.lastCall![1];
+    expect(ended.status).toBe('completed');
+    return steps.map(({ id }) => id).filter((id) => ended.output![id] === id);
+  };
 
-    const step = makeStep({
-      id: 'save',
-      type: 'resource',
-      config: { resourceType: 'memory', dataTemplate: '{{input.data}}' },
+  it('goes on with one of them, and what follows only the other is left out', async () => {
+    expect(await run('input.n == 1')).toEqual(['yes', 'after-yes', 'at-the-end']);
+    expect(await run('input.n == 2')).toEqual(['no', 'after-no', 'at-the-end']);
+  });
+
+  it('goes on with neither when the condition itself is left out', async () => {
+    const outer = (expression: string) =>
+      makeStep({
+        id: 'outer',
+        type: 'condition',
+        config: { expression, falseBranchStepId: 'inner' },
+      });
+    const inner = makeStep({
+      id: 'inner',
+      type: 'condition',
+      dependsOn: ['outer'],
+      config: { expression: 'true', trueBranchStepId: 'deep' },
     });
+    const deep = makeStep({ id: 'deep', dependsOn: ['inner'], config: { outputTemplate: 'deep' } });
+    expect(await run('true', [outer('input.n == 2'), inner, deep])).toContain('deep');
+    expect(await run('true', [outer('input.n == 1'), inner, deep])).not.toContain('deep');
+  });
+});
 
-    await engine.execute(run, makeDefinition([step]));
+describe('WorkflowEngine.execute — a cancelled run', () => {
+  it('ends the work of its agent, retries nothing and starts no further step', async () => {
+    const storage = makeStorage();
+    const delegate = vi.fn((_params: unknown, { signal }: { signal: AbortSignal }) => {
+      queueMicrotask(() => engine.cancel('run-1'));
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason as Error));
+      });
+    });
+    const engine: WorkflowEngine = makeEngine({ storage, subAgentManager: { delegate } });
+    const steps = [
+      makeStep({
+        id: 'a',
+        type: 'agent',
+        onError: 'continue',
+        retryPolicy: { maxAttempts: 3, backoffMs: 1 },
+      }),
+      makeStep({ id: 'b', dependsOn: ['a'], config: { outputTemplate: 'x' } }),
+    ];
+    await engine.execute(makeRun(), makeDefinition(steps));
+    expect(delegate).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(storage.createStepRun).mock.calls.map(([, id]) => id)).toEqual(['a']);
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
+      'run-1',
+      expect.objectContaining({ status: 'cancelled' })
+    );
+  });
 
-    expect(logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ resourceType: 'memory' }),
-      'Workflow resource step'
+  it('ends a loop whose steps wait for nothing', async () => {
+    const storage = makeStorage();
+    const engine = makeEngine({ storage });
+    const config = { maxIterations: 100_000, bodyTemplate: 'again' };
+    setTimeout(() => engine.cancel('run-1'), 20);
+    await engine.execute(makeRun(), makeDefinition([makeStep({ id: 'a', type: 'loop', config })]));
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
+      'run-1',
+      expect.objectContaining({ status: 'cancelled' })
     );
-    expect(storage.updateRun).toHaveBeenCalledWith(
-      run.id,
-      expect.objectContaining({ status: 'completed' })
+  });
+
+  it('does nothing when it was cancelled before it began', async () => {
+    const storage = makeStorage();
+    vi.mocked(storage.updateRun).mockResolvedValue(null);
+    await makeEngine({ storage }).execute(makeRun(), makeDefinition([makeStep()]));
+    expect(storage.createStepRun).not.toHaveBeenCalled();
+  });
+});
+
+describe('WorkflowEngine.execute — step dispatch: resource', () => {
+  const brainManager = {
+    remember: vi.fn().mockResolvedValue({ id: 'mem-1' }),
+    learn: vi.fn().mockResolvedValue({ id: 'kn-1' }),
+  };
+  const save = async (config: Record<string, unknown>, input: Record<string, unknown>) => {
+    vi.clearAllMocks();
+    const storage = makeStorage();
+    const step = makeStep({ id: 'save', type: 'resource', name: 'Save it', config });
+    await makeEngine({ storage, brainManager }).execute(makeRun({ input }), makeDefinition([step]));
+    return vi.mocked(storage.updateRun).mock.lastCall?.[1];
+  };
+
+  it('remembers a text', async () => {
+    const run = await save(
+      { resourceType: 'memory', dataTemplate: '{{input.data}}' },
+      { data: 'payload' }
     );
+    expect(brainManager.remember).toHaveBeenCalledWith(
+      'semantic',
+      'payload',
+      'workflow:wf-1',
+      {},
+      undefined,
+      undefined
+    );
+    expect(run).toMatchObject({
+      status: 'completed',
+      output: { save: { resourceType: 'memory', id: 'mem-1', data: 'payload' } },
+    });
+  });
+
+  it('learns what a JSON template holds, whatever characters are filled in', async () => {
+    const data = 'He said "yes"\nand left';
+    await save(
+      {
+        resourceType: 'knowledge',
+        dataTemplate: '{"title": "About {{input.who}}", "content": "{{input.data}}"}',
+      },
+      { who: 'him', data }
+    );
+    expect(brainManager.learn).toHaveBeenCalledWith(
+      'About him',
+      data,
+      'workflow:wf-1',
+      undefined,
+      undefined
+    );
+  });
+
+  it.each([
+    [{ resourceType: 'memory', dataTemplate: '{{input.data}}' }, 'nothing to store'],
+    [{ resourceType: 'file', dataTemplate: 'x' }, '"file"'],
+  ])('fails when it stores nothing', async (config, error) => {
+    expect(await save(config, {})).toMatchObject({
+      status: 'failed',
+      error: expect.stringContaining(error),
+    });
   });
 });
 
 describe('WorkflowEngine.execute — step dispatch: mcp/tool', () => {
-  it('warns that MCP is not wired and returns null output', async () => {
+  const mcpClient = {
+    getAllTools: () => [{ name: 'my_tool', serverId: 'srv-1', serverName: 'Mine' }],
+    getSwitches: async () => ({}),
+    callTool: vi.fn(),
+  };
+  const call = async (config: Record<string, unknown>, client: unknown = mcpClient) => {
     const storage = makeStorage();
-    const logger = makeLogger();
-    const engine = makeEngine({ storage, logger });
+    const step = makeStep({ id: 'call', type: 'tool', config });
+    const run = makeRun({ input: { list: [1, 2], who: 'me' } });
+    await makeEngine({ storage, mcpClient: client }).execute(run, makeDefinition([step]));
+    return vi.mocked(storage.updateRun).mock.lastCall?.[1];
+  };
 
-    const step = makeStep({ id: 'mcp1', type: 'mcp', config: {} });
-    await engine.execute(makeRun(), makeDefinition([step]));
-
-    expect(logger.warn).toHaveBeenCalledWith(
-      expect.any(Object),
-      'MCP tool step not wired to mcpClientManager'
-    );
-    expect(storage.updateRun).toHaveBeenCalledWith(
-      'run-1',
-      expect.objectContaining({ status: 'completed' })
-    );
+  beforeEach(() => {
+    mcpClient.callTool.mockReset();
   });
 
-  it('tool type also warns and returns null', async () => {
-    const storage = makeStorage();
-    const logger = makeLogger();
-    const engine = makeEngine({ storage, logger });
+  it('calls the tool and hands on what it answers', async () => {
+    mcpClient.callTool.mockResolvedValue({ content: [{ type: 'text', text: '{"count":2}' }] });
+    const toolArgs = { items: '{{input.list}}', note: 'for {{input.who}}' };
+    const run = await call({ toolName: 'my_tool', toolArgs });
+    expect(mcpClient.callTool).toHaveBeenCalledWith('srv-1', 'my_tool', {
+      items: [1, 2],
+      note: 'for me',
+    });
+    expect(run).toMatchObject({ status: 'completed', output: { call: { count: 2 } } });
+  });
 
-    const step = makeStep({ id: 'tool1', type: 'tool', config: {} });
-    await engine.execute(makeRun(), makeDefinition([step]));
+  it('fails when the tool fails', async () => {
+    mcpClient.callTool.mockResolvedValue({
+      isError: true,
+      content: [{ type: 'text', text: 'no such repository' }],
+    });
+    expect(await call({ toolName: 'my_tool' })).toMatchObject({
+      status: 'failed',
+      error: expect.stringContaining('no such repository'),
+    });
+  });
 
-    expect(logger.warn).toHaveBeenCalled();
+  it.each([
+    ['there is no such tool', { toolName: 'other' }, mcpClient, 'There is no MCP tool "other"'],
+    ['no tool is named', {}, mcpClient, 'toolName is required'],
+    ['there is no MCP', { toolName: 'my_tool' }, null, 'MCP is switched off'],
+  ])('fails when %s', async (_name, config, client, error) => {
+    expect(await call(config, client)).toMatchObject({
+      status: 'failed',
+      error: expect.stringContaining(error),
+    });
+    expect(mcpClient.callTool).not.toHaveBeenCalled();
   });
 });
 
@@ -452,7 +611,8 @@ describe('WorkflowEngine.execute — step dispatch: agent', () => {
     await engine.execute(run, makeDefinition([step]));
 
     expect(subAgentManager.delegate).toHaveBeenCalledWith(
-      expect.objectContaining({ profile: 'analyst', task: 'Research AI' })
+      expect.objectContaining({ profile: 'analyst', task: 'Research AI' }),
+      { signal: expect.any(AbortSignal) }
     );
     expect(storage.updateRun).toHaveBeenCalledWith(
       run.id,
@@ -500,7 +660,8 @@ describe('WorkflowEngine.execute — step dispatch: swarm', () => {
         templateId: 'research-team',
         task: 'build something',
         initiatedBy: 'workflow',
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(storage.updateRun).toHaveBeenCalledWith(
       run.id,
@@ -879,6 +1040,27 @@ describe('WorkflowEngine.execute — step dispatch: data_curation', () => {
     );
   });
 
+  it.each(['/etc', '../elsewhere', '/tmp/secureyeoman-datasets-2'])(
+    'fails when the data should go to %s',
+    async (outputDir) => {
+      const dataCurationManager = { curateDataset: vi.fn() };
+      const storage = makeStorage();
+      const engine = makeEngine({ storage, dataCurationManager });
+      const step = makeStep({ id: 'curate', type: 'data_curation', config: { outputDir } });
+
+      await engine.execute(makeRun(), makeDefinition([step]));
+
+      expect(dataCurationManager.curateDataset).not.toHaveBeenCalled();
+      expect(storage.updateRun).toHaveBeenCalledWith(
+        'run-1',
+        expect.objectContaining({
+          status: 'failed',
+          error: expect.stringContaining('must lie in /tmp/secureyeoman-datasets'),
+        })
+      );
+    }
+  );
+
   it('fails when dataCurationManager not available', async () => {
     const storage = makeStorage();
     const engine = makeEngine({ storage });
@@ -1122,7 +1304,7 @@ describe('WorkflowEngine.execute — step dispatch: human_approval', () => {
     expect(approvalManager.createRequest).toHaveBeenCalledWith(
       expect.objectContaining({ workflowRunId: 'run-1', stepId: 'approve' })
     );
-    expect(approvalManager.waitForDecision).toHaveBeenCalledWith('req-1');
+    expect(approvalManager.waitForDecision).toHaveBeenCalledWith('req-1', expect.any(AbortSignal));
     expect(storage.updateRun).toHaveBeenCalledWith(
       'run-1',
       expect.objectContaining({ status: 'completed' })
@@ -1430,38 +1612,94 @@ describe('WorkflowEngine.execute — outputSchemaMode', () => {
 
 // ─── CI/CD Step Types (Phase 90) ─────────────────────────────────────────────
 
+/** GitHub with one run of the job from before; `asked` are the single runs asked for. */
+function stubGitHub({ showsNewRuns = true } = {}) {
+  const runs = [{ id: 101, html_url: 'https://github.example/runs/101' }];
+  const started: unknown[] = [];
+  const asked: string[] = [];
+  const answer = (status: number, body: unknown = '') =>
+    new Response(status === 204 ? null : JSON.stringify(body), { status });
+  vi.stubGlobal('fetch', async (address: string, init?: RequestInit) => {
+    const { pathname } = new URL(address);
+    if (pathname.endsWith('/dispatches')) {
+      started.push(JSON.parse(String(init?.body)));
+      const id = 101 + started.length;
+      if (showsNewRuns) runs.unshift({ id, html_url: `https://github.example/runs/${id}` });
+      return answer(204);
+    }
+    if (pathname.endsWith('/ci.yml/runs')) return answer(200, { workflow_runs: runs });
+    asked.push(pathname);
+    if (pathname.endsWith('/404')) return answer(404);
+    return answer(200, { status: 'completed', conclusion: 'success', html_url: 'https://x' });
+  });
+  return { started, asked };
+}
+
+/** Without the waits in it. */
+async function runFast(work: Promise<void>): Promise<void> {
+  vi.useFakeTimers();
+  try {
+    await Promise.all([work, vi.advanceTimersByTimeAsync(70_000)]);
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe('WorkflowEngine.execute — step dispatch: ci_trigger (github-actions)', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it('dispatches GitHub Actions workflow and returns queued status', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: true, status: 204, text: async () => '' })
-    );
-    const cicdConfig = { githubToken: 'gh-tok' };
-    const engine = makeEngine({ cicdConfig });
-    const storage = engine['storage'] as ReturnType<typeof makeStorage>;
-    const step = makeStep({
-      id: 'trigger',
-      type: 'ci_trigger',
-      config: {
-        provider: 'github-actions',
-        owner: 'myorg',
-        repo: 'myrepo',
-        ref: 'main',
-        workflowId: 'ci.yml',
-      },
-    });
-    await engine.execute(makeRun(), makeDefinition([step]));
-    expect(storage.updateRun).toHaveBeenCalledWith(
+  const trigger = makeStep({
+    id: 'trigger',
+    type: 'ci_trigger',
+    config: {
+      provider: 'github-actions',
+      owner: 'myorg',
+      repo: 'myrepo',
+      ref: 'main',
+      workflowId: 'ci.yml',
+    },
+  });
+
+  it('starts the job and finds the run that GitHub made for it', async () => {
+    const api = stubGitHub();
+    const storage = makeStorage();
+    const engine = makeEngine({ storage, cicdConfig: { githubToken: 'gh-tok' } });
+    await runFast(engine.execute(makeRun(), makeDefinition([trigger])));
+
+    expect(api.started).toEqual([{ ref: 'main', inputs: {} }]);
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
       'run-1',
-      expect.objectContaining({ status: 'completed' })
+      expect.objectContaining({
+        status: 'completed',
+        output: { trigger: expect.objectContaining({ runId: '102', status: 'queued' }) },
+      })
     );
-    const fetchMock = vi.mocked(global.fetch as ReturnType<typeof vi.fn>);
-    const calledUrl = (fetchMock.mock.calls[0] as string[])[0]!;
-    expect(calledUrl).toContain('/repos/myorg/myrepo/actions/workflows/ci.yml/dispatches');
+  });
+
+  it('finds for each of two steps the run of its own', async () => {
+    stubGitHub();
+    const storage = makeStorage();
+    const engine = makeEngine({ storage, cicdConfig: { githubToken: 'gh-tok' } });
+    const steps = ['a', 'b'].map((id) => ({ ...trigger, id }));
+    await runFast(engine.execute(makeRun(), makeDefinition(steps)));
+    const { output } = vi.mocked(storage.updateRun).mock.lastCall![1];
+    const runIds = Object.values(output!).map((job) => (job as { runId: string }).runId);
+    expect(runIds.sort()).toEqual(['102', '103']);
+  });
+
+  it('says that it does not know the run when GitHub shows none', async () => {
+    stubGitHub({ showsNewRuns: false });
+    const storage = makeStorage();
+    const engine = makeEngine({ storage, cicdConfig: { githubToken: 'gh-tok' } });
+    await runFast(engine.execute(makeRun(), makeDefinition([trigger])));
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
+      'run-1',
+      expect.objectContaining({
+        output: { trigger: expect.objectContaining({ runId: null }) },
+      })
+    );
   });
 
   it('fails when GitHub Actions dispatch returns 422', async () => {
@@ -1599,57 +1837,54 @@ describe('WorkflowEngine.execute — step dispatch: ci_wait (github-actions)', (
     );
   });
 
-  it('ci_trigger then ci_wait pipeline completes', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({ ok: true, status: 204, text: async () => '' })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          status: 'completed',
-          conclusion: 'success',
-          html_url: 'https://github.com',
+  it('waits for the run that ci_trigger started', async () => {
+    const api = stubGitHub();
+    const storage = makeStorage();
+    const engine = makeEngine({ storage, cicdConfig: { githubToken: 'gh-tok' } });
+    const job = { provider: 'github-actions', owner: 'o', repo: 'r' };
+    const steps = [
+      makeStep({
+        id: 'trigger',
+        type: 'ci_trigger',
+        config: { ...job, ref: 'main', workflowId: 'ci.yml' },
+      }),
+      makeStep({
+        id: 'wait',
+        type: 'ci_wait',
+        config: { ...job, runId: '{{steps.trigger.output.runId}}', pollIntervalMs: 1 },
+        dependsOn: ['trigger'],
+      }),
+    ];
+    await runFast(engine.execute(makeRun(), makeDefinition(steps)));
+    expect(api.asked).toEqual(['/repos/o/r/actions/runs/102']);
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
+      'run-1',
+      expect.objectContaining({
+        status: 'completed',
+        output: expect.objectContaining({
+          wait: expect.objectContaining({ conclusion: 'success', runId: '102' }),
         }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-    const engine = makeEngine({ cicdConfig: { githubToken: 'gh-tok' } });
-    const triggerStep = makeStep({
-      id: 'trigger',
-      type: 'ci_trigger',
-      config: {
-        provider: 'github-actions',
-        owner: 'o',
-        repo: 'r',
-        ref: 'main',
-        workflowId: 'ci.yml',
-      },
-      dependsOn: [],
-    });
-    const waitStep = makeStep({
-      id: 'wait',
-      type: 'ci_wait',
-      config: {
-        provider: 'github-actions',
-        owner: 'o',
-        repo: 'r',
-        runId: '999',
-        pollIntervalMs: 1,
-        timeoutMs: 5000,
-      },
-      dependsOn: ['trigger'],
-    });
-    const storage = engine['storage'] as ReturnType<typeof makeStorage>;
-    await engine.execute(
-      makeRun(),
-      makeDefinition([triggerStep, waitStep], {
-        edges: [{ source: 'trigger', target: 'wait' }],
       })
     );
-    expect(storage.updateRun).toHaveBeenCalledWith(
+  });
+
+  it.each([
+    ['', 'runId'],
+    ['404', '404'],
+  ])('fails at once for the run "%s"', async (runId, error) => {
+    const api = stubGitHub();
+    const storage = makeStorage();
+    const engine = makeEngine({ storage, cicdConfig: { githubToken: 'gh-tok' } });
+    const step = makeStep({
+      id: 'wait',
+      type: 'ci_wait',
+      config: { provider: 'github-actions', owner: 'o', repo: 'r', runId },
+    });
+    await engine.execute(makeRun(), makeDefinition([step]));
+    expect(api.asked.length).toBeLessThanOrEqual(1);
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
       'run-1',
-      expect.objectContaining({ status: 'completed' })
+      expect.objectContaining({ status: 'failed', error: expect.stringContaining(error) })
     );
   });
 });
@@ -2249,40 +2484,58 @@ describe('WorkflowEngine.validateWorkflowConditions (Phase 105)', () => {
 describe('WorkflowEngine deterministic dispatch', () => {
   beforeEach(() => {
     _srCounter = 0;
-    mockExecFileSync.mockReset();
+    execute.mockReset();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('deterministic=true with command succeeds — returns stdout, skips agent', async () => {
-    mockExecFileSync.mockReturnValue('deterministic-output\n');
-    const engine = makeEngine();
+  it('runs the command as code of the shell and skips the agent', async () => {
+    execute.mockResolvedValue({ exitCode: 0, stdout: 'deterministic-output\n', stderr: '' });
+    const storage = makeStorage();
+    const engine = makeEngine({ storage, executionManager });
     const step = makeStep({
       id: 'det1',
       type: 'agent',
-      config: { deterministic: true, command: 'echo hello' },
+      config: { deterministic: true, command: "echo $HOME; it's", timeoutMs: 5000 },
     });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      'echo',
-      ['hello'],
+    await engine.execute(makeRun(), makeDefinition([step]));
+    expect(execute).toHaveBeenCalledWith(
       expect.objectContaining({
-        timeout: 30000,
-        encoding: 'utf-8',
+        runtime: 'shell',
+        code: String.raw`'echo' '$HOME;' 'it'\''s'`,
+        timeout: 5000,
       })
+    );
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
+      'run-1',
+      expect.objectContaining({ output: { det1: 'deterministic-output\n' } })
     );
   });
 
-  it('deterministic=true with command fails — falls through to agent dispatch', async () => {
-    mockExecFileSync.mockImplementation(() => {
-      throw new Error('command not found');
+  it.each([
+    ['fails', { exitCode: 1, stdout: '', stderr: 'no' }],
+    ['may not run', new Error('allowExecution')],
+  ])('leaves the step to the agent when the command %s', async (_name, result) => {
+    if (result instanceof Error) execute.mockRejectedValue(result);
+    else execute.mockResolvedValue(result);
+    const delegate = vi.fn().mockResolvedValue({ result: 'agent-result' });
+    const engine = makeEngine({ executionManager, subAgentManager: { delegate } });
+    const step = makeStep({
+      id: 'det2',
+      type: 'agent',
+      config: { deterministic: true, command: 'date', profile: 'default', taskTemplate: 'x' },
     });
+    await engine.execute(makeRun(), makeDefinition([step]));
+    expect(execute).toHaveBeenCalled();
+    expect(delegate).toHaveBeenCalled();
+  });
+
+  it('starts no program outside the list and leaves the step to the agent', async () => {
     const mockDelegate = vi.fn().mockResolvedValue({ result: 'agent-result' });
     const engine = makeEngine({
+      executionManager,
       subAgentManager: { delegate: mockDelegate },
     });
     const step = makeStep({
@@ -2298,6 +2551,7 @@ describe('WorkflowEngine deterministic dispatch', () => {
     const def = makeDefinition([step]);
     const run = makeRun();
     await engine.execute(run, def);
+    expect(execute).not.toHaveBeenCalled();
     expect(mockDelegate).toHaveBeenCalled();
   });
 
@@ -2314,7 +2568,7 @@ describe('WorkflowEngine deterministic dispatch', () => {
     const def = makeDefinition([step]);
     const run = makeRun();
     await engine.execute(run, def);
-    expect(mockExecFileSync).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
     expect(mockDelegate).toHaveBeenCalled();
   });
 
@@ -2331,42 +2585,8 @@ describe('WorkflowEngine deterministic dispatch', () => {
     const def = makeDefinition([step]);
     const run = makeRun();
     await engine.execute(run, def);
-    expect(mockExecFileSync).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
     expect(mockDelegate).toHaveBeenCalled();
-  });
-
-  it('deterministic=true with custom timeoutMs passes to execFileSync', async () => {
-    mockExecFileSync.mockReturnValue('output');
-    const engine = makeEngine();
-    const step = makeStep({
-      id: 'det5',
-      type: 'agent',
-      config: { deterministic: true, command: 'node -e "1"', timeoutMs: 5000 },
-    });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      'node',
-      ['-e', '"1"'],
-      expect.objectContaining({
-        timeout: 5000,
-      })
-    );
-  });
-
-  it('deterministic=true with command that has no args', async () => {
-    mockExecFileSync.mockReturnValue('date-output');
-    const engine = makeEngine();
-    const step = makeStep({
-      id: 'det6',
-      type: 'agent',
-      config: { deterministic: true, command: 'date' },
-    });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    expect(mockExecFileSync).toHaveBeenCalledWith('date', [], expect.any(Object));
   });
 });
 
@@ -2418,7 +2638,8 @@ describe('WorkflowEngine.execute — step dispatch: council', () => {
         tokenBudget: 5000,
         maxRounds: 3,
         initiatedBy: 'workflow',
-      })
+      }),
+      expect.any(AbortSignal)
     );
     expect(storage.updateRun).toHaveBeenCalledWith(
       'run-1',
@@ -2533,7 +2754,8 @@ describe('WorkflowEngine.execute — agent step with contextTemplate', () => {
         context: 'Prior context info',
         modelOverride: 'gpt-4o',
         maxTokenBudget: 10000,
-      })
+      }),
+      { signal: expect.any(AbortSignal) }
     );
   });
 
@@ -2553,7 +2775,8 @@ describe('WorkflowEngine.execute — agent step with contextTemplate', () => {
     expect(mockSubAgentManager.delegate).toHaveBeenCalledWith(
       expect.objectContaining({
         context: undefined,
-      })
+      }),
+      { signal: expect.any(AbortSignal) }
     );
   });
 });
@@ -2581,29 +2804,27 @@ describe('WorkflowEngine.execute — swarm step with optional params', () => {
       expect.objectContaining({
         context: 'Swarm context',
         tokenBudget: 25000,
-      })
+      }),
+      expect.any(AbortSignal)
     );
   });
 });
 
 describe('WorkflowEngine.execute — subworkflow nesting depth limit', () => {
-  it('fails when subworkflow depth exceeds MAX_SUBWORKFLOW_DEPTH', async () => {
+  it('fails a workflow that starts itself again and again', async () => {
     const storage = makeStorage();
-    const engine = makeEngine({ storage });
-    // Set depth to max
-    (engine as any).subworkflowDepth = 10;
-    const step = makeStep({
-      id: 'sub1',
-      type: 'subworkflow',
-      config: { workflowId: 'wf-sub' },
-    });
+    const step = makeStep({ id: 'sub1', type: 'subworkflow', config: { workflowId: 'wf-1' } });
     const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
+    vi.mocked(storage.getDefinition).mockResolvedValue(def);
+    await makeEngine({ storage }).execute(makeRun(), def);
     expect(storage.updateRun).toHaveBeenCalledWith(
       'run-1',
-      expect.objectContaining({ status: 'failed' })
+      expect.objectContaining({
+        status: 'failed',
+        error: expect.stringContaining('nesting'),
+      })
     );
+    expect(vi.mocked(storage.createRun).mock.calls.length).toBeLessThanOrEqual(10);
   });
 });
 
@@ -2664,10 +2885,13 @@ describe('WorkflowEngine.execute — output record handling', () => {
 
   it('stores null output without result wrapper', async () => {
     const storage = makeStorage();
-    const engine = makeEngine({ storage });
+    const engine = makeEngine({
+      storage,
+      subAgentManager: { delegate: vi.fn().mockResolvedValue({ result: null }) },
+    });
     const step = makeStep({
       id: 'null-out',
-      type: 'mcp',
+      type: 'agent',
       config: {},
     });
     const def = makeDefinition([step]);
@@ -3100,39 +3324,46 @@ describe('WorkflowEngine.execute — step dispatch: parallel_map', () => {
 
 describe('WorkflowEngine.execute — step dispatch: code_execution', () => {
   beforeEach(() => {
-    mockExecFileSync.mockReset();
+    execute.mockReset();
   });
 
-  it('should execute node code and return stdout', async () => {
-    mockExecFileSync.mockReturnValue('hello from code\n');
+  it.each([
+    ['node', 0, 'hello from code\n', ''],
+    ['python', 1, '', 'NameError'],
+  ])('hands on what the code of %s printed', async (runtime, exitCode, stdout, stderr) => {
+    execute.mockResolvedValue({ exitCode, stdout, stderr, truncated: false });
     const storage = makeStorage();
-    const engine = makeEngine({ storage });
     const step = makeStep({
       id: 'code1',
       type: 'code_execution',
-      config: {
-        runtime: 'node',
-        code: 'console.log("hello from code")',
-      },
+      config: { runtime, code: 'print' },
     });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    expect(mockExecFileSync).toHaveBeenCalledWith(
-      'node',
-      ['-e', 'console.log("hello from code")'],
-      expect.objectContaining({ encoding: 'utf-8' })
-    );
-    expect(storage.updateRun).toHaveBeenCalledWith(
+    await makeEngine({ storage, executionManager }).execute(makeRun(), makeDefinition([step]));
+    expect(execute).toHaveBeenCalledWith(expect.objectContaining({ runtime, code: 'print' }));
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
       'run-1',
       expect.objectContaining({
         status: 'completed',
-        output: expect.objectContaining({
-          code1: expect.objectContaining({
-            stdout: 'hello from code',
-            exitCode: 0,
-          }),
-        }),
+        output: {
+          code1: expect.objectContaining({ exitCode, stdout: stdout.trim(), stderr }),
+        },
+      })
+    );
+  });
+
+  it('fails when code execution is switched off', async () => {
+    const storage = makeStorage();
+    const step = makeStep({
+      id: 'code1',
+      type: 'code_execution',
+      config: { runtime: 'node', code: '1' },
+    });
+    await makeEngine({ storage }).execute(makeRun(), makeDefinition([step]));
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
+      'run-1',
+      expect.objectContaining({
+        status: 'failed',
+        error: expect.stringContaining('execution.enabled'),
       })
     );
   });
@@ -3149,49 +3380,12 @@ describe('WorkflowEngine.execute — step dispatch: code_execution', () => {
     const def = makeDefinition([step]);
     const run = makeRun();
     await engine.execute(run, def);
-    expect(mockExecFileSync).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
     expect(storage.updateRun).toHaveBeenCalledWith(
       'run-1',
       expect.objectContaining({
         status: 'failed',
         error: expect.stringContaining('100000 character limit'),
-      })
-    );
-  });
-
-  it('should handle execution errors gracefully', async () => {
-    mockExecFileSync.mockImplementation(() => {
-      const err = new Error('process exited with code 1') as Error & {
-        stdout: string;
-        stderr: string;
-        status: number;
-      };
-      err.stdout = '';
-      err.stderr = 'ReferenceError: x is not defined';
-      err.status = 1;
-      throw err;
-    });
-    const storage = makeStorage();
-    const engine = makeEngine({ storage });
-    const step = makeStep({
-      id: 'code3',
-      type: 'code_execution',
-      config: { runtime: 'node', code: 'console.log(x)' },
-    });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    // code_execution catches errors and returns them as output, so workflow completes
-    expect(storage.updateRun).toHaveBeenCalledWith(
-      'run-1',
-      expect.objectContaining({
-        status: 'completed',
-        output: expect.objectContaining({
-          code3: expect.objectContaining({
-            exitCode: 1,
-            stderr: expect.stringContaining('ReferenceError'),
-          }),
-        }),
       })
     );
   });
@@ -3555,102 +3749,22 @@ describe('WorkflowEngine.execute — step dispatch: a2a_delegate', () => {
     vi.unstubAllGlobals();
   });
 
-  it('should POST task to remote peer A2A endpoint', async () => {
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ taskId: 'task-123', result: { data: 'delegated' } }),
-    });
+  it('fails and asks no server, as none would do the task', async () => {
+    const mockFetch = vi.fn();
     vi.stubGlobal('fetch', mockFetch);
-
     const storage = makeStorage();
-    const engine = makeEngine({ storage });
     const step = makeStep({
       id: 'a2a1',
       type: 'a2a_delegate',
-      config: {
-        peerId: 'https://peer.example.com',
-        taskTemplate: 'Analyze this data',
-      },
+      config: { peerId: 'https://peer.example.com', taskTemplate: 'Analyze this data' },
     });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-
-    expect(mockFetch).toHaveBeenCalledWith(
-      'https://peer.example.com/api/v1/a2a/tasks',
-      expect.objectContaining({
-        method: 'POST',
-        body: expect.stringContaining('Analyze this data'),
-      })
-    );
-    expect(storage.updateRun).toHaveBeenCalledWith(
-      'run-1',
-      expect.objectContaining({ status: 'completed' })
-    );
-  });
-
-  it('should apply SSRF guard on peer URL', async () => {
-    const mockFetch = vi.fn();
-    vi.stubGlobal('fetch', mockFetch);
-
-    const storage = makeStorage();
-    const engine = makeEngine({ storage });
-    const step = makeStep({
-      id: 'a2a2',
-      type: 'a2a_delegate',
-      config: {
-        peerId: 'http://127.0.0.1:8080',
-        taskTemplate: 'Steal secrets',
-      },
-    });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-
+    await makeEngine({ storage }).execute(makeRun(), makeDefinition([step]));
     expect(mockFetch).not.toHaveBeenCalled();
-    expect(storage.updateRun).toHaveBeenCalledWith(
-      'run-1',
-      expect.objectContaining({ status: 'failed' })
-    );
-  });
-
-  it('should throw when peerId is missing', async () => {
-    const storage = makeStorage();
-    const engine = makeEngine({ storage });
-    const step = makeStep({
-      id: 'a2a-no-peer',
-      type: 'a2a_delegate',
-      config: { taskTemplate: 'do something' },
-    });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    expect(storage.updateRun).toHaveBeenCalledWith(
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
       'run-1',
       expect.objectContaining({
         status: 'failed',
-        error: expect.stringContaining('peerId is required'),
-      })
-    );
-  });
-
-  it('should throw when taskTemplate resolves to empty', async () => {
-    const storage = makeStorage();
-    const engine = makeEngine({ storage });
-    const step = makeStep({
-      id: 'a2a-no-task',
-      type: 'a2a_delegate',
-      config: { peerId: 'http://peer:9420', taskTemplate: '' },
-    });
-    const def = makeDefinition([step]);
-    const run = makeRun();
-    await engine.execute(run, def);
-    expect(storage.updateRun).toHaveBeenCalledWith(
-      'run-1',
-      expect.objectContaining({
-        status: 'failed',
-        error: expect.stringContaining('taskTemplate is required'),
+        error: expect.stringContaining('no SecureYeoman server carries out'),
       })
     );
   });

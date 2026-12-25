@@ -11,6 +11,7 @@ const mockSendVoice = vi.fn().mockResolvedValue({ message_id: 43 });
 const mockStop = vi.fn();
 const mockStart = vi.fn(({ onStart }: { onStart?: () => void } = {}) => {
   onStart?.();
+  return Promise.resolve();
 });
 const mockCatch = vi.fn();
 

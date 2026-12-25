@@ -357,4 +357,28 @@ describe('SearchPanel', () => {
       expect(screen.getByText('None')).toBeInTheDocument();
     });
   });
+
+  it('says why a search failed and drops the matches of the one before', async () => {
+    mockSearchFiles.mockResolvedValueOnce({
+      matches: [
+        { file: 'a.ts', line: 5, column: 0, text: 'old', contextBefore: [], contextAfter: [] },
+      ],
+      fileCount: 1,
+      matchCount: 1,
+      truncated: false,
+    });
+    mockSearchFiles.mockRejectedValueOnce(
+      new Error('Searching the workspace is not implemented on this server yet')
+    );
+    renderPanel();
+    const input = screen.getByTestId('search-input');
+    await userEvent.type(input, 'old{Enter}');
+    expect(await screen.findByText('a.ts')).toBeInTheDocument();
+    await userEvent.type(input, 'er{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Searching the workspace is not implemented on this server yet'
+    );
+    expect(screen.queryByText('a.ts')).not.toBeInTheDocument();
+    expect(screen.queryByText('No results found.')).not.toBeInTheDocument();
+  });
 });

@@ -16,6 +16,7 @@ function makeConfig(overrides: Partial<LLMJudgeConfig> = {}): LLMJudgeConfig {
 
 function makeAIClient(responseContent: string) {
   return {
+    getFastModel: () => 'fast-model-of-the-provider',
     chat: vi.fn().mockResolvedValue({
       id: 'test',
       content: responseContent,
@@ -215,6 +216,13 @@ describe('LLMJudge.judge — verdicts', () => {
 // ─── judge — prompt includes personality context ────────────────────────────────
 
 describe('LLMJudge.judge — prompt context', () => {
+  it('asks a model that is served when none is configured', async () => {
+    const aiClient = makeAIClient('{"decision":"allow","reason":"ok","concerns":[]}');
+    const judge = new LLMJudge(makeConfig(), { aiClient: aiClient as any, intentManager: null });
+    await judge.judge({ toolName: 'x', toolArgs: {}, personality: makePersonality() });
+    expect(aiClient.chat.mock.calls[0]![0].model).toBe('fast-model-of-the-provider');
+  });
+
   it('calls aiClient.chat with tool name in prompt', async () => {
     const aiClient = makeAIClient('{"decision":"allow","reason":"ok","concerns":[]}');
     const judge = new LLMJudge(makeConfig(), { aiClient: aiClient as any, intentManager: null });

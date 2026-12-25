@@ -4,7 +4,7 @@
  * Phase 110 — Inline Citations & Grounding
  */
 
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { submitCitationFeedback } from '../../api/client';
 import type { SourceReference } from '../../types';
 

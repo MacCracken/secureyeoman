@@ -4,8 +4,9 @@
  * Sections:
  *   Peers       — list + add + remove + health-check federation peers
  *   Features    — per-peer feature toggles (knowledge / marketplace / personalities)
- *   Marketplace — browse and install skills from a selected peer
- *   Bundles     — export / import encrypted personality bundles
+ *   Bundles     — import encrypted personality bundles
+ *
+ * sy-core has no routes to browse a peer's marketplace or to export a bundle.
  */
 
 import { useState, useRef } from 'react';
@@ -20,7 +21,6 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronRight,
-  Download,
   Upload,
   Loader2,
   Package,
@@ -35,12 +35,9 @@ import {
   removeFederationPeer,
   updateFederationPeerFeatures,
   checkFederationPeerHealth,
-  fetchPeerMarketplace,
-  installSkillFromPeer,
-  exportPersonalityBundle,
   importPersonalityBundle,
-  fetchPersonalities,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import type { FederationPeer } from '../../types';
 
 // ─── helpers ──────────────────────────────────────────────────────────
@@ -107,7 +104,6 @@ function PeerRow({
   isTogglingFeature,
   expanded,
   onToggleExpand,
-  onBrowseMarketplace,
 }: {
   peer: FederationPeer;
   onRemove: () => void;
@@ -117,7 +113,6 @@ function PeerRow({
   isTogglingFeature: boolean;
   expanded: boolean;
   onToggleExpand: () => void;
-  onBrowseMarketplace: () => void;
 }) {
   const lastSeen = peer.lastSeen
     ? new Date(peer.lastSeen).toLocaleString(undefined, {
@@ -205,15 +200,6 @@ function PeerRow({
               </div>
             ))}
           </div>
-          {peer.features?.marketplace && (
-            <button
-              onClick={onBrowseMarketplace}
-              className="btn btn-sm btn-ghost flex items-center gap-1.5 text-xs"
-            >
-              <ShoppingBag className="w-3.5 h-3.5" />
-              Browse peer marketplace
-            </button>
-          )}
         </div>
       )}
     </div>
@@ -299,336 +285,120 @@ function AddPeerForm({
   );
 }
 
-// ─── Peer Marketplace panel ────────────────────────────────────────────
+// ─── Bundle import ─────────────────────────────────────────────────────
 
-function PeerMarketplacePanel({ peer, onClose }: { peer: FederationPeer; onClose: () => void }) {
-  const [query, setQuery] = useState('');
-  const [installTarget, setInstallTarget] = useState('');
-  const [installingSkillId, setInstallingSkillId] = useState<string | null>(null);
-  const queryClient = useQueryClient();
+const INPUT_CLASS =
+  'w-full bg-card border border-border rounded-lg px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors';
 
-  const { data, isLoading, refetch } = useQuery({
-    queryKey: ['peerMarketplace', peer.id, query],
-    queryFn: () => fetchPeerMarketplace(peer.id, query || undefined),
-    enabled: true,
-  });
-
-  const { data: personalitiesData } = useQuery({
-    queryKey: ['personalities'],
-    queryFn: fetchPersonalities,
-  });
-
-  const installMut = useMutation({
-    mutationFn: ({ skillId }: { skillId: string }) =>
-      installSkillFromPeer(peer.id, skillId, installTarget || undefined),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['skills'] });
-      setInstallingSkillId(null);
-    },
-    onSettled: () => {
-      setInstallingSkillId(null);
-    },
-  });
-
-  const skills = (data?.skills ?? []) as { id: string; name: string; description?: string }[];
-  const personalities = personalitiesData?.personalities ?? [];
-
-  return (
-    <div className="border border-border rounded-lg bg-card overflow-hidden">
-      <div className="flex items-center justify-between p-3 border-b border-border">
-        <div className="flex items-center gap-2">
-          <ShoppingBag className="w-4 h-4 text-muted-foreground" />
-          <span className="font-medium text-sm">{peer.name} — Marketplace</span>
-        </div>
-        <button onClick={onClose} className="text-muted-foreground hover:text-foreground text-xs">
-          Close
-        </button>
-      </div>
-
-      <div className="p-3 space-y-3">
-        <div className="flex gap-2">
-          <input
-            className="input input-sm flex-1"
-            placeholder="Search skills…"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-            }}
-          />
-          <button onClick={() => void refetch()} className="btn btn-sm btn-ghost">
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <label className="text-xs text-muted-foreground shrink-0">Install into:</label>
-          <select
-            className="input input-sm flex-1"
-            value={installTarget}
-            onChange={(e) => {
-              setInstallTarget(e.target.value);
-            }}
-          >
-            <option value="">Global (All Personalities)</option>
-            {personalities.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {isLoading ? (
-          <div className="flex items-center gap-2 text-muted-foreground text-sm py-4">
-            <Loader2 className="w-4 h-4 animate-spin" />
-            Loading…
-          </div>
-        ) : skills.length === 0 ? (
-          <p className="text-sm text-muted-foreground py-4 text-center">No skills found.</p>
-        ) : (
-          <div className="space-y-2 max-h-80 overflow-y-auto">
-            {skills.map((skill) => (
-              <div
-                key={skill.id}
-                className="flex items-start justify-between gap-3 p-2 rounded-sm border border-border hover:bg-muted/30"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium truncate">{skill.name}</p>
-                  {skill.description && (
-                    <p className="text-xs text-muted-foreground line-clamp-2">
-                      {skill.description}
-                    </p>
-                  )}
-                </div>
-                <button
-                  onClick={() => {
-                    setInstallingSkillId(skill.id);
-                    installMut.mutate({ skillId: skill.id });
-                  }}
-                  disabled={installMut.isPending && installingSkillId === skill.id}
-                  className="btn btn-xs btn-primary shrink-0 flex items-center gap-1"
-                >
-                  {installMut.isPending && installingSkillId === skill.id ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Download className="w-3 h-3" />
-                  )}
-                  Install
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ─── Bundle export / import ────────────────────────────────────────────
-
-function BundlesPanel() {
-  const [exportPersonalityId, setExportPersonalityId] = useState('');
-  const [exportPassphrase, setExportPassphrase] = useState('');
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportError, setExportError] = useState<string | null>(null);
-
-  const [importPassphrase, setImportPassphrase] = useState('');
-  const [importNameOverride, setImportNameOverride] = useState('');
-  const [importError, setImportError] = useState<string | null>(null);
-  const [importSuccess, setImportSuccess] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const { data: personalitiesData } = useQuery({
-    queryKey: ['personalities'],
-    queryFn: fetchPersonalities,
-  });
-
-  const importMut = useMutation({
-    mutationFn: ({
-      bundleBase64,
-      passphrase,
-      nameOverride,
-    }: {
-      bundleBase64: string;
-      passphrase: string;
-      nameOverride?: string;
-    }) => importPersonalityBundle(bundleBase64, passphrase, nameOverride || undefined),
-    onSuccess: () => {
-      setImportSuccess(true);
-      setImportPassphrase('');
-      setImportNameOverride('');
-      if (fileInputRef.current) fileInputRef.current.value = '';
-      setTimeout(() => {
-        setImportSuccess(false);
-      }, 3000);
-    },
-    onError: (e) => {
-      setImportError(e instanceof Error ? e.message : 'Import failed');
-    },
-  });
-
-  const personalities = personalitiesData?.personalities ?? [];
-
-  async function handleExport() {
-    if (!exportPersonalityId || !exportPassphrase) return;
-    setIsExporting(true);
-    setExportError(null);
-    try {
-      const blob = await exportPersonalityBundle(exportPersonalityId, exportPassphrase);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `personality-${exportPersonalityId}.bundle`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setExportPassphrase('');
-    } catch (e) {
-      setExportError(e instanceof Error ? e.message : 'Export failed');
-    } finally {
-      setIsExporting(false);
-    }
-  }
-
-  function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
-    setImportError(null);
-    const file = e.target.files?.[0];
-    if (!file) return;
+function readBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
-      const result = reader.result as string;
-      // result is a data URL: "data:...;base64,<b64>"
-      const b64 = result.split(',')[1];
-      if (!b64) {
-        setImportError('Could not read file');
-        return;
-      }
-      importMut.mutate({
-        bundleBase64: b64,
-        passphrase: importPassphrase,
-        nameOverride: importNameOverride || undefined,
-      });
+      // A data URL: "data:...;base64,<b64>"
+      resolve((reader.result as string).split(',')[1] ?? '');
+    };
+    reader.onerror = () => {
+      reject(new Error('Could not read the file'));
     };
     reader.readAsDataURL(file);
-  }
+  });
+}
+
+function ImportBundle() {
+  const queryClient = useQueryClient();
+  const [file, setFile] = useState<File | null>(null);
+  const [passphrase, setPassphrase] = useState('');
+  const [nameOverride, setNameOverride] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const importMut = useMutation({
+    mutationFn: async (bundle: File) =>
+      importPersonalityBundle(
+        await readBase64(bundle),
+        passphrase,
+        nameOverride.trim() || undefined
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['personalities'] });
+      setFile(null);
+      setPassphrase('');
+      setNameOverride('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    },
+  });
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      {/* Export */}
-      <div className="border border-border rounded-lg p-4 space-y-3 bg-card">
-        <div className="flex items-center gap-2">
-          <Download className="w-4 h-4 text-muted-foreground" />
-          <span className="font-medium text-sm">Export Personality Bundle</span>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Creates an encrypted, portable bundle that can be imported on any SecureYeoman node.
-        </p>
-        <div className="space-y-2">
-          <div>
-            <label className="block text-xs text-muted-foreground mb-1">Personality</label>
-            <select
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
-              value={exportPersonalityId}
-              onChange={(e) => {
-                setExportPersonalityId(e.target.value);
-              }}
-            >
-              <option value="">Select personality…</option>
-              {personalities.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs text-muted-foreground mb-1">
-              <span className="flex items-center gap-1">
-                <Lock className="w-3 h-3" /> Encryption Passphrase
-              </span>
-            </label>
-            <input
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
-              type="password"
-              placeholder="Strong passphrase"
-              value={exportPassphrase}
-              onChange={(e) => {
-                setExportPassphrase(e.target.value);
-              }}
-            />
-          </div>
-        </div>
-        {exportError && <p className="text-xs text-red-400">{exportError}</p>}
-        <button
-          onClick={() => void handleExport()}
-          disabled={isExporting || !exportPersonalityId || !exportPassphrase}
-          className="btn btn-sm btn-ghost flex items-center gap-1.5"
-        >
-          {isExporting ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Download className="w-3.5 h-3.5" />
-          )}
-          Export Bundle
-        </button>
+    <div className="border border-border rounded-lg p-4 space-y-3 bg-card">
+      <div className="flex items-center gap-2">
+        <Upload className="w-4 h-4 text-muted-foreground" />
+        <span className="font-medium text-sm">Import Personality Bundle</span>
       </div>
-
-      {/* Import */}
-      <div className="border border-border rounded-lg p-4 space-y-3 bg-card">
-        <div className="flex items-center gap-2">
-          <Upload className="w-4 h-4 text-muted-foreground" />
-          <span className="font-medium text-sm">Import Personality Bundle</span>
+      <p className="text-xs text-muted-foreground">
+        Decrypt and install a personality bundle received from a federation peer.
+      </p>
+      <div className="space-y-2">
+        <label className="block text-xs text-muted-foreground space-y-1">
+          <span>Bundle File</span>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".bundle"
+            className="block w-full text-xs text-muted-foreground file:mr-3 file:py-1 file:px-2 file:rounded-sm file:border-0 file:text-xs file:bg-primary/10 file:text-primary hover:file:bg-primary/20 cursor-pointer"
+            onChange={(e) => {
+              setFile(e.target.files?.[0] ?? null);
+            }}
+          />
+        </label>
+        <div>
+          <label className="block text-xs text-muted-foreground mb-1">
+            <span className="flex items-center gap-1">
+              <Lock className="w-3 h-3" /> Passphrase
+            </span>
+          </label>
+          <input
+            className={INPUT_CLASS}
+            type="password"
+            placeholder="Passphrase used to encrypt the bundle"
+            value={passphrase}
+            onChange={(e) => {
+              setPassphrase(e.target.value);
+            }}
+          />
         </div>
-        <p className="text-xs text-muted-foreground">
-          Decrypt and install a personality bundle received from a federation peer.
+        <div>
+          <label className="block text-xs text-muted-foreground mb-1">
+            Name Override (optional)
+          </label>
+          <input
+            className={INPUT_CLASS}
+            placeholder="Rename on import"
+            value={nameOverride}
+            onChange={(e) => {
+              setNameOverride(e.target.value);
+            }}
+          />
+        </div>
+      </div>
+      <ErrorNote error={importMut.error} />
+      {importMut.isSuccess && (
+        <p className="text-xs text-green-400 flex items-center gap-1">
+          <CheckCircle className="w-3.5 h-3.5" /> Personality imported successfully.
         </p>
-        <div className="space-y-2">
-          <div>
-            <label className="block text-xs text-muted-foreground mb-1">Bundle File</label>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".bundle"
-              className="block w-full text-xs text-muted-foreground file:mr-3 file:py-1 file:px-2 file:rounded-sm file:border-0 file:text-xs file:bg-primary/10 file:text-primary hover:file:bg-primary/20 cursor-pointer"
-              onChange={handleImportFile}
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-muted-foreground mb-1">
-              <span className="flex items-center gap-1">
-                <Lock className="w-3 h-3" /> Passphrase
-              </span>
-            </label>
-            <input
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
-              type="password"
-              placeholder="Passphrase used to encrypt the bundle"
-              value={importPassphrase}
-              onChange={(e) => {
-                setImportPassphrase(e.target.value);
-              }}
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-muted-foreground mb-1">
-              Name Override (optional)
-            </label>
-            <input
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary/20 focus:border-primary transition-colors"
-              placeholder="Rename on import"
-              value={importNameOverride}
-              onChange={(e) => {
-                setImportNameOverride(e.target.value);
-              }}
-            />
-          </div>
-        </div>
-        {importError && <p className="text-xs text-red-400">{importError}</p>}
-        {importSuccess && (
-          <p className="text-xs text-green-400 flex items-center gap-1">
-            <CheckCircle className="w-3.5 h-3.5" /> Personality imported successfully.
-          </p>
+      )}
+      <button
+        onClick={() => {
+          if (file) importMut.mutate(file);
+        }}
+        disabled={importMut.isPending || !file || !passphrase}
+        className="btn btn-sm btn-ghost flex items-center gap-1.5"
+      >
+        {importMut.isPending ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        ) : (
+          <Upload className="w-3.5 h-3.5" />
         )}
-      </div>
+        Import Bundle
+      </button>
     </div>
   );
 }
@@ -642,9 +412,7 @@ export function FederationTab() {
   const [subTab, setSubTab] = useState<FedSubTab>('peers');
   const [showAddForm, setShowAddForm] = useState(false);
   const [expandedPeers, setExpandedPeers] = useState(new Set());
-  const [checkingHealthId, setCheckingHealthId] = useState<string | null>(null);
   const [togglingFeatureId, setTogglingFeatureId] = useState<string | null>(null);
-  const [marketplacePeer, setMarketplacePeer] = useState<FederationPeer | null>(null);
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['federationPeers'],
@@ -674,15 +442,10 @@ export function FederationTab() {
     },
   });
 
-  async function handleHealthCheck(peer: FederationPeer) {
-    setCheckingHealthId(peer.id);
-    try {
-      await checkFederationPeerHealth(peer.id);
-      void queryClient.invalidateQueries({ queryKey: ['federationPeers'] });
-    } finally {
-      setCheckingHealthId(null);
-    }
-  }
+  const healthMut = useMutation({
+    mutationFn: (id: string) => checkFederationPeerHealth(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['federationPeers'] }),
+  });
 
   function toggleExpand(id: string) {
     setExpandedPeers((prev) => {
@@ -750,24 +513,15 @@ export function FederationTab() {
               onSubmit={addMut.mutate}
               isAdding={addMut.isPending}
               onCancel={() => {
+                addMut.reset();
                 setShowAddForm(false);
               }}
             />
           )}
-          {addMut.error && (
-            <p className="text-xs text-red-400">
-              {addMut.error instanceof Error ? addMut.error.message : 'Add failed'}
-            </p>
-          )}
-
-          {marketplacePeer && (
-            <PeerMarketplacePanel
-              peer={marketplacePeer}
-              onClose={() => {
-                setMarketplacePeer(null);
-              }}
-            />
-          )}
+          <ErrorNote error={addMut.error} prefix="Could not add the peer" />
+          <ErrorNote error={removeMut.error} prefix="Could not remove the peer" />
+          <ErrorNote error={featureMut.error} prefix="Could not change what is shared" />
+          <ErrorNote error={healthMut.error} prefix="Could not check the peer" />
 
           {isLoading ? (
             <div className="flex items-center gap-2 text-muted-foreground text-sm py-8">
@@ -776,7 +530,7 @@ export function FederationTab() {
             </div>
           ) : error ? (
             <div className="p-3 rounded-sm border border-destructive bg-destructive/10 text-destructive text-sm">
-              Failed to load peers
+              <ErrorNote error={error} prefix="Failed to load peers" />
             </div>
           ) : peers.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-12 text-muted-foreground gap-3">
@@ -805,16 +559,15 @@ export function FederationTab() {
                   onRemove={() => {
                     removeMut.mutate(peer.id);
                   }}
-                  onHealthCheck={() => void handleHealthCheck(peer)}
-                  isCheckingHealth={checkingHealthId === peer.id}
+                  onHealthCheck={() => {
+                    healthMut.mutate(peer.id);
+                  }}
+                  isCheckingHealth={healthMut.isPending && healthMut.variables === peer.id}
                   onToggleFeature={(feat, val) => {
                     setTogglingFeatureId(peer.id);
                     featureMut.mutate({ id: peer.id, features: { [feat]: val } });
                   }}
                   isTogglingFeature={togglingFeatureId === peer.id && featureMut.isPending}
-                  onBrowseMarketplace={() => {
-                    setMarketplacePeer(peer);
-                  }}
                 />
               ))}
             </div>
@@ -828,10 +581,10 @@ export function FederationTab() {
           <div>
             <h3 className="text-sm font-semibold">Personality Bundles</h3>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Export or import encrypted personality bundles to share configurations across nodes.
+              Install an encrypted personality bundle that another node exported.
             </p>
           </div>
-          <BundlesPanel />
+          <ImportBundle />
         </div>
       )}
     </div>

@@ -7,6 +7,7 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from '@secureyeoman/shared';
 
 // ─── Data Source ──────────────────────────────────────────────────────────────
 
@@ -155,11 +156,14 @@ export const OrgIntentDocSchema = z.object({
   tradeoffProfiles: z.array(TradeoffProfileSchema).default([]),
   hardBoundaries: z.array(HardBoundarySchema).default([]),
   policies: z.array(PolicySchema).default([]),
-  delegationFramework: DelegationFrameworkSchema.default({}),
+  delegationFramework: DelegationFrameworkSchema.prefault({}),
   context: z.array(OrgContextSchema).default([]),
 });
 
 export type OrgIntentDoc = z.infer<typeof OrgIntentDocSchema>;
+
+/** Fields to change on an existing doc: a key left out stays out, so its stored value is kept. */
+export const OrgIntentUpdateSchema = partialWithoutDefaults(OrgIntentDocSchema);
 
 // ─── Stored record (includes DB metadata) ────────────────────────────────────
 

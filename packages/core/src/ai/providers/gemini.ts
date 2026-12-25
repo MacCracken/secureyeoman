@@ -6,18 +6,19 @@
  * functionCall parts to unified ToolCall.
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   GoogleGenerativeAI,
   type GenerativeModel,
   type Content,
   type Part,
+  type FunctionCallPart,
   type FunctionDeclaration,
 } from '@google/generative-ai';
 import type {
   AIRequest,
   AIResponse,
   AIStreamChunk,
-  AIMessage,
   ToolCall,
   TokenUsage,
   Tool,
@@ -38,6 +39,15 @@ export interface GeminiModelInfo {
   inputTokenLimit: number;
   outputTokenLimit: number;
 }
+
+/** The API sends and expects this field; the types of the SDK do not have it. */
+type SignedCallPart = FunctionCallPart & { thoughtSignature?: string };
+
+/**
+ * Gemini 3 refuses a call that comes back without the signature it was given. Kept outside
+ * of the provider: a fallback of a personality gets a new one for every round.
+ */
+const signatures = new WeakMap<ToolCall, { model: string; signature: string }>();
 
 export class GeminiProvider extends BaseProvider {
   readonly name: AIProviderName = 'gemini';
@@ -72,7 +82,7 @@ export class GeminiProvider extends BaseProvider {
   protected async doChat(request: AIRequest): Promise<AIResponse> {
     try {
       const model = this.getModel(request);
-      const { system, contents } = this.mapMessages(request.messages);
+      const { system, contents } = this.mapMessages(request);
 
       const result = await model.generateContent({
         contents,
@@ -89,7 +99,8 @@ export class GeminiProvider extends BaseProvider {
   async *chatStream(request: AIRequest): AsyncGenerator<AIStreamChunk, void, unknown> {
     try {
       const model = this.getModel(request);
-      const { system, contents } = this.mapMessages(request.messages);
+      const { system, contents } = this.mapMessages(request);
+      const toolCalls: ToolCall[] = [];
 
       const result = await model.generateContentStream({
         contents,
@@ -104,18 +115,11 @@ export class GeminiProvider extends BaseProvider {
           }
 
           // Check for function calls in streamed chunks
-          const parts = chunk.candidates?.[0]?.content?.parts;
-          if (parts) {
-            for (const part of parts) {
-              if ('functionCall' in part && part.functionCall) {
-                yield {
-                  type: 'tool_call_delta',
-                  toolCall: {
-                    id: `gemini-${Date.now()}`,
-                    name: part.functionCall.name,
-                  },
-                };
-              }
+          for (const part of chunk.candidates?.[0]?.content?.parts ?? []) {
+            if ('functionCall' in part && part.functionCall) {
+              const toolCall = this.mapToolCall(part, this.resolveModel(request));
+              toolCalls.push(toolCall);
+              yield { type: 'tool_call_delta', toolCall: { id: toolCall.id, name: toolCall.name } };
             }
           }
         }
@@ -126,9 +130,14 @@ export class GeminiProvider extends BaseProvider {
       // Get final aggregated response for usage
       const aggregated = await result.response;
       const usage = this.mapUsage(aggregated);
-      const stopReason = this.mapStopReason(aggregated);
+      const stopReason = this.mapStopReason(aggregated, toolCalls);
 
-      yield { type: 'done', stopReason, usage };
+      yield {
+        type: 'done',
+        stopReason,
+        usage,
+        toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      };
     } catch (error) {
       throw this.mapError(error);
     }
@@ -151,45 +160,52 @@ export class GeminiProvider extends BaseProvider {
     });
   }
 
-  private mapMessages(messages: AIMessage[]): { system: string | undefined; contents: Content[] } {
+  private mapMessages(request: AIRequest): { system: string | undefined; contents: Content[] } {
     let system: string | undefined;
     const contents: Content[] = [];
+    const toolNames = new Map<string, string>();
+    let results: Part[] | undefined;
+    const model = this.resolveModel(request);
 
-    for (const msg of messages) {
+    for (const msg of request.messages) {
       if (msg.role === 'system') {
         system = msg.content;
         continue;
       }
 
       if (msg.role === 'tool' && msg.toolResult) {
-        contents.push({
-          role: 'function',
-          parts: [
-            {
-              functionResponse: {
-                name: msg.toolResult.toolCallId,
-                response: { content: msg.toolResult.content },
-              },
-            },
-          ],
+        const { toolCallId, content, isError } = msg.toolResult;
+        // The results of calls made together have to come back together
+        if (!results) {
+          results = [];
+          contents.push({ role: 'user', parts: results });
+        }
+        results.push({
+          functionResponse: {
+            name: toolNames.get(toolCallId) ?? toolCallId,
+            response: { [isError ? 'error' : 'output']: content },
+          },
         });
         continue;
       }
+      results = undefined;
 
       if (msg.role === 'assistant') {
         const parts: Part[] = [];
         if (msg.content) {
           parts.push({ text: msg.content });
         }
-        if (msg.toolCalls) {
-          for (const tc of msg.toolCalls) {
-            parts.push({
-              functionCall: {
-                name: tc.name,
-                args: tc.arguments,
-              },
-            });
+        for (const [i, tc] of (msg.toolCalls ?? []).entries()) {
+          toolNames.set(tc.id, tc.name);
+          const part: SignedCallPart = { functionCall: { name: tc.name, args: tc.arguments } };
+          const signed = signatures.get(tc);
+          if (signed?.model === model) {
+            part.thoughtSignature = signed.signature;
+          } else if (i === 0 && model.includes('gemini-3')) {
+            // The call of another model, which Gemini took over from: Google's way to say so
+            part.thoughtSignature = 'skip_thought_signature_validator';
           }
+          parts.push(part);
         }
         contents.push({ role: 'model', parts });
         continue;
@@ -209,8 +225,22 @@ export class GeminiProvider extends BaseProvider {
     return tools.map((t) => ({
       name: t.name,
       description: t.description ?? '',
-      parameters: t.parameters as FunctionDeclaration['parameters'],
+      // `parameters` knows few keywords and refuses a schema with others, such as $ref.
+      // This one takes JSON Schema; the types of the SDK do not have it.
+      parametersJsonSchema: t.parameters,
     }));
+  }
+
+  private mapToolCall(part: SignedCallPart, model: string): ToolCall {
+    const toolCall: ToolCall = {
+      id: `gemini-${randomUUID()}`,
+      name: part.functionCall.name,
+      arguments: (part.functionCall.args as Record<string, unknown>) ?? {},
+    };
+    if (part.thoughtSignature) {
+      signatures.set(toolCall, { model, signature: part.thoughtSignature });
+    }
+    return toolCall;
   }
 
   private mapResponse(response: any, model: string): AIResponse {
@@ -225,11 +255,7 @@ export class GeminiProvider extends BaseProvider {
           content += String(part.text);
         }
         if ('functionCall' in part && part.functionCall) {
-          toolCalls.push({
-            id: `gemini-${Date.now()}-${toolCalls.length}`,
-            name: part.functionCall.name,
-            arguments: (part.functionCall.args as Record<string, unknown>) ?? {},
-          });
+          toolCalls.push(this.mapToolCall(part, model));
         }
       }
     }
@@ -239,7 +265,7 @@ export class GeminiProvider extends BaseProvider {
       content,
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage: this.mapUsage(response),
-      stopReason: this.mapStopReason(response),
+      stopReason: this.mapStopReason(response, toolCalls),
       model,
       provider: 'gemini',
     };
@@ -255,11 +281,12 @@ export class GeminiProvider extends BaseProvider {
     };
   }
 
-  private mapStopReason(response: any): AIResponse['stopReason'] {
+  private mapStopReason(response: any, toolCalls: ToolCall[]): AIResponse['stopReason'] {
     const reason = response.candidates?.[0]?.finishReason;
     switch (reason) {
       case 'STOP':
-        return 'end_turn';
+        // Gemini has no reason of its own for a stop that waits for tools
+        return toolCalls.length > 0 ? 'tool_use' : 'end_turn';
       case 'MAX_TOKENS':
         return 'max_tokens';
       case 'SAFETY':

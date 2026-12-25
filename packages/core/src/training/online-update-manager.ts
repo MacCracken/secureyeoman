@@ -6,10 +6,11 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
 import type { Pool } from 'pg';
 import type { SecureLogger } from '../logging/logger.js';
 import type { OnlineUpdateJob } from '@secureyeoman/shared';
+import { errorToString } from '../utils/errors.js';
+import { startContainer } from './training-container.js';
 
 function rowToJob(row: Record<string, unknown>): OnlineUpdateJob {
   return {
@@ -84,13 +85,24 @@ export class OnlineUpdateManager {
   }
 
   /**
-   * Start an online update job. Exports conversation data, launches Docker container.
+   * Start an online update job. Exports conversation data, launches Docker container. A job
+   * that cannot be started has failed.
    */
   async startJob(id: string): Promise<void> {
     const job = await this.get(id);
     if (!job) throw new Error(`Online update job not found: ${id}`);
     if (job.status !== 'pending') throw new Error(`Job ${id} is not pending`);
 
+    try {
+      await this._startContainer(job);
+    } catch (err) {
+      await this._recordEnd(id, errorToString(err));
+      throw err;
+    }
+  }
+
+  private async _startContainer(job: OnlineUpdateJob): Promise<void> {
+    const { id } = job;
     const jobDir = join(this.workDir, id);
     const adapterDir = join(jobDir, 'adapter');
     mkdirSync(adapterDir, { recursive: true });
@@ -111,22 +123,13 @@ export class OnlineUpdateManager {
     writeFileSync(join(jobDir, 'config.json'), JSON.stringify(config, null, 2));
 
     const containerId = `sy-online-${id}`;
-    const child = spawn(
-      'docker',
-      [
-        'run',
-        '--rm',
-        '--gpus',
-        'all',
-        '-v',
-        `${jobDir}:/workspace`,
-        '--name',
-        containerId,
-        this.image,
-      ],
-      { detached: true, stdio: 'ignore' }
-    );
-    child.unref();
+    const container = await startContainer({
+      name: containerId,
+      image: this.image,
+      gpus: 'all',
+      workspace: jobDir,
+      logPath: `${jobDir}.log`,
+    });
 
     await this.deps.pool.query(
       `UPDATE training.online_update_jobs
@@ -138,15 +141,22 @@ export class OnlineUpdateManager {
     this.deps.logger.info({ id, containerId }, 'Online update job started');
 
     // Watch container completion
-    this._watchContainer(id, containerId).catch((err: unknown) => {
-      this.deps.logger.error(
-        {
-          id,
-          error: err instanceof Error ? err.message : String(err),
-        },
-        'Online update watcher error'
-      );
-    });
+    container.ended
+      .then((error) => this._recordEnd(id, error))
+      .catch((err: unknown) => {
+        this.deps.logger.error({ id, error: errorToString(err) }, 'Online update watcher error');
+      });
+  }
+
+  private async _recordEnd(jobId: string, error: string | null): Promise<void> {
+    await this.deps.pool.query(
+      `UPDATE training.online_update_jobs
+       SET status=$1, error_message=$2, completed_at=NOW()
+       WHERE id=$3`,
+      [error ? 'failed' : 'completed', error, jobId]
+    );
+    if (error) this.deps.logger.error({ jobId, error }, 'Online update job failed');
+    else this.deps.logger.info({ jobId }, 'Online update job completed');
   }
 
   private async _exportConversations(conversationIds: string[]): Promise<string[]> {
@@ -169,35 +179,5 @@ export class OnlineUpdateManager {
     }
 
     return lines;
-  }
-
-  private async _watchContainer(jobId: string, containerId: string): Promise<void> {
-    return new Promise((resolve) => {
-      const watcher = spawn('docker', ['wait', containerId]);
-      watcher.on('exit', (code) => {
-        void (async () => {
-          const exitCode = typeof code === 'number' ? code : -1;
-
-          if (exitCode === 0) {
-            await this.deps.pool.query(
-              `UPDATE training.online_update_jobs
-               SET status='completed', completed_at=NOW()
-               WHERE id=$1`,
-              [jobId]
-            );
-            this.deps.logger.info({ jobId }, 'Online update job completed');
-          } else {
-            await this.deps.pool.query(
-              `UPDATE training.online_update_jobs
-               SET status='failed', error_message=$1, completed_at=NOW()
-               WHERE id=$2`,
-              [`Container exited with code ${exitCode}`, jobId]
-            );
-            this.deps.logger.error({ jobId, exitCode }, 'Online update job failed');
-          }
-          resolve();
-        })();
-      });
-    });
   }
 }

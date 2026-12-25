@@ -109,15 +109,12 @@ export class WebAuthnStorage extends PgBaseStorage {
     );
   }
 
-  async getChallenge(challenge: string): Promise<WebAuthnChallengeRow | null> {
+  /** Take a challenge out: it works once, and only for what it was made for. */
+  async takeChallenge(challenge: string, type: string): Promise<WebAuthnChallengeRow | null> {
     return this.queryOne<WebAuthnChallengeRow>(
-      'SELECT * FROM webauthn_challenges WHERE challenge = $1',
-      [challenge]
+      'DELETE FROM webauthn_challenges WHERE challenge = $1 AND type = $2 RETURNING *',
+      [challenge, type]
     );
-  }
-
-  async deleteChallenge(id: string): Promise<void> {
-    await this.execute('DELETE FROM webauthn_challenges WHERE id = $1', [id]);
   }
 
   async cleanExpiredChallenges(): Promise<number> {

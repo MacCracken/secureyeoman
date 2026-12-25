@@ -5,6 +5,7 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Enums ───────────────────────────────────────────────────────
 
@@ -94,9 +95,9 @@ export const DepartmentSchema = z.object({
   objectives: z.array(DepartmentObjectiveSchema).default([]),
   parentId: z.string().nullable().optional(),
   teamId: z.string().nullable().optional(),
-  riskAppetite: RiskAppetiteSchema.default({}),
+  riskAppetite: RiskAppetiteSchema.prefault({}),
   complianceTargets: z.array(ComplianceTargetSchema).default([]),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   tenantId: z.string().nullable().optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
@@ -112,11 +113,11 @@ export const DepartmentCreateSchema = z.object({
   teamId: z.string().optional(),
   riskAppetite: RiskAppetiteSchema.optional(),
   complianceTargets: z.array(ComplianceTargetSchema).optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type DepartmentCreate = z.infer<typeof DepartmentCreateSchema>;
 
-export const DepartmentUpdateSchema = DepartmentCreateSchema.partial();
+export const DepartmentUpdateSchema = partialWithoutDefaults(DepartmentCreateSchema);
 export type DepartmentUpdate = z.infer<typeof DepartmentUpdateSchema>;
 
 // ─── Register Entry ──────────────────────────────────────────────
@@ -164,9 +165,11 @@ export const RegisterEntryCreateSchema = z.object({
 });
 export type RegisterEntryCreate = z.infer<typeof RegisterEntryCreateSchema>;
 
-export const RegisterEntryUpdateSchema = RegisterEntryCreateSchema.omit({
-  departmentId: true,
-}).partial();
+export const RegisterEntryUpdateSchema = partialWithoutDefaults(
+  RegisterEntryCreateSchema.omit({
+    departmentId: true,
+  })
+);
 export type RegisterEntryUpdate = z.infer<typeof RegisterEntryUpdateSchema>;
 
 // ─── Department Score ────────────────────────────────────────────
@@ -176,7 +179,7 @@ export const DepartmentScoreSchema = z.object({
   departmentId: z.string(),
   scoredAt: z.string(),
   overallScore: z.number(),
-  domainScores: z.record(z.number()).default({}),
+  domainScores: z.record(z.string(), z.number()).default({}),
   openRisks: z.number().int().default(0),
   overdueRisks: z.number().int().default(0),
   appetiteBreaches: z

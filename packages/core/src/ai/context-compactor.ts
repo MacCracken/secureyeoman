@@ -38,11 +38,12 @@ function estimateMessageTokens(messages: AIRequest['messages']): number {
  */
 const CONTEXT_WINDOW: Record<string, number> = {
   // Anthropic
-  'claude-opus-4-20250514': 200_000,
-  'claude-sonnet-4-20250514': 200_000,
-  'claude-sonnet-4-5': 200_000,
+  'claude-opus-5-6': 1_000_000,
+  'claude-sonnet-5-6': 1_000_000,
+  'claude-haiku-5-5': 1_000_000,
+  'claude-opus-4-6': 1_000_000,
+  'claude-sonnet-4-6': 1_000_000,
   'claude-haiku-4-5': 200_000,
-  'claude-haiku-3-5-20241022': 200_000,
   // OpenAI
   'gpt-4o': 128_000,
   'gpt-4o-mini': 128_000,
@@ -73,6 +74,12 @@ const CONTEXT_WINDOW: Record<string, number> = {
 
 const DEFAULT_CONTEXT_WINDOW = 8_192;
 
+/**
+ * Smallest window of any Claude model still served. The model picker offers
+ * every id the Anthropic API lists (dated ones too), not only those above.
+ */
+const CLAUDE_CONTEXT_WINDOW = 200_000;
+
 /** Fraction of context window at which compaction triggers (80%). */
 const DEFAULT_COMPACTION_THRESHOLD = 0.8;
 
@@ -80,7 +87,10 @@ const DEFAULT_COMPACTION_THRESHOLD = 0.8;
 const DEFAULT_PRESERVE_RECENT_TURNS = 4;
 
 export function getContextWindowSize(model: string): number {
-  return CONTEXT_WINDOW[model] ?? DEFAULT_CONTEXT_WINDOW;
+  return (
+    CONTEXT_WINDOW[model] ??
+    (model.startsWith('claude-') ? CLAUDE_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW)
+  );
 }
 
 // ── CompactionResult ──────────────────────────────────────────────────────────

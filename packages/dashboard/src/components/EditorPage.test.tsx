@@ -9,13 +9,12 @@ import { MemoryRouter } from 'react-router-dom';
 Element.prototype.scrollIntoView = vi.fn();
 
 // Mock Monaco editor
-vi.mock('@monaco-editor/react', () => ({
-  default: (props: Record<string, unknown>) => (
+vi.mock('./editor/CodeEditor', () => ({
+  CodeEditor: (props: Record<string, unknown>) => (
     <div data-testid="monaco-editor" data-language={props.language}>
       Monaco Editor
     </div>
   ),
-  loader: { config: vi.fn() },
 }));
 
 // Mock hooks
@@ -82,12 +81,11 @@ vi.mock('../api/client', async (importOriginal) => {
     ...actual,
     fetchPersonalities: vi.fn().mockResolvedValue({ personalities: [] }),
     executeTerminalCommand: vi.fn(),
+    fetchTerminalHealth: vi.fn(),
     executeCode: vi.fn(),
     fetchExecutionSessions: vi.fn(),
     terminateExecutionSession: vi.fn(),
     fetchExecutionHistory: vi.fn(),
-    approveExecution: vi.fn(),
-    rejectExecution: vi.fn(),
     fetchExecutionConfig: vi.fn(),
     fetchSecurityPolicy: vi.fn(),
     addMemory: vi.fn().mockResolvedValue({}),
@@ -118,27 +116,10 @@ vi.mock('./EntityWidget', () => ({
   ),
 }));
 
-vi.mock('../hooks/useCollabMonaco', () => ({
-  useCollabMonaco: () => ({
-    bindEditor: vi.fn(),
-    unbindEditor: vi.fn(),
-    presenceUsers: [],
-    connected: false,
-    disconnect: vi.fn(),
-  }),
-}));
-
 vi.mock('../hooks/useInlineCompletion', () => ({
   useInlineCompletion: () => ({
     bindEditor: vi.fn(),
     unbindEditor: vi.fn(),
-  }),
-}));
-
-vi.mock('./editor/AnnotationContextMenu', () => ({
-  useAnnotationContextMenu: () => ({
-    registerAction: vi.fn(),
-    PopoverComponent: null,
   }),
 }));
 
@@ -292,8 +273,6 @@ const mockFetchExecutionHistory = vi.mocked(api.fetchExecutionHistory);
 const mockTerminateExecutionSession = vi.mocked(api.terminateExecutionSession);
 const mockFetchModelInfo = vi.mocked(api.fetchModelInfo);
 const mockFetchPersonalities = vi.mocked(api.fetchPersonalities);
-const mockApproveExecution = vi.mocked(api.approveExecution);
-const mockRejectExecution = vi.mocked(api.rejectExecution);
 const mockExecuteTerminalCommand = vi.mocked(api.executeTerminalCommand);
 
 function createQueryClient() {
@@ -302,9 +281,9 @@ function createQueryClient() {
   });
 }
 
-function renderComponent() {
+function renderComponent(address = '/editor') {
   return render(
-    <MemoryRouter>
+    <MemoryRouter initialEntries={[address]}>
       <QueryClientProvider client={createQueryClient()}>
         <EditorPage />
       </QueryClientProvider>
@@ -409,6 +388,7 @@ describe('EditorPage', () => {
       current: { model: 'claude-3-5-sonnet', provider: 'anthropic' },
     } as never);
     mockFetchSecurityPolicy.mockResolvedValue(BASE_POLICY);
+    vi.mocked(api.fetchTerminalHealth).mockResolvedValue({ status: 'ok', sandboxAvailable: true });
     mockFetchExecutionSessions.mockResolvedValue(MOCK_SESSIONS);
     mockFetchExecutionHistory.mockResolvedValue({
       ...MOCK_HISTORY,
@@ -427,6 +407,16 @@ describe('EditorPage', () => {
     expect(await screen.findByTestId('advanced-editor-page')).toBeInTheDocument();
   });
 
+  it('shows the basic editor to who asks for it in the advanced one', async () => {
+    mockFetchSecurityPolicy.mockResolvedValue({ ...BASE_POLICY, allowAdvancedEditor: true });
+    renderComponent('/editor?basic');
+    expect(await screen.findByText('Editor')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(mockFetchSecurityPolicy).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId('advanced-editor-page')).not.toBeInTheDocument();
+  });
+
   it('renders standard editor when allowAdvancedEditor is false', async () => {
     renderComponent();
     expect(await screen.findByText('Editor')).toBeInTheDocument();
@@ -443,9 +433,7 @@ describe('EditorPage', () => {
   it('renders the subheading description text', async () => {
     renderComponent();
     expect(
-      await screen.findByText(
-        'Write, run, and debug code with AI-assisted execution and sandboxed sessions'
-      )
+      await screen.findByText('Write, run, and debug code with the help of AI')
     ).toBeInTheDocument();
   });
 
@@ -578,7 +566,7 @@ describe('EditorPage', () => {
     await screen.findByText('Terminal');
     await user.click(screen.getByText('Sessions'));
     expect(
-      await screen.findByText('Enable sandboxed execution in Security settings.')
+      await screen.findByText('Enable code execution in Security settings.')
     ).toBeInTheDocument();
   });
 
@@ -678,49 +666,37 @@ describe('EditorPage', () => {
     expect(screen.getByText('Exit')).toBeInTheDocument();
     expect(screen.getByText('Duration')).toBeInTheDocument();
     expect(screen.getByText('Time')).toBeInTheDocument();
-    expect(screen.getByText('Actions')).toBeInTheDocument();
   });
 
-  it('has approve and reject buttons in history', async () => {
+  it('offers no decision on a run that is over', async () => {
     const user = userEvent.setup();
     renderComponent();
     await screen.findByText('Terminal');
     await user.click(screen.getByText('History'));
     await screen.findByText('150ms');
-    const approveButtons = screen.getAllByTitle('Approve');
-    const rejectButtons = screen.getAllByTitle('Reject');
-    expect(approveButtons.length).toBeGreaterThanOrEqual(2);
-    expect(rejectButtons.length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByTitle('Approve')).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Reject')).not.toBeInTheDocument();
   });
 
-  it('clicking approve calls approveExecution', async () => {
+  it('says why the history could not be loaded', async () => {
     const user = userEvent.setup();
-    mockApproveExecution.mockResolvedValue(undefined as never);
+    mockFetchExecutionHistory.mockRejectedValue(new Error('Internal server error'));
     renderComponent();
     await screen.findByText('Terminal');
     await user.click(screen.getByText('History'));
-    await screen.findByText('150ms');
-    const approveButtons = screen.getAllByLabelText('Approve');
-    await user.click(approveButtons[0]);
-    await waitFor(() => {
-      expect(mockApproveExecution).toHaveBeenCalled();
-      expect(mockApproveExecution.mock.calls[0][0]).toBe('exec-1');
-    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Internal server error');
+    expect(screen.queryByText('No execution history')).not.toBeInTheDocument();
   });
 
-  it('clicking reject calls rejectExecution', async () => {
+  it('says why a session could not be terminated', async () => {
     const user = userEvent.setup();
-    mockRejectExecution.mockResolvedValue(undefined as never);
+    mockTerminateExecutionSession.mockRejectedValue(new Error('Session not found or not active'));
     renderComponent();
     await screen.findByText('Terminal');
-    await user.click(screen.getByText('History'));
-    await screen.findByText('150ms');
-    const rejectButtons = screen.getAllByLabelText('Reject');
-    await user.click(rejectButtons[0]);
-    await waitFor(() => {
-      expect(mockRejectExecution).toHaveBeenCalled();
-      expect(mockRejectExecution.mock.calls[0][0]).toBe('exec-1');
-    });
+    await user.click(screen.getByText('Sessions'));
+    await screen.findByText('active');
+    fireEvent.click(screen.getAllByTitle('Terminate session')[0]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Session not found or not active');
   });
 
   // ── Terminal ───────────────────────────────────────────────

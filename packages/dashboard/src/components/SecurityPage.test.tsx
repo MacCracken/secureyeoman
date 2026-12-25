@@ -386,7 +386,7 @@ describe('SecurityPage — System Details tab', () => {
     expect(screen.getByText('CPU %')).toBeInTheDocument();
     expect(screen.getByText('34.5%')).toBeInTheDocument();
     expect(screen.getByText('Tokens Today')).toBeInTheDocument();
-    expect(screen.getByText('48500')).toBeInTheDocument();
+    expect(screen.getByText('48,500')).toBeInTheDocument();
     expect(screen.getByText('Cost Today')).toBeInTheDocument();
     expect(screen.getByText('$1.2300')).toBeInTheDocument();
   });
@@ -533,7 +533,10 @@ describe('SecurityPage — ML tab', () => {
     enableMlPolicy();
     renderWithRoute('/security');
     fireEvent.click(await screen.findByText('ML'));
-    expect(await screen.findByText('ML & Anomaly Detection')).toBeInTheDocument();
+    // First use of the lazy tab: its import (with the chart library) can take over a second
+    expect(
+      await screen.findByText('ML & Anomaly Detection', undefined, { timeout: 5000 })
+    ).toBeInTheDocument();
   });
 
   it('shows ML content when navigating to ?tab=ml with policy enabled', async () => {
@@ -568,7 +571,7 @@ describe('SecurityPage — ML tab', () => {
       trend: [],
     });
     renderWithRoute('/security?tab=ml');
-    expect(await screen.findByText(/ML anomaly detection is disabled/)).toBeInTheDocument();
+    expect(await screen.findByText(/No anomaly detector is running/)).toBeInTheDocument();
   });
 
   it('shows enabled banner when enabled is true', async () => {

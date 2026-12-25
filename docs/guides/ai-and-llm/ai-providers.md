@@ -1,6 +1,8 @@
 # AI Providers & Models
 
-This guide covers provider setup, API key management, multi-account cost tracking, local model quantization, and reasoning/cost controls.
+This guide covers provider setup, API key management, provider accounts, local model quantization, and reasoning/cost controls.
+
+> **Two servers.** The TypeScript gateway is what the released binaries and the published container image contain. `sy-core` is the Rust server that `Dockerfile` and `docker-compose.yml` in this repository build. Where they differ, this guide says so.
 
 ---
 
@@ -60,7 +62,7 @@ OPENCODE_API_KEY=...
 
 Cost: Usage-based billing starting at $0. Free tier has limited credits.
 
-#### OpenAI (GPT-4o, GPT-4o-mini)
+#### OpenAI
 
 1. Go to [platform.openai.com/api-keys](https://platform.openai.com/api-keys)
 2. Click **Create new secret key**
@@ -84,7 +86,7 @@ Cost: Gemini Flash has a generous free tier; Pro requires billing.
 4. Click **Create API Key**
 5. Copy the key -- it is only shown once
 
-Available models: `grok-3`, `grok-3-mini`, `grok-2-1212`, `grok-2-vision-1212`.
+The gateway reads the list of models from x.ai with your key.
 Cost: Usage-based. See [docs.x.ai/docs/models](https://docs.x.ai/docs/models) for current pricing.
 
 #### Letta (Stateful Agent Platform)
@@ -116,16 +118,21 @@ Available models (Letta `provider/model-id` format):
 Cost: Letta charges for the underlying model's tokens plus any Letta platform fee.
 See [letta.com/pricing](https://letta.com/pricing) for current rates.
 
-> **Note**: The Letta provider creates one agent per `LettaProvider` instance. Set
+> **Note**: The Letta provider creates an agent of its own at the first request. Set
 > `LETTA_AGENT_ID` to reuse a pre-existing agent and preserve memory across restarts.
+> `sy-core` does not support Letta.
 
 #### Local Models (Ollama, LM Studio, LocalAI)
 
-No key needed. Configure the base URL in `.env`:
+No key needed. Name the address in `.env`; without it the provider is not offered in the list of models:
 
 ```bash
-OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_HOST=http://localhost:11434
+LMSTUDIO_BASE_URL=http://localhost:1234/v1
+LOCALAI_BASE_URL=http://localhost:8080/v1
 ```
+
+The gateway uses these variables to list the models. Its chat requests go to `model.baseUrl` of the configuration file, or to the addresses above when it is not set. `sy-core` uses the variables for both, and reads `OLLAMA_URL` as well.
 
 Local models are the most private option -- no data leaves your machine.
 
@@ -135,17 +142,20 @@ Local models are the most private option -- no data leaves your machine.
 |----------|-------------|------|
 | Anthropic | `ANTHROPIC_API_KEY` | Cloud |
 | OpenAI | `OPENAI_API_KEY` | Cloud |
-| Gemini | `GEMINI_API_KEY` | Cloud |
+| Gemini | `GOOGLE_GENERATIVE_AI_API_KEY` | Cloud (gateway only) |
 | DeepSeek | `DEEPSEEK_API_KEY` | Cloud |
 | Mistral | `MISTRAL_API_KEY` | Cloud |
 | Grok (xAI) | `XAI_API_KEY` | Cloud |
 | Groq | `GROQ_API_KEY` | Cloud |
 | OpenRouter | `OPENROUTER_API_KEY` | Cloud |
-| Ollama | -- | Local |
-| LM Studio | -- | Local |
-| LocalAI | -- | Local |
-| Letta | `LETTA_API_KEY` | Cloud/Local |
-| OpenCode Zen | `OPENCODE_ZEN_API_KEY` | Cloud |
+| Ollama | `OLLAMA_HOST` (address) | Local |
+| LM Studio | `LMSTUDIO_BASE_URL` (address) | Local |
+| LocalAI | `LOCALAI_BASE_URL` (address) | Local |
+| Letta | `LETTA_API_KEY` | Cloud/Local (gateway only) |
+| OpenCode Zen | `OPENCODE_API_KEY` | Cloud |
+| hoosh (AGNOS gateway) | `HOOSH_URL` or `AGNOS_GATEWAY_URL`, `AGNOS_GATEWAY_API_KEY` in `sy-core`; `model.provider: hoosh` with `model.baseUrl` in the gateway | Local |
+
+Keys can also be entered in the dashboard under **Administration > Secrets**. For Gemini, choose **Custom** there and name the key `GOOGLE_GENERATIVE_AI_API_KEY`; the entry "Google / Gemini" stores it under a name that the server does not read.
 
 ### Anthropic OAuth Token Enforcement
 
@@ -165,7 +175,7 @@ Use an API key from console.anthropic.com instead.
 
 ### Key Validation
 
-Each provider's key is validated against its API:
+The gateway validates the key of a [provider account](#provider-accounts) against the API of the provider:
 
 | Provider | Validation Method |
 |----------|------------------|
@@ -173,103 +183,90 @@ Each provider's key is validated against its API:
 | OpenAI | `GET /v1/models` with `Bearer` token |
 | Groq | `GET /v1/models` with `Bearer` token |
 | OpenRouter | `GET /v1/models` with `Bearer` + referer headers |
+| DeepSeek, Mistral, Grok, OpenCode, Letta | The provider's list of models with `Bearer` token |
 | Gemini | `GET /v1beta/models?key=` query param |
 | Ollama | `GET /api/tags` health check |
-| LM Studio | `GET /v1/models` health check |
+| LM Studio, LocalAI | `GET /v1/models` health check |
 
-Validation returns available model IDs on success, stored in `account_info` for reference.
+The model IDs that come back are stored with the account.
 
 ---
 
-## Multi-Account Management
+## Provider Accounts
 
-SecureYeoman supports multiple API keys per AI provider, enabling per-team cost attribution, key rotation without downtime, and personality-level account routing.
+The gateway can store several API keys per AI provider as named accounts, validate them and rotate them.
+
+A request to a provider goes out with the key of one of its accounts:
+
+1. The account that the personality names in `defaultModel.accountId`, for chats with this personality
+2. The default account of the provider
+3. The only account, if there is just one
+4. The key in the environment variable of the provider, or in the secret of the same name (**Administration > Secrets**)
+
+Disabled accounts are left out. A new key, another default or a changed account counts from the next request on. The costs of each request are recorded for its account.
+
+At start the gateway makes a default account, `<provider> (imported from env)`, for every provider that has a key in the environment and no account yet. It holds no copy: it uses whatever key the environment has. The `baseUrl` of an account replaces the address of the provider; Anthropic and Gemini do not use it.
+
+`sy-core` has no store for the keys: `add`, `validate` and `rotate` answer `501` there. Listing, changing, deleting and setting the default work.
 
 ### Adding Accounts
 
-#### Via Dashboard
-
-1. Navigate to **Settings > Keys**.
-2. Click **Add Account** and select a provider.
-3. Enter a label (e.g. "Team Alpha -- OpenAI"), paste the API key, and save.
-4. The key is validated automatically; status shows green (active) or red (invalid).
-5. To make an account the default for its provider, click the star icon.
+The dashboard has no page for provider accounts.
 
 #### Via CLI
 
 ```bash
-# Add an account
-secureyeoman provider add anthropic --label "Production Key" --key sk-ant-xxx --default
+# Add an account; the key is asked for
+secureyeoman provider add anthropic --label "Production Key" --default
 
 # List all accounts
 secureyeoman provider list
 
 # Validate an account
-secureyeoman provider validate acc-1234
+secureyeoman provider validate <id>
 
 # Set default
-secureyeoman provider set-default acc-1234
+secureyeoman provider set-default <id>
 
-# Rotate a key
-secureyeoman provider rotate acc-1234 --key sk-ant-new-xxx
+# Rotate a key; the new key is asked for
+secureyeoman provider rotate <id>
 
 # View costs
 secureyeoman provider costs
 secureyeoman provider costs --json
 ```
 
+A key given with `--key` can be read by other users of the machine in the process list.
+
 #### Via API
 
 ```bash
 # Create account
-curl -X POST http://localhost:3000/api/v1/provider-accounts \
+curl -X POST http://localhost:18789/api/v1/provider-accounts \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"provider":"anthropic","label":"Team Alpha","apiKey":"sk-ant-xxx"}'
 
 # List accounts
-curl http://localhost:3000/api/v1/provider-accounts \
+curl http://localhost:18789/api/v1/provider-accounts \
   -H "Authorization: Bearer $TOKEN"
 
 # Validate
-curl -X POST http://localhost:3000/api/v1/provider-accounts/acc-1/validate \
+curl -X POST http://localhost:18789/api/v1/provider-accounts/<id>/validate \
   -H "Authorization: Bearer $TOKEN"
 
 # Cost summary
-curl "http://localhost:3000/api/v1/provider-accounts/costs?from=1709251200000" \
+curl "http://localhost:18789/api/v1/provider-accounts/costs?from=1709251200000" \
   -H "Authorization: Bearer $TOKEN"
 
-# Export CSV
-curl "http://localhost:3000/api/v1/provider-accounts/costs/export" \
+# Export CSV (gateway only)
+curl "http://localhost:18789/api/v1/provider-accounts/costs/export" \
   -H "Authorization: Bearer $TOKEN" -o costs.csv
 ```
 
-### Key Resolution Order
-
-When a personality sends a chat request, the system resolves the API key through a deterministic fallback chain:
-
-1. **Explicit account** -- If `defaultModel.accountId` is set on the personality, that account's key is used.
-2. **Provider default** -- The account marked as default for that provider.
-3. **Sole account** -- If only one account exists for the provider, it is used implicitly.
-4. **Environment variable** -- Falls back to the legacy `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` etc.
-
-Existing deployments with a single env var per provider continue to work with zero changes.
-
-### Assigning Accounts to Personalities
-
-In the Personality Editor, when a provider has multiple accounts, a "Provider Account" dropdown appears below the model selector. Select the account to use for that personality. If only one account exists, the dropdown is hidden.
-
 ### Auto-Import from Environment
 
-On startup, SecureYeoman scans environment variables for known provider keys and creates default accounts for any provider that has a key set but no accounts configured. This bootstraps the multi-account system from existing deployments.
-
-### Cost Tracking
-
-Every AI request records token counts and calculated USD cost against the resolved account. View costs in:
-
-- **Dashboard**: Settings > Keys > Provider Costs section. Overview cards (total spend, daily average, top provider, total requests), per-account cost table, and daily cost trend bars. Filter by period (7d / 30d / 90d).
-- **CLI**: `secureyeoman provider costs` for a formatted table, `--json` for raw data.
-- **API**: `GET /api/v1/provider-accounts/costs` for summary, `/costs/trend` for daily trend, `/costs/export` for CSV.
+On startup, the gateway looks for the environment variables of the providers and creates a default account for each provider that has a key set but no account.
 
 ### Permissions
 
@@ -347,20 +344,21 @@ curl -X POST http://localhost:18789/api/v1/model/switch \
   -d '{"provider":"ollama","model":"llama3:8b-instruct-q4_K_M"}'
 ```
 
+On the gateway, the switch lasts until the server restarts; `secureyeoman model default set ollama llama3:8b-instruct-q4_K_M` keeps the choice. With `sy-core`, the switch also survives a restart.
+
 ### Memory Warning
 
-SecureYeoman automatically checks at startup whether the configured Ollama model fits in available RAM. If the model file exceeds 80% of system RAM, a warning is logged:
+The gateway checks at startup whether the configured Ollama model fits in available RAM. If the model file exceeds 80% of system RAM, a warning is logged:
 
 ```
-WARN Ollama model "llama3:70b" (39.6 GB) may exceed available RAM (16.0 GB).
-     Consider a lower quantization (e.g. Q4_K_M).
+Ollama model "llama3:70b" (39.6 GB) may exceed available RAM (16.0 GB). Consider a lower quantization (e.g. Q4_K_M).
 ```
 
-The same warning is included in `GET /api/v1/ai/health` as a `memoryWarning` field when applicable.
+The same warning is included in `GET /api/v1/ai/health` as a `memoryWarning` field when applicable. `sy-core` does not make this check.
 
 ### Local-First Routing
 
-If you have a local Ollama model and a cloud model configured as primary, enable **local-first mode** to try the local model before making cloud API calls:
+If a cloud model is the primary one and a local model (Ollama, LM Studio or LocalAI) is among its fallbacks, enable **local-first mode** in the gateway to try the local model before making cloud API calls:
 
 ```bash
 curl -X PATCH http://localhost:18789/api/v1/model/config \
@@ -369,7 +367,7 @@ curl -X PATCH http://localhost:18789/api/v1/model/config \
   -d '{"localFirst":true}'
 ```
 
-Or toggle it in the dashboard's **Model Selection** widget. The system falls back to the cloud primary automatically if the local model is unreachable.
+The gateway goes on to the cloud primary if the local model is unreachable. The dashboard has no switch for this. `sy-core` stores the setting but does not use it yet.
 
 ### Quantization Tips
 
@@ -383,19 +381,25 @@ Or toggle it in the dashboard's **Model Selection** widget. The system falls bac
 
 ## Reasoning & Cost Controls
 
-### Reasoning Effort (OpenAI o-series)
+These settings are applied by the gateway. `sy-core` keeps them with the personality, but its chat does not use them yet.
 
-OpenAI's o1/o3 models support a `reasoning_effort` parameter that controls how much compute the model uses for chain-of-thought reasoning.
+### Reasoning Effort (OpenAI)
 
-In the Personality Editor, go to Brain > Reasoning Effort:
+OpenAI's reasoning models support a `reasoning_effort` parameter that controls how much compute the model uses for chain-of-thought reasoning.
+
+In the personality editor, open **Brain - Intellect > Reasoning Effort**:
 
 1. **Enable** the reasoning effort toggle
 2. **Select effort level**: Low, Medium, or High
    - **Low**: Faster, cheaper, suitable for simple tasks
-   - **Medium** (default): Balanced reasoning depth
+   - **Medium**: Balanced reasoning depth
    - **High**: Maximum reasoning, best for complex analysis
 
-Reasoning effort only applies when the personality uses an OpenAI reasoning model (o1, o1-mini, o3, o3-mini). For other providers, the setting is ignored.
+Reasoning effort only applies to OpenAI models whose name starts with `o` and a digit (such as `o3`) or with `gpt-5` to `gpt-9`. For other models, the setting is ignored. Anthropic models have the settings **Analytical Depth** and **Extended Thinking** in the same section.
+
+### Cost Estimate
+
+The gateway chooses a model for a task and estimates what it costs:
 
 ```json
 POST /api/v1/model/estimate-cost
@@ -405,19 +409,17 @@ POST /api/v1/model/estimate-cost
 }
 ```
 
-The estimate-cost endpoint factors in the personality's reasoning effort setting.
+`task` is required. `context`, `tokenBudget` (default 50000), `roleCount` (default 1) and `allowedModels` are optional. The answer names `selectedModel`, `tier` and `estimatedCostUsd`. `sy-core` does not have this route.
 
 ### Provider Health Tracking
 
-Each provider's reliability is tracked via a rolling window of the last 100 requests.
+The gateway tracks each provider's reliability via a rolling window of the last 100 requests.
 
-| Status | Error Rate | Indicator |
-|--------|-----------|-----------|
-| Healthy | < 5% | Green |
-| Degraded | 5-20% | Amber |
-| Unhealthy | >= 20% | Red |
-
-The Model Widget shows a colored health dot next to each provider name. Hover for details (error rate, p95 latency).
+| Status | Error Rate |
+|--------|-----------|
+| `healthy` | < 5% |
+| `degraded` | 5-20% |
+| `unhealthy` | >= 20% |
 
 ```
 GET /api/v1/model/health
@@ -437,23 +439,11 @@ Returns per-provider health metrics:
 }
 ```
 
+`sy-core` answers the same route with the state of Ollama only: `{ "status": "ok", "ollama": "ok" }`.
+
 ### Cost Budgets
 
-Per-personality daily and monthly cost limits prevent runaway AI spending.
-
-In the Personality Editor, go to Brain > Cost Budget:
-
-- **Daily limit (USD)**: Maximum spend per UTC day
-- **Monthly limit (USD)**: Maximum spend per UTC month
-
-Leave blank for no limit.
-
-Behavior:
-
-- At **80%** of either limit: an alert is emitted via the Alert Manager
-- At **100%**: requests are blocked with HTTP 429 ("Cost budget exceeded")
-- Budget check uses a 30-second cache to minimize database load
-- If the budget checker is unavailable, requests proceed (graceful degradation)
+The personality editor has fields for a daily and a monthly limit in USD (**Brain - Intellect > Cost Budget**). The gateway compares them with the costs of the personality in the [provider accounts](#provider-accounts). From 80 % on it feeds the alert rules, and at 100 % the chat answers `429` until the next day or month (UTC). The sums are read every 30 seconds, so a few more requests can get through. The costs are estimates from the list prices of the models; local models count as free. For a limit over all personalities, set one with your provider, or `model.maxTokensPerDay` in the configuration file of the gateway.
 
 ### Context Overflow Strategy
 
@@ -465,8 +455,8 @@ Controls what happens when a conversation exceeds the model's context window.
 | **Truncate** | Drop oldest non-system messages until under 80% of the context limit |
 | **Error** | Reject the request (413 for REST, SSE error for streaming) |
 
-Configure in the Personality Editor, under Brain > Context Overflow.
+Configure in the personality editor, under **Brain - Intellect > Context Overflow**.
 
 ### Local Model Refresh
 
-The model discovery cache TTL is 60 seconds. After pulling or deleting an Ollama model, the updated model list appears within one minute.
+The list of models is kept for 60 seconds. After pulling or deleting an Ollama model, the updated model list appears within one minute.

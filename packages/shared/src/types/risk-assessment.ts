@@ -46,7 +46,7 @@ export const RiskFindingSchema = z.object({
   description: z.string(),
   affectedResource: z.string().optional(),
   recommendation: z.string().optional(),
-  evidence: z.record(z.unknown()).optional(),
+  evidence: z.record(z.string(), z.unknown()).optional(),
 });
 export type RiskFinding = z.infer<typeof RiskFindingSchema>;
 
@@ -60,10 +60,10 @@ export const RiskAssessmentSchema = z.object({
   windowDays: z.number().int().default(7),
   compositeScore: z.number().int().min(0).max(100).optional(),
   riskLevel: RiskLevelSchema.optional(),
-  domainScores: z.record(z.number()).optional(),
+  domainScores: z.record(z.string(), z.number()).optional(),
   findings: z.array(RiskFindingSchema).optional(),
   findingsCount: z.number().int().default(0),
-  options: z.record(z.unknown()).optional(),
+  options: z.record(z.string(), z.unknown()).optional(),
   departmentId: z.string().optional(),
   createdBy: z.string().optional(),
   createdAt: z.number().int(),
@@ -78,7 +78,7 @@ export const CreateRiskAssessmentSchema = z.object({
     .array(RiskDomainSchema)
     .default(['security', 'autonomy', 'governance', 'infrastructure', 'external']),
   windowDays: z.number().int().min(1).max(365).default(7),
-  options: z.record(z.unknown()).optional(),
+  options: z.record(z.string(), z.unknown()).optional(),
   departmentId: z.string().optional(),
 });
 export type CreateRiskAssessment = z.infer<typeof CreateRiskAssessmentSchema>;
@@ -92,7 +92,7 @@ export const ExternalFeedSchema = z.object({
   sourceType: ExternalFeedSourceTypeSchema,
   category: ExternalFeedCategorySchema,
   enabled: z.boolean().default(true),
-  config: z.record(z.unknown()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
   lastIngestedAt: z.number().int().optional(),
   recordCount: z.number().int().default(0),
   createdAt: z.number().int(),
@@ -106,7 +106,7 @@ export const CreateExternalFeedSchema = z.object({
   sourceType: ExternalFeedSourceTypeSchema,
   category: ExternalFeedCategorySchema,
   enabled: z.boolean().default(true),
-  config: z.record(z.unknown()).optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
 });
 export type CreateExternalFeed = z.infer<typeof CreateExternalFeedSchema>;
 
@@ -122,7 +122,7 @@ export const ExternalFindingSchema = z.object({
   description: z.string().optional(),
   affectedResource: z.string().optional(),
   recommendation: z.string().optional(),
-  evidence: z.record(z.unknown()).optional(),
+  evidence: z.record(z.string(), z.unknown()).optional(),
   status: ExternalFindingStatusSchema,
   acknowledgedBy: z.string().optional(),
   acknowledgedAt: z.number().int().optional(),
@@ -142,7 +142,7 @@ export const CreateExternalFindingSchema = z.object({
   description: z.string().optional(),
   affectedResource: z.string().optional(),
   recommendation: z.string().optional(),
-  evidence: z.record(z.unknown()).optional(),
+  evidence: z.record(z.string(), z.unknown()).optional(),
   sourceDate: z.number().int().optional(),
   departmentId: z.string().optional(),
 });

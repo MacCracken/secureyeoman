@@ -5,6 +5,7 @@
  * so no real network calls are made.
  */
 
+import { createHmac } from 'node:crypto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { IntegrationConfig } from '@secureyeoman/shared';
 import type { IntegrationDeps } from '../types.js';
@@ -14,7 +15,6 @@ import type { SecureLogger } from '../../logging/logger.js';
 
 const mocks = vi.hoisted(() => {
   const webhooksOn = vi.fn();
-  const webhooksVerify = vi.fn();
   const webhooksVerifyAndReceive = vi.fn().mockResolvedValue(undefined);
 
   const octokitIssuesCreateComment = vi.fn().mockResolvedValue({ data: { id: 101 } });
@@ -23,7 +23,6 @@ const mocks = vi.hoisted(() => {
 
   const mockWebhooksInstance = {
     on: webhooksOn,
-    verify: webhooksVerify,
     verifyAndReceive: webhooksVerifyAndReceive,
   };
 
@@ -39,7 +38,6 @@ const mocks = vi.hoisted(() => {
 
   return {
     webhooksOn,
-    webhooksVerify,
     webhooksVerifyAndReceive,
     octokitIssuesCreateComment,
     octokitIssuesAddLabels,
@@ -255,21 +253,14 @@ describe('GitHubIntegration', () => {
   // ── verifyWebhook() ────────────────────────────────────────────────────────
 
   describe('verifyWebhook()', () => {
-    it('returns true when webhooks.verify() does not throw', async () => {
-      mocks.webhooksVerify.mockReturnValue(undefined);
+    it('accepts only the signature of the payload with the secret', async () => {
       await integration.init(makeConfig(), makeDeps());
-      const result = integration.verifyWebhook('payload', 'valid-sig');
-      expect(result).toBe(true);
-      expect(mocks.webhooksVerify).toHaveBeenCalledWith('payload', 'valid-sig');
-    });
-
-    it('returns false when webhooks.verify() throws', async () => {
-      mocks.webhooksVerify.mockImplementation(() => {
-        throw new Error('Invalid signature');
-      });
-      await integration.init(makeConfig(), makeDeps());
-      const result = integration.verifyWebhook('payload', 'bad-sig');
-      expect(result).toBe(false);
+      const signature = (secret: string) =>
+        `sha256=${createHmac('sha256', secret).update('payload').digest('hex')}`;
+      expect(integration.verifyWebhook('payload', signature('test-webhook-secret'))).toBe(true);
+      expect(integration.verifyWebhook('payload2', signature('test-webhook-secret'))).toBe(false);
+      expect(integration.verifyWebhook('payload', signature('other'))).toBe(false);
+      expect(integration.verifyWebhook('payload', '')).toBe(false);
     });
 
     it('returns false when called before init', () => {
@@ -283,14 +274,14 @@ describe('GitHubIntegration', () => {
   describe('handleWebhook()', () => {
     it('calls webhooks.verifyAndReceive with correct args', async () => {
       await integration.init(makeConfig(), makeDeps());
-      await integration.handleWebhook('push', '{"ref":"main"}', 'sha256=abc');
+      await integration.handleWebhook('push', '{"ref":"main"}', 'sha256=abc', 'delivery-1');
 
       expect(mocks.webhooksVerifyAndReceive).toHaveBeenCalledOnce();
       const arg = mocks.webhooksVerifyAndReceive.mock.calls[0][0] as Record<string, unknown>;
       expect(arg.name).toBe('push');
       expect(arg.payload).toBe('{"ref":"main"}');
       expect(arg.signature).toBe('sha256=abc');
-      expect(typeof arg.id).toBe('string');
+      expect(arg.id).toBe('delivery-1');
     });
 
     it('throws when called before init', async () => {

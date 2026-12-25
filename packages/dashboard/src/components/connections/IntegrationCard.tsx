@@ -14,7 +14,13 @@ import {
 } from 'lucide-react';
 import { updateIntegration } from '../../api/client';
 import type { IntegrationInfo } from '../../types';
+import { ErrorNote } from '../common/ErrorNote';
 import { PLATFORM_META, BASE_FIELDS, STATUS_CONFIG, formatRelativeTime } from './platformMetadata';
+
+/** Whether the server showed a mask in place of a stored credential. */
+function isMasked(value: unknown): boolean {
+  return typeof value === 'string' && value.startsWith('[REDACTED');
+}
 
 export function IntegrationCard({
   integration,
@@ -50,27 +56,39 @@ export function IntegrationCard({
   const isLoading = isStarting || isStopping || isDeleting;
 
   const accountEmail = integration.config?.email as string | undefined;
-  const isEmailPlatform = integration.platform === 'gmail' || integration.platform === 'email';
+  const configFields = meta.fields.filter((f) => f.key !== 'displayName');
 
   const [isEditing, setIsEditing] = useState(false);
   const [editEnabled, setEditEnabled] = useState(integration.enabled);
-  const [editRead, setEditRead] = useState((integration.config?.enableRead as boolean) ?? true);
-  const [editSend, setEditSend] = useState((integration.config?.enableSend as boolean) ?? false);
+  // Only the fields the user has changed
+  const [edits, setEdits] = useState<Record<string, string>>({});
 
   const queryClient = useQueryClient();
   const saveMut = useMutation({
-    mutationFn: () =>
-      updateIntegration(integration.id, {
+    mutationFn: () => {
+      // The config is replaced as a whole. A value sent back masked keeps the stored one.
+      const config = { ...integration.config };
+      for (const [key, value] of Object.entries(edits)) {
+        if (value) config[key] = value;
+        else if (!isMasked(config[key])) config[key] = undefined;
+      }
+      return updateIntegration(integration.id, {
         enabled: editEnabled,
-        config: isEmailPlatform
-          ? { ...integration.config, enableRead: editRead, enableSend: editSend }
-          : undefined,
-      }),
+        config: Object.keys(edits).length > 0 ? config : undefined,
+      });
+    },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['integrations'] });
       setIsEditing(false);
     },
   });
+
+  const toggleEditing = () => {
+    setEditEnabled(integration.enabled);
+    setEdits({});
+    saveMut.reset();
+    setIsEditing((v) => !v);
+  };
 
   return (
     <div
@@ -198,46 +216,37 @@ export function IntegrationCard({
               </button>
             </div>
 
-            {/* Read / Send permissions (email platforms only) */}
-            {isEmailPlatform && (
+            {/* Credentials and settings of the platform */}
+            {configFields.length > 0 && (
               <div className="space-y-2">
-                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
-                  Permissions
+                {configFields.map((field) => {
+                  const stored = integration.config?.[field.key];
+                  const masked = isMasked(stored);
+                  return (
+                    <label key={field.key} className="block">
+                      <span className="text-xs text-muted-foreground block mb-1">
+                        {field.label}
+                      </span>
+                      <input
+                        type={field.type}
+                        autoComplete="off"
+                        value={edits[field.key] ?? (masked || stored == null ? '' : String(stored))}
+                        placeholder={masked ? 'Stored; enter a new one to replace it' : ''}
+                        onChange={(e) => {
+                          setEdits((prev) => ({ ...prev, [field.key]: e.target.value }));
+                        }}
+                        className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm"
+                      />
+                    </label>
+                  );
+                })}
+                <p className="text-xs text-muted-foreground">
+                  Changed credentials are checked when you start the integration again.
                 </p>
-                <label className="flex items-center justify-between p-2.5 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors">
-                  <div>
-                    <span className="text-sm font-medium block">Read emails</span>
-                    <span className="text-xs text-muted-foreground">
-                      Poll inbox for new messages
-                    </span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={editRead}
-                    onChange={(e) => {
-                      setEditRead(e.target.checked);
-                    }}
-                    className="w-4 h-4 rounded-sm accent-primary"
-                  />
-                </label>
-                <label className="flex items-center justify-between p-2.5 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors">
-                  <div>
-                    <span className="text-sm font-medium block">Send emails</span>
-                    <span className="text-xs text-muted-foreground">
-                      Allow sending and replying
-                    </span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={editSend}
-                    onChange={(e) => {
-                      setEditSend(e.target.checked);
-                    }}
-                    className="w-4 h-4 rounded-sm accent-primary"
-                  />
-                </label>
               </div>
             )}
+
+            <ErrorNote error={saveMut.error} />
 
             <div className="flex gap-2">
               <button
@@ -250,12 +259,7 @@ export function IntegrationCard({
                 <Save className="w-3.5 h-3.5" />
                 {saveMut.isPending ? 'Saving\u2026' : 'Save'}
               </button>
-              <button
-                onClick={() => {
-                  setIsEditing(false);
-                }}
-                className="btn btn-ghost text-xs px-3 py-1.5"
-              >
+              <button onClick={toggleEditing} className="btn btn-ghost text-xs px-3 py-1.5">
                 Cancel
               </button>
             </div>
@@ -298,9 +302,7 @@ export function IntegrationCard({
             </button>
           )}
           <button
-            onClick={() => {
-              setIsEditing((v) => !v);
-            }}
+            onClick={toggleEditing}
             className={`btn btn-ghost text-xs px-3 py-1.5 flex items-center gap-1.5 ${isEditing ? 'text-primary' : ''}`}
             title="Edit settings"
           >

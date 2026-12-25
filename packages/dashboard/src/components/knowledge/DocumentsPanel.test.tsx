@@ -4,12 +4,13 @@ import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { DocumentsPanel } from './DocumentsPanel';
+import { KbScopeProvider } from './KnowledgeBaseContext';
 
 vi.mock('../../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/client')>();
   return {
     ...actual,
-    uploadDocument: vi.fn(),
+    ingestText: vi.fn(),
     listDocuments: vi.fn(),
     deleteDocument: vi.fn(),
     fetchPersonalities: vi.fn(),
@@ -21,16 +22,18 @@ import * as api from '../../api/client';
 const mockListDocuments = vi.mocked(api.listDocuments);
 const mockDeleteDocument = vi.mocked(api.deleteDocument);
 const mockFetchPersonalities = vi.mocked(api.fetchPersonalities);
-const _mockUploadDocument = vi.mocked(api.uploadDocument);
+const mockIngestText = vi.mocked(api.ingestText);
 
 function createQC() {
   return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
 }
 
-function renderPanel() {
+function renderPanel(scope: 'personality' | 'organization' = 'personality') {
   return render(
     <QueryClientProvider client={createQC()}>
-      <DocumentsPanel />
+      <KbScopeProvider value={scope}>
+        <DocumentsPanel />
+      </KbScopeProvider>
     </QueryClientProvider>
   );
 }
@@ -241,7 +244,7 @@ describe('DocumentsPanel', () => {
   it('renders accepted file types info', async () => {
     renderPanel();
     await waitFor(() => {
-      expect(screen.getByText('PDF, HTML, MD, TXT (max 20 MB)')).toBeInTheDocument();
+      expect(screen.getByText('MD, TXT (max 1 MB)')).toBeInTheDocument();
     });
   });
 
@@ -300,6 +303,85 @@ describe('DocumentsPanel', () => {
       expect(screen.getByText('Visibility')).toBeInTheDocument();
       expect(screen.getByText('Private')).toBeInTheDocument();
     });
+  });
+
+  const drop = (file: File) => {
+    fireEvent.drop(screen.getByText('Drop file or click to upload').closest('[role=button]')!, {
+      dataTransfer: { files: [file] },
+    });
+  };
+
+  it('sends the text of a dropped file, which the server can take', async () => {
+    mockIngestText.mockResolvedValue({ document: { ...DOC_READY, title: 'notes.md' } });
+    renderPanel();
+    await screen.findByText('Test Document');
+    drop(new File(['# Notes'], 'notes.md'));
+    expect(await screen.findByText(/Added: notes.md/)).toBeInTheDocument();
+    expect(mockIngestText).toHaveBeenCalledWith('# Notes', 'notes.md', {
+      personalityId: undefined,
+      visibility: 'private',
+    });
+    await waitFor(() => {
+      expect(mockListDocuments).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('does not send a file the server cannot read', async () => {
+    renderPanel();
+    drop(new File(['%PDF'], 'paper.pdf'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'paper.pdf is not a text or Markdown file'
+    );
+    expect(mockIngestText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['refused', () => Promise.reject(new Error('Payload too large')), 'Payload too large'],
+    [
+      'recorded, but not learned',
+      () => Promise.resolve({ document: { ...DOC_ERROR, errorMessage: 'No chunk stored' } }),
+      'No chunk stored',
+    ],
+  ])('keeps the title of a file that was %s, and shows why', async (_how, answer, message) => {
+    mockIngestText.mockImplementation(answer);
+    renderPanel();
+    const title = screen.getByPlaceholderText('Auto-detected from filename');
+    await userEvent.type(title, 'My notes');
+    drop(new File(['x'], 'notes.txt'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.queryByText(/^Added/)).not.toBeInTheDocument();
+    expect(title).toHaveValue('My notes');
+  });
+
+  it('shows and stores only shared documents for the organization', async () => {
+    mockIngestText.mockResolvedValue({ document: DOC_READY });
+    renderPanel('organization');
+    await screen.findByText('Test Document');
+    expect(mockListDocuments).toHaveBeenCalledWith({
+      personalityId: undefined,
+      visibility: 'shared',
+    });
+    drop(new File(['x'], 'notes.txt'));
+    await waitFor(() => {
+      expect(mockIngestText).toHaveBeenCalledWith('x', 'notes.txt', {
+        personalityId: undefined,
+        visibility: 'shared',
+      });
+    });
+  });
+
+  it('does not show a failed request as an empty list', async () => {
+    mockListDocuments.mockRejectedValue(new Error('Database not available'));
+    renderPanel();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(screen.queryByText('No documents ingested yet.')).not.toBeInTheDocument();
+  });
+
+  it('shows why a document was not deleted', async () => {
+    mockDeleteDocument.mockRejectedValue(new Error('Access denied'));
+    renderPanel();
+    await userEvent.click(await screen.findByTitle('Delete document'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Not deleted: Access denied');
   });
 
   it('shows url format badge', async () => {

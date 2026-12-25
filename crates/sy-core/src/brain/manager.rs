@@ -6,17 +6,37 @@
 //! - `learn()` — store a knowledge entry
 //! - `query_knowledge()` — search knowledge entries
 //! - `get_relevant_context()` — format retrieved items for prompt injection
+//! - `semantic_search()` — entries by their meaning alone
+//! - `reindex()` — embed the entries that have no vector
 //! - `forget()` — delete a memory and its vector
 //! - `ingest_text()` — chunk text and learn each chunk
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use sqlx::PgPool;
-use tracing::{debug, warn};
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
 
 use crate::brain::activation::{actr_activation, composite_score};
 use crate::brain::chunker::{self, ChunkOptions};
+use crate::brain::context;
 use crate::brain::embedding::EmbeddingProvider;
-use crate::brain::vector::{VectorResult, VectorStore};
+use crate::brain::pg_vector::{check_dimensions, is_zero};
+use crate::brain::vector::{EntryKind, VectorResult, VectorStore};
 use crate::db::brain;
+
+/// An entry that [`BrainManager::semantic_search`] found.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SemanticHit {
+    pub id: String,
+    /// Cosine similarity.
+    pub score: f32,
+    pub content: String,
+    /// `type` (`memory` or `knowledge`), `source`, `personalityId`, and the
+    /// `memoryType` or `topic`: what the TypeScript gateway sends as well.
+    pub metadata: serde_json::Value,
+}
 
 /// Configuration for the brain manager.
 pub struct BrainConfig {
@@ -51,6 +71,8 @@ pub struct BrainManager<E: EmbeddingProvider, V: VectorStore> {
     config: BrainConfig,
     embedding: E,
     vector_store: V,
+    /// Held by the reindexing that is running.
+    reindexing: Arc<Mutex<()>>,
 }
 
 impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
@@ -68,7 +90,16 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
             config,
             embedding,
             vector_store,
+            reindexing: Arc::default(),
         }
+    }
+
+    fn check_length(&self, content: &str) -> Result<(), BrainError> {
+        let (len, max) = (content.chars().count(), self.config.max_content_length);
+        if len > max {
+            return Err(BrainError::ContentTooLong { len, max });
+        }
+        Ok(())
     }
 
     /// Store a memory, embed it, and index it in the vector store.
@@ -81,13 +112,7 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
         importance: f64,
         personality_id: Option<&str>,
     ) -> Result<brain::MemoryRow, BrainError> {
-        // Validate content length
-        if content.len() > self.config.max_content_length {
-            return Err(BrainError::ContentTooLong {
-                len: content.len(),
-                max: self.config.max_content_length,
-            });
-        }
+        self.check_length(content)?;
 
         let id = uuid::Uuid::now_v7().to_string();
 
@@ -106,49 +131,102 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
         .await
         .map_err(|e| BrainError::Storage(e.to_string()))?;
 
-        // Embed and index
-        if let Err(e) = self.embed_and_index(&id, content, personality_id).await {
-            warn!(id, error = %e, "failed to index memory in vector store");
-        }
+        self.index(EntryKind::Memory, &id, content, personality_id)
+            .await;
 
         debug!(id, memory_type, "memory stored");
+        Ok(row)
+    }
+
+    /// Change a memory (`None` leaves a field as it is) and index its new
+    /// content; `None` when there is no such memory.
+    pub async fn revise_memory(
+        &self,
+        id: &str,
+        content: Option<&str>,
+        importance: Option<f64>,
+        context: Option<&serde_json::Value>,
+    ) -> Result<Option<brain::MemoryRow>, BrainError> {
+        if let Some(content) = content {
+            self.check_length(content)?;
+        }
+        let row = brain::update_memory(
+            &self.pool,
+            id,
+            content,
+            importance,
+            context,
+            &self.tenant_id,
+        )
+        .await
+        .map_err(|e| BrainError::Storage(e.to_string()))?;
+        if let (Some(row), Some(content)) = (&row, content) {
+            self.index(
+                EntryKind::Memory,
+                id,
+                content,
+                row.personality_id.as_deref(),
+            )
+            .await;
+        }
         Ok(row)
     }
 
     /// Recall memories using hybrid semantic + full-text search.
     ///
     /// 1. Embed the query and search the vector store
-    /// 2. Search full-text via PostgreSQL ILIKE
+    /// 2. Search for the words of the query in PostgreSQL
     /// 3. Merge results using Reciprocal Rank Fusion (RRF)
     /// 4. Rank by composite score (content match + ACT-R activation)
+    ///
+    /// `personality_id` narrows to that personality's memories and the global
+    /// ones, `types` to memories of those types.
     pub async fn recall(
         &self,
         query: &str,
         limit: usize,
         personality_id: Option<&str>,
+        types: Option<&[&str]>,
     ) -> Result<Vec<ScoredMemory>, BrainError> {
-        let limit_i64 = limit as i64;
+        let vector = self.query_vector(query).await;
+        self.rank_memories(query, vector.as_deref(), limit, personality_id, types)
+            .await
+    }
 
-        // Vector search path
-        let vector_results = match self.embed_and_search(query, limit, personality_id).await {
-            Ok(results) => results,
-            Err(e) => {
-                warn!(error = %e, "vector search failed, falling back to FTS only");
-                Vec::new()
-            }
-        };
+    /// [`Self::recall`] with the query already embedded.
+    async fn rank_memories(
+        &self,
+        query: &str,
+        vector: Option<&[f32]>,
+        limit: usize,
+        personality_id: Option<&str>,
+        types: Option<&[&str]>,
+    ) -> Result<Vec<ScoredMemory>, BrainError> {
+        let vector_results = self
+            .nearest_if_any(vector, EntryKind::Memory, personality_id, limit)
+            .await;
 
         // Full-text search path
-        let fts_results = brain::search_memories(&self.pool, &self.tenant_id, query, limit_i64)
-            .await
-            .map_err(|e| BrainError::Storage(e.to_string()))?;
+        let fts_results = brain::search_memories(
+            &self.pool,
+            &self.tenant_id,
+            query,
+            types,
+            personality_id,
+            limit as i64,
+        )
+        .await
+        .map_err(|e| BrainError::Storage(e.to_string()))?;
 
         // Build scored results from vector matches
         let mut scored: Vec<ScoredMemory> = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
 
         for vr in &vector_results {
-            if let Ok(Some(mem)) = brain::get_memory(&self.pool, &vr.id, &self.tenant_id).await {
+            if let Ok(Some(mem)) = brain::get_memory(&self.pool, &vr.id, &self.tenant_id).await
+                // The vector index knows no types.
+                && types.is_none_or(|types| types.contains(&mem.r#type.as_str()))
+            {
                 let age_days = age_in_days(mem.created_at);
                 let activation = actr_activation(mem.access_count as u32, age_days);
                 let score = composite_score(
@@ -216,12 +294,7 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
         confidence: f64,
         personality_id: Option<&str>,
     ) -> Result<brain::KnowledgeRow, BrainError> {
-        if content.len() > self.config.max_content_length {
-            return Err(BrainError::ContentTooLong {
-                len: content.len(),
-                max: self.config.max_content_length,
-            });
-        }
+        self.check_length(content)?;
 
         let id = uuid::Uuid::now_v7().to_string();
         let row = brain::insert_knowledge(
@@ -237,12 +310,36 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
         .await
         .map_err(|e| BrainError::Storage(e.to_string()))?;
 
-        // Index knowledge in vector store too
-        if let Err(e) = self.embed_and_index(&id, content, personality_id).await {
-            warn!(id, error = %e, "failed to index knowledge in vector store");
-        }
+        self.index(EntryKind::Knowledge, &id, content, personality_id)
+            .await;
 
         debug!(id, topic, "knowledge stored");
+        Ok(row)
+    }
+
+    /// Change a knowledge entry (`None` leaves a field as it is) and index its
+    /// new content; `None` when there is no such entry.
+    pub async fn revise_knowledge(
+        &self,
+        id: &str,
+        content: Option<&str>,
+        confidence: Option<f64>,
+    ) -> Result<Option<brain::KnowledgeRow>, BrainError> {
+        if let Some(content) = content {
+            self.check_length(content)?;
+        }
+        let row = brain::update_knowledge(&self.pool, id, content, confidence, &self.tenant_id)
+            .await
+            .map_err(|e| BrainError::Storage(e.to_string()))?;
+        if let (Some(row), Some(content)) = (&row, content) {
+            self.index(
+                EntryKind::Knowledge,
+                id,
+                content,
+                row.personality_id.as_deref(),
+            )
+            .await;
+        }
         Ok(row)
     }
 
@@ -264,50 +361,185 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
         .map_err(|e| BrainError::Storage(e.to_string()))
     }
 
-    /// Format retrieved memories and knowledge for system prompt injection.
-    ///
-    /// Returns a markdown section ready to append to the system prompt.
+    /// Knowledge about the query: what the vector search and the word search
+    /// find, merged by Reciprocal Rank Fusion.
+    async fn relevant_knowledge(
+        &self,
+        query: &str,
+        vector: Option<&[f32]>,
+        limit: usize,
+        personality_id: Option<&str>,
+    ) -> Result<Vec<brain::KnowledgeRow>, BrainError> {
+        let hits = self
+            .nearest_if_any(vector, EntryKind::Knowledge, personality_id, limit)
+            .await;
+        let mut by_meaning = Vec::with_capacity(limit);
+        for hit in hits.iter().take(limit) {
+            by_meaning.extend(
+                brain::get_knowledge(&self.pool, &hit.id, &self.tenant_id)
+                    .await
+                    .map_err(|e| BrainError::Storage(e.to_string()))?,
+            );
+        }
+        let by_words = self.query_knowledge(query, personality_id, limit).await?;
+
+        let mut merged: Vec<(brain::KnowledgeRow, f64)> = Vec::new();
+        for found in [by_meaning, by_words] {
+            for (rank, row) in found.into_iter().enumerate() {
+                let score = 1.0 / (60.0 + rank as f64);
+                match merged.iter_mut().find(|(known, _)| known.id == row.id) {
+                    Some((_, total)) => *total += score,
+                    None => merged.push((row, score)),
+                }
+            }
+        }
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        merged.truncate(limit);
+        Ok(merged.into_iter().map(|(row, _)| row).collect())
+    }
+
+    /// What the brain knows about a message, as a section of the system
+    /// prompt; empty when it knows nothing.
     pub async fn get_relevant_context(
         &self,
         query: &str,
         personality_id: Option<&str>,
     ) -> Result<String, BrainError> {
-        let limit = self.config.context_window_memories;
-
-        let memories = self.recall(query, limit / 2, personality_id).await?;
-        let knowledge = self
-            .query_knowledge(query, personality_id, limit / 2)
+        let limit = self.config.context_window_memories / 2;
+        let vector = self.query_vector(query).await;
+        let memories = self
+            .rank_memories(query, vector.as_deref(), limit, personality_id, None)
             .await?;
+        let knowledge = self
+            .relevant_knowledge(query, vector.as_deref(), limit, personality_id)
+            .await?;
+        Ok(context::compose(
+            memories.iter().map(|found| &found.memory),
+            &knowledge,
+        ))
+    }
 
-        if memories.is_empty() && knowledge.is_empty() {
-            return Ok(String::new());
+    /// The entries of these kinds whose meaning is closest to the query, best
+    /// first. Unlike the other searches it has no words to fall back on, so it
+    /// fails when the query cannot be embedded.
+    pub async fn semantic_search(
+        &self,
+        query: &str,
+        kinds: &[EntryKind],
+        personality_id: Option<&str>,
+        limit: usize,
+        threshold: Option<f32>,
+    ) -> Result<Vec<SemanticHit>, BrainError> {
+        let vector = self.embed_query(query).await?;
+        let threshold = threshold.unwrap_or(self.config.similarity_threshold);
+        let mut hits = Vec::new();
+        for kind in kinds {
+            let nearest = self
+                .nearest(&vector, *kind, personality_id, limit, threshold)
+                .await?;
+            hits.extend(self.with_text(*kind, nearest).await?);
         }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(limit);
+        Ok(hits)
+    }
 
-        let mut lines = vec!["## Relevant Context".to_string()];
+    /// The hits with the text of their entries.
+    async fn with_text(
+        &self,
+        kind: EntryKind,
+        hits: Vec<VectorResult>,
+    ) -> Result<Vec<SemanticHit>, BrainError> {
+        let ids: Vec<String> = hits.iter().map(|hit| hit.id.clone()).collect();
+        let mut texts: HashMap<_, _> = brain::entry_texts(&self.pool, &self.tenant_id, kind, &ids)
+            .await
+            .map_err(|e| BrainError::Storage(e.to_string()))?
+            .into_iter()
+            .map(|text| (text.id.clone(), text))
+            .collect();
+        let label = match kind {
+            EntryKind::Memory => "memoryType",
+            EntryKind::Knowledge => "topic",
+        };
+        Ok(hits
+            .into_iter()
+            .filter_map(|hit| {
+                let text = texts.remove(&hit.id)?;
+                let mut metadata = serde_json::json!({
+                    "type": kind.as_str(),
+                    "source": text.source,
+                    "personalityId": hit.metadata["personalityId"],
+                });
+                metadata[label] = text.label.into();
+                Some(SemanticHit {
+                    id: hit.id,
+                    score: hit.score,
+                    content: text.content,
+                    metadata,
+                })
+            })
+            .collect())
+    }
 
-        if !memories.is_empty() {
-            lines.push(String::new());
-            lines.push("### Memories".to_string());
-            for sm in &memories {
-                lines.push(format!(
-                    "- [{}] {} (importance: {:.1}, source: {})",
-                    sm.memory.r#type, sm.memory.content, sm.memory.importance, sm.memory.source
-                ));
+    /// Embed the memories and knowledge entries that have no vector: they were
+    /// stored without an embedding provider, or while it was down. The work
+    /// goes on in the background; returned is how many of each wait for it.
+    pub async fn reindex(self: &Arc<Self>) -> Result<(i64, i64), BrainError>
+    where
+        E: 'static,
+        V: 'static,
+    {
+        // Found out now, a provider that cannot index is an answer; later it
+        // would be a line in the log.
+        check_dimensions(&self.embed_query("reindex").await?)
+            .map_err(|e| BrainError::VectorStore(e.to_string()))?;
+        let waiting = brain::count_unindexed(&self.pool, &self.tenant_id)
+            .await
+            .map_err(|e| BrainError::Storage(e.to_string()))?;
+        // One that is still running gets to them as well.
+        if let Ok(running) = Arc::clone(&self.reindexing).try_lock_owned() {
+            let brain = Arc::clone(self);
+            tokio::spawn(async move {
+                let _running = running;
+                for kind in [EntryKind::Memory, EntryKind::Knowledge] {
+                    match brain.index_missing(kind).await {
+                        Ok(indexed) => info!(kind = kind.as_str(), indexed, "brain reindexed"),
+                        Err(e) => warn!(kind = kind.as_str(), error = %e, "reindexing stopped"),
+                    }
+                }
+            });
+        }
+        Ok(waiting)
+    }
+
+    /// Embed the entries of a kind that have no vector; how many got one.
+    async fn index_missing(&self, kind: EntryKind) -> Result<usize, BrainError> {
+        let mut indexed = 0;
+        let mut after = String::new();
+        loop {
+            let batch =
+                brain::list_unindexed(&self.pool, &self.tenant_id, kind, &after, REINDEX_BATCH)
+                    .await
+                    .map_err(|e| BrainError::Storage(e.to_string()))?;
+            let Some(last) = batch.last() else {
+                return Ok(indexed);
+            };
+            after.clone_from(&last.id);
+            let texts: Vec<String> = batch.iter().map(|row| row.content.clone()).collect();
+            let vectors = self
+                .embedding
+                .embed(&texts)
+                .await
+                .map_err(|e| BrainError::Embedding(e.to_string()))?;
+            for (row, vector) in batch.iter().zip(vectors) {
+                let metadata = self.metadata(kind, &row.content, row.personality_id.as_deref());
+                match self.vector_store.insert(&row.id, &vector, metadata).await {
+                    Ok(()) => indexed += 1,
+                    // It may have been edited or deleted in the meantime.
+                    Err(e) => warn!(id = row.id, error = %e, "entry not indexed"),
+                }
             }
         }
-
-        if !knowledge.is_empty() {
-            lines.push(String::new());
-            lines.push("### Knowledge".to_string());
-            for ke in &knowledge {
-                lines.push(format!(
-                    "- **{}**: {} (confidence: {:.1})",
-                    ke.topic, ke.content, ke.confidence
-                ));
-            }
-        }
-
-        Ok(lines.join("\n"))
     }
 
     /// Delete a memory and its vector index entry.
@@ -379,64 +611,124 @@ impl<E: EmbeddingProvider, V: VectorStore> BrainManager<E, V> {
         learned
     }
 
-    /// Get brain statistics.
-    pub async fn stats(&self) -> Result<brain::BrainStats, BrainError> {
-        brain::get_stats(&self.pool, &self.tenant_id)
-            .await
-            .map_err(|e| BrainError::Storage(e.to_string()))
-    }
-
     // ── Private helpers ──────────────────────────────────────────────
 
-    async fn embed_and_index(
+    fn metadata(
         &self,
-        id: &str,
+        kind: EntryKind,
         content: &str,
         personality_id: Option<&str>,
-    ) -> Result<(), BrainError> {
-        let vectors = self
-            .embedding
-            .embed(&[content.to_string()])
-            .await
-            .map_err(|e| BrainError::Embedding(e.to_string()))?;
-
-        if let Some(vector) = vectors.into_iter().next() {
-            let metadata = serde_json::json!({
-                "personalityId": personality_id,
-                "tenantId": self.tenant_id,
-            });
-            self.vector_store
-                .insert(id, &vector, metadata)
-                .await
-                .map_err(|e| BrainError::VectorStore(e.to_string()))?;
-        }
-
-        Ok(())
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "kind": kind.as_str(),
+            "content": content,
+            "personalityId": personality_id,
+            "tenantId": self.tenant_id,
+        })
     }
 
-    async fn embed_and_search(
-        &self,
-        query: &str,
-        limit: usize,
-        _personality_id: Option<&str>,
-    ) -> Result<Vec<VectorResult>, BrainError> {
+    /// Index an entry that was stored. One that cannot be is still found by
+    /// its words, and [`Self::reindex`] tries it again.
+    async fn index(&self, kind: EntryKind, id: &str, content: &str, personality_id: Option<&str>) {
+        let indexed = async {
+            let vectors = self
+                .embedding
+                .embed(&[content.to_string()])
+                .await
+                .map_err(|e| BrainError::Embedding(e.to_string()))?;
+            if let Some(vector) = vectors.first() {
+                self.vector_store
+                    .insert(id, vector, self.metadata(kind, content, personality_id))
+                    .await
+                    .map_err(|e| BrainError::VectorStore(e.to_string()))?;
+            }
+            Ok::<_, BrainError>(())
+        }
+        .await;
+        if let Err(e) = indexed {
+            warn!(id, kind = kind.as_str(), error = %e, "entry not indexed");
+        }
+    }
+
+    async fn embed_query(&self, query: &str) -> Result<Vec<f32>, BrainError> {
         let vectors = self
             .embedding
             .embed(&[query.to_string()])
             .await
             .map_err(|e| BrainError::Embedding(e.to_string()))?;
-
-        let query_vec = vectors
+        let vector = vectors
             .into_iter()
             .next()
             .ok_or_else(|| BrainError::Embedding("no embedding returned".to_string()))?;
+        // What the stand-in for a missing provider returns.
+        if is_zero(&vector) {
+            return Err(BrainError::NoEmbeddings);
+        }
+        Ok(vector)
+    }
 
-        self.vector_store
-            .search(&query_vec, limit, self.config.similarity_threshold)
+    /// The vector to search with; without one only the words of the query
+    /// count.
+    async fn query_vector(&self, query: &str) -> Option<Vec<f32>> {
+        match self.embed_query(query).await {
+            Ok(vector) => Some(vector),
+            Err(BrainError::NoEmbeddings) => None,
+            Err(e) => {
+                warn!(error = %e, "query not embedded, searching for its words only");
+                None
+            }
+        }
+    }
+
+    /// The nearest entries of a kind that belong to the personality or to
+    /// nobody; [`SPARE_VECTOR_HITS`] more than `limit` if they are there.
+    async fn nearest(
+        &self,
+        vector: &[f32],
+        kind: EntryKind,
+        personality_id: Option<&str>,
+        limit: usize,
+        threshold: f32,
+    ) -> Result<Vec<VectorResult>, BrainError> {
+        let mut hits = self
+            .vector_store
+            .search(vector, kind, limit + SPARE_VECTOR_HITS, threshold)
             .await
-            .map_err(|e| BrainError::VectorStore(e.to_string()))
+            .map_err(|e| BrainError::VectorStore(e.to_string()))?;
+        hits.retain(|hit| {
+            let owner = hit.metadata["personalityId"].as_str();
+            personality_id.is_none() || owner.is_none() || owner == personality_id
+        });
+        Ok(hits)
+    }
+
+    /// [`Self::nearest`] for a search that has the words to fall back on.
+    async fn nearest_if_any(
+        &self,
+        vector: Option<&[f32]>,
+        kind: EntryKind,
+        personality_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<VectorResult> {
+        let Some(vector) = vector else {
+            return Vec::new();
+        };
+        let threshold = self.config.similarity_threshold;
+        self.nearest(vector, kind, personality_id, limit, threshold)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "vector search failed, searching for words only");
+                Vec::new()
+            })
     }
 }
+
+/// Vector hits asked for beyond the limit, to make up for the ones that turn
+/// out to be another personality's or of another type.
+const SPARE_VECTOR_HITS: usize = 30;
+
+/// Entries embedded with one request when reindexing.
+const REINDEX_BATCH: i64 = 64;
 
 /// How learning a document's text went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,6 +788,8 @@ pub enum BrainError {
     Storage(String),
     #[error("embedding error: {0}")]
     Embedding(String),
+    #[error("no embedding provider is configured")]
+    NoEmbeddings,
     #[error("vector store error: {0}")]
     VectorStore(String),
     #[error("content too long: {len} chars (max {max})")]

@@ -21,6 +21,7 @@ import {
 } from '../../api/client';
 import type { IntegrationInfo, OAuthConnectedToken } from '../../types';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { ErrorNote } from '../common/ErrorNote';
 
 const OAUTH_PROVIDER_META: Record<
   string,
@@ -226,12 +227,16 @@ export function OAuthTab({
     }
   }, [location.search, queryClient]);
 
-  const { data: oauthConfig } = useQuery({
+  const { data: oauthConfig, error: configError } = useQuery({
     queryKey: ['oauth-config'],
     queryFn: fetchOAuthConfig,
   });
 
-  const { data: tokens = [], isLoading: tokensLoading } = useQuery({
+  const {
+    data: tokens = [],
+    isLoading: tokensLoading,
+    error: tokensError,
+  } = useQuery({
     queryKey: ['oauth-tokens'],
     queryFn: fetchOAuthTokens,
   });
@@ -240,6 +245,8 @@ export function OAuthTab({
     mutationFn: revokeOAuthToken,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['oauth-tokens'] });
+    },
+    onSettled: () => {
       setDisconnectTarget(null);
     },
   });
@@ -289,8 +296,20 @@ export function OAuthTab({
       {tokensLoading && (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="w-4 h-4 animate-spin" />
-          Loading connected accounts\u2026
+          Loading connected accounts&hellip;
         </div>
+      )}
+
+      <ErrorNote error={configError} prefix="Could not load the sign-in providers" />
+      <ErrorNote error={tokensError} prefix="Could not load the connected accounts" />
+      <ErrorNote error={refreshMut.error} prefix="Could not refresh the token" />
+      <ErrorNote error={revokeMut.error} prefix="Could not disconnect the account" />
+
+      {oauthConfig && availableProviders.length === 0 && (
+        <p className="p-3 rounded-lg bg-muted/40 border border-border/60 text-sm text-muted-foreground">
+          No provider can be signed in to on this server. Connect an account by adding an
+          integration with an access token instead.
+        </p>
       )}
 
       <OAuthCredentialSetup

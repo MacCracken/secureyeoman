@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { Activity, CheckCircle, XCircle, Loader2 } from 'lucide-react';
+import { callMcpTool } from '../../../api/client';
 
 interface CiEvent {
   id: string;
@@ -11,38 +12,26 @@ interface CiEvent {
 }
 
 async function fetchCiEvents(provider?: string): Promise<{ events: CiEvent[] }> {
-  const token = localStorage.getItem('accessToken') ?? '';
-  try {
-    const toolName =
-      provider === 'jenkins'
-        ? 'jenkins_list_builds'
-        : provider === 'gitlab'
-          ? 'gitlab_list_pipelines'
-          : 'gha_list_runs';
-    const res = await fetch('/api/v1/mcp/tools/call', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ name: toolName, args: {} }),
-    });
-    if (!res.ok) return { events: [] };
-    const data = (await res.json()) as { result?: unknown[] };
-    const items = (data.result ?? []).slice(0, 10);
-    return {
-      events: items.map((r) => {
-        const row = r as Record<string, unknown>;
-        return {
-          id: String(row.id ?? ''),
-          name: String(row.name ?? 'Build'),
-          status: String(row.status ?? 'unknown'),
-          url: row.html_url ? String(row.html_url) : undefined,
-          provider: provider ?? 'ci',
-          branch: row.head_branch ? String(row.head_branch) : undefined,
-        };
-      }),
-    };
-  } catch {
-    return { events: [] };
-  }
+  const toolName =
+    provider === 'jenkins'
+      ? 'jenkins_list_builds'
+      : provider === 'gitlab'
+        ? 'gitlab_list_pipelines'
+        : 'gha_list_runs';
+  const { result } = await callMcpTool(toolName);
+  return {
+    events: (result ?? []).slice(0, 10).map((r) => {
+      const row = r as Record<string, unknown>;
+      return {
+        id: String(row.id ?? ''),
+        name: String(row.name ?? 'Build'),
+        status: String(row.status ?? 'unknown'),
+        url: row.html_url ? String(row.html_url) : undefined,
+        provider: provider ?? 'ci',
+        branch: row.head_branch ? String(row.head_branch) : undefined,
+      };
+    }),
+  };
 }
 
 function StatusIcon({ status }: { status: string }) {
@@ -60,7 +49,7 @@ interface Props {
 }
 
 export function CicdMonitorWidget({ provider }: Props) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['canvas-cicd-events', provider],
     queryFn: () => fetchCiEvents(provider),
     refetchInterval: 30_000,
@@ -73,6 +62,11 @@ export function CicdMonitorWidget({ provider }: Props) {
         CI/CD Monitor {provider ? `— ${provider}` : ''}
       </div>
       {isLoading && <Loader2 className="animate-spin w-4 h-4 text-muted-foreground" />}
+      {error && (
+        <p role="alert" className="text-destructive text-[10px]">
+          {error.message}
+        </p>
+      )}
       <div className="flex-1 overflow-auto space-y-1">
         {(data?.events ?? []).map((evt) => (
           <div key={evt.id} className="flex items-center gap-2 p-1.5 rounded-sm border text-[10px]">
@@ -93,7 +87,7 @@ export function CicdMonitorWidget({ provider }: Props) {
             )}
           </div>
         ))}
-        {!isLoading && (data?.events ?? []).length === 0 && (
+        {data?.events.length === 0 && (
           <div className="text-muted-foreground text-[10px] text-center py-4">
             No recent CI events
           </div>

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { SubAgentManager } from './manager.js';
+import { actingPersonality } from '../ai/mcp-tool-selection.js';
 import type { DelegationConfig } from '@secureyeoman/shared';
 
 // Mock AIClient so tests don't call a real AI provider
@@ -10,6 +11,7 @@ vi.mock('../ai/client.js', () => {
   return {
     AIClient: class MockAIClient {
       chat = mockAiChat;
+      getToolLimit = () => 128;
     },
   };
 });
@@ -636,6 +638,7 @@ describe('SubAgentManager', () => {
   describe('mcp-bridge profile — success path', () => {
     it('calls mcpClient.callTool and returns result', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi
           .fn()
           .mockReturnValue([{ name: 'my-mcp-tool', serverId: 'server-1', description: 'A tool' }]),
@@ -677,6 +680,7 @@ describe('SubAgentManager', () => {
 
     it('returns failed when mcpTool not found in available tools', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi.fn().mockReturnValue([]),
         callTool: vi.fn(),
       };
@@ -779,6 +783,7 @@ describe('SubAgentManager', () => {
   describe('LLM delegation — MCP tool dispatch in agentic loop', () => {
     it('dispatches unknown tool call to mcpClient in LLM loop', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi.fn().mockReturnValue([
           {
             name: 'mcp_do_thing',
@@ -828,11 +833,16 @@ describe('SubAgentManager', () => {
 
       const result = await mcpManager.delegate({ profile: 'researcher', task: 'use mcp' });
       expect(result.status).toBe('completed');
-      expect(mockMcpClient.callTool).toHaveBeenCalledWith('server-1', 'mcp_do_thing', { x: 1 });
+      expect(mockMcpClient.callTool.mock.calls[0].slice(0, 3)).toEqual([
+        'server-1',
+        'mcp_do_thing',
+        { x: 1 },
+      ]);
     });
 
     it('returns error content when mcpClient.callTool throws', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi
           .fn()
           .mockReturnValue([
@@ -881,7 +891,8 @@ describe('SubAgentManager', () => {
       expect(result.status).toBe('completed');
       const secondCall = mockAiChat.mock.calls[1][0];
       const toolMsg = secondCall.messages.find((m: any) => m.role === 'tool');
-      expect(toolMsg.content).toContain('MCP tool error');
+      expect(toolMsg.content).toContain('MCP call failed');
+      expect(toolMsg.toolResult.isError).toBe(true);
     });
   });
 
@@ -1388,6 +1399,7 @@ describe('SubAgentManager', () => {
   describe('mcp-bridge profile — object result', () => {
     it('JSON.stringifies non-string MCP result', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi
           .fn()
           .mockReturnValue([{ name: 'obj-tool', serverId: 'srv-1', description: 'Returns obj' }]),
@@ -1528,6 +1540,7 @@ describe('SubAgentManager', () => {
   describe('LLM delegation — MCP tool schema handling', () => {
     it('adds type:object to MCP tool schema when missing', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi.fn().mockReturnValue([
           { name: 'schema_tool', serverId: 'srv', description: 'No type', inputSchema: {} },
           {
@@ -1585,6 +1598,7 @@ describe('SubAgentManager', () => {
   describe('delegate — toolMatchesProfile filtering', () => {
     it('filters MCP tools by allowedTools wildcard pattern', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi.fn().mockReturnValue([
           { name: 'web_search', serverId: 'srv', description: 'Search', inputSchema: {} },
           { name: 'web_browse', serverId: 'srv', description: 'Browse', inputSchema: {} },
@@ -1641,6 +1655,7 @@ describe('SubAgentManager', () => {
 
     it('allows all tools with wildcard * pattern', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi
           .fn()
           .mockReturnValue([
@@ -1685,6 +1700,279 @@ describe('SubAgentManager', () => {
     });
   });
 
+  describe('delegate — which MCP tools an agent gets', () => {
+    const tool = (name: string, serverName = 'YEOMAN MCP') => ({
+      name,
+      serverName,
+      serverId: serverName,
+      description: '',
+      inputSchema: { type: 'object', properties: {} },
+    });
+
+    /** Runs a task for which the model makes `calls` first, and returns the requests to it. */
+    async function run(setup: {
+      tools: ReturnType<typeof tool>[];
+      operator?: Record<string, boolean>;
+      allowedTools?: string[];
+      task?: string;
+      personality?: { selectedServers: string[]; mcpFeatures: Record<string, boolean> };
+      calls?: string[];
+      args?: Record<string, unknown>;
+      callTool?: () => Promise<unknown>;
+      security?: Record<string, unknown>;
+    }) {
+      const mcpClient = {
+        getSwitches: vi.fn().mockResolvedValue(setup.operator ?? {}),
+        getAllTools: vi.fn().mockReturnValue(setup.tools),
+        callTool: vi.fn(setup.callTool ?? (async () => 'ok')),
+      };
+      const agents = new SubAgentManager(defaultConfig, {
+        storage: mockStorage as any,
+        aiClientConfig: { model: { provider: 'anthropic', model: 'test' } as any },
+        aiClientDeps: {},
+        auditChain: mockAuditChain as any,
+        logger: mockLogger as any,
+        mcpClient: mcpClient as any,
+        ...(setup.security
+          ? { securityConfig: { allowSubAgents: true, ...setup.security } as any }
+          : {}),
+      });
+      mockStorage.getProfile.mockResolvedValue({
+        id: 'p',
+        name: 'p',
+        systemPrompt: 'Help.',
+        maxTokenBudget: 50000,
+        allowedTools: setup.allowedTools ?? [],
+      });
+      mockAiChat.mockReset();
+      const usage = { inputTokens: 10, outputTokens: 5 };
+      if (setup.calls) {
+        mockAiChat.mockResolvedValueOnce({
+          content: '',
+          stopReason: 'tool_use',
+          toolCalls: setup.calls.map((name, i) => ({
+            id: `c${i}`,
+            name,
+            arguments: setup.args ?? {},
+          })),
+          thinkingBlocks: [{ thinking: 'hm', signature: 's' }],
+          usage,
+        });
+      }
+      mockAiChat.mockResolvedValue({ content: 'Done', stopReason: 'end_turn', usage });
+      const delegate = () => agents.delegate({ profile: 'p', task: setup.task ?? 'Say hello' });
+      await (setup.personality ? actingPersonality.run(setup.personality, delegate) : delegate());
+      const requests = mockAiChat.mock.calls.map(([request]) => request);
+      const offered: string[] = requests[0].tools.map((t: any) => t.name);
+      return { mcpClient, requests, offered };
+    }
+
+    it('offers only what the operator has switched on', async () => {
+      const tools = [tool('docker_ps'), tool('brain_search'), tool('netbox_devices')];
+      const task = 'Look at the docker containers and the network in netbox';
+      const { offered } = await run({ tools, task });
+      expect(offered).toContain('brain_search');
+      expect(offered).not.toContain('docker_ps');
+
+      const operator = { exposeDockerTools: true, exposeNetworkTools: true };
+      expect((await run({ tools, task, operator })).offered).toContain('docker_ps');
+      expect(
+        (await run({ tools, task, operator, security: { allowNetBoxWrite: false } })).offered
+      ).not.toContain('netbox_devices');
+    });
+
+    it('offers and runs only what the personality has that delegates', async () => {
+      const setup = {
+        tools: [tool('docker_ps'), tool('look_up', 'wiki')],
+        operator: { exposeDockerTools: true },
+        task: 'docker_ps and look_up',
+        calls: ['docker_ps', 'look_up'],
+      };
+      const without = await run({
+        ...setup,
+        personality: { selectedServers: [], mcpFeatures: {} },
+      });
+      expect(without.offered).not.toContain('docker_ps');
+      expect(without.offered).not.toContain('look_up');
+      expect(without.mcpClient.callTool).not.toHaveBeenCalled();
+      expect(without.requests[1].messages.at(-1).toolResult.isError).toBe(true);
+
+      const having = await run({
+        ...setup,
+        personality: { selectedServers: ['wiki'], mcpFeatures: { exposeDocker: true } },
+      });
+      expect(having.offered).toEqual(expect.arrayContaining(['docker_ps', 'look_up']));
+      expect(having.mcpClient.callTool).toHaveBeenCalledTimes(2);
+    });
+
+    it('runs no tool with arguments that the model did not write as JSON', async () => {
+      const { mcpClient, requests } = await run({
+        tools: [tool('brain_search')],
+        calls: ['brain_search', 'delegate_task'],
+        args: { _raw: '{"query": "ca' },
+      });
+      expect(mcpClient.callTool).not.toHaveBeenCalled();
+      expect(requests[1].messages.slice(-2)).toMatchObject([
+        { toolResult: { isError: true, content: expect.stringContaining('valid JSON') } },
+        { toolResult: { isError: true, content: expect.stringContaining('valid JSON') } },
+      ]);
+    });
+
+    it('sends a profile that names no tools only the schemas its task is about', async () => {
+      const tools = [tool('git_log'), tool('gmail_send'), tool('brain_search')];
+      const operator = { exposeGit: true, exposeGmail: true };
+      const task = 'Summarise the git commits of this week';
+      const { offered } = await run({ tools, operator, task });
+      expect(offered).toContain('git_log');
+      expect(offered).not.toContain('gmail_send');
+
+      // One that does name them gets what it names, whatever the task
+      const named = await run({ tools, operator, task, allowedTools: ['gmail_*'] });
+      expect(named.offered).toContain('gmail_send');
+      expect(named.offered).not.toContain('git_log');
+    });
+
+    it('stays within the limit of the provider', async () => {
+      const tools = Array.from({ length: 200 }, (_, i) => tool(`knowledge_${i}`));
+      tools.push(tool('diagnose_wifi'));
+      const { offered } = await run({ tools, allowedTools: ['*'], task: 'Use diagnose_wifi' });
+      expect(offered).toHaveLength(128);
+      expect(offered).toEqual(expect.arrayContaining(['delegate_task', 'diagnose_wifi']));
+    });
+
+    it('does not offer create_swarm, which an agent cannot run', async () => {
+      expect((await run({ tools: [] })).offered).not.toContain('create_swarm');
+    });
+
+    it('gives an agent of an agent the same tools, and says when that one failed', async () => {
+      const mcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({ exposeDockerTools: true, exposeGit: true }),
+        getAllTools: vi.fn().mockReturnValue([tool('docker_ps'), tool('git_log')]),
+        callTool: vi.fn(),
+      };
+      const agents = new SubAgentManager(defaultConfig, {
+        storage: mockStorage as any,
+        aiClientConfig: { model: { provider: 'anthropic', model: 'test' } as any },
+        aiClientDeps: {},
+        auditChain: mockAuditChain as any,
+        logger: mockLogger as any,
+        mcpClient: mcpClient as any,
+      });
+      mockStorage.getProfile.mockResolvedValue({
+        id: 'p',
+        name: 'p',
+        systemPrompt: '',
+        maxTokenBudget: 50000,
+        allowedTools: ['docker_*', 'git_*'],
+      });
+      const usage = { inputTokens: 10, outputTokens: 5 };
+      const args = { profile: 'p', task: 'look closer' };
+      mockAiChat.mockReset();
+      mockAiChat
+        .mockResolvedValueOnce({
+          content: '',
+          stopReason: 'tool_use',
+          toolCalls: [{ id: 'c1', name: 'delegate_task', arguments: args }],
+          usage,
+        })
+        .mockRejectedValueOnce(new Error('model is down'))
+        .mockResolvedValueOnce({ content: 'Done', stopReason: 'end_turn', usage });
+      await actingPersonality.run(
+        { id: 'p1', selectedServers: [], mcpFeatures: { exposeGit: true } },
+        () => agents.delegate({ profile: 'p', task: 'Look' })
+      );
+
+      const [first, nested, last] = mockAiChat.mock.calls.map(([request]) => request);
+      for (const { tools } of [first, nested]) {
+        const names = tools.map((t: any) => t.name);
+        expect(names).toContain('git_log');
+        expect(names).not.toContain('docker_ps');
+      }
+      const { toolResult } = last.messages.at(-1);
+      expect(toolResult.isError).toBe(true);
+      expect(toolResult.content).toContain('model is down');
+    });
+
+    it('gives the model a failure as one, a long result cut, and its thinking back', async () => {
+      const { requests } = await run({
+        tools: [tool('brain_search')],
+        calls: ['brain_search'],
+        callTool: async () => ({
+          content: [{ type: 'text', text: 'x'.repeat(100_000) }],
+          isError: true,
+        }),
+      });
+      const [assistant, result] = requests[1].messages.slice(-2);
+      expect(assistant.thinkingBlocks).toEqual([{ thinking: 'hm', signature: 's' }]);
+      expect(result.toolResult.isError).toBe(true);
+      expect(result.toolResult.content.length).toBeLessThan(17_000);
+    });
+  });
+
+  describe('mcp-bridge profile — switches, input and failure', () => {
+    async function bridge(setup: {
+      task?: string;
+      operator?: Record<string, boolean>;
+      mcpFeatures?: Record<string, boolean>;
+      result?: unknown;
+    }) {
+      const mcpClient = {
+        getSwitches: vi.fn().mockResolvedValue(setup.operator ?? { exposeDockerTools: true }),
+        getAllTools: vi
+          .fn()
+          .mockReturnValue([{ name: 'docker_run', serverId: 'srv', serverName: 'YEOMAN MCP' }]),
+        callTool: vi.fn().mockResolvedValue(setup.result ?? 'ok'),
+      };
+      const agents = new SubAgentManager(defaultConfig, {
+        storage: mockStorage as any,
+        aiClientConfig: { model: { provider: 'anthropic', model: 'test' } as any },
+        aiClientDeps: {},
+        auditChain: mockAuditChain as any,
+        logger: mockLogger as any,
+        mcpClient: mcpClient as any,
+      });
+      mockStorage.getProfile.mockResolvedValue({
+        id: 'b',
+        name: 'b',
+        maxTokenBudget: 50000,
+        allowedTools: [],
+        type: 'mcp-bridge',
+        mcpTool: 'docker_run',
+      });
+      const delegate = () => agents.delegate({ profile: 'b', task: setup.task ?? 'run' });
+      const { mcpFeatures } = setup;
+      const result = await (mcpFeatures
+        ? actingPersonality.run({ id: 'p1', selectedServers: [], mcpFeatures }, delegate)
+        : delegate());
+      return { result, callTool: mcpClient.callTool };
+    }
+
+    it('does not call a tool that the operator or the personality has switched off', async () => {
+      for (const setup of [{ operator: {} }, { mcpFeatures: {} }]) {
+        const { result, callTool } = await bridge(setup);
+        expect(result.status).toBe('failed');
+        expect(callTool).not.toHaveBeenCalled();
+      }
+      expect((await bridge({ mcpFeatures: { exposeDocker: true } })).result.status).toBe(
+        'completed'
+      );
+    });
+
+    it('passes on a task of several lines, with quotes and dollar signs', async () => {
+      const task = 'first "line"\nsecond \\ line for $& money';
+      const { callTool } = await bridge({ task });
+      expect(callTool).toHaveBeenCalledWith('srv', 'docker_run', { task, context: '' });
+    });
+
+    it('fails when the tool says that it failed', async () => {
+      const { result } = await bridge({
+        result: { content: [{ type: 'text', text: 'no such image' }], isError: true },
+      });
+      expect(result.status).toBe('failed');
+      expect(result.error).toContain('no such image');
+    });
+  });
+
   // ── delegate with modelOverride ─────────────────────────────────────────
 
   describe('delegate — modelOverride', () => {
@@ -1725,6 +2013,7 @@ describe('SubAgentManager', () => {
     it('emits before and after events when extensionManager present', async () => {
       const mockExtManager = { emit: vi.fn().mockResolvedValue(undefined) };
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi
           .fn()
           .mockReturnValue([{ name: 'ext-tool', serverId: 'srv', description: 'Ext tool' }]),
@@ -1771,6 +2060,7 @@ describe('SubAgentManager', () => {
   describe('mcp-bridge profile — invalid template JSON', () => {
     it('returns failed when mcpToolInput template produces invalid JSON', async () => {
       const mockMcpClient = {
+        getSwitches: vi.fn().mockResolvedValue({}),
         getAllTools: vi
           .fn()
           .mockReturnValue([{ name: 'my-tool', serverId: 'srv', description: 'A tool' }]),

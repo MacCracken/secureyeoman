@@ -110,11 +110,11 @@ This mirrors how CI runs DB tests (see `.github/workflows/ci.yml`, `test-db` job
 
 - **Tailwind preflight `img`**: `max-width: 100%; height: auto` can silently cap images. Fix: `maxWidth: 'none'` inline.
 - **Component classes beat plain utilities, and responsive variants too**: `.card*`, `.btn*` and `.badge*` (in `src/index.css`) sit after Tailwind's utilities, so `card-header p-3` keeps the card padding and `sm:p-4` loses to it as well. To override one of their properties at a breakpoint (or under `dark:`), mark it important: `card-header sm:p-4!`. `hover:`, `focus-visible:` and `disabled:` win without it.
-- **React 18 `onWheel` is passive**: `e.preventDefault()` is a no-op. Use native `{ passive: false }` listener.
+- **React `onWheel` is passive**: `e.preventDefault()` is a no-op. Use native `{ passive: false }` listener.
 
 ### MCP Tool Registration
 
-- **`packages/mcp/src/tools/manifest.ts`** is the ONLY source for AI-visible tools. Tools in `index.ts` but missing from `manifest.ts` are invisible.
+- Registering a tool in `packages/mcp/src/tools/index.ts` is enough: at startup the MCP service sends core every registered tool with the schema of its arguments.
 - After updating, rebuild + restart MCP: `docker compose --env-file .env.dev build mcp && docker compose --env-file .env.dev up -d mcp`
 
 ---
@@ -135,7 +135,7 @@ Run ALL of these before tagging:
 1. `npm run lint` — 0 errors
 2. `npm run format:check` — all files pass (run `npm run format` first)
 3. `npm run typecheck` — `tsc --noEmit` + dashboard tsconfig
-4. `npm audit --audit-level=moderate` — security audit
+4. `npm audit --audit-level=high` — security audit; in `crates/`: `cargo audit` and `cargo deny check`
 5. `npx vitest run --project core:unit` — all unit tests
 6. `npx vitest run --project dashboard` — dashboard tests
 7. `npx vitest run --project mcp` — MCP tests
@@ -151,7 +151,7 @@ Run ALL of these before tagging:
 
 ## CI / Release Pipelines
 
-- **CI (`ci.yml`)**: lint, typecheck, tests, security audit, Helm lint, and Docker build test (non-blocking)
+- **CI (`ci.yml`)**: lint, typecheck, tests, npm and Cargo security audits (blocking), Helm lint, and Docker build test (non-blocking)
 - NO docker-push jobs in CI — those belong in `release-binary.yml`
 - CI is reused as a quality gate via `workflow_call` from `release-binary.yml`
 - Jobs with `packages: write` permission CANNOT be in CI (breaks `workflow_call` permission inheritance)
@@ -159,7 +159,7 @@ Run ALL of these before tagging:
 - **Release (`release-binary.yml`)**: Triggered by tag push or `workflow_dispatch`
 - CI gate → build binaries → sign (cosign keyless) → SLSA provenance → GitHub Release
 - Docker: `container` matrix job builds per-arch images (amd64 + arm64) using `docker/Dockerfile.release`
-- GHCR push: `ghcr.io/maccracken/secureyeoman:{version}` + `latest`. Multi-arch manifest. Cosign-signed.
+- GHCR push: `ghcr.io/maccracken/secureyeoman:{version}`, and `latest` unless the version is a pre-release such as `1.0.0-rc.1`. Multi-arch manifest. Cosign-signed.
 
 ---
 

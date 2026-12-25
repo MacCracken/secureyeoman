@@ -98,7 +98,7 @@ export class LLMJudge {
             },
             { role: 'user', content: prompt },
           ],
-          model: this.config.model ?? 'claude-haiku-3-5-20241022',
+          model: this.config.model ?? this.aiClient.getFastModel(),
           maxTokens: 256,
           temperature: 0,
           stream: false,

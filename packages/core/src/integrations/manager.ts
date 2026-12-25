@@ -18,13 +18,24 @@ import type {
   IntegrationRegistryEntry,
   PlatformRateLimit,
 } from './types.js';
-import { DEFAULT_RATE_LIMITS } from './types.js';
+import { DEFAULT_RATE_LIMITS, MAX_TEXT_LENGTH } from './types.js';
 import type { PluginLoader, LoadedPlugin } from './plugin-loader.js';
 import type { OutboundWebhookDispatcher } from './outbound-webhook-dispatcher.js';
 import type { SecureLogger } from '../logging/logger.js';
 import type { CircuitBreakerRegistry } from '../resilience/circuit-breaker.js';
 import { errorToString } from '../utils/errors.js';
+import { splitText } from '../utils/split-text.js';
 import type { z } from 'zod';
+
+export interface SendOptions {
+  /** How long the message may wait for the platform's rate limit; at once by default. */
+  waitMs?: number;
+  /** The personality that wrote the text, for the group chat view. */
+  personalityId?: string;
+}
+
+/** How long the further parts of a long text wait for the rate limit. */
+const PART_WAIT_MS = 60_000;
 
 export interface IntegrationManagerDeps {
   logger: SecureLogger;
@@ -174,7 +185,7 @@ export class IntegrationManager {
     if (schema && data.config) {
       const result = schema.safeParse(data.config);
       if (!result.success) {
-        const errors = result.error.errors
+        const errors = result.error.issues
           .map((e) => `${e.path.join('.')}: ${e.message}`)
           .join('; ');
         throw new Error(`Invalid config for platform "${data.platform}": ${errors}`);
@@ -281,7 +292,11 @@ export class IntegrationManager {
 
   async stopIntegration(id: string): Promise<void> {
     const entry = this.registry.get(id);
-    if (!entry) return;
+    if (!entry) {
+      // Nothing runs between two reconnect attempts; what has to stop is the next attempt
+      if (this.reconnectState.delete(id)) await this.storage.updateStatus(id, 'disconnected');
+      return;
+    }
 
     try {
       await entry.integration.stop();
@@ -312,6 +327,8 @@ export class IntegrationManager {
         this.deps.logger.error(
           `Failed to auto-start integration ${config.id}: ${errorToString(err)}`
         );
+        // The network is often not there yet when the machine starts; the health check tries again
+        this.reconnectState.set(config.id, { retryCount: 0, nextRetryAt: 0 });
       }
     }
   }
@@ -379,7 +396,11 @@ export class IntegrationManager {
   startHealthChecks(): void {
     if (this.healthCheckTimer) return;
     this.healthCheckTimer = setInterval(
-      () => void this.runHealthChecks(),
+      () =>
+        // An unhandled rejection, such as a database that is away, would end the process
+        void this.runHealthChecks().catch((err: unknown) => {
+          this.deps.logger.error(`Integration health check failed: ${errorToString(err)}`);
+        }),
       this.autoReconnect.healthCheckIntervalMs
     );
     if (this.healthCheckTimer.unref) {
@@ -396,6 +417,12 @@ export class IntegrationManager {
 
   /** Runs a single health check cycle. Public for testing. */
   async runHealthChecks(): Promise<void> {
+    // Integrations whose last reconnect failed are no longer registered, and still wait for the next
+    const waiting = [...this.reconnectState.keys()].filter(
+      (id) => !this.registry.has(id) && !this.starting.has(id)
+    );
+    for (const id of waiting) await this.attemptReconnect(id);
+
     for (const [id, entry] of this.registry) {
       const healthy = entry.integration.isHealthy();
       entry.healthy = healthy;
@@ -407,7 +434,7 @@ export class IntegrationManager {
     }
   }
 
-  private async attemptReconnect(id: string, entry: IntegrationRegistryEntry): Promise<void> {
+  private async attemptReconnect(id: string, entry?: IntegrationRegistryEntry): Promise<void> {
     let state = this.reconnectState.get(id);
     if (!state) {
       // Evict oldest entry if at capacity
@@ -439,7 +466,7 @@ export class IntegrationManager {
     state.nextRetryAt = now + delay;
 
     try {
-      await entry.integration.stop();
+      await entry?.integration.stop();
     } catch {
       // Ignore stop errors during reconnect
     }
@@ -447,6 +474,12 @@ export class IntegrationManager {
     this.registry.delete(id);
 
     try {
+      const config = await this.storage.getIntegration(id);
+      if (!config?.enabled) {
+        // Deleted or switched off in the meantime
+        this.reconnectState.delete(id);
+        return;
+      }
       await this.startIntegration(id);
       this.deps.logger.info(`Integration ${id} reconnected after ${state.retryCount} attempt(s)`);
       this.reconnectState.delete(id);
@@ -477,13 +510,18 @@ export class IntegrationManager {
         const oldest = this.rateBuckets.keys().next().value;
         if (oldest !== undefined) this.rateBuckets.delete(oldest);
       }
-      bucket = { tokens: limit.maxPerSecond, lastRefill: now, maxPerSecond: limit.maxPerSecond };
+      const capacity = Math.max(1, limit.maxPerSecond);
+      bucket = { tokens: capacity, lastRefill: now, maxPerSecond: limit.maxPerSecond };
       this.rateBuckets.set(integrationId, bucket);
     }
 
     // Refill tokens based on elapsed time
     const elapsed = (now - bucket.lastRefill) / 1000;
-    bucket.tokens = Math.min(bucket.maxPerSecond, bucket.tokens + elapsed * bucket.maxPerSecond);
+    // A platform with less than one message per second still has to reach a whole token
+    bucket.tokens = Math.min(
+      Math.max(1, bucket.maxPerSecond),
+      bucket.tokens + elapsed * bucket.maxPerSecond
+    );
     bucket.lastRefill = now;
 
     if (bucket.tokens >= 1) {
@@ -493,29 +531,64 @@ export class IntegrationManager {
     return false;
   }
 
+  private async waitForRateLimit(
+    integrationId: string,
+    entry: IntegrationRegistryEntry,
+    waitMs: number
+  ): Promise<void> {
+    const giveUpAt = Date.now() + waitMs;
+    while (!this.checkRateLimit(integrationId, entry)) {
+      if (Date.now() >= giveUpAt) {
+        throw new Error(
+          `Rate limit exceeded for integration ${integrationId} (${entry.config.platform})`
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   // ── Send Message ─────────────────────────────────────────
 
   async sendMessage(
     integrationId: string,
     chatId: string,
     text: string,
-    metadata?: Record<string, unknown>
+    metadata?: Record<string, unknown>,
+    options: SendOptions = {}
   ): Promise<string> {
     const entry = this.registry.get(integrationId);
     if (!entry) throw new Error(`Integration ${integrationId} is not running`);
-
-    if (!this.checkRateLimit(integrationId, entry)) {
-      throw new Error(
-        `Rate limit exceeded for integration ${integrationId} (${entry.config.platform})`
-      );
-    }
 
     const breaker = this.deps.circuitBreakerRegistry?.get(`integration:${integrationId}`, {
       failureThreshold: 5,
       resetTimeoutMs: 60_000,
     });
-    const sendFn = () => entry.integration.sendMessage(chatId, text, metadata);
-    const platformMessageId = breaker ? await breaker.execute(sendFn) : await sendFn();
+
+    // Platforms refuse a text that is too long; people get it in several messages then
+    let platformMessageId = '';
+    let sent = 0;
+    const parts = splitText(text, MAX_TEXT_LENGTH[entry.config.platform]);
+    for (const part of parts) {
+      try {
+        const waitMs = sent === 0 ? (options.waitMs ?? 0) : PART_WAIT_MS;
+        await this.waitForRateLimit(integrationId, entry, waitMs);
+        // Sound and buttons belong to the whole text, so they go out once
+        const partMetadata =
+          sent === 0 ? metadata : { ...metadata, audioBase64: undefined, replyMarkup: undefined };
+        const sendFn = () => entry.integration.sendMessage(chatId, part, partMetadata);
+        const id = breaker ? await breaker.execute(sendFn) : await sendFn();
+        if (sent === 0) platformMessageId = id;
+        sent++;
+      } catch (err) {
+        if (sent === 0) throw err;
+        // The reader has the beginning: it goes on record, and sending all again would repeat it
+        this.deps.logger.error(
+          `Sent ${sent} of ${parts.length} parts of a message through ${integrationId}: ${errorToString(err)}`
+        );
+        break;
+      }
+    }
+    if (sent < parts.length) text = parts.slice(0, sent).join('\n');
 
     const outboundTimestamp = Date.now();
     await this.storage.storeMessage({
@@ -527,9 +600,11 @@ export class IntegrationManager {
       chatId,
       text,
       attachments: [],
-      metadata: metadata ?? {},
+      // The sound was made from the text and would fill the table
+      metadata: { ...metadata, audioBase64: undefined },
       platformMessageId,
       timestamp: outboundTimestamp,
+      personalityId: options.personalityId,
     });
 
     this.outboundWebhookDispatcher?.dispatch('message.outbound', {

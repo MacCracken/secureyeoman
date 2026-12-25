@@ -177,11 +177,10 @@ describe('ScannerPipeline', () => {
     const pipeline = new ScannerPipeline([failingScanner, okScanner], { policy: defaultPolicy });
     const result = await pipeline.scan(makeArtifact());
     // Should still have findings from the working scanner
-    expect(result.findings.length).toBe(1);
+    expect(result.findings.map((f) => f.category)).toEqual([makeFinding().category, 'scan_error']);
   });
 
   it('applies failOpen=false when all scanners rejected', async () => {
-    // All scanners fail — Promise.allSettled still resolves, no findings produced
     const failingScanner: ArtifactScanner = {
       name: 'failing',
       version: '1.0.0',
@@ -191,9 +190,14 @@ describe('ScannerPipeline', () => {
       policy: { ...defaultPolicy, failOpen: false },
     });
     const result = await pipeline.scan(makeArtifact());
-    // No findings means verdict is pass (scanners silently failed)
-    expect(result.verdict).toBe('pass');
-    expect(result.findings).toEqual([]);
+    expect(result.verdict).toBe('quarantine');
+    expect(result.findings).toMatchObject([
+      { category: 'scan_error', message: expect.stringContaining('total failure') },
+    ]);
+    const open = new ScannerPipeline([failingScanner], {
+      policy: { ...defaultPolicy, failOpen: true },
+    });
+    expect((await open.scan(makeArtifact())).verdict).toBe('pass');
   });
 
   it('applies failOpen policy on actual pipeline error', async () => {

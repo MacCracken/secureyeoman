@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ExecutiveSummaryPanel } from './ExecutiveSummaryPanel';
+import { fetchExecutiveReport } from '../../api/client';
 
 vi.mock('../../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/client')>();
@@ -92,20 +93,6 @@ describe('ExecutiveSummaryPanel', () => {
     expect(screen.getByText('Low')).toBeInTheDocument();
   });
 
-  it('handles ATHI-style summary', () => {
-    const athiSummary = {
-      totalScenarios: 20,
-      byStatus: { identified: 5, mitigated: 10 },
-      byActor: { internal: 8, external: 12 },
-      topRisks: [],
-      averageRiskScore: 55.0,
-      mitigationCoverage: 0.75,
-    };
-    render(<ExecutiveSummaryPanel summary={athiSummary as any} />);
-    expect(screen.getByText('Executive Risk Summary')).toBeInTheDocument();
-    expect(screen.getByText('55.0')).toBeInTheDocument();
-  });
-
   it('renders with data-testid', () => {
     render(<ExecutiveSummaryPanel summary={makeDepartmentalSummary()} />);
     expect(screen.getByTestId('executive-summary-panel')).toBeInTheDocument();
@@ -152,15 +139,40 @@ describe('ExecutiveSummaryPanel', () => {
     expect(screen.getByText('High')).toBeInTheDocument();
   });
 
-  it('shows export dropdown options when clicked', async () => {
+  it('offers the formats the server has for this report', () => {
     render(<ExecutiveSummaryPanel summary={makeDepartmentalSummary()} />);
-    const exportBtn = screen.getByText('Export');
-    const { fireEvent } = await import('@testing-library/react');
-    fireEvent.click(exportBtn);
+    fireEvent.click(screen.getByText('Export'));
     expect(screen.getByText('JSON')).toBeInTheDocument();
-    expect(screen.getByText('CSV')).toBeInTheDocument();
     expect(screen.getByText('HTML')).toBeInTheDocument();
     expect(screen.getByText('Markdown')).toBeInTheDocument();
+    expect(screen.queryByText('CSV')).not.toBeInTheDocument();
+  });
+
+  it('saves the document the server wrote, unchanged', async () => {
+    vi.mocked(fetchExecutiveReport).mockResolvedValue('# Executive Risk Report\n');
+    let saved: Blob | undefined;
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      saved = blob;
+      return 'blob:report';
+    });
+    URL.revokeObjectURL = vi.fn();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    render(<ExecutiveSummaryPanel summary={makeDepartmentalSummary()} />);
+    fireEvent.click(screen.getByText('Export'));
+    fireEvent.click(screen.getByText('Markdown'));
+    await waitFor(() => {
+      expect(saved).toBeDefined();
+    });
+    expect(fetchExecutiveReport).toHaveBeenCalledWith('markdown');
+    expect(await saved!.text()).toBe('# Executive Risk Report\n');
+  });
+
+  it('shows why an export failed', async () => {
+    vi.mocked(fetchExecutiveReport).mockRejectedValue(new Error('Database not available'));
+    render(<ExecutiveSummaryPanel summary={makeDepartmentalSummary()} />);
+    fireEvent.click(screen.getByText('Export'));
+    fireEvent.click(screen.getByText('HTML'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
   });
 
   it('shows critical risks value with red when > 0', () => {
@@ -200,23 +212,5 @@ describe('ExecutiveSummaryPanel', () => {
     expect(screen.getByText('Open')).toBeInTheDocument();
     expect(screen.getByText('Breaches')).toBeInTheDocument();
     expect(screen.getByText('Level')).toBeInTheDocument();
-  });
-
-  it('handles ATHI-style with mitigated stats', () => {
-    const athiSummary = {
-      totalScenarios: 30,
-      byStatus: { identified: 10, mitigated: 15 },
-      byActor: { internal: 5, external: 10, insider: 3 },
-      topRisks: [],
-      averageRiskScore: 35.0,
-      mitigationCoverage: 0.5,
-    };
-    render(<ExecutiveSummaryPanel summary={athiSummary as any} />);
-    // totalDepartments = Object.keys(byActor).length = 3
-    expect(screen.getByText('3')).toBeInTheDocument();
-    // totalOpenRisks = 30 - 15 = 15
-    expect(screen.getByText('15')).toBeInTheDocument();
-    // averageRiskScore
-    expect(screen.getByText('35.0')).toBeInTheDocument();
   });
 });

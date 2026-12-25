@@ -13,7 +13,6 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { SignJWT } from 'jose';
 import { sha256, secureCompare, uuidv7 } from '../utils/crypto.js';
 import type { BreakGlassStorage } from './break-glass-storage.js';
 import type { AuditChain } from '../logging/audit-chain.js';
@@ -22,9 +21,6 @@ import type { SecureLogger } from '../logging/logger.js';
 // ── Constants ────────────────────────────────────────────────────────
 
 const BREAK_GLASS_SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour
-const BREAK_GLASS_SESSION_TTL_SECONDS = 3600;
-const BREAK_GLASS_SUB = 'break_glass';
-const BREAK_GLASS_ROLE = 'admin';
 
 // ── Public types ─────────────────────────────────────────────────────
 
@@ -44,37 +40,20 @@ export interface BreakGlassActivateResult {
   sessionId: string;
 }
 
-// ── Config / deps ────────────────────────────────────────────────────
-
-export interface BreakGlassConfig {
-  /** HMAC secret used for signing break-glass JWTs (same as main token secret) */
-  tokenSecret: string;
-  /** JWT issuer (default: 'secureyeoman') */
-  jwtIssuer?: string;
-  /** JWT audience (default: 'secureyeoman-api') */
-  jwtAudience?: string;
-}
+// ── Deps ─────────────────────────────────────────────────────────────
 
 export interface BreakGlassManagerDeps {
   storage: BreakGlassStorage;
   auditChain: AuditChain;
   logger: SecureLogger;
+  /** Signs the session's token; the auth service does it, so that it accepts the token. */
+  issueToken: (sessionId: string, expiresAt: number) => Promise<string>;
 }
 
 // ── Manager ──────────────────────────────────────────────────────────
 
 export class BreakGlassManager {
-  private readonly secret: Uint8Array;
-  private readonly jwtIssuer: string;
-  private readonly jwtAudience: string;
-  private readonly deps: BreakGlassManagerDeps;
-
-  constructor(config: BreakGlassConfig, deps: BreakGlassManagerDeps) {
-    this.secret = new TextEncoder().encode(config.tokenSecret);
-    this.jwtIssuer = config.jwtIssuer ?? 'secureyeoman';
-    this.jwtAudience = config.jwtAudience ?? 'secureyeoman-api';
-    this.deps = deps;
-  }
+  constructor(private readonly deps: BreakGlassManagerDeps) {}
 
   /**
    * Generate a new 256-bit recovery key.
@@ -163,19 +142,7 @@ export class BreakGlassManager {
       revoked_at: null,
     });
 
-    const token = await new SignJWT({
-      sub: BREAK_GLASS_SUB,
-      role: BREAK_GLASS_ROLE,
-      type: 'break_glass',
-      sessionId,
-      permissions: ['*'],
-    })
-      .setProtectedHeader({ alg: 'HS256' })
-      .setIssuedAt()
-      .setIssuer(this.jwtIssuer)
-      .setAudience(this.jwtAudience)
-      .setExpirationTime(`${BREAK_GLASS_SESSION_TTL_SECONDS}s`)
-      .sign(this.secret);
+    const token = await this.deps.issueToken(sessionId, expiresAt);
 
     await this.audit('break_glass_activated', 'Break-glass session activated', {
       sessionId,
@@ -203,6 +170,12 @@ export class BreakGlassManager {
       revokedAt: r.revoked_at,
       isActive: r.revoked_at === null && r.expires_at > now,
     }));
+  }
+
+  /** False once the session is revoked or past its hour, and for an unknown id. */
+  async isSessionActive(sessionId: string): Promise<boolean> {
+    const row = await this.deps.storage.getSession(sessionId);
+    return row?.revoked_at === null && row.expires_at > Date.now();
   }
 
   /**

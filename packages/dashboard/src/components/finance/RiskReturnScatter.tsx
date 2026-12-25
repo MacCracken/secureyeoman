@@ -13,6 +13,7 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from 'recharts';
+import { seriesOrder } from '../../utils/chart-order';
 
 export interface RiskReturnPoint {
   name: string;
@@ -77,12 +78,13 @@ export function RiskReturnScatter({ assets, height = 350, riskFreeRate }: RiskRe
             borderRadius: '6px',
             fontSize: '12px',
           }}
-          formatter={(value: number, name: string) => [
-            `${value.toFixed(2)}%`,
+          itemSorter={seriesOrder(['x', 'y', 'z'])}
+          formatter={(value, name) => [
+            `${Number(value).toFixed(2)}%`,
             name === 'x' ? 'Risk' : name === 'y' ? 'Return' : name,
           ]}
-          labelFormatter={(_: unknown, payload: unknown[]) => {
-            const p = (payload as { payload?: { name?: string } }[])[0]?.payload;
+          labelFormatter={(_, payload) => {
+            const p: { name?: string } | undefined = payload[0]?.payload;
             return p?.name ?? '';
           }}
         />

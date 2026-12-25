@@ -83,7 +83,7 @@ export const MoodEventCreateSchema = z.object({
   valenceDelta: z.number().min(-2).max(2).default(0),
   arousalDelta: z.number().min(-1).max(1).default(0),
   source: z.string().default('system'),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type MoodEventCreate = z.infer<typeof MoodEventCreateSchema>;
 
@@ -100,7 +100,7 @@ export const EntityLocationSchema = z.object({
   z: z.number().default(0),
   heading: z.number().min(0).max(360).default(0),
   speed: z.number().min(0).default(0),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   updatedAt: z.number().int(),
 });
 export type EntityLocation = z.infer<typeof EntityLocationSchema>;
@@ -114,7 +114,7 @@ export const EntityLocationUpsertSchema = z.object({
   z: z.number().default(0),
   heading: z.number().min(0).max(360).default(0),
   speed: z.number().min(0).default(0),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type EntityLocationUpsert = z.infer<typeof EntityLocationUpsertSchema>;
 
@@ -127,7 +127,7 @@ export const SpatialZoneSchema = z.object({
   minY: z.number(),
   maxX: z.number(),
   maxY: z.number(),
-  properties: z.record(z.unknown()).default({}),
+  properties: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.number().int(),
 });
 export type SpatialZone = z.infer<typeof SpatialZoneSchema>;
@@ -139,7 +139,7 @@ export const SpatialZoneCreateSchema = z.object({
   minY: z.number(),
   maxX: z.number(),
   maxY: z.number(),
-  properties: z.record(z.unknown()).default({}),
+  properties: z.record(z.string(), z.unknown()).default({}),
 });
 export type SpatialZoneCreate = z.infer<typeof SpatialZoneCreateSchema>;
 
@@ -202,7 +202,7 @@ export const ProximityEventSchema = z.object({
   targetZoneId: z.string().nullable(),
   distance: z.number(),
   tick: z.number().int(),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.number().int(),
 });
 export type ProximityEvent = z.infer<typeof ProximityEventSchema>;
@@ -214,7 +214,7 @@ export const MoodEventSchema = z.object({
   valenceDelta: z.number(),
   arousalDelta: z.number(),
   source: z.string(),
-  metadata: z.record(z.unknown()),
+  metadata: z.record(z.string(), z.unknown()),
   createdAt: z.number().int(),
 });
 export type MoodEvent = z.infer<typeof MoodEventSchema>;
@@ -243,7 +243,7 @@ export const EntityRelationshipSchema = z.object({
   trust: z.number().min(0).max(1).default(0.5),
   interactionCount: z.number().int().min(0).default(0),
   decayRate: z.number().min(0).max(1).default(0.01),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -256,7 +256,7 @@ export const EntityRelationshipCreateSchema = z.object({
   affinity: z.number().min(-1).max(1).default(0),
   trust: z.number().min(0).max(1).default(0.5),
   decayRate: z.number().min(0).max(1).default(0.01),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type EntityRelationshipCreate = z.infer<typeof EntityRelationshipCreateSchema>;
 
@@ -274,7 +274,7 @@ export const RelationshipEventCreateSchema = z.object({
     })
     .nullable()
     .default(null),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type RelationshipEventCreate = z.infer<typeof RelationshipEventCreateSchema>;
 
@@ -287,7 +287,7 @@ export const RelationshipEventSchema = z.object({
   affinityDelta: z.number(),
   trustDelta: z.number(),
   source: z.string(),
-  metadata: z.record(z.unknown()),
+  metadata: z.record(z.string(), z.unknown()),
   createdAt: z.number().int(),
 });
 export type RelationshipEvent = z.infer<typeof RelationshipEventSchema>;
@@ -298,7 +298,7 @@ export const EntityGroupSchema = z.object({
   groupId: z.string(),
   name: z.string(),
   members: z.array(z.string()).default([]),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   createdAt: z.number().int(),
 });
 export type EntityGroup = z.infer<typeof EntityGroupSchema>;
@@ -307,6 +307,6 @@ export const EntityGroupCreateSchema = z.object({
   groupId: z.string(),
   name: z.string(),
   members: z.array(z.string()).default([]),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type EntityGroupCreate = z.infer<typeof EntityGroupCreateSchema>;

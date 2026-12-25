@@ -1,156 +1,72 @@
-# Multi-Region & High Availability Guide
+# High Availability Guide
 
-SecureYeoman supports multi-region deployments with read replicas, cross-cluster federation, backup replication, and enhanced health checks.
+SecureYeoman keeps its state in PostgreSQL. High availability therefore comes from the database and from running more than one copy of the server. SecureYeoman has no failover, replication or multi-region features of its own.
 
-## Read Replica Routing
+## What Is Not Available
 
-Route read-only queries to PostgreSQL read replicas for horizontal scaling.
+These settings are accepted in the configuration but do nothing on either server:
 
-### Configuration
+| Setting | Meant for |
+|---------|-----------|
+| `core.database.readReplicas`, `replicaPoolSize`, `maxReplicationLagMs` | Sending read queries to PostgreSQL replicas. All queries go to the primary |
+| `a2a.federation` (`clusterId`, `region`, `remoteClusters`, `allowContentReplication`) | Delegating to agents in other clusters |
+| `backupReplication` | Copying backups to S3, Azure, GCS or a directory |
+
+To share skills and personalities between instances, see [Federation](federation.md). To copy backups to another place, see [Off-Instance Sync](backup-disaster-recovery.md#off-instance-sync).
+
+## Database Failover
+
+Use the failover of your database: a managed PostgreSQL with a standby, or a tool such as [Patroni](https://patroni.readthedocs.io/) or [pg_auto_failover](https://pg-auto-failover.readthedocs.io/). The database needs the `pgvector` extension.
+
+Point `DATABASE_HOST` to an address that follows the primary, for example a virtual IP, a service name or a connection pooler. The server connects again after a failover; until then its requests to the database fail.
+
+## Several Copies of the Server
+
+With the Helm chart:
 
 ```yaml
-# config.yaml
 core:
-  database:
-    host: primary-db.example.com
-    port: 5432
-    readReplicas:
-      - host: replica-1.example.com
-      - host: replica-2.example.com
-        port: 5433
-    replicaPoolSize: 5
-    maxReplicationLagMs: 10000
-```
+  replicaCount: 3
 
-### How It Works
+secrets:
+  signingKey: "<random>"
+  tokenSecret: "<random>"
+  encryptionKey: "<random>"
+  adminPassword: "<password>"
 
-- Write operations always go to the primary.
-- Read-only queries (brain search, audit reads, dashboard stats) can use `getReadPool()` which round-robins across configured replicas.
-- Falls back to primary automatically when no replicas are configured.
-- Health checks monitor replication lag and alert when it exceeds `maxReplicationLagMs`.
+database:
+  host: postgres.example.com
 
-## Active-Passive Failover
-
-SecureYeoman supports PostgreSQL streaming replication with automatic promotion.
-
-### Patroni Setup
-
-```yaml
-# Helm values for standby cluster
-postgresql:
-  replication:
-    enabled: true
-    mode: streaming
-    patroni:
-      enabled: true
-      failoverTimeout: 30
-```
-
-### pg_auto_failover
-
-```bash
-# Primary
-pg_autoctl create monitor --pgdata /var/lib/postgresql/monitor
-pg_autoctl create postgres --pgdata /var/lib/postgresql/primary --monitor postgres://monitor/pg_auto_failover
-
-# Standby
-pg_autoctl create postgres --pgdata /var/lib/postgresql/standby --monitor postgres://monitor/pg_auto_failover
-```
-
-When the primary fails, pg_auto_failover automatically promotes the standby. Update `DATABASE_HOST` to point to the virtual IP or use a connection pooler like PgBouncer.
-
-## Cross-Cluster A2A Federation
-
-Enable agents in one cluster to discover and delegate to agents in another cluster.
-
-### Configuration
-
-```yaml
-a2a:
+podDisruptionBudget:
   enabled: true
-  federation:
-    enabled: true
-    clusterId: us-east-1-prod
-    region: us-east-1
-    remoteClusters:
-      - clusterId: eu-west-1-prod
-        region: eu-west-1
-        url: https://sy-eu.example.com
-        secretEnv: FEDERATION_EU_SECRET
-    allowContentReplication: false  # metadata only (default)
+  core:
+    minAvailable: 1
 ```
 
-### Data Residency
+- Set the four secrets yourself. Every copy must have the same ones.
+- `autoscaling.enabled: true` adds a horizontal pod autoscaler (2 to 10 copies of the core by default) and replaces `replicaCount`.
+- The chart runs database migrations in a job before the new copies start (`migration.hookEnabled`). `sy-core` has no migration command: set it to `false` for images built from `Dockerfile`.
+- Each copy counts requests for the [rate limits](../security/rate-limiting.md) on its own. Only the TypeScript gateway can share the counters, through Redis.
 
-By default, only task metadata (agent ID, task summary, status) crosses cluster boundaries. Conversation content stays local. Set `allowContentReplication: true` only if your compliance requirements allow it.
+See the [Kubernetes guide](../deployment/kubernetes-deployment.md) for the chart itself.
 
-### Federation API
+## Health Checks
 
-```bash
-# List known peer clusters
-GET /api/v1/federation/peers
+| Path | Answers | Server |
+|------|---------|--------|
+| `/health/live` | 200 while the process runs | Both |
+| `/health/ready` | 200, or 503 while the database is not reachable | Both |
+| `/health` | On `sy-core`, 200 while the process runs, with the state in the body. On the gateway, the same as `/health/ready` | Both |
+| `/health/deep` | 200, or 207 if a component has a problem | TypeScript gateway |
 
-# Probe all remote clusters
-POST /api/v1/federation/peers/probe
+On the gateway, `/health/ready` also answers 503 while the application or the audit chain is not ready.
 
-# Discover remote agents
-GET /api/v1/federation/agents
-
-# Delegate to remote agent
-POST /api/v1/federation/delegate
-{
-  "targetClusterId": "eu-west-1-prod",
-  "agentId": "agent-uuid",
-  "taskSummary": "Analyze GDPR compliance"
-}
-```
-
-## Backup Replication
-
-Ship PostgreSQL backups to remote storage for disaster recovery.
-
-### Configuration
-
-```yaml
-backupReplication:
-  enabled: true
-  provider: s3          # s3, azure, gcs, or local
-  bucket: my-backups
-  prefix: secureyeoman-backups/
-  accessKeyEnv: BACKUP_ACCESS_KEY
-  secretKeyEnv: BACKUP_SECRET_KEY
-  region: us-east-1
-  schedule: "0 2 * * *"  # Daily at 2 AM
-  retentionCount: 30
-```
-
-### Supported Providers
-
-| Provider | Tool Required | Auth |
-|----------|--------------|------|
-| `s3` | `aws` CLI | `BACKUP_ACCESS_KEY` / `BACKUP_SECRET_KEY` env vars |
-| `azure` | `az` CLI | `BACKUP_ACCESS_KEY` env var (account key) |
-| `gcs` | `gsutil` | Application Default Credentials |
-| `local` | None | Copies to `bucket` path on filesystem |
-
-### Manual Backup Trigger
-
-```bash
-# Via existing backup API
-POST /api/v1/admin/backups
-{ "label": "pre-migration-backup" }
-```
-
-## Enhanced Health Checks
-
-The `/health/deep` endpoint now includes HA-specific checks.
-
-### Response Example
+### Example of `/health/deep`
 
 ```json
 {
   "status": "ok",
-  "version": "2026.3.6",
+  "version": "0.5.5",
   "uptime": 86400000,
   "components": {
     "database": { "ok": true, "detail": "3ms" },
@@ -158,16 +74,21 @@ The `/health/deep` endpoint now includes HA-specific checks.
     "auth": { "ok": true, "detail": "active" },
     "websocket": { "ok": true, "detail": "12 client(s) connected" },
     "intent": { "ok": true, "detail": "active" },
-    "replicationLag": { "ok": true, "detail": "250ms lag, 1024 bytes behind" },
+    "replicationLag": { "ok": true, "detail": "No read replicas configured" },
     "vectorStore": { "ok": true, "detail": "pgvector operational" },
     "certExpiry": { "ok": true, "detail": "Certificate valid for 89 day(s)" },
-    "readReplicas": { "ok": true, "detail": "2 read replica pool(s) active" },
+    "readReplicas": { "ok": true, "detail": "No read replicas configured" },
     "integrations": { "ok": true, "detail": "5 active adapter(s)" }
-  }
+  },
+  "memory": { "rss": 312000000, "heapUsed": 180000000 }
 }
 ```
 
-### Kubernetes Readiness Probe
+A certificate that expires within 7 days is reported as a problem.
+
+### Kubernetes Probes
+
+The Helm chart uses `/health` for all probes. In your own manifests, use `/health/ready` for readiness, so that a copy without a database gets no traffic:
 
 ```yaml
 readinessProbe:
@@ -183,31 +104,4 @@ livenessProbe:
     port: 18789
   initialDelaySeconds: 5
   periodSeconds: 10
-```
-
-For detailed diagnostics, use `/health/deep` with an ops monitoring tool.
-
-## Helm Values for Standby Cluster
-
-```yaml
-# deploy/helm/secureyeoman/values-standby.yaml
-replicaCount: 2
-
-postgresql:
-  primary:
-    host: primary-db.region-a.example.com
-  readReplicas:
-    - host: replica-1.region-a.example.com
-    - host: replica-2.region-b.example.com
-
-federation:
-  enabled: true
-  clusterId: region-b-standby
-  region: region-b
-
-backupReplication:
-  enabled: true
-  provider: s3
-  bucket: secureyeoman-backups-region-b
-  region: region-b
 ```

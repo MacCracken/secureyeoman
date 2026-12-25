@@ -2,7 +2,7 @@
 
 > **WARNING:** Before enabling network tools, configure `MCP_ALLOWED_NETWORK_TARGETS` to restrict which hosts and subnets the tools can reach. Without an explicit allowlist, all active tools (SSH, ping, traceroute) are blocked by default. See [Scope Enforcement](#scope-enforcement) for details.
 
-YeomanMCP includes a network automation and evaluation toolkit (Phase 46) covering SSH device automation, topology discovery, routing/switching analysis, security auditing, NetBox source-of-truth integration, NVD CVE lookup, subnet utilities, and PCAP analysis.
+YeomanMCP includes a network automation and evaluation toolkit covering SSH device automation, topology discovery, routing/switching analysis, security auditing, NetBox source-of-truth integration, NVD CVE lookup, subnet utilities, and PCAP analysis.
 
 ---
 
@@ -20,7 +20,7 @@ YeomanMCP includes a network automation and evaluation toolkit (Phase 46) coveri
 | Component | Required for |
 |-----------|-------------|
 | `NETBOX_URL` + `NETBOX_TOKEN` | `netbox_*` tools |
-| `NVD_API_KEY` | Higher NVD rate limit (50 req/30s vs 5 req/30s) |
+| `NVD_API_KEY` | Higher rate limit of the NVD API (50 req/30s vs 5 req/30s) |
 | `tshark` system binary | `pcap_*` tools |
 | `ssh2` npm package | All SSH device tools (installed via `optionalDependencies`) |
 
@@ -90,21 +90,19 @@ Passive/offline tools — subnet calculators, PCAP file analysis, NVD lookups �
 
 ## Global Security Config
 
-In Security Settings (dashboard) or `security.yml`, the operator must enable:
+The gate that the MCP service enforces is its own environment variable `MCP_EXPOSE_NETWORK_TOOLS`; without it, every one of these tools answers with an error.
 
-```yaml
-security:
-  allowNetworkTools: true       # master gate for all network toolsets
-  allowNetBoxWrite: false       # future: enable NetBox write operations
-```
+The policy switch **Network Tools** in Security Settings (`allowNetworkTools`) unlocks the network toggle on the dashboard's MCP page, and that toggle (`exposeNetworkTools`) decides whether the tools are offered in chat. Neither reaches the MCP service: another MCP client can still call the tools while `MCP_EXPOSE_NETWORK_TOOLS` is `true`.
 
-Both `allowNetworkTools` (operator gate) AND the personality's per-toolset flag must be `true` for a toolset to appear. This is the same AND logic as `exposeWebScraping` / `exposeWebSearch`.
+The gateway lists the `netbox_*` tools only while the policy switch `allowNetBoxWrite` is on, although all of them only read.
+
+In chat, the personality's per-toolset flag must be on as well.
 
 ---
 
 ## Personality-Level Toolset Selection
 
-In the personality editor → Body → Network Tools, select which toolsets this personality can access:
+In the personality editor, open **Body - Endowments > MCP Connections**. Under the YEOMAN MCP server, the group **Network Tools** has a switch for each toolset. The table names the keys in `body.mcpFeatures`:
 
 | Toggle | Toolset | Use case |
 |--------|---------|---------|
@@ -153,7 +151,7 @@ exposeNetworkUtils: true
 
 ### 46.1 — Device Automation
 
-All SSH tools require a session opened with `network_device_connect`.
+All SSH tools except `network_health_check` and `network_topology_build` require a session opened with `network_device_connect`. These two open their own sessions.
 
 | Tool | Description |
 |------|-------------|
@@ -164,9 +162,9 @@ All SSH tools require a session opened with `network_device_connect`.
 | `network_ping_test` | Execute ping from a device |
 | `network_traceroute` | Execute traceroute from a device |
 
-**Session management**: Sessions are kept alive for 10 minutes of idle time. Each session consumes an open SSH connection. Explicitly disconnect large fleet operations when done.
+**Session management**: Sessions are kept alive for 10 minutes of idle time. Each session consumes an open SSH connection. There is no tool to close a session earlier; `network_health_check` and `network_topology_build` close theirs themselves.
 
-**`network_config_push` — L4 operation**: Config push changes device state. Use `dryRun: true` to preview the config before committing. In production, consider adding a human approval step before calling this tool — it is classified as autonomy Level 4 per the Phase 49 framework.
+**`network_config_push` — L4 operation**: Config push changes device state. Use `dryRun: true` to see the lines that would be sent; nothing is sent to the device then. In production, consider adding a human approval step before calling this tool.
 
 ```
 # Example: dry-run first, then commit
@@ -178,17 +176,19 @@ network_config_push(sessionId, ["interface Gi0/1", "description WAN", "no shutdo
 
 | Tool | Description |
 |------|-------------|
-| `network_discovery_cdp` | `show cdp neighbors detail` → structured neighbor list |
-| `network_discovery_lldp` | `show lldp neighbors detail` → structured neighbor list |
+| `network_discovery_cdp` | `show cdp neighbors detail` → raw output and structured neighbor list |
+| `network_discovery_lldp` | `show lldp neighbors detail` → raw output |
 | `network_topology_build` | Recursive CDP discovery from seed devices; returns JSON graph + Mermaid diagram |
-| `network_arp_table` | Parsed ARP table (IP → MAC → interface) |
-| `network_mac_table` | Parsed MAC address table (MAC → VLAN → interface) |
+| `network_arp_table` | ARP table; filter by VRF |
+| `network_mac_table` | MAC address table; filter by VLAN |
 
 ### 46.3 — Routing & Switching
 
+These tools return the raw output of the device.
+
 | Tool | Description |
 |------|-------------|
-| `network_routing_table` | Parse `show ip route`; filter by protocol or prefix |
+| `network_routing_table` | `show ip route`; filter by protocol or prefix |
 | `network_ospf_neighbors` | OSPF neighbor list with state and dead timer |
 | `network_ospf_lsdb` | OSPF LSDB by LSA type |
 | `network_bgp_peers` | BGP summary with ASN, state, prefix count |
@@ -197,17 +197,19 @@ network_config_push(sessionId, ["interface Gi0/1", "description WAN", "no shutdo
 
 ### 46.4 — Security Auditing
 
+Except for `network_software_version`, these tools return the raw output of the device.
+
 | Tool | Description |
 |------|-------------|
-| `network_acl_audit` | ACL entries, match counts, implicit deny analysis |
+| `network_acl_audit` | ACL entries and match counts |
 | `network_aaa_status` | AAA server list and method config |
 | `network_port_security` | Per-interface port security violations and sticky MAC |
 | `network_stp_status` | STP root bridge, port roles/states, topology change count |
-| `network_software_version` | Structured output from `show version` |
+| `network_software_version` | Raw and structured output from `show version` |
 
 ### 46.5 — NetBox Integration
 
-All tools are read-only by default. `allowNetBoxWrite` (Security Settings) must be enabled for future write operations.
+All these tools only read. The switch **NetBox Write** (`allowNetBoxWrite`) on the page **Connections > MCP** must be on for the gateway to offer them.
 
 | Tool | Description |
 |------|-------------|
@@ -260,7 +262,7 @@ Uploaded files are stored in the system temp directory and automatically cleaned
 
 ## SSH Authentication
 
-Tools accept either password or private key authentication:
+`network_device_connect` accepts either a password or a private key. `network_health_check` and `network_topology_build` accept only a password for each device.
 
 ```
 network_device_connect(
@@ -272,43 +274,25 @@ network_device_connect(
 )
 ```
 
-> **Phase 41 note**: Until Secrets Management ships, credentials are passed as tool parameters. In production, use a skill that reads credentials from environment variables (`$DEVICE_PASSWORD`) rather than hardcoding them in skill instructions.
+> The credentials are parameters of the tool, so the model sees them. Use accounts with few rights, and do not write passwords into skill instructions.
 
 ---
 
 ## Supported Device OSes
 
-All tools use standard IOS/NX-OS show command syntax. Tested output parsers:
+All tools use the `show` command syntax of Cisco IOS. A device that does not know these commands returns its error message.
 
-| OS | CDP | LLDP | `show version` | `show ip route` | ACL |
-|----|-----|------|---------------|----------------|-----|
-| Cisco IOS XE | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Cisco IOS | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Cisco NX-OS | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Arista EOS | partial | ✓ | partial | ✓ | ✓ |
-| Juniper JunOS | — | ✓ | partial | partial | partial |
-
-Raw output is always returned alongside parsed output. Parsing uses regex patterns against show command text — if a parser misses fields on a specific platform, the raw output gives the agent the full text to work with.
-
----
-
-## Autonomy Levels (Phase 49 Reference)
-
-| Tool category | Default autonomy | Notes |
-|---------------|-----------------|-------|
-| Read-only show commands, NetBox queries, NVD, subnet calculators | **L1** | Explicit user invocation |
-| Topology discovery, health checks | **L2** | Agent-led multi-step; reversible |
-| `network_config_push` | **L4** | Changes device state; use `dryRun` first; add human approval gate in production |
+Only the output of `show cdp neighbors detail` and `show version` is parsed, with patterns for Cisco IOS, IOS XE and NX-OS. The raw output is always returned alongside. If a parser misses fields on a specific platform, the raw output gives the agent the full text to work with.
 
 ---
 
 ## Troubleshooting
 
-**"Network tools are disabled"** — Set `MCP_EXPOSE_NETWORK_TOOLS=true` and ensure `security.allowNetworkTools: true` in Security Settings.
+**"Network tools are disabled"** — Set `MCP_EXPOSE_NETWORK_TOOLS=true` for the MCP service. If the tools are missing only in chat, switch on Network Tools in **Administration > Security**, under **Connections > MCP**, and in the personality.
 
 **"Target outside the declared network scope"** — Add the target IP/CIDR to `MCP_ALLOWED_NETWORK_TARGETS`.
 
-**"ssh2 package is not installed"** — Run `npm install ssh2` in the MCP package directory, or add `ssh2` to your deployment's install step.
+**"ssh2 package is not installed"** — The MCP service needs the npm package `ssh2`, which `npm ci` installs unless optional dependencies are left out.
 
 **"tshark is not installed"** — Install tshark (see [Prerequisites](#prerequisites)).
 

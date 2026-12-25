@@ -33,7 +33,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const endSession = useCallback(() => {
     queryClient.clear();
     setToken(null);
-    void navigate('/login', { replace: true });
+    const { pathname, search } = window.location;
+    void navigate('/login', { replace: true, state: { from: pathname + search } });
   }, [queryClient, navigate]);
 
   useEffect(() => {

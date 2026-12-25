@@ -45,7 +45,7 @@ export type EscalationTier = z.infer<typeof EscalationTierSchema>;
 // ─── Findings ───────────────────────────────────────────────────────
 
 export const ScanFindingSchema = z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   scanner: z.string().max(64),
   severity: ScanFindingSeveritySchema,
   category: z.string().max(128),
@@ -73,7 +73,7 @@ export type ThreatAssessment = z.infer<typeof ThreatAssessmentSchema>;
 // ─── Scan Result ────────────────────────────────────────────────────
 
 export const ScanResultSchema = z.object({
-  artifactId: z.string().uuid(),
+  artifactId: z.guid(),
   verdict: ScanVerdictSchema,
   findings: z.array(ScanFindingSchema).default([]),
   worstSeverity: ScanFindingSeveritySchema.default('info'),
@@ -108,11 +108,11 @@ export type ExternalizationPolicy = z.infer<typeof ExternalizationPolicySchema>;
 // ─── Quarantine ─────────────────────────────────────────────────────
 
 export const QuarantineEntrySchema = z.object({
-  id: z.string().uuid(),
-  artifactId: z.string().uuid(),
+  id: z.guid(),
+  artifactId: z.guid(),
   artifactType: z.string().max(64),
   sourceContext: z.string().max(256),
-  personalityId: z.string().uuid().optional(),
+  personalityId: z.guid().optional(),
   userId: z.string().optional(),
   scanResult: ScanResultSchema,
   status: z.enum(['quarantined', 'approved', 'released', 'deleted']),
@@ -125,11 +125,11 @@ export type QuarantineEntry = z.infer<typeof QuarantineEntrySchema>;
 // ─── Scan History ───────────────────────────────────────────────────
 
 export const ScanHistoryRowSchema = z.object({
-  id: z.string().uuid(),
-  artifactId: z.string().uuid(),
+  id: z.guid(),
+  artifactId: z.guid(),
   artifactType: z.string().max(64),
   sourceContext: z.string().max(256),
-  personalityId: z.string().uuid().optional(),
+  personalityId: z.guid().optional(),
   userId: z.string().optional(),
   verdict: ScanVerdictSchema,
   findingCount: z.number().int().nonnegative().default(0),

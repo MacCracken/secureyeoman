@@ -111,25 +111,31 @@ Agents register with a parent SY instance for:
 
 Agents can also run standalone (no parent) with local-only auth and SQLite storage.
 
-## Implementation Status (2026-03-13)
+## Implementation Status (2026-12-25)
 
-All phases complete:
+What was built differs from the decision above. How the agent works is described in the [agent guide](../guides/deployment/agent.md).
+
+- It needs a PostgreSQL database of its own. The SQLite adapter was not built.
+- It answers 8 routes: health, chat, knowledge, models, personality and A2A. Sub-agents, swarms and dynamic tools are not part of it, and tasks from peers are refused.
+- Audit events are not forwarded: `audit-forwarder.ts` exists, but nothing gives it events, and no parent has an endpoint for them.
+- The parent is set with `SECUREYEOMAN_PARENT_URL` for `start` and `--parent` for `register`.
 
 | Phase | Scope | Status |
 |-------|-------|--------|
-| 15A | AgentRuntime, CLI, build target, SQLite storage | Complete |
-| 15B | Parent auth delegation (LRU-cached token validation), knowledge delegation (RAG query forwarding), audit forwarding (batch 50/flush 5s) | Complete |
+| 15A | AgentRuntime, CLI, build target | Complete, with PostgreSQL |
+| 15B | Parent auth delegation (LRU-cached token validation), knowledge delegation (RAG query forwarding) | Complete |
+| 15B | Audit forwarding | Not working |
 | 15C | `Dockerfile.agent`, docker-compose `sy-agent` service, `build-binary.sh --agent` flag | Complete |
 | 15D | Dashboard agent fleet panel | Planned |
 | 15E | Agent self-update & registration protocol | Planned |
 
 Key implementation files:
-- `src/agent/agent-runtime.ts` — main runtime (11-step boot, ~15 routes)
+- `src/agent/agent-runtime.ts` — main runtime
 - `src/agent/parent-auth-delegate.ts` — token validation against parent SY (LRU cache, 500 entries, 5min TTL)
-- `src/agent/knowledge-delegate.ts` — RAG query forwarding to parent's `/api/v1/brain/query`
-- `src/agent/audit-forwarder.ts` — batched audit event forwarding (50 events / 5s flush)
+- `src/agent/knowledge-delegate.ts` — queries to the parent's `/api/v1/brain/memories` and `/api/v1/brain/knowledge`
+- `src/a2a/parent-registration.ts` — registration with a parent, shared with the edge runtime
 - `src/agent/cli.ts` — CLI entry point
-- `Dockerfile.agent` — Alpine-based, <120 MB image, tini PID 1
+- `Dockerfile.agent` — Debian-based image, tini PID 1
 - `docker-compose.yml` — `sy-agent` service (profiles: agent, full, full-dev), 256M RAM limit
 
 ## Consequences
@@ -150,5 +156,5 @@ Key implementation files:
 ## Migration
 
 - No changes to existing tiers
-- No database migrations (agents use SQLite, schema subset applied at first boot)
+- No new database migrations: an agent applies the existing ones to its own database at the first boot
 - Existing A2A protocol unchanged — agents are A2A peers like edge nodes

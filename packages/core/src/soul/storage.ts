@@ -392,8 +392,9 @@ export class SoulStorage extends PgBaseStorage {
            body = $13::jsonb,
            brain_config = $14::jsonb,
            updated_at = $15,
+           avatar_url = $16,
            version = version + 1
-         WHERE id = $16 AND version = $17`,
+         WHERE id = $17 AND version = $18`,
         [
           data.name ?? existing.name,
           data.description ?? existing.description,
@@ -433,6 +434,8 @@ export class SoulStorage extends PgBaseStorage {
           ),
           JSON.stringify(data.brainConfig ?? existing.brainConfig ?? {}),
           now,
+          // null takes the picture away; the field left out keeps it
+          data.avatarUrl !== undefined ? data.avatarUrl : existing.avatarUrl,
           id,
           expectedVersion,
         ]
@@ -458,8 +461,9 @@ export class SoulStorage extends PgBaseStorage {
            body = $13::jsonb,
            brain_config = $14::jsonb,
            updated_at = $15,
+           avatar_url = $16,
            version = version + 1
-         WHERE id = $16`,
+         WHERE id = $17`,
         [
           data.name ?? existing.name,
           data.description ?? existing.description,
@@ -499,6 +503,8 @@ export class SoulStorage extends PgBaseStorage {
           ),
           JSON.stringify(data.brainConfig ?? existing.brainConfig ?? {}),
           now,
+          // null takes the picture away; the field left out keeps it
+          data.avatarUrl !== undefined ? data.avatarUrl : existing.avatarUrl,
           id,
         ]
       );

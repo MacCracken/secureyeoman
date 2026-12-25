@@ -29,6 +29,7 @@ import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/
 import type { Integration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
 import { errorToString } from '../../utils/errors.js';
+import { senderStanding } from '../inbound-policy.js';
 
 const SLASH_COMMANDS = [
   {
@@ -152,8 +153,9 @@ export class DiscordIntegration implements Integration {
       };
 
       // Vision processing for image attachments
+      // It costs money, so only for the senders in the settings
       const mmManager = this.deps?.multimodalManager;
-      if (mmManager) {
+      if (mmManager && senderStanding(config, unified).trusted) {
         (async () => {
           for (const att of unified.attachments ?? []) {
             if (att.mimeType?.startsWith('image/') && att.url) {
@@ -287,9 +289,13 @@ export class DiscordIntegration implements Integration {
 
       if (commandName === 'ask') {
         const question = cmd.options.getString('question', true);
-        cmd.deferReply().catch((err: unknown) => {
-          this.logger?.warn({ error: errorToString(err) }, 'Discord deferReply failed');
-        });
+        // The answer, if this user gets one, comes as a message of its own: it can wait for
+        // the user's approval, and Discord shows "thinking" until a deferred reply is edited.
+        cmd
+          .reply({ content: 'Your question was received.', ephemeral: true })
+          .catch((err: unknown) => {
+            this.logger?.warn({ error: errorToString(err) }, 'Discord ask reply failed');
+          });
 
         const unified: UnifiedMessage = {
           id: `dc_${cmd.id}`,

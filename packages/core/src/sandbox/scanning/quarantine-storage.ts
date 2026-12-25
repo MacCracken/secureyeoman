@@ -24,6 +24,9 @@ export interface QuarantineMetadata {
   createdAt: number;
 }
 
+/** Ids arrive in the address of a request: anything else could lead out of the directory. */
+const ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 export class QuarantineStorage {
   private readonly baseDir: string;
 
@@ -94,6 +97,7 @@ export class QuarantineStorage {
   }
 
   async getArtifact(id: string): Promise<Buffer | null> {
+    if (!ID.test(id)) return null;
     try {
       return await readFile(join(this.baseDir, id, 'artifact.bin'));
     } catch {
@@ -123,6 +127,7 @@ export class QuarantineStorage {
   }
 
   async delete(id: string): Promise<boolean> {
+    if (!ID.test(id)) return false;
     try {
       await rm(join(this.baseDir, id), { recursive: true, force: true });
       return true;
@@ -132,6 +137,7 @@ export class QuarantineStorage {
   }
 
   private async readMetadata(id: string): Promise<QuarantineMetadata | null> {
+    if (!ID.test(id)) return null;
     try {
       const raw = await readFile(join(this.baseDir, id, 'metadata.json'), 'utf-8');
       return JSON.parse(raw) as QuarantineMetadata;

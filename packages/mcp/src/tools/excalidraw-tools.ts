@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, registerDisabledStub } from './tool-utils.js';
 import { buildScene, validateScene, patchScene, renderSceneToSvg } from './excalidraw-scene.js';
 import {
   getTemplateCategories,
@@ -51,28 +51,41 @@ const SceneInputSchema = z
     type: z.literal('excalidraw'),
     version: z.literal(2),
     source: z.string().optional(),
-    elements: z.array(z.record(z.unknown())),
+    elements: z.array(z.record(z.string(), z.unknown())),
     appState: z.object({
       gridSize: z.number().nullable().optional(),
       viewBackgroundColor: z.string(),
       theme: z.enum(['light', 'dark']).optional(),
     }),
-    files: z.record(z.unknown()),
+    files: z.record(z.string(), z.unknown()),
   })
   .describe('Excalidraw scene JSON');
 
 const PatchOpSchema = z.object({
   op: z.enum(['add', 'update', 'delete', 'move', 'restyle']).describe('Operation type'),
   elementId: z.string().optional().describe('Target element ID'),
-  element: z.record(z.unknown()).optional().describe('Element spec (for add)'),
-  properties: z.record(z.unknown()).optional().describe('Properties to update/move/restyle'),
+  element: z.record(z.string(), z.unknown()).optional().describe('Element spec (for add)'),
+  properties: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe('Properties to update/move/restyle'),
 });
 
 export function registerExcalidrawTools(
   server: McpServer,
-  _config: McpServiceConfig,
+  config: McpServiceConfig,
   middleware: ToolMiddleware
 ): void {
+  if (!config.exposeExcalidraw) {
+    registerDisabledStub(
+      server,
+      middleware,
+      'excalidraw_create',
+      'Excalidraw tools are disabled. Set MCP_EXPOSE_EXCALIDRAW=true to enable them.'
+    );
+    return;
+  }
+
   // ── excalidraw_create ───────────────────────────────────────────────────
 
   server.registerTool(

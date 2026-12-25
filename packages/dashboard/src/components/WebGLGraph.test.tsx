@@ -4,7 +4,7 @@ import { render, screen } from '@testing-library/react';
 import { WebGLGraph } from './WebGLGraph';
 // Imported after vi.mock hoisting — these resolve to the mocked versions
 import _forceAtlas2 from 'graphology-layout-forceatlas2';
-import _dagre from 'dagre';
+import _dagre from '@dagrejs/dagre';
 
 // ── Mocks ───────────────────────────────────────────────────────────
 
@@ -31,14 +31,17 @@ vi.mock('@react-sigma/core', () => ({
   useSigma: vi.fn(() => ({ getCamera: vi.fn(), refresh: vi.fn() })),
 }));
 
-vi.mock('@react-sigma/core/lib/react-sigma.min.css', () => ({}));
+vi.mock('@react-sigma/core/lib/style.css', () => ({}));
+
+// Sigma reads WebGL2RenderingContext at import, which jsdom does not have
+vi.mock('sigma', () => ({ DEFAULT_STYLES: { nodes: {}, edges: {} } }));
 
 // Pure vi.fn() inside factories — no external variable references needed
 vi.mock('graphology-layout-forceatlas2', () => ({
   default: { assign: vi.fn() },
 }));
 
-vi.mock('dagre', () => ({
+vi.mock('@dagrejs/dagre', () => ({
   default: {
     graphlib: { Graph: vi.fn() },
     layout: vi.fn(),
@@ -87,10 +90,12 @@ const mockDagreGraphInstance = {
 
 const originalCreateElement = document.createElement.bind(document);
 
-function mockWebGLSupport(available: boolean) {
+function mockWebGLSupport(available: boolean, version: 'webgl' | 'webgl2' = 'webgl2') {
   vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
     if (tag === 'canvas') {
-      return { getContext: () => (available ? {} : null) } as unknown as HTMLElement;
+      return {
+        getContext: (type: string) => (available && type === version ? {} : null),
+      } as unknown as HTMLElement;
     }
     return originalCreateElement(tag);
   });
@@ -146,6 +151,13 @@ describe('WebGLGraph', () => {
 
   it('renders fallback when WebGL is unavailable', () => {
     mockWebGLSupport(false);
+    render(<WebGLGraph nodes={sampleNodes} edges={sampleEdges} />);
+    expect(screen.queryByTestId('sigma-container')).not.toBeInTheDocument();
+    expect(screen.getByText(/WebGL is not available/i)).toBeInTheDocument();
+  });
+
+  it('renders fallback when the browser only has WebGL 1', () => {
+    mockWebGLSupport(true, 'webgl');
     render(<WebGLGraph nodes={sampleNodes} edges={sampleEdges} />);
     expect(screen.queryByTestId('sigma-container')).not.toBeInTheDocument();
     expect(screen.getByText(/WebGL is not available/i)).toBeInTheDocument();
@@ -233,6 +245,23 @@ describe('WebGLGraph', () => {
     await screen.findByTestId('sigma-container');
     expect(mockDagreGraphInstance.setNode).toHaveBeenCalledTimes(sampleNodes.length);
     expect(mockDagreGraphInstance.setEdge).toHaveBeenCalledTimes(sampleEdges.length);
+  });
+
+  it('keeps sibling order in trees and lets dagre reduce crossings in other graphs', async () => {
+    mockWebGLSupport(true);
+    const { rerender } = render(
+      <WebGLGraph nodes={sampleNodes} edges={sampleEdges} layout="dagre" />
+    );
+    await screen.findByTestId('sigma-container');
+    expect(dagMock.layout).toHaveBeenLastCalledWith(mockDagreGraphInstance, {
+      disableOptimalOrderHeuristic: true,
+    });
+
+    const diamond = [...sampleEdges, { source: 'n1', target: 'n3' }];
+    rerender(<WebGLGraph nodes={sampleNodes} edges={diamond} layout="dagre" />);
+    expect(dagMock.layout).toHaveBeenLastCalledWith(mockDagreGraphInstance, {
+      disableOptimalOrderHeuristic: false,
+    });
   });
 
   it('applies dagre x/y positions to graphology nodes', async () => {

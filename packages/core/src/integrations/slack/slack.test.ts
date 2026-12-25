@@ -8,7 +8,7 @@ const mockPostMessage = vi.fn().mockResolvedValue({ ts: '1234567890.123' });
 const mockViewsOpen = vi.fn().mockResolvedValue(undefined);
 const mockStart = vi.fn().mockResolvedValue(undefined);
 const mockStop = vi.fn().mockResolvedValue(undefined);
-const mockAppStep = vi.fn();
+const mockAppFunction = vi.fn();
 const eventHandlers: Record<string, Function> = {};
 const commandHandlers: Record<string, Function> = {};
 const actionHandlers: Array<{ filter: any; handler: Function }> = [];
@@ -31,7 +31,7 @@ vi.mock('@slack/bolt', () => {
     view = vi.fn((callbackId: string, handler: Function) => {
       viewHandlers[callbackId] = handler;
     });
-    step = mockAppStep;
+    function = mockAppFunction;
     start = mockStart;
     stop = mockStop;
     client = {
@@ -45,14 +45,7 @@ vi.mock('@slack/bolt', () => {
     constructor(_opts?: any) {}
   }
 
-  class MockWorkflowStep {
-    constructor(
-      public callbackId: string,
-      public handlers: any
-    ) {}
-  }
-
-  return { App: MockApp, WorkflowStep: MockWorkflowStep };
+  return { App: MockApp };
 });
 
 import { SlackIntegration } from './adapter.js';
@@ -165,11 +158,10 @@ describe('SlackIntegration', () => {
     expect(viewHandlers['friday_modal']).toBeDefined();
   });
 
-  it('should register workflow step via app.step', async () => {
+  it('should register the workflow step via app.function', async () => {
     await integration.init(makeConfig(), makeDeps());
-    expect(mockAppStep).toHaveBeenCalledOnce();
-    const wsArg = mockAppStep.mock.calls[0][0];
-    expect(wsArg.callbackId).toBe('friday_process');
+    expect(mockAppFunction).toHaveBeenCalledOnce();
+    expect(mockAppFunction).toHaveBeenCalledWith('friday_process', expect.any(Function));
   });
 
   it('should start bolt app', async () => {

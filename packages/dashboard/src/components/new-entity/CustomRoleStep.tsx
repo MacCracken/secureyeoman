@@ -1,4 +1,7 @@
 import { ChevronDown } from 'lucide-react';
+import { useMutation } from '@tanstack/react-query';
+import { createRole } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import type { WizardState } from './useWizardState';
 
 interface CustomRoleStepProps {
@@ -16,6 +19,14 @@ export function CustomRoleStep({
   handleClose,
   navigateTo,
 }: CustomRoleStepProps) {
+  const createMut = useMutation({
+    mutationFn: createRole,
+    onSuccess: () => {
+      // It grants nothing until it gets permissions, which is done there.
+      navigateTo('/roles');
+    },
+  });
+
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
@@ -49,22 +60,25 @@ export function CustomRoleStep({
         />
       </div>
       <p className="text-xs text-muted-foreground">
-        Opens Security Settings where you can assign permissions to this role.
+        Creates the role without permissions and opens the role settings, where you assign them.
       </p>
+      <ErrorNote error={createMut.error} />
       <div className="flex justify-end gap-2 pt-2">
         <button onClick={handleClose} className="btn btn-ghost">
           Cancel
         </button>
         <button
-          disabled={!customRole.name.trim()}
+          disabled={!customRole.name.trim() || createMut.isPending}
           className="btn btn-ghost"
           onClick={() => {
-            navigateTo(
-              `/settings?tab=security&create=true&name=${encodeURIComponent(customRole.name)}&description=${encodeURIComponent(customRole.description)}`
-            );
+            createMut.mutate({
+              name: customRole.name.trim(),
+              description: customRole.description.trim(),
+              permissions: [],
+            });
           }}
         >
-          Continue
+          Create
         </button>
       </div>
     </div>

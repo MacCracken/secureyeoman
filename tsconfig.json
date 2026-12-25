@@ -5,14 +5,14 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
-    
+
     // Output
     "outDir": "./dist",
     "rootDir": ".",
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,
-    
+
     // Strict Type Checking (Security Critical)
     "strict": true,
     "noImplicitAny": true,
@@ -23,7 +23,7 @@
     "noImplicitThis": true,
     "useUnknownInCatchVariables": true,
     "alwaysStrict": true,
-    
+
     // Additional Checks (Security Focused)
     "noUnusedLocals": false,
     "noUnusedParameters": false,
@@ -33,26 +33,28 @@
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
     "noPropertyAccessFromIndexSignature": false,
-    
+
     // Module Interop
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    
+
     // Skip lib checks for faster builds
     "skipLibCheck": true,
-    
+
+    // Ambient types (TypeScript 6+ no longer includes every @types package)
+    "types": ["node"],
+
     // Path aliases
-    "baseUrl": ".",
     "paths": {
-      "@secureyeoman/core": ["packages/core/src"],
-      "@secureyeoman/core/*": ["packages/core/src/*"],
-      "@secureyeoman/shared": ["packages/shared/src"],
-      "@secureyeoman/shared/*": ["packages/shared/src/*"],
-      "@secureyeoman/mcp": ["packages/mcp/src"],
-      "@secureyeoman/mcp/*": ["packages/mcp/src/*"]
+      "@secureyeoman/core": ["./packages/core/src"],
+      "@secureyeoman/core/*": ["./packages/core/src/*"],
+      "@secureyeoman/shared": ["./packages/shared/src"],
+      "@secureyeoman/shared/*": ["./packages/shared/src/*"],
+      "@secureyeoman/mcp": ["./packages/mcp/src"],
+      "@secureyeoman/mcp/*": ["./packages/mcp/src/*"]
     }
   },
   "include": [
@@ -60,10 +62,5 @@
     "packages/shared/src/**/*.ts",
     "packages/mcp/src/**/*.ts"
   ],
-  "exclude": [
-    "node_modules",
-    "dist",
-    "**/*.test.ts",
-    "**/*.spec.ts"
-  ]
+  "exclude": ["node_modules", "dist", "**/*.test.ts", "**/*.spec.ts"]
 }

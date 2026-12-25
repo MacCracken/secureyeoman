@@ -1,0 +1,76 @@
+// Log collection for the Loki stack: container logs, and the log files of a host install.
+
+// ── Containers ───────────────────────────────────────────────
+// The compose services log to stdout; only containers of the "secureyeoman" project are read.
+discovery.docker "secureyeoman" {
+	host = "unix:///var/run/docker.sock"
+
+	filter {
+		name   = "label"
+		values = ["com.docker.compose.project=secureyeoman"]
+	}
+}
+
+discovery.relabel "secureyeoman" {
+	targets = discovery.docker.secureyeoman.targets
+
+	rule {
+		target_label = "job"
+		replacement  = "secureyeoman"
+	}
+
+	rule {
+		source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+		target_label  = "service"
+	}
+}
+
+loki.source.docker "secureyeoman" {
+	host       = "unix:///var/run/docker.sock"
+	targets    = discovery.relabel.secureyeoman.output
+	forward_to = [loki.process.secureyeoman.receiver]
+}
+
+// ── Log files of a host install ──────────────────────────────
+loki.source.file "secureyeoman" {
+	targets = [
+		{__path__ = "/var/log/secureyeoman/*.log", job = "secureyeoman"},
+		{__path__ = "/var/log/secureyeoman/audit/*.jsonl", job = "secureyeoman-audit"},
+	]
+	forward_to = [loki.process.secureyeoman.receiver]
+
+	file_match {
+		enabled = true
+	}
+}
+
+// Lines that are not JSON pass through unchanged and get no level or event label.
+loki.process "secureyeoman" {
+	forward_to = [loki.write.default.receiver]
+
+	stage.json {
+		expressions = {
+			event     = "event",
+			level     = "level",
+			timestamp = "time",
+		}
+	}
+
+	stage.labels {
+		values = {
+			event = null,
+			level = null,
+		}
+	}
+
+	stage.timestamp {
+		source = "timestamp"
+		format = "RFC3339Nano"
+	}
+}
+
+loki.write "default" {
+	endpoint {
+		url = "http://loki:3100/loki/api/v1/push"
+	}
+}

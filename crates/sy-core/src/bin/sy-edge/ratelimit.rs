@@ -28,8 +28,11 @@ impl RateLimiter {
     }
 
     pub fn check(&self, key: &str) -> bool {
+        self.check_at(key, Instant::now())
+    }
+
+    fn check_at(&self, key: &str, now: Instant) -> bool {
         let mut buckets = self.buckets.lock().unwrap();
-        let now = Instant::now();
 
         // The limiter runs before auth, keyed by peer address, so a flood
         // from many addresses would grow the map without bound. A bucket that
@@ -67,6 +70,8 @@ impl RateLimiter {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -81,13 +86,13 @@ mod tests {
         assert_eq!(rl.buckets.lock().unwrap().len(), MAX_TRACKED);
 
         // Buckets that have refilled are forgotten to make room.
-        let rl = RateLimiter::new(1_000_000.0, 1);
+        let rl = RateLimiter::new(1.0, 1);
+        let start = Instant::now();
         for i in 0..MAX_TRACKED {
-            rl.check(&format!("k{i}"));
+            assert!(rl.check_at(&format!("k{i}"), start));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(rl.check("new-peer"));
-        assert!(rl.buckets.lock().unwrap().len() <= 2);
+        assert!(rl.check_at("new-peer", start + Duration::from_secs(1)));
+        assert_eq!(rl.buckets.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -120,27 +125,28 @@ mod tests {
 
     #[test]
     fn tokens_capped_at_burst() {
-        let rl = RateLimiter::new(1000.0, 5); // Very fast refill
-        // Even with fast refill, can't exceed burst
-        assert!(rl.check("c"));
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        // Should have refilled but capped at 5
+        let rl = RateLimiter::new(1000.0, 5);
+        let start = Instant::now();
+        assert!(rl.check_at("c", start));
+        // Long enough to refill thousands of tokens, of which five are kept.
+        let later = start + Duration::from_secs(10);
         for _ in 0..5 {
-            assert!(rl.check("c"));
+            assert!(rl.check_at("c", later));
         }
-        // 6th should fail (burst=5)
-        assert!(!rl.check("c"));
+        assert!(!rl.check_at("c", later));
     }
 
     #[test]
     fn refill_over_time() {
-        let rl = RateLimiter::new(1000.0, 2);
-        assert!(rl.check("c"));
-        assert!(rl.check("c"));
-        assert!(!rl.check("c")); // exhausted
+        let rl = RateLimiter::new(10.0, 2);
+        let start = Instant::now();
+        assert!(rl.check_at("c", start));
+        assert!(rl.check_at("c", start));
+        assert!(!rl.check_at("c", start)); // exhausted
 
-        // Wait for refill
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        assert!(rl.check("c")); // should have refilled
+        // A tenth of a second brings back one token, not two.
+        let later = start + Duration::from_millis(100);
+        assert!(rl.check_at("c", later));
+        assert!(!rl.check_at("c", later));
     }
 }

@@ -8,8 +8,8 @@
 //! - Two-phase LRU eviction (non-blocked first, then expired blocks)
 //!
 //! Integrated with:
-//! - Rate limiter: 429 responses feed 10 points
-//! - Auth middleware: 401 responses feed 25 points
+//! - Rate limiter: 429 responses of the credential endpoints feed 10 points
+//! - Fingerprinting: 15 points for a known bot, 5 for a suspicious request
 
 use std::future::Future;
 use std::pin::Pin;

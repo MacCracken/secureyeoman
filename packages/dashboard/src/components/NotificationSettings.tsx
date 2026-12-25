@@ -4,46 +4,11 @@
  * User-configurable notification preferences stored in localStorage.
  */
 
-import { useState, useEffect } from 'react';
 import { Bell, Volume2, VolumeX } from 'lucide-react';
-
-const STORAGE_KEY = 'friday_notification_prefs';
-
-interface NotificationPrefs {
-  enabled: boolean;
-  sound: boolean;
-  eventTypes: string[];
-}
-
-const EVENT_TYPE_OPTIONS = [
-  { value: 'security', label: 'Security events' },
-  { value: 'task_completed', label: 'Task completions' },
-  { value: 'task_failed', label: 'Task failures' },
-  { value: 'rate_limit', label: 'Rate limit hits' },
-  { value: 'auth_failure', label: 'Authentication failures' },
-];
-
-const DEFAULT_PREFS: NotificationPrefs = {
-  enabled: true,
-  sound: false,
-  eventTypes: ['security', 'task_completed', 'task_failed'],
-};
-
-function loadPrefs(): NotificationPrefs {
-  try {
-    const stored = localStorage.getItem(STORAGE_KEY);
-    return stored ? { ...DEFAULT_PREFS, ...JSON.parse(stored) } : DEFAULT_PREFS;
-  } catch {
-    return DEFAULT_PREFS;
-  }
-}
+import { NOTIFICATION_TYPES, useNotificationPrefs } from '../hooks/useNotificationPrefs';
 
 export function NotificationSettings() {
-  const [prefs, setPrefs] = useState<NotificationPrefs>(loadPrefs);
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
-  }, [prefs]);
+  const [prefs, setPrefs] = useNotificationPrefs();
 
   const toggleEventType = (type: string) => {
     setPrefs((prev) => ({
@@ -112,7 +77,7 @@ export function NotificationSettings() {
       <div>
         <p className="text-sm text-muted-foreground mb-2">Notify me about:</p>
         <div className="space-y-2">
-          {EVENT_TYPE_OPTIONS.map((opt) => (
+          {NOTIFICATION_TYPES.map((opt) => (
             <label key={opt.value} className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"

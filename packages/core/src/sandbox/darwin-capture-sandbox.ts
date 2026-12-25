@@ -9,12 +9,14 @@
  */
 
 import { platform } from 'node:os';
-import type { SecureLogger } from '../logging/logger.js';
+import { createNoopLogger, getLogger, type SecureLogger } from '../logging/logger.js';
 import {
   type CaptureSandboxConfig,
   type CaptureSandboxResult,
   type CaptureSandboxViolation,
+  checkCapturePath,
   DEFAULT_CAPTURE_SANDBOX,
+  unconfinedCapture,
 } from './capture-sandbox.js';
 
 export class DarwinCaptureSandbox {
@@ -27,19 +29,9 @@ export class DarwinCaptureSandbox {
     this.config = { ...DEFAULT_CAPTURE_SANDBOX, ...config };
 
     try {
-      const { getLogger } = require('../logging/logger.js');
       this.logger = getLogger().child({ component: 'DarwinCaptureSandbox' });
     } catch {
-      this.logger = {
-        trace: () => {},
-        debug: () => {},
-        info: () => {},
-        warn: () => {},
-        error: () => {},
-        fatal: () => {},
-        child: () => this.logger,
-        level: 'info',
-      };
+      this.logger = createNoopLogger();
     }
   }
 
@@ -79,8 +71,8 @@ export class DarwinCaptureSandbox {
       await this.initialize();
     }
 
-    const _startTime = Date.now();
     this.violations = [];
+    this.recordViolation(unconfinedCapture());
 
     try {
       const result = await fn();
@@ -168,58 +160,9 @@ export class DarwinCaptureSandbox {
   }
 
   validatePath(path: string, mode: 'read' | 'write' | 'exec'): boolean {
-    for (const blocked of this.config.blockedPaths) {
-      if (path.startsWith(blocked) || path === blocked) {
-        this.recordViolation({
-          type: 'filesystem',
-          description: `Access to blocked path: ${path}`,
-          path,
-          timestamp: Date.now(),
-          severity: 'high',
-        });
-        return false;
-      }
-    }
-
-    if (mode === 'write') {
-      for (const pattern of this.config.writePaths) {
-        if (this.matchPathPattern(path, pattern)) {
-          return true;
-        }
-      }
-
-      this.recordViolation({
-        type: 'filesystem',
-        description: `Write to non-temp path: ${path}`,
-        path,
-        timestamp: Date.now(),
-        severity: 'medium',
-      });
-      return false;
-    }
-
-    for (const allowed of this.config.allowedPaths) {
-      if (path.startsWith(allowed) || path === allowed) {
-        return true;
-      }
-    }
-
-    this.recordViolation({
-      type: 'filesystem',
-      description: `Read of non-allowed path: ${path}`,
-      path,
-      timestamp: Date.now(),
-      severity: 'low',
-    });
-    return false;
-  }
-
-  private matchPathPattern(path: string, pattern: string): boolean {
-    if (pattern.endsWith('*')) {
-      const prefix = pattern.slice(0, -1);
-      return path.startsWith(prefix);
-    }
-    return path === pattern;
+    const violation = checkCapturePath(this.config, path, mode);
+    if (violation) this.recordViolation(violation);
+    return violation === null;
   }
 
   checkResourceLimits(usage: { memoryMb?: number; cpuPercent?: number }): boolean {

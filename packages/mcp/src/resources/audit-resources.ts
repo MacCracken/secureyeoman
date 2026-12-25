@@ -29,28 +29,16 @@ export function registerAuditResources(server: McpServer, client: CoreApiClient)
     'secureyeoman://audit/stats',
     { description: 'Chain stats and counts', mimeType: 'application/json' },
     async () => {
-      try {
-        const result = await client.get('/api/v1/audit/stats');
-        return {
-          contents: [
-            {
-              uri: 'secureyeoman://audit/stats',
-              mimeType: 'application/json',
-              text: JSON.stringify(result, null, 2),
-            },
-          ],
-        };
-      } catch {
-        return {
-          contents: [
-            {
-              uri: 'secureyeoman://audit/stats',
-              mimeType: 'application/json',
-              text: JSON.stringify({ error: 'Audit stats unavailable' }),
-            },
-          ],
-        };
-      }
+      const result = await client.get('/api/v1/audit/stats');
+      return {
+        contents: [
+          {
+            uri: 'secureyeoman://audit/stats',
+            mimeType: 'application/json',
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
     }
   );
 }

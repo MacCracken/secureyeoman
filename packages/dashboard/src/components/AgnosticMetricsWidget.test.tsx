@@ -3,10 +3,6 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import AgnosticMetricsWidget from './AgnosticMetricsWidget';
 
-vi.mock('../api/client', () => ({
-  getAccessToken: () => 'test-token',
-}));
-
 function makeQueryClient() {
   return new QueryClient({
     defaultOptions: {

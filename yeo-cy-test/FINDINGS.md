@@ -7,6 +7,94 @@ was on **Cyrius 6.0.3**; see the dated re-run sections below for newer toolchain
 
 Severity: 🔴 blocker · 🟡 friction · 🔵 note/nice-to-have
 
+## Update — cyrius 6.6.6 → 6.7.24: a TypeScript emitter bug that broke the frontend, one silent name collision, older items closed (2026-12-25)
+
+Pins: cyrius 6.6.6 → **6.7.24**, sandhi 1.10.0 → **1.14.10**, patra 1.15.0 → **1.17.3**, libro 2.10.3 →
+**2.15.0**, ai-hwaccel 2.4.0 → **2.6.0**; sakshi now comes from the toolchain (2.7.1). The refresh itself needed
+no source change: 9 unit + 48 backend + 13 UI passed on the old pins and again on the new ones.
+
+- 🟡 **`--emit-js` drops every name spelled like a TypeScript keyword.** `p.finally(1)` is emitted as `p.(1)`, with
+  exit 0 and nothing on stderr. `Array.from`, `map.get`, `promise.catch` and `{ type }` are hit the same way: 63 of
+  79 words tried. It surfaced when `web/app.tsx` gained a `.finally()`. Worked around with `try` / `catch`, and
+  `build.sh` now fails when `node --check` rejects the emitted file. *(Filed 2026-12-25 — cyrius,
+  `2026-12-25-yeo-cy-test-emit-js-drops-keyword-names.md`; placed there in 6.8.4.)*
+- 🟡 **`--emit-js` also leaves out constructs it has parsed**, again with exit 0: `static`, `get` / `set`, `function*`,
+  the base class in `extends B`, `enum`, `namespace`, constructor parameter properties, `for await`, labels. Several
+  results are valid JavaScript that does something else, which `node --check` cannot catch. The probe uses none of
+  them; the dashboard is a different matter. *(Filed 2026-12-25 — cyrius,
+  `2026-12-25-yeo-cy-test-emit-js-drops-constructs-silently.md`; placed there in 6.8.4.)*
+- 🟡 **`--emit-js` drops the space between JSX text and what stands next to it.** `<p>Hi {name}</p>` is emitted as
+  `h("p", null, "Hi", name)`, with exit 0; the page read "Sign into add notes". `web/app.tsx` writes such texts as
+  `{" to add notes"}`. Texts on several lines keep their indentation, and `&amp;` stays as written. *(Filed 2026-12-25 —
+  cyrius, `2026-12-25-yeo-cy-test-emit-js-drops-spaces-in-jsx-text.md`. Not fixed yet.)*
+- 🟡 **patra and ai-hwaccel both define `_hex_digit`, with opposite meanings.** patra's (`src/jsonl.cyr:70`) turns a value
+  into a character; ai-hwaccel's (`src/detect/platform.cyr:210`, in 2.6.0) turns a character into a value, or -1. The
+  arity is the same, so the last definition wins with a warning. Linked together, patra's JSON escape of the bytes
+  `01 1F` gives `\u00` followed by two `FF` bytes, twice; without ai-hwaccel it gives `\u0001\u001f`. The probe does
+  not call patra's JSON builders, so nothing here is affected. *(To file — either library can rename; not filed.)*
+- 🟡 **patra has no UNIQUE constraint and no `ON CONFLICT … DO UPDATE`.** sy-core has 15 statements with `ON CONFLICT`,
+  7 of them `DO UPDATE`.
+  `INSERT OR IGNORE` exists, but it looks only at a table's one primary index. The port does the lookup and the insert
+  under a lock (`src/revocation.cyr`), which holds only while one process owns the database, and verification of the
+  audit chain has to check for a repeated `seq` itself. *(A gap for the port, not a defect; not filed.)*
+- 🟡 **patra does not notice when an index lacks an entry of its table.** A query that uses such an index leaves rows out
+  without an error, while a scan still finds them; patra's own audit lists this as a known risk of an edited file. There is
+  no integrity check to run, as SQLite has. The audit chain is meant to show edits to the file, so its verification reads
+  the rows with the listings' own statement and compares their number with `COUNT(*)`. A damaged index can also make a
+  query slow. *(The integrity check: a request, not filed. The slow queries: still so in 1.17.7; the details are for
+  patra's maintainer, as its SECURITY.md asks, and are not given here.)*
+- ✅ **A patra file of 28 KB can make a query take any amount of memory** (1.17.3, the pin). `_rs_materialize` allocates what a TEXT cell says is
+  its length, and `_bytes_read_chain` limits its walk by the page count in the header, which comes from the same file. In a
+  table with one row of 5,000 bytes, three edited words are enough: the cell's length, that page count, and the link of
+  the text's first page, set to itself. With a length of 4 GiB, `SELECT body FROM t` took 4 GiB of memory and 13 s.
+  *(Fixed in patra 1.17.5, by its changelog and source: a length is held to the pages the file has. That release needs
+  cyrius 6.8, so it was not run here.)*
+- 🟡 **patra's ordered walk always starts at the newest entry.** `WHERE seq < ? ORDER BY seq DESC LIMIT 200` passes over all
+  newer rows first, so reading a table page by page is quadratic: 0.2, 0.8 and 3.5 s for 10,000, 20,000 and 40,000 rows. With
+  a lower bound as well (`AND seq >= ?`) it takes the index's range instead: 0.07, 0.12 and 0.33 s. The audit chain is read
+  that way. *(To file — patra; not filed. The walk is the same in the source of 1.17.7.)*
+- 🟡 **cyrius's TLS takes a private key for PEM only when its first byte is a dash.** With one line of text before
+  `-----BEGIN`, as `openssl pkcs12` writes it, the server starts and every handshake fails, without a word
+  (`_tn_load_privkey`, `lib/tls_native_hs13.cyr:1560`). The probe cuts such text off, and refuses a key that is not
+  the certificate's. *(To file — cyrius; not filed.)*
+- 🟡 **`cyrius deps` builds or does not build depending on the order of the `[deps.*]` tables.** A thin profile is left
+  out when the full library is already in `lib/`, but the check looks only at what has been copied so far. With
+  `[deps.sandhi]` (`dist/sandhi-server.cyr`, 1.14.10) before `[deps.kavach]` (`dist/kavach.cyr`, 3.14.9, whose `.deps` lists
+  `sandhi`), `lib/` gets both sandhis: 314 duplicate functions, then `const '_SANDHI_CONN_OWN_FL' is declared twice`.
+  With the two tables swapped, a program that prints one line builds and runs. The check is
+  `_dep_stdlib_seen_has(dep)` in cyrius's `cbt/deps/stdlib.cyr`. The probe does not use kavach. *(To file — cyrius; not
+  filed.)*
+- 🟡 **szal 2.3.3's only bundle does not compile.** `dist/szal-mcp.cyr` defines a 2-argument `_fs_entry`, and since cyrius
+  6.7.22 `lib/fs.cyr` has a 7-argument one: *"duplicate fn '_fs_entry' disagrees about arity"*. Renaming it in a copy is
+  enough. *(To file — szal; not filed.)*
+- 🟡 **bote 3.8.15 brings in majra 2.13.0**, which majra's own changelog says frees memory twice on cyrius 6.7.21 or
+  newer (fixed in 2.13.1). A consumer of `dist/bote.cyr` has to name majra 2.13.1 in its own manifest. *(Not
+  filed: on 2026-12-25 bote's working copy already names 2.13.1, uncommitted.)*
+- 🟡 **sandhi has no limit on how slowly a client may take an answer.** `request_ms` ends with the request. `idle_ms` also
+  limits each send, but only while the kernel can pass nothing on. Four clients with a receive buffer of 2,048 bytes
+  (`SO_RCVBUF`) that each read 3,000 bytes of a 2.8 MB answer every 2 s held all four workers of the plaintext pool: a fifth
+  had no answer when it gave up after 45 s. An option for the whole answer, like `request_ms`, would close it. *(To file —
+  sandhi; not filed.)*
+- 🔵 **sandhi's router has no HEAD.** It answers 405 on a route registered for GET, where axum answers with the headers
+  alone. The port copies sy-core's rule that HEAD counts as a read, and no request can reach it. *(To file — sandhi; not
+  filed.)*
+
+Older items, re-checked by running them on 6.7.24:
+
+- ✅ **Closed:** `cyrius test` finds `tests/*.tcyr`. `cyrius fmt --check` names the line, and `cyrius fmt` fixes it.
+  `cyrius build` exits 1 on a broken `.cyr` or `.tsx`. `cycc --parse-ts` no longer waits on an open stdin.
+  `ts_test_runner` without a path exits 1. `cyrius deps` prints no `fatal:` lines on a warm cache. `cyrius init` leaves
+  no trailing `---`. Unary `!` works. Duplicate functions are reported with both files, same arity included, and the
+  probe no longer links two sigil releases (toolchain and libro both use 3.14.9).
+- ✅ **Closed: no per-request memory** (the grow-without-end note on `httpd.cyr`, below). sandhi gives each worker an arena
+  that it rewinds between requests, bayan and `str` have allocator forms, and growable arenas give their memory back. All
+  of it is opt-in: with sandhi's defaults the probe kept over 2 MiB of a 64 KB JSON body, from callers who had not
+  signed in. Bodies, note reads and audit listings now use it, and memory stays flat over them.
+- ↩️ **Retracted: "bayan `base64url_decode` returned NULL" (2026-07-13).** That was misuse here: it returns a
+  `{ptr, len}` pair, which the probe read as a pointer. The in-probe decoder is gone.
+- **Still open:** sigil's TPM sealing still runs the tpm2-tools programs. bote's JWT support is still verify-only
+  (3.8.15). sigil's success values still differ (0 from AES-GCM decrypt, 1 from `ed25519_verify`).
+
 ## Update — re-run on cyrius 6.6.6 + dep refresh: two consumer breaks, both caught at build; a silent sigil skew gone (2026-09-25)
 
 Pins: cyrius 6.4.64 → **6.6.6**, sandhi 1.9.0 → **1.10.0**, sakshi 2.4.6 → **2.5.5**, patra
@@ -217,7 +305,7 @@ self-consistency.
   requirement I missed). **Worked around** with a ~30-line in-probe `_b64u_decode`.
   **Flagged for upstream confirmation — NOT filed** pending a root-cause repro. If
   confirmed, it's a data-format round-trip bug; if it's a usage requirement, bayan
-  should document it. *(Unconfirmed — bayan.)*
+  should document it. *(Unconfirmed — bayan.)* **Retracted 2026-12-25: consumer misuse; see the top section.**
 - **Since landed (later bites):** **RBAC** — a `role` claim + role-gated `/api/admin`
   (401 vs 403); and a **persistent HMAC secret** (`yeo-auth.key`, 0600) so tokens
   survive a restart. **Remaining:** plaintext credential (needs a Cyrius **Argon2**),
@@ -923,7 +1011,8 @@ unique ids that form a bijection (subset) with the stored rows.** Two caveats:
   create **reused id=1** (the prior app-assigned atomic ids were never reused).
   Fine for many apps; if globally-never-reused ids are required, keep
   app-assigned ids. (Matches patra's own documented behavior; not strict-SQLite
-  AUTOINCREMENT.)
+  AUTOINCREMENT.) *(2026-12-25: not fine here. A page still open on a deleted note saved its text
+  over the note that had got the id since. The probe counts its ids itself again.)*
 - Side note (DX, unrelated): a `ConnectionResetError` data point surfaced while
   stress-testing — see bite 4.
 

@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { EngagementMetricsSchema } from '@secureyeoman/shared';
 import { EngagementMetricsService } from './engagement-metrics.js';
 
 const mockQuery = vi.fn();
@@ -50,7 +51,7 @@ describe('EngagementMetricsService', () => {
       expect(result.avgConversationLength).toBe(5.0);
       expect(result.followUpRate).toBe(0.4);
       expect(result.abandonmentRate).toBe(0.2);
-      expect(result.toolCallSuccessRate).toBe(0);
+      expect(result.toolCallSuccessRate).toBeNull();
     });
 
     it('returns zeros when no conversations exist', async () => {
@@ -64,8 +65,10 @@ describe('EngagementMetricsService', () => {
       expect(result.avgConversationLength).toBe(0);
       expect(result.followUpRate).toBe(0);
       expect(result.abandonmentRate).toBe(0);
-      expect(result.toolCallSuccessRate).toBe(0);
+      expect(result.toolCallSuccessRate).toBeNull();
       expect(result.totalConversations).toBe(0);
+      // Not measured is a valid answer to those who check it against the schema
+      expect(EngagementMetricsSchema.parse(result)).toEqual(result);
     });
 
     it('rounds rates to 4 decimal places', async () => {

@@ -2,14 +2,76 @@
  * Multimodal Command — Manage multimodal I/O operations.
  */
 
+import { readFileSync, writeFileSync } from 'node:fs';
+import { extname } from 'node:path';
+import type {
+  ImageGenResult,
+  MultimodalJob,
+  STTResult,
+  TTSResult,
+  VisionResult,
+} from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, apiCall, Spinner } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  extractFlag,
+  formatCount,
+  formatTable,
+  formatTime,
+  apiCall,
+  apiErrorMessage,
+  connectionError,
+  LONG_TIMEOUT_MS,
+  Spinner,
+} from '../utils.js';
+
+const IMAGE_TYPES = ['jpeg', 'png', 'gif', 'webp'];
+const AUDIO_FORMATS = ['ogg', 'mp3', 'wav', 'webm', 'm4a', 'flac'];
+/** File extensions and media subtypes that go by another name on the server. */
+const SAME_TYPE: Record<string, string> = {
+  jpg: 'jpeg',
+  mpeg: 'mp3',
+  mp4: 'm4a',
+  'x-m4a': 'm4a',
+  'x-wav': 'wav',
+  'x-flac': 'flac',
+};
+
+/** The server takes the bytes of an image or a recording, not its address. */
+async function readMedia(
+  source: string,
+  supported: string[]
+): Promise<{ base64: string; type: string }> {
+  let data: Buffer;
+  let names: (string | undefined)[];
+  if (/^https?:\/\//i.test(source)) {
+    const response = await fetch(source, { signal: AbortSignal.timeout(LONG_TIMEOUT_MS) }).catch(
+      (err: unknown) => {
+        throw connectionError(source, err);
+      }
+    );
+    if (!response.ok) throw new Error(`Cannot download ${source}: HTTP ${response.status}`);
+    data = Buffer.from(await response.arrayBuffer());
+    const subtype = response.headers.get('content-type')?.split(';')[0]?.split('/')[1];
+    names = [extname(new URL(source).pathname).slice(1), subtype];
+  } else {
+    data = readFileSync(source);
+    names = [extname(source).slice(1)];
+  }
+  const type = names
+    .map((name) => name?.trim().toLowerCase() ?? '')
+    .map((name) => SAME_TYPE[name] ?? name)
+    .find((name) => supported.includes(name));
+  if (!type) throw new Error(`Unsupported file type: ${source} (use ${supported.join(', ')})`);
+  return { base64: data.toString('base64'), type };
+}
 
 export const multimodalCommand: Command = {
   name: 'multimodal',
   aliases: ['mm'],
   description: 'Manage multimodal I/O operations (vision, audio, image generation)',
-  usage: 'secureyeoman multimodal <config|jobs>',
+  usage: 'secureyeoman multimodal <config|jobs|vision-analyze|speak|transcribe|generate>',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -20,17 +82,20 @@ export const multimodalCommand: Command = {
 Usage: ${this.usage}
 
 Commands:
-  config            Show multimodal configuration (TTS, STT, vision, imagegen)
-  jobs              List multimodal job history
+  config                         Show multimodal configuration (TTS, STT, vision, imagegen)
+  jobs [--limit N]               List multimodal job history
 
 Operations (require running server):
-  vision-analyze <image_url>   Analyze image with vision API
-  speak <text>                 Generate speech from text
-  transcribe <audio_url>       Transcribe audio to text
-  generate <prompt>            Generate image from text prompt
+  vision-analyze <file|url>      Describe an image (jpeg, png, gif, webp)
+  speak <text> --output <file>   Generate speech from text (mp3)
+  transcribe <file|url>          Transcribe audio to text (ogg, mp3, wav, webm, m4a, flac)
+  generate <prompt>              Generate image from text prompt
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
+  --limit <n>       Number of jobs to list (default: 20, at most 100)
+  --output <file>   Where speak writes the audio
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `);
@@ -38,130 +103,118 @@ Options:
     }
     argv = helpResult.rest;
 
-    const { baseUrl, json, rest: argvAfterFlags } = extractCommonFlags(argv);
+    const { baseUrl, token, json, rest: argvAfterFlags } = extractCommonFlags(argv);
     argv = argvAfterFlags;
     const subcommand = argv[0];
 
+    /** Posts to a provider behind the server; undefined after a failure. */
+    const operate = async <T>(
+      what: string,
+      path: string,
+      body: Record<string, unknown>
+    ): Promise<T | undefined> => {
+      const spinner = new Spinner(ctx.stderr);
+      spinner.start(what);
+      const result = await apiCall(baseUrl, `/api/v1/multimodal/${path}`, {
+        method: 'POST',
+        body,
+        token,
+        timeoutMs: LONG_TIMEOUT_MS,
+      });
+      if (!result.ok) {
+        spinner.stop(`${what} failed: ${apiErrorMessage(result)}`, false);
+        return undefined;
+      }
+      spinner.stop(`${what} done`, true);
+      if (json) ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
+      return result.data as T;
+    };
+
     try {
       if (!subcommand || subcommand === 'config') {
-        const result = await apiCall(baseUrl, '/api/v1/multimodal/config');
+        const result = await apiCall(baseUrl, '/api/v1/multimodal/config', { token });
         if (!result.ok) {
-          ctx.stderr.write(`Failed to fetch config: HTTP ${result.status}\n`);
+          ctx.stderr.write(`Failed to fetch config: ${apiErrorMessage(result)}\n`);
           return 1;
         }
-        const config = result.data as Record<string, unknown>;
-        if (json) {
-          ctx.stdout.write(JSON.stringify(config, null, 2) + '\n');
-          return 0;
-        }
-        ctx.stdout.write('\nMultimodal Configuration:\n');
-        ctx.stdout.write(JSON.stringify(config, null, 2) + '\n');
+        if (!json) ctx.stdout.write('\nMultimodal Configuration:\n');
+        ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
       } else if (subcommand === 'jobs') {
-        const result = await apiCall(baseUrl, '/api/v1/multimodal/jobs');
+        const limit = extractFlag(argv, 'limit').value;
+        const query = limit ? `?limit=${encodeURIComponent(limit)}` : '';
+        const result = await apiCall(baseUrl, `/api/v1/multimodal/jobs${query}`, { token });
         if (!result.ok) {
-          ctx.stderr.write(`Failed to fetch jobs: HTTP ${result.status}\n`);
+          ctx.stderr.write(`Failed to fetch jobs: ${apiErrorMessage(result)}\n`);
           return 1;
         }
-        const jobs = result.data as {
-          id: string;
-          type: string;
-          status: string;
-          created_at: string;
-        }[];
         if (json) {
-          ctx.stdout.write(JSON.stringify(jobs, null, 2) + '\n');
+          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
           return 0;
         }
+        const { jobs, total } = result.data as {
+          jobs: (MultimodalJob & { createdAt: string | number })[];
+          total: number;
+        };
         if (jobs.length === 0) {
           ctx.stdout.write('No multimodal jobs found.\n');
           return 0;
         }
-        ctx.stdout.write('\nMultimodal Jobs:\n');
-        for (const job of jobs.slice(0, 10)) {
-          ctx.stdout.write(
-            `  ${job.id} | ${job.type} | ${job.status} | ${new Date(job.created_at).toLocaleString()}\n`
-          );
-        }
+        ctx.stdout.write(`\nMultimodal Jobs: ${formatCount(jobs.length, total)}\n`);
+        ctx.stdout.write(
+          formatTable(
+            jobs.map((job) => ({
+              id: job.id,
+              type: job.type,
+              status: job.status,
+              created: formatTime(job.createdAt),
+              error: job.error ?? '',
+            }))
+          ) + '\n'
+        );
       } else if (subcommand === 'vision-analyze' && argv[1]) {
-        const imageUrl = argv[1];
-        const spinner = new Spinner(ctx.stdout);
-        spinner.start('Analyzing image');
-        const result = await apiCall(baseUrl, '/api/v1/multimodal/vision/analyze', {
-          method: 'POST',
-          body: { url: imageUrl },
+        const image = await readMedia(argv[1], IMAGE_TYPES);
+        const result = await operate<VisionResult>('Analyzing image', 'vision/analyze', {
+          imageBase64: image.base64,
+          mimeType: `image/${image.type}`,
         });
-        if (!result.ok) {
-          spinner.stop('Vision analysis failed', false);
-          ctx.stderr.write(`HTTP ${result.status}\n`);
-          return 1;
+        if (!result) return 1;
+        if (!json) {
+          ctx.stdout.write(`${result.description}\n`);
+          if (result.labels.length > 0) ctx.stdout.write(`Labels: ${result.labels.join(', ')}\n`);
         }
-        spinner.stop('Analysis complete', true);
-        if (json) {
-          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-          return 0;
-        }
-        ctx.stdout.write('\nVision Analysis Result:\n');
-        ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
       } else if (subcommand === 'speak' && argv[1]) {
-        const text = argv.slice(1).join(' ');
-        const spinner = new Spinner(ctx.stdout);
-        spinner.start('Generating speech');
-        const result = await apiCall(baseUrl, '/api/v1/multimodal/audio/speak', {
-          method: 'POST',
-          body: { text },
-        });
-        if (!result.ok) {
-          spinner.stop('Speech generation failed', false);
-          ctx.stderr.write(`HTTP ${result.status}\n`);
+        const outputResult = extractFlag(argv.slice(1), 'output', 'o');
+        const text = outputResult.rest.join(' ');
+        if (!text || !(outputResult.value || json)) {
+          ctx.stderr.write('Usage: secureyeoman multimodal speak <text> --output <file.mp3>\n');
           return 1;
         }
-        spinner.stop('Speech generation job submitted', true);
-        if (json) {
-          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-          return 0;
+        const result = await operate<TTSResult>('Generating speech', 'audio/speak', { text });
+        if (!result) return 1;
+        if (outputResult.value) {
+          writeFileSync(outputResult.value, Buffer.from(result.audioBase64, 'base64'));
+          if (!json) ctx.stdout.write(`Written to ${outputResult.value} (${result.format})\n`);
         }
-        ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
       } else if (subcommand === 'transcribe' && argv[1]) {
-        const audioUrl = argv[1];
-        const spinner = new Spinner(ctx.stdout);
-        spinner.start('Transcribing audio');
-        const result = await apiCall(baseUrl, '/api/v1/multimodal/audio/transcribe', {
-          method: 'POST',
-          body: { url: audioUrl },
+        const audio = await readMedia(argv[1], AUDIO_FORMATS);
+        const result = await operate<STTResult>('Transcribing audio', 'audio/transcribe', {
+          audioBase64: audio.base64,
+          format: audio.type,
         });
-        if (!result.ok) {
-          spinner.stop('Transcription failed', false);
-          ctx.stderr.write(`HTTP ${result.status}\n`);
-          return 1;
-        }
-        spinner.stop('Transcription complete', true);
-        if (json) {
-          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-          return 0;
-        }
-        ctx.stdout.write('\nTranscription Result:\n');
-        ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
+        if (!result) return 1;
+        if (!json) ctx.stdout.write(`${result.text}\n`);
       } else if (subcommand === 'generate' && argv[1]) {
         const prompt = argv.slice(1).join(' ');
-        const spinner = new Spinner(ctx.stdout);
-        spinner.start('Generating image');
-        const result = await apiCall(baseUrl, '/api/v1/multimodal/image/generate', {
-          method: 'POST',
-          body: { prompt },
+        const result = await operate<ImageGenResult>('Generating image', 'image/generate', {
+          prompt,
         });
-        if (!result.ok) {
-          spinner.stop('Image generation failed', false);
-          ctx.stderr.write(`HTTP ${result.status}\n`);
-          return 1;
+        if (!result) return 1;
+        if (!json) {
+          ctx.stdout.write(`${result.imageUrl}\n`);
+          if (result.revisedPrompt) ctx.stdout.write(`Prompt used: ${result.revisedPrompt}\n`);
         }
-        spinner.stop('Image generation job submitted', true);
-        if (json) {
-          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-          return 0;
-        }
-        ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
       } else {
-        ctx.stderr.write(`Unknown subcommand: ${subcommand}\n`);
+        ctx.stderr.write(`Unknown subcommand or missing argument: ${argv.join(' ')}\n`);
         ctx.stderr.write(`Run 'secureyeoman multimodal --help' for usage.\n`);
         return 1;
       }

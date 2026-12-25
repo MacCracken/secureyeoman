@@ -1,13 +1,17 @@
-//! Execution routes — sandboxed code execution and session management.
+//! Execution routes — sessions, history and approvals of sandboxed code
+//! execution (TS `execution-routes.ts`). sy-core runs no code itself.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 
+use crate::auth::middleware::AuthContext;
 use crate::db::execution;
+use crate::routes::respond::{db_unavailable, error, internal_error, not_implemented};
+use crate::routes::{Page, audit_action};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -15,128 +19,69 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/execution/history", get(list_executions))
         .route("/api/v1/execution/run", post(run_execution))
         .route("/api/v1/execution/sessions", get(list_sessions))
-        .route("/api/v1/execution/sessions/{id}", get(get_session))
-        .route("/api/v1/execution/sessions/{id}", delete(delete_session))
+        .route(
+            "/api/v1/execution/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
         .route("/api/v1/execution/config", get(get_config))
-        .route("/api/v1/execution/approve/{id}", post(approve_execution))
-}
-
-#[derive(Deserialize)]
-struct PaginationQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
-}
-
-fn default_limit() -> i64 {
-    20
-}
-
-async fn list_executions(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
+        .route(
+            "/api/v1/execution/approve/{id}",
+            post(approve_execution).delete(reject_execution),
         )
-            .into_response();
-    };
-    match execution::list_executions(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RunExecutionRequest {
-    language: Option<String>,
+struct HistoryQuery {
     session_id: Option<String>,
-    #[allow(dead_code)]
-    code: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
-async fn run_execution(
-    State(state): State<AppState>,
-    Json(body): Json<RunExecutionRequest>,
-) -> impl IntoResponse {
+/// GET /api/v1/execution/history — newest first; `{ executions, total }`.
+async fn list_executions(State(state): State<AppState>, Query(q): Query<HistoryQuery>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match execution::create_execution(
-        pool,
-        &id,
-        body.session_id.as_deref(),
-        body.language.as_deref(),
-    )
-    .await
+    let page = Page {
+        limit: q.limit,
+        offset: q.offset,
+    };
+    match execution::list_executions(pool, q.session_id.as_deref(), page.limit(20), page.offset())
+        .await
     {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok((executions, total)) => {
+            Json(serde_json::json!({ "executions": executions, "total": total })).into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
-async fn list_sessions(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
+async fn run_execution() -> Response {
+    not_implemented("Code cannot be run: this server has no execution sandbox runner")
+}
+
+/// GET /api/v1/execution/sessions — newest first; `{ sessions, total }`.
+async fn list_sessions(State(state): State<AppState>, Query(page): Query<Page>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match execution::list_sessions(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match execution::list_sessions(pool, page.limit(20), page.offset()).await {
+        Ok((sessions, total)) => {
+            Json(serde_json::json!({ "sessions": sessions, "total": total })).into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
-async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
     match execution::get_session(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Session not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Some(row)) => Json(row).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "Session not found"),
+        Err(e) => internal_error(e),
     }
 }
 
@@ -144,76 +89,80 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> i
 /// its history is kept (TS `terminateSession`).
 async fn delete_session(
     State(state): State<AppState>,
-    auth: Option<axum::Extension<crate::auth::middleware::AuthContext>>,
+    auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return db_unavailable();
     };
     match execution::terminate_session(pool, &id).await {
         Ok(true) => {
-            let mut entry = crate::db::audit::NewAuditEntry::new(
+            audit_action(
+                &state,
+                auth,
                 "session_terminated",
-                "info",
                 "Execution session terminated",
-            )
-            .metadata(serde_json::json!({ "sessionId": id }));
-            entry.user_id = auth.map(|axum::Extension(a)| a.user_id);
-            state.audit_event(entry);
+                serde_json::json!({ "sessionId": id }),
+            );
             StatusCode::NO_CONTENT.into_response()
         }
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Session not found or not active"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "Session not found or not active"),
+        Err(e) => internal_error(e),
     }
 }
 
+/// Decide a pending approval; both decisions answer `{ approval }`, which is
+/// what the dashboard's client reads.
+async fn resolve(
+    state: AppState,
+    auth: Option<Extension<AuthContext>>,
+    id: &str,
+    approved: bool,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match execution::resolve_approval(pool, id, approved).await {
+        Ok(Some(approval)) => {
+            let (event, message) = if approved {
+                ("execution_approved", "Code execution approved")
+            } else {
+                ("execution_rejected", "Code execution rejected")
+            };
+            audit_action(
+                &state,
+                auth,
+                event,
+                message,
+                serde_json::json!({ "approvalId": id, "requestId": approval.request_id }),
+            );
+            Json(serde_json::json!({ "approval": approval })).into_response()
+        }
+        Ok(None) => error(StatusCode::NOT_FOUND, "Pending approval not found"),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// POST /api/v1/execution/approve/{id}
 async fn approve_execution(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match execution::approve_execution(pool, &id).await {
-        Ok(true) => Json(serde_json::json!({"id": id, "status": "approved"})).into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Execution not found or not in pending state"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
+) -> Response {
+    resolve(state, auth, &id, true).await
 }
 
-async fn get_config(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(_pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    // Return runtime execution config (sandboxing capabilities, limits, etc.)
-    Json(serde_json::json!({
-        "sandboxEnabled": true,
-        "maxDurationMs": 30000,
-        "supportedLanguages": ["python", "javascript", "typescript", "bash"]
-    }))
-    .into_response()
+/// DELETE /api/v1/execution/approve/{id} — reject it.
+async fn reject_execution(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    resolve(state, auth, &id, false).await
+}
+
+/// GET /api/v1/execution/config — `{ config }`.
+async fn get_config() -> Response {
+    Json(serde_json::json!({ "config": { "enabled": false, "allowedRuntimes": [] } }))
+        .into_response()
 }

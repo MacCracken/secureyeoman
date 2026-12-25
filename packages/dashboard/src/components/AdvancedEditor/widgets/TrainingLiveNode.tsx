@@ -25,6 +25,7 @@ export function TrainingLiveNode() {
   const [lossSeries, setLossSeries] = useState<StreamPoint[]>([]);
   const [throughput, setThroughput] = useState(0);
   const [agreement, setAgreement] = useState(0);
+  const [refused, setRefused] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
   const { data: _qualityData } = useQuery({
@@ -40,37 +41,49 @@ export function TrainingLiveNode() {
 
   useEffect(() => {
     // Returns the unsubscribe function, which closes the stream on unmount.
-    return subscribeTrainingStream((raw) => {
-      try {
-        const data = JSON.parse(raw) as { type: string; value: number; ts: number };
-        const point: StreamPoint = { ts: data.ts, value: data.value };
-        if (data.type === 'loss') setLossSeries((p) => [...p.slice(-99), point]);
-        else if (data.type === 'throughput') setThroughput(data.value);
-        else if (data.type === 'agreement') setAgreement(data.value);
-      } catch {
-        /* skip */
+    return subscribeTrainingStream(
+      (raw) => {
+        try {
+          const data = JSON.parse(raw) as { type: string; value: number; ts: number };
+          const point: StreamPoint = { ts: data.ts, value: data.value };
+          if (data.type === 'loss') setLossSeries((p) => [...p.slice(-99), point]);
+          else if (data.type === 'throughput') setThroughput(data.value);
+          else if (data.type === 'agreement') setAgreement(data.value);
+        } catch {
+          /* skip */
+        }
+      },
+      (error) => {
+        setRefused(error.message);
       }
-    });
+    );
   }, []);
 
   return (
     <div className="p-3 space-y-3 text-sm h-full overflow-auto">
-      <div className="grid grid-cols-2 gap-2">
-        <div className="rounded-sm border p-2">
-          <div className="text-[10px] text-muted-foreground flex items-center gap-1">
-            <Zap className="w-3 h-3" /> Throughput
+      {refused !== null ? (
+        // Zeros would read as a measurement
+        <p role="alert" className="text-xs text-muted-foreground">
+          {refused}
+        </p>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-sm border p-2">
+            <div className="text-[10px] text-muted-foreground flex items-center gap-1">
+              <Zap className="w-3 h-3" /> Throughput
+            </div>
+            <div className="text-lg font-semibold">{throughput.toFixed(1)}</div>
+            <div className="text-[10px] text-muted-foreground">samples/min</div>
           </div>
-          <div className="text-lg font-semibold">{throughput.toFixed(1)}</div>
-          <div className="text-[10px] text-muted-foreground">samples/min</div>
-        </div>
-        <div className="rounded-sm border p-2">
-          <div className="text-[10px] text-muted-foreground flex items-center gap-1">
-            <Activity className="w-3 h-3" /> Agreement
+          <div className="rounded-sm border p-2">
+            <div className="text-[10px] text-muted-foreground flex items-center gap-1">
+              <Activity className="w-3 h-3" /> Agreement
+            </div>
+            <div className="text-lg font-semibold">{(agreement * 100).toFixed(1)}%</div>
+            <div className="text-[10px] text-muted-foreground">avg char-Jaccard</div>
           </div>
-          <div className="text-lg font-semibold">{(agreement * 100).toFixed(1)}%</div>
-          <div className="text-[10px] text-muted-foreground">avg char-Jaccard</div>
         </div>
-      </div>
+      )}
       {lossSeries.length > 0 && (
         <div>
           <div className="text-xs font-medium mb-1">Loss</div>
@@ -79,7 +92,7 @@ export function TrainingLiveNode() {
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="ts" hide />
               <YAxis domain={['auto', 'auto']} width={35} tick={{ fontSize: 9 }} />
-              <Tooltip formatter={(v: number) => v.toFixed(4)} />
+              <Tooltip formatter={(v) => Number(v).toFixed(4)} />
               <Line
                 type="monotone"
                 dataKey="value"
@@ -100,6 +113,16 @@ export function TrainingLiveNode() {
       >
         Score Now
       </button>
+      {scoreMut.error && (
+        <p role="alert" className="text-xs text-destructive">
+          {scoreMut.error.message}
+        </p>
+      )}
+      {scoreMut.data && (
+        <p className="text-xs text-muted-foreground">
+          Scored {scoreMut.data.scored} conversation(s)
+        </p>
+      )}
     </div>
   );
 }

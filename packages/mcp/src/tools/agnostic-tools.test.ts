@@ -66,8 +66,7 @@ function mockFetch(
     return Promise.resolve({
       ok: resp.ok,
       status: resp.status,
-      json: () => Promise.resolve(resp.json ?? {}),
-      text: () => Promise.resolve(resp.text ?? ''),
+      text: () => Promise.resolve(resp.text ?? JSON.stringify(resp.json ?? {})),
     });
   });
 }
@@ -183,9 +182,10 @@ describe('agnostic-tools', () => {
       const fetchMock = vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () =>
-          Promise.resolve({ task_id: 'task-api', session_id: 'session-api', status: 'pending' }),
-        text: () => Promise.resolve(''),
+        text: () =>
+          Promise.resolve(
+            JSON.stringify({ task_id: 'task-api', session_id: 'session-api', status: 'pending' })
+          ),
       });
       vi.stubGlobal('fetch', fetchMock);
 
@@ -281,8 +281,7 @@ describe('agnostic-tools', () => {
       const fetchMock = vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ accepted: true }),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({ accepted: true })),
       });
       vi.stubGlobal('fetch', fetchMock);
 
@@ -305,8 +304,7 @@ describe('agnostic-tools', () => {
       const fetchMock = vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ accepted: true }),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({ accepted: true })),
       });
       vi.stubGlobal('fetch', fetchMock);
 
@@ -329,8 +327,7 @@ describe('agnostic-tools', () => {
       fetchMock = vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({}),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({})),
       });
       vi.stubGlobal('fetch', fetchMock);
 
@@ -355,15 +352,14 @@ describe('agnostic-tools', () => {
         fetchMock.mockResolvedValueOnce({
           ok: true,
           status: 200,
-          json: () => Promise.resolve({ result: { preset: 'design-standard' } }),
-          text: () => Promise.resolve(''),
+          text: () => Promise.resolve(JSON.stringify({ result: { preset: 'design-standard' } })),
         });
         // Mock crew submission response
         fetchMock.mockResolvedValueOnce({
           ok: true,
           status: 200,
-          json: () => Promise.resolve({ crew_id: 'c-1', task_id: 't-1', status: 'pending' }),
-          text: () => Promise.resolve(''),
+          text: () =>
+            Promise.resolve(JSON.stringify({ crew_id: 'c-1', task_id: 't-1', status: 'pending' })),
         });
 
         const handler = registeredTools.get('agnostic_smart_submit')!;
@@ -385,8 +381,7 @@ describe('agnostic-tools', () => {
         fetchMock.mockResolvedValueOnce({
           ok: true,
           status: 200,
-          json: () => Promise.resolve({ crew_id: 'c-fallback', status: 'pending' }),
-          text: () => Promise.resolve(''),
+          text: () => Promise.resolve(JSON.stringify({ crew_id: 'c-fallback', status: 'pending' })),
         });
 
         const handler = registeredTools.get('agnostic_smart_submit')!;
@@ -407,8 +402,7 @@ describe('agnostic-tools', () => {
         fetchMock.mockResolvedValueOnce({
           ok: true,
           status: 200,
-          json: () => Promise.resolve({ crew_id: 'c-2', status: 'pending' }),
-          text: () => Promise.resolve(''),
+          text: () => Promise.resolve(JSON.stringify({ crew_id: 'c-2', status: 'pending' })),
         });
 
         const handler = registeredTools.get('agnostic_smart_submit')!;
@@ -438,15 +432,16 @@ describe('agnostic-tools', () => {
         fetchMock.mockResolvedValueOnce({
           ok: true,
           status: 200,
-          json: () =>
-            Promise.resolve({
-              name: 'design-standard',
-              domain: 'design',
-              size: 'standard',
-              agent_count: 4,
-              agents: [{ agent_key: 'ux-lead', name: 'UX Lead' }],
-            }),
-          text: () => Promise.resolve(''),
+          text: () =>
+            Promise.resolve(
+              JSON.stringify({
+                name: 'design-standard',
+                domain: 'design',
+                size: 'standard',
+                agent_count: 4,
+                agents: [{ agent_key: 'ux-lead', name: 'UX Lead' }],
+              })
+            ),
         });
 
         const handler = registeredTools.get('agnostic_preset_detail')!;
@@ -457,25 +452,8 @@ describe('agnostic-tools', () => {
       });
     });
 
-    describe('agnostic_council_review', () => {
-      it('registers agnostic_council_review tool without error', () => {
-        expect(registeredTools.has('agnostic_council_review')).toBe(true);
-      });
-
-      it('rejects non-completed crews', async () => {
-        fetchMock.mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          json: () => Promise.resolve({ crew_id: 'c-1', status: 'running' }),
-          text: () => Promise.resolve(''),
-        });
-
-        const handler = registeredTools.get('agnostic_council_review')!;
-        const result = await handler({ crew_id: 'c-1', council_template: 'risk-committee' });
-
-        expect(result.isError).toBe(true);
-        expect(result.content[0]?.text).toContain('running');
-      });
+    it('offers no council review, which core does not permit this service', () => {
+      expect(registeredTools.has('agnostic_council_review')).toBe(false);
     });
   });
 

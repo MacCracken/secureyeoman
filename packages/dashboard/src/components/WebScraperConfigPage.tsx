@@ -6,7 +6,7 @@ import { fetchMcpConfig, updateMcpConfig } from '../api/client';
 export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) {
   const queryClient = useQueryClient();
 
-  const { data: mcpConfig, isLoading } = useQuery({
+  const { data: mcpConfig, error } = useQuery({
     queryKey: ['mcpConfig'],
     queryFn: fetchMcpConfig,
     staleTime: 10000,
@@ -20,9 +20,10 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
 
   const saveMutation = useMutation({
     mutationFn: updateMcpConfig,
-    onSuccess: () => {
+    onSuccess: (saved) => {
+      // The next edit sends the whole list again, so it has to start from the one just saved.
+      queryClient.setQueryData(['mcpConfig'], saved);
       void queryClient.invalidateQueries({ queryKey: ['mcpConfig'] });
-      setDirty(false);
     },
   });
 
@@ -37,10 +38,16 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
 
   function handleAddUrl() {
     const trimmed = newUrl.trim();
-    if (!trimmed) return;
+    if (!trimmed || saveMutation.isPending) return;
     const updated = [...allowedUrls, trimmed];
-    saveMutation.mutate({ allowedUrls: updated });
-    setNewUrl('');
+    saveMutation.mutate(
+      { allowedUrls: updated },
+      {
+        onSuccess: () => {
+          setNewUrl('');
+        },
+      }
+    );
   }
 
   function handleRemoveUrl(url: string) {
@@ -49,11 +56,35 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
   }
 
   function handleSaveSettings() {
-    saveMutation.mutate({
-      webRateLimitPerMinute: rateLimit,
-      proxyStrategy,
-      proxyDefaultCountry: proxyCountry,
-    });
+    saveMutation.mutate(
+      {
+        webRateLimitPerMinute: rateLimit,
+        proxyStrategy,
+        proxyDefaultCountry: proxyCountry,
+      },
+      {
+        onSuccess: () => {
+          setDirty(false);
+        },
+      }
+    );
+  }
+
+  // Every edit sends the whole list, so nothing can be edited before the stored list is known.
+  if (!mcpConfig && error) {
+    return (
+      <p role="alert" className="py-12 text-center text-sm text-destructive">
+        The web scraper configuration could not be loaded: {error.message}
+      </p>
+    );
+  }
+
+  if (!mcpConfig) {
+    return (
+      <div className="flex items-center justify-center py-12">
+        <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+      </div>
+    );
   }
 
   if (!webEnabled) {
@@ -76,14 +107,6 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
     );
   }
 
-  if (isLoading) {
-    return (
-      <div className="flex items-center justify-center py-12">
-        <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-
   return (
     <div className="space-y-4 sm:space-y-6 min-w-0 overflow-hidden">
       {!embedded && (
@@ -101,13 +124,13 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-4">
         <StatCard
           label="Web Scraping"
-          value={mcpConfig?.exposeWebScraping ? 'Enabled' : 'Disabled'}
-          color={mcpConfig?.exposeWebScraping ? 'text-green-500' : 'text-muted-foreground'}
+          value={mcpConfig.exposeWebScraping ? 'Enabled' : 'Disabled'}
+          color={mcpConfig.exposeWebScraping ? 'text-green-500' : 'text-muted-foreground'}
         />
         <StatCard
           label="Web Search"
-          value={mcpConfig?.exposeWebSearch ? 'Enabled' : 'Disabled'}
-          color={mcpConfig?.exposeWebSearch ? 'text-green-500' : 'text-muted-foreground'}
+          value={mcpConfig.exposeWebSearch ? 'Enabled' : 'Disabled'}
+          color={mcpConfig.exposeWebSearch ? 'text-green-500' : 'text-muted-foreground'}
         />
         <StatCard
           label="Proxy"
@@ -147,6 +170,11 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
               <Plus className="w-3.5 h-3.5" /> Add
             </button>
           </div>
+          {saveMutation.isError && (
+            <p role="alert" className="text-xs text-destructive">
+              The change was not saved: {saveMutation.error.message}
+            </p>
+          )}
           {allowedUrls.length === 0 ? (
             <div className="text-center py-4 text-muted-foreground text-xs">
               No URL restrictions — all URLs are allowed for scraping.
@@ -197,6 +225,7 @@ export function WebScraperConfigPage({ embedded }: { embedded?: boolean } = {}) 
                   setLocalRateLimit(parseInt(e.target.value, 10) || 10);
                   setDirty(true);
                 }}
+                aria-label="Requests per minute"
                 className="bg-card border border-border rounded-lg text-sm py-1.5 px-3 w-24"
               />
             </div>

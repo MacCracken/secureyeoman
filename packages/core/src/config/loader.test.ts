@@ -113,6 +113,33 @@ describe('loadConfig', () => {
     expect(config.model.provider).toBe('anthropic');
   });
 
+  describe('the key of the provider', () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'sy-config-'));
+    });
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it.each([
+      ['openai', '', 'OPENAI_API_KEY'],
+      ['', 'provider: gemini', 'GOOGLE_GENERATIVE_AI_API_KEY'],
+      ['agnos', '', 'AGNOS_GATEWAY_API_KEY'],
+      // The file's key belongs to the file's provider.
+      ['gemini', 'provider: openai\n  apiKeyEnv: OPENAI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'],
+      ['openai', 'provider: openai\n  apiKeyEnv: TEAM_KEY', 'TEAM_KEY'],
+      ['', 'provider: openai\n  apiKeyEnv: OPENROUTER_API_KEY', 'OPENROUTER_API_KEY'],
+      ['', 'apiKeyEnv: TEAM_KEY', 'TEAM_KEY'],
+      ['', 'model: claude-sonnet-4-6', 'ANTHROPIC_API_KEY'],
+    ])('with %j in the environment and %j in the file is %s', (env, file, apiKeyEnv) => {
+      if (env) process.env.SECUREYEOMAN_PROVIDER = env;
+      const configPath = join(dir, 'secureyeoman.yaml');
+      writeFileSync(configPath, file ? `model:\n  ${file}\n` : 'version: "1.0"\n');
+      expect(loadConfig({ configPath }).model.apiKeyEnv).toBe(apiKeyEnv);
+    });
+  });
+
   it('should have valid security defaults', () => {
     const config = loadConfig({ skipEnv: true });
 

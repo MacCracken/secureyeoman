@@ -3,7 +3,6 @@
  * Multimodal I/O, Web (Browser Automation + Scraper Config), and Vector Memory Explorer.
  */
 
-import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Users, Network, ShieldAlert, Wand2, Globe, Brain } from 'lucide-react';
 import {
@@ -17,18 +16,23 @@ import { A2APage } from './A2APage';
 import { MultimodalPage } from './MultimodalPage';
 import { WebPage } from './WebPage';
 import { VectorMemoryExplorerPage } from './VectorMemoryExplorerPage';
+import { ErrorNote } from './common/ErrorNote';
+import { useTabParam } from '../hooks/useTabParam';
 
 type SectionId = 'multimodal' | 'web' | 'vectorMemory' | 'delegation' | 'a2a';
 
 export function AgentsPage() {
-  const [activeSection, setActiveSection] = useState<SectionId>('vectorMemory');
+  const [activeSection, setActiveSection] = useTabParam<SectionId>(
+    ['vectorMemory', 'web', 'multimodal', 'delegation', 'a2a'],
+    'vectorMemory'
+  );
 
   const { data: agentConfig } = useQuery({
     queryKey: ['agentConfig'],
     queryFn: fetchAgentConfig,
   });
 
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
@@ -39,7 +43,7 @@ export function AgentsPage() {
     queryFn: fetchA2AConfig,
   });
 
-  const { data: personalityData } = useQuery({
+  const { data: personalityData, error: personalityError } = useQuery({
     queryKey: ['activePersonality'],
     queryFn: fetchActivePersonality,
     staleTime: 30000,
@@ -125,6 +129,14 @@ export function AgentsPage() {
 
   const availableSections = sections.filter((s) => s.enabled);
 
+  // Without these, sections are missing that may well be enabled
+  const missingNote = (
+    <>
+      <ErrorNote error={policyError} prefix="Could not load the security policy" />
+      <ErrorNote error={personalityError} prefix="Could not load the active personality" />
+    </>
+  );
+
   // If only one section is enabled, just show that section directly
   if (availableSections.length === 1) {
     return (
@@ -135,6 +147,7 @@ export function AgentsPage() {
             Sub-agent delegation, A2A networking, multimodal tools, and vector memory
           </p>
         </div>
+        {missingNote}
         {availableSections[0].id === 'multimodal' && <MultimodalPage embedded />}
         {availableSections[0].id === 'web' && <WebPage embedded />}
         {availableSections[0].id === 'vectorMemory' && <VectorMemoryExplorerPage embedded />}
@@ -157,6 +170,7 @@ export function AgentsPage() {
           Sub-agent delegation, A2A networking, multimodal tools, and vector memory
         </p>
       </div>
+      {missingNote}
 
       {/* Section tabs */}
       <div className="flex overflow-x-auto scrollbar-hide gap-0.5 sm:gap-1 border-b border-border -mx-1 px-1">

@@ -24,13 +24,15 @@ SecureYeoman exposes 14 Docker management tools to the AI via MCP (Phase 74). Wh
 ```yaml
 # docker-compose.yml
 services:
-  mcp:
+  sy-mcp:
     environment:
       MCP_EXPOSE_DOCKER: "true"
       MCP_DOCKER_MODE: socket   # or dind
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock  # socket mode only
 ```
+
+The image built from `docker/Dockerfile.mcp` runs as the user `node` and has no Docker CLI. Add the CLI to it (`apk add docker-cli docker-cli-compose`) and, in socket mode, give the service the group that owns the socket with `group_add`. Access to the socket is root access to the host.
 
 For DinD mode, add a `docker:dind` service and set `MCP_DOCKER_HOST=tcp://dind:2375`. Remove the socket volume mount.
 

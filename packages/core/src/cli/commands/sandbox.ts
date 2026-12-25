@@ -10,6 +10,7 @@ import {
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
 } from '../utils.js';
 
@@ -23,12 +24,15 @@ Subcommands:
   threats                List known threat patterns
   stats                  Show scan statistics
   config                 Show sandbox runtime configuration and capabilities
-  config set <key> <val> Update sandbox config (technology, maxMemoryMb, etc.)
+  config set technology <name>
+                         Switch the sandbox technology of the running server
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
+  --type <mime>     Type of the scanned content (default: text/plain)
+  --source <name>   Source to record for the scan (default: cli)
   -h, --help        Show this help
 `;
 
@@ -128,8 +132,8 @@ async function runScan(
     },
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write(`Scan failed: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Scan failed: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -190,8 +194,8 @@ async function runQuarantine(
 
   if (action === 'list') {
     const res = await apiCall(baseUrl, '/api/v1/sandbox/quarantine', { token });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to fetch quarantine items\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to fetch quarantine items: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -206,9 +210,8 @@ async function runQuarantine(
     const c = colorContext(ctx.stdout);
     ctx.stdout.write(`\n  ${c.bold('Quarantined Artifacts')} (${items.length})\n\n`);
     for (const item of items) {
-      const id = (item.id ?? '').slice(0, 8);
       ctx.stdout.write(
-        `  ${c.cyan(id)}  ${item.status ?? 'quarantined'}  ${item.sourceContext ?? ''}\n`
+        `  ${c.cyan(item.id)}  ${item.status ?? 'quarantined'}  ${item.sourceContext ?? ''}\n`
       );
     }
     ctx.stdout.write('\n');
@@ -221,15 +224,19 @@ async function runQuarantine(
       ctx.stderr.write('Usage: secureyeoman sandbox quarantine approve <id>\n');
       return 1;
     }
-    const res = await apiCall(baseUrl, `/api/v1/sandbox/quarantine/${id}/approve`, {
-      method: 'POST',
-      token,
-    });
-    if (!res?.ok) {
-      ctx.stderr.write(`Failed to approve: ${JSON.stringify((res as any)?.data)}\n`);
+    const res = await apiCall(
+      baseUrl,
+      `/api/v1/sandbox/quarantine/${encodeURIComponent(id)}/approve`,
+      {
+        method: 'POST',
+        token,
+      }
+    );
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to approve: ${apiErrorMessage(res)}\n`);
       return 1;
     }
-    ctx.stdout.write(`  Approved ${id.slice(0, 8)}\n`);
+    ctx.stdout.write(jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Approved ${id}\n`);
     return 0;
   }
 
@@ -239,15 +246,15 @@ async function runQuarantine(
       ctx.stderr.write('Usage: secureyeoman sandbox quarantine delete <id>\n');
       return 1;
     }
-    const res = await apiCall(baseUrl, `/api/v1/sandbox/quarantine/${id}`, {
+    const res = await apiCall(baseUrl, `/api/v1/sandbox/quarantine/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       token,
     });
-    if (!res?.ok) {
-      ctx.stderr.write(`Failed to delete: ${JSON.stringify((res as any)?.data)}\n`);
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to delete: ${apiErrorMessage(res)}\n`);
       return 1;
     }
-    ctx.stdout.write(`  Deleted ${id.slice(0, 8)}\n`);
+    ctx.stdout.write(jsonOutput ? `${JSON.stringify({ deleted: id })}\n` : `  Deleted ${id}\n`);
     return 0;
   }
 
@@ -264,8 +271,8 @@ async function runPolicy(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/sandbox/policy', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch policy\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch policy: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -291,8 +298,8 @@ async function runThreats(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/sandbox/threats', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch threat intelligence\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch threat intelligence: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -323,8 +330,8 @@ async function runStats(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/sandbox/scans/stats', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch scan stats\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch scan stats: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -381,8 +388,8 @@ async function runConfig(
 
   // Default: show current config + capabilities
   const res = await apiCall(baseUrl, '/api/v1/sandbox/status', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch sandbox status\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch sandbox status: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -425,9 +432,9 @@ async function runConfig(
     ctx.stdout.write(`  ${c.cyan(tech.padEnd(14))}${active}\n`);
   }
 
-  ctx.stdout.write(`\n  Use ${c.cyan('sandbox config set <key> <value>')} to update.\n`);
   ctx.stdout.write(
-    `  Keys: technology, maxMemoryMb, maxCpuPercent, maxFileSizeMb, networkAllowed\n\n`
+    `\n  Use ${c.cyan('sandbox config set technology <name>')} to switch; the limits are in\n` +
+      `  security.sandbox of the config file.\n\n`
   );
   return 0;
 }
@@ -442,58 +449,47 @@ async function runConfigSet(
   const key = args[0];
   const value = args[1];
 
-  if (!key || !value) {
+  // The server changes nothing else at run time.
+  if (key !== 'technology' || !value) {
     ctx.stderr.write(
-      'Usage: secureyeoman sandbox config set <key> <value>\n\n' +
-        'Keys:\n' +
-        '  technology       Sandbox technology (auto|landlock|gvisor|wasm|sgx|sev|firecracker|none)\n' +
-        '  maxMemoryMb      Max memory in MB (1-4096)\n' +
-        '  maxCpuPercent    Max CPU percentage (1-100)\n' +
-        '  maxFileSizeMb    Max file size in MB (1-10240)\n' +
-        '  networkAllowed   Allow network access (true|false)\n'
+      'Usage: secureyeoman sandbox config set technology <name>\n\n' +
+        `Technologies: ${TECHNOLOGIES.join(', ')}\n` +
+        'Change the other settings in security.sandbox of the config file and restart the server.\n'
     );
     return 1;
   }
-
-  // Validate technology value
-  if (key === 'technology' && !TECHNOLOGIES.includes(value as any)) {
+  if (!TECHNOLOGIES.includes(value as (typeof TECHNOLOGIES)[number])) {
     ctx.stderr.write(`Invalid technology: ${value}\nValid values: ${TECHNOLOGIES.join(', ')}\n`);
-    return 1;
-  }
-
-  // Build patch payload
-  let patch: Record<string, unknown>;
-  if (key === 'technology') {
-    patch = { technology: value };
-  } else if (key === 'networkAllowed') {
-    patch = { networkAllowed: value === 'true' };
-  } else if (['maxMemoryMb', 'maxCpuPercent', 'maxFileSizeMb'].includes(key)) {
-    const num = parseInt(value, 10);
-    if (isNaN(num) || num < 1) {
-      ctx.stderr.write(`Invalid number: ${value}\n`);
-      return 1;
-    }
-    patch = { [key]: num };
-  } else {
-    ctx.stderr.write(`Unknown config key: ${key}\n`);
     return 1;
   }
 
   const res = await apiCall(baseUrl, '/api/v1/sandbox/config', {
     method: 'PATCH',
     token,
-    body: patch,
+    body: { technology: value },
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to update sandbox config: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to update sandbox config: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
-  const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`  ${c.green('Updated')} ${key} = ${value}\n`);
-  if (key === 'technology') {
-    ctx.stdout.write(`  ${c.dim('Restart required for technology change to take effect.')}\n`);
+  if (jsonOutput) ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+  // The server accepts a technology that it cannot use, and then has no sandbox.
+  const { status } = res.data as { status: { enabled: boolean; sandboxType: string } };
+  if (value !== 'none' && status.sandboxType === 'NoopSandbox') {
+    const reason = status.enabled
+      ? `${value} is not available there`
+      : 'security.sandbox.enabled is off in its config file';
+    ctx.stderr.write(`The server now runs code without a sandbox: ${reason}.\n`);
+    return 1;
   }
+  if (jsonOutput) return 0;
+
+  const c = colorContext(ctx.stdout);
+  ctx.stdout.write(`  ${c.green('Switched')} to ${value}, active immediately.\n`);
+  ctx.stdout.write(
+    `  ${c.dim('To keep it after a restart, set security.sandbox.technology in the config file.')}\n`
+  );
   return 0;
 }

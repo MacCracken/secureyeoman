@@ -173,9 +173,9 @@ describe('SkillsPage', () => {
     });
   });
 
-  it('renders community tab when location.state.initialTab is community and policy is enabled', async () => {
+  it('renders community tab when the address names it and the policy is enabled', async () => {
     mockFetchSecurityPolicy.mockResolvedValue({ allowCommunityGitFetch: true } as never);
-    renderComponent([{ pathname: '/skills', state: { initialTab: 'community' } }]);
+    renderComponent(['/skills?tab=community']);
 
     // The community tab button becomes visible once the policy query resolves
     const communityBtn = await screen.findByRole('button', { name: /^community$/i });
@@ -202,7 +202,7 @@ describe('SkillsPage', () => {
   it('falls back to Personal tab when navigating to /skills/community with policy disabled', async () => {
     mockFetchSecurityPolicy.mockResolvedValue({ allowCommunityGitFetch: false } as never);
     // Navigate directly to community path — getInitialTab returns 'community', but useEffect redirects
-    renderComponent(['/skills/community']);
+    renderComponent(['/skills?tab=community']);
     // Personal tab content loads (Add Skill button is present)
     expect(await screen.findByRole('button', { name: /add skill/i })).toBeInTheDocument();
     // Community tab button itself is not rendered
@@ -254,7 +254,7 @@ describe('SkillsPage', () => {
 
   it('Marketplace tab calls fetchMarketplaceSkills with origin=marketplace and limit=200', async () => {
     mockFetchMarketplaceSkills.mockResolvedValue({ skills: [], total: 0 });
-    renderComponent(['/skills/marketplace']);
+    renderComponent(['/skills?tab=marketplace']);
 
     await waitFor(() => {
       expect(mockFetchMarketplaceSkills).toHaveBeenCalledWith(
@@ -262,7 +262,7 @@ describe('SkillsPage', () => {
         undefined,
         expect.any(String), // personalityId
         'marketplace',
-        200,
+        1000,
         undefined,
         undefined
       );
@@ -298,7 +298,7 @@ describe('SkillsPage', () => {
       updatedAt: Date.now(),
     };
     mockFetchMarketplaceSkills.mockResolvedValue({ skills: [builtinSkill], total: 1 });
-    renderComponent(['/skills/marketplace']);
+    renderComponent(['/skills?tab=marketplace']);
 
     await waitFor(() => {
       expect(screen.getByText('Summarize Text')).toBeInTheDocument();
@@ -307,7 +307,7 @@ describe('SkillsPage', () => {
   });
 
   it('Marketplace tab personality selector includes Global (All Personalities) option', async () => {
-    renderComponent(['/skills/marketplace']);
+    renderComponent(['/skills?tab=marketplace']);
 
     // Wait for personality selector to render
     await waitFor(() => {
@@ -320,7 +320,7 @@ describe('SkillsPage', () => {
 
   it('Marketplace tab Global selection is not overridden by active personality', async () => {
     const user = userEvent.setup();
-    renderComponent(['/skills/marketplace']);
+    renderComponent(['/skills?tab=marketplace']);
 
     // Wait for personality selector — active personality is pre-selected
     await waitFor(() => {

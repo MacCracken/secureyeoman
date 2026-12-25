@@ -570,10 +570,10 @@ describe('Capture Permissions', () => {
   });
 
   describe('Capture Roles', () => {
-    it('should support capture_operator role with extended limits', async () => {
+    it('should support a role of the operator with extended capture limits', async () => {
       await rbac.defineRole({
-        id: 'role_capture_operator',
-        name: 'Capture Operator',
+        id: 'role_long_capture',
+        name: 'Long Capture',
         description: 'Extended capture permissions',
         permissions: [
           {
@@ -587,7 +587,7 @@ describe('Capture Permissions', () => {
 
       // Should have extended time limit
       rbac.clearCache();
-      const extendedResult = rbac.checkPermission('capture_operator', {
+      const extendedResult = rbac.checkPermission('long_capture', {
         resource: 'capture.screen',
         action: 'capture',
         context: { duration: 1200 }, // 20 minutes
@@ -595,7 +595,7 @@ describe('Capture Permissions', () => {
       expect(extendedResult.granted).toBe(true);
 
       // Should inherit operator permissions
-      const taskResult = rbac.checkPermission('capture_operator', {
+      const taskResult = rbac.checkPermission('long_capture', {
         resource: 'tasks',
         action: 'execute',
       });
@@ -603,17 +603,6 @@ describe('Capture Permissions', () => {
     });
 
     it('should support security_auditor role for compliance', async () => {
-      await rbac.defineRole({
-        id: 'role_security_auditor',
-        name: 'Security Auditor',
-        description: 'Review captured data',
-        permissions: [
-          { resource: 'capture.screen', actions: ['review'] },
-          { resource: 'capture.camera', actions: ['review'] },
-          { resource: 'audit', actions: ['read', 'verify'] },
-        ],
-      });
-
       // Can review captures
       const screenReview = rbac.checkPermission('security_auditor', {
         resource: 'capture.screen',
@@ -879,8 +868,37 @@ describe('RBAC — User-role assignments with storage', () => {
   it('removeRole deletes from storage', async () => {
     const storage = makeStorage();
     const rbac = new RBAC(storage as any);
-    await rbac.removeRole('role_viewer');
-    expect(storage.deleteRoleDefinition).toHaveBeenCalledWith('role_viewer');
+    await rbac.defineRole({ id: 'role_test', name: 'Test', permissions: [] });
+    await rbac.removeRole('role_test');
+    expect(storage.deleteRoleDefinition).toHaveBeenCalledWith('role_test');
+  });
+
+  it('keeps the built-in roles, by whatever name they are called', async () => {
+    const storage = makeStorage();
+    const rbac = new RBAC(storage as any);
+    const before = rbac.getRole('role_viewer');
+    for (const id of ['role_viewer', 'viewer', 'Viewer', 'role_service']) {
+      await expect(rbac.defineRole({ id, name: 'Viewer', permissions: [] })).rejects.toThrow(
+        'built-in'
+      );
+      expect(await rbac.removeRole(id)).toBe(false);
+    }
+    expect(rbac.getRole('role_viewer')).toEqual(before);
+    expect(storage.saveRoleDefinition).not.toHaveBeenCalled();
+    expect(storage.deleteRoleDefinition).not.toHaveBeenCalled();
+  });
+
+  it('does not answer a check for one context with the answer for another', () => {
+    const rbac = new RBAC();
+    const capture = (duration: number) =>
+      rbac.checkPermission('operator', {
+        resource: 'capture.screen',
+        action: 'capture',
+        context: { duration },
+      }).granted;
+    expect(capture(60)).toBe(true);
+    expect(capture(100_000)).toBe(false);
+    expect(capture(60)).toBe(true);
   });
 
   it('getUserRoleHistory delegates to storage', async () => {

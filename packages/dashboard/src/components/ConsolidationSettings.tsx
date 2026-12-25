@@ -16,6 +16,7 @@ import {
   fetchConsolidationHistory,
   fetchMemories,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 const SCHEDULE_PRESETS = [
   { label: 'Every night at 2 AM', value: '0 2 * * *' },
@@ -48,7 +49,7 @@ export default function ConsolidationSettings() {
     queryFn: fetchConsolidationSchedule,
   });
 
-  const { data: historyData } = useQuery({
+  const { data: historyData, error: historyError } = useQuery({
     queryKey: ['consolidation-history'],
     queryFn: fetchConsolidationHistory,
     refetchInterval: 30000,
@@ -256,6 +257,7 @@ export default function ConsolidationSettings() {
               Save
             </button>
           </div>
+          <ErrorNote prefix="The schedule was not saved" error={scheduleMutation.error} />
 
           {scheduleData?.schedule && (
             <p className="text-xs text-muted-foreground">
@@ -302,11 +304,7 @@ export default function ConsolidationSettings() {
           {runMutation.isSuccess && (
             <p className="text-sm text-success">Consolidation completed successfully.</p>
           )}
-          {runMutation.isError && (
-            <p className="text-sm text-destructive">
-              Consolidation failed. Check logs for details.
-            </p>
-          )}
+          <ErrorNote prefix="Consolidation failed" error={runMutation.error} />
         </div>
       </div>
 
@@ -315,11 +313,13 @@ export default function ConsolidationSettings() {
         <div className="card-header">
           <h3 className="card-title text-sm">Consolidation History</h3>
           <p className="card-description text-xs">
-            {history.length} run{history.length !== 1 ? 's' : ''} recorded
+            {historyData && `${history.length} run${history.length !== 1 ? 's' : ''} recorded`}
           </p>
         </div>
         <div className="card-content">
-          {history.length === 0 ? (
+          {!historyData && historyError ? (
+            <ErrorNote prefix="The history could not be loaded" error={historyError} />
+          ) : history.length === 0 ? (
             <div className="text-center py-8">
               <RefreshCw className="w-8 h-8 mx-auto text-muted-foreground mb-2" />
               <p className="text-sm text-muted-foreground">No consolidation runs yet.</p>

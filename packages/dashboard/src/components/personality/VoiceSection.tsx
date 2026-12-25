@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchVoiceProfiles, previewVoiceProfile } from '../../api/client';
+import { FailureNote } from './shared';
 
 export function VoiceLanguageSection({
   voice,
@@ -17,18 +18,20 @@ export function VoiceLanguageSection({
   preferredLanguage: string;
   onPreferredLanguageChange: (v: string) => void;
 }) {
-  const { data: profilesData } = useQuery({
+  const { data: profilesData, error: profilesError } = useQuery({
     queryKey: ['voice-profiles'],
     queryFn: fetchVoiceProfiles,
     refetchOnWindowFocus: false,
   });
   const profiles = profilesData?.profiles ?? [];
   const [previewing, setPreviewing] = useState(false);
+  const [previewError, setPreviewError] = useState<Error | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const handlePreview = useCallback(async () => {
     if (!voiceProfileId) return;
     setPreviewing(true);
+    setPreviewError(null);
     try {
       if (audioRef.current) audioRef.current.pause();
       const result = await previewVoiceProfile(
@@ -41,8 +44,9 @@ export function VoiceLanguageSection({
       audio.onended = () => {
         setPreviewing(false);
       };
-    } catch {
+    } catch (err) {
       setPreviewing(false);
+      setPreviewError(err as Error);
     }
   }, [voiceProfileId]);
 
@@ -102,7 +106,8 @@ export function VoiceLanguageSection({
             </button>
           )}
         </div>
-        {profiles.length === 0 && (
+        <FailureNote errors={[profilesError, previewError]} />
+        {profilesData && profiles.length === 0 && (
           <p className="text-xs text-muted-foreground mt-1">
             No voice profiles configured. Create profiles in Voice settings.
           </p>

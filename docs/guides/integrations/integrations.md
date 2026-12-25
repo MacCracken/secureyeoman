@@ -1,6 +1,40 @@
 # Integration Setup Guide
 
-SecureYeoman supports multiple platform integrations for receiving and responding to messages.
+SecureYeoman connects to messaging platforms, mail, calendars and development tools: it receives their messages and sends messages to them.
+
+What works depends on the server:
+
+- **The gateway** (released binaries, published container image) has the platforms below. It keeps a connection to each started platform and stores the messages that come in.
+- **`sy-core`** (built by `Dockerfile` and `docker-compose.yml`) has GitHub, Gmail, Google Calendar, Jira, Linear, Notion, Todoist and Twitter. It sends messages and serves the tools of these platforms, but does not receive messages. For every other platform, starting, testing and sending answer `501`.
+
+## Answers to Incoming Messages
+
+On the gateway the assistant answers the messages that come in from a chat platform or by mail, if you say to whom. `sy-core` does not receive messages.
+
+> **Set `allowedSenders`, or nobody gets an answer.** Anybody can write to a bot, and every answer costs money. Without the setting the messages are stored and not answered, and the log names the sender.
+
+`allowedSenders` belongs to the `config` of the integration: a list, or a text with commas. In the dashboard it is the field **Allowed Senders**.
+
+| Entry | Who gets an answer |
+|-------|--------------------|
+| The ID that the platform uses for the sender: the numeric user ID on Telegram and Discord, the member ID on Slack, the address for mail, the phone number on WhatsApp | This sender. On Telegram, Discord, Slack, WhatsApp, iMessage and Twitter the assistant can also use its tools and memories, as in the chat of the dashboard. On all other platforms, such as mail and the generic Webhook, it cannot, because the sender there is only a claim |
+| `*` | Everybody, but without tools and memories |
+
+- **Personality**: the one in `personalityId` of the integration's `config`, or the one that a routing rule names, else the active one. If a personality is named that does not exist, there is no answer.
+- **Conversation**: each chat, and each thread, keeps its own. The assistant sees up to 20 earlier messages of it.
+- **Send or ask first**: the setting **Integration Access** of the personality decides. With `auto` the answer goes out. With `draft` or `suggest` it waits under **Chat > Group Chat**, where you send, change or discard it, and you get a notification. If the personality has a list of integrations, it answers only through these. Without a list the mode is `auto`, and `draft` for Gmail and Twitter, where the answer would go out in your name.
+- **The same checks as in the chat of the dashboard**: guardrails, tool switches, and the limits for tokens and costs.
+- **Limits**: 20 answers per chat in 10 minutes, and 100 per hour and integration to senders that only `*` lets in.
+- **No loops**: messages of other bots and automatic mail (newsletters, out-of-office replies) are stored, but not answered.
+- **Not answered at all**: events of GitHub, GitLab, Jira, calendars and the like, and integrations that cannot send, for example mail without `enableSend`.
+
+An enabled integration starts together with the gateway. If several gateways share one database, each message is answered once.
+
+You can also:
+
+- Read and answer messages yourself, in the dashboard under **Chat > Group Chat**
+- Forward a message, answer it with a fixed text, or send it to a webhook with a rule under **Connections > Routing Rules**
+- Send it to a service of yours with an outbound webhook (`POST /api/v1/outbound-webhooks`, event `message.inbound`)
 
 ## Supported Platforms
 
@@ -8,32 +42,30 @@ SecureYeoman supports multiple platform integrations for receiving and respondin
 |----------|--------|---------------|----------|
 | Airtable | Stable | Productivity | Personal access token, base/record management |
 | CLI      | Stable | Messaging | Built-in REST API / command-line interface |
-| Coolify (MetaMCP) | Stable | MCP | One-click streamable-http MCP prebuilt via MetaMCP |
-| Device Control | Stable | MCP | One-click stdio MCP prebuilt for camera, printer, audio, screen via mcp-device-server (uvx) |
-| Meilisearch | Stable | MCP | One-click stdio MCP prebuilt via meilisearch-mcp (uvx) |
 | Discord  | Stable | Messaging | Slash commands, embeds, guild messages |
-| ElevenLabs | Stable | MCP | One-click stdio MCP prebuilt — 3,000+ voices, voice cloning, 32 languages |
 | Email (IMAP/SMTP) | Stable | Email | Any IMAP/SMTP provider — ProtonMail Bridge, Outlook, Yahoo, Fastmail |
 | Figma    | Stable | DevOps | File comments, design metadata, REST polling |
-| GitHub   | Stable | DevOps | Webhooks, issue comments, PR events |
+| GitHub   | Stable | DevOps | Posts comments and reviews; receives pushes, issues, pull requests and comments over a webhook |
 | GitLab   | Stable | DevOps | Webhooks, MR comments, issue events, self-hosted support |
-| Home Assistant | Stable | MCP | One-click streamable-http MCP prebuilt via native HA MCP server |
-| Qdrant | Stable | MCP | One-click stdio MCP prebuilt via mcp-server-qdrant (uvx) |
 | Gmail    | Stable | Email | OAuth2, polling, label filtering, send/receive |
 | Google Calendar | Stable | Productivity | OAuth2, event polling, quick-add event creation |
-| Google Chat | Stable | Messaging | Bot messages, card messages, space integration |
+| Google Chat | Stable | Messaging | Sends bot and card messages; does not receive |
 | iMessage | Beta   | Messaging | macOS only, AppleScript send, chat.db polling |
-| Linear   | Stable | Productivity | Webhook events, issue creation via GraphQL |
+| Linear   | Stable | Productivity | Issue creation via GraphQL; does not receive |
 | Notion   | Stable | Productivity | API token, database polling, page creation |
 | Slack    | Stable | Messaging | Socket mode, slash commands, mentions |
-| Spotify  | Stable | Productivity | Playback control, playlist access, OAuth2 |
-| Stripe   | Stable | Productivity | Payment/invoice webhook events, HMAC-SHA256 verification |
+| Spotify  | Stable | Productivity | Reports played tracks, adds a track to the queue, OAuth2 |
+| Stripe   | Stable | Productivity | Checks the API key; webhook events are not received |
 | Telegram | Stable | Messaging | Long-polling, commands, text messages |
 | Todoist  | Stable | Productivity | Task and project management via REST API |
 | Twitter / X | Stable | Messaging | Mention polling (Bearer Token), tweet replies (OAuth 1.0a) |
 | Webhook  | Stable | Messaging | Generic inbound/outbound HTTP webhooks |
 | YouTube  | Stable | Productivity | Video search, channel data, playlist management |
-| Zapier   | Stable | DevOps | Zap trigger webhooks, bidirectional catch-hook |
+| Zapier   | Stable | DevOps | Sends to a Zapier catch hook; does not receive |
+
+The gateway also has WhatsApp, Signal, Microsoft Teams, QQ, DingTalk, LINE, Jira, AWS and Azure DevOps.
+
+> **Platforms that send webhooks to SecureYeoman:** the gateway has endpoints for GitHub, GitLab, Jira, Azure DevOps and the generic Webhook. There is none for Linear, Stripe, Zapier, LINE, DingTalk, QQ, Signal, Teams and Google Chat, so messages from them do not arrive.
 
 ### Dashboard tab organisation
 
@@ -44,7 +76,8 @@ SecureYeoman supports multiple platform integrations for receiving and respondin
 | **Productivity** | Notion, Stripe, Linear, Google Calendar, Airtable, Todoist, Spotify, YouTube |
 | **DevOps** | GitHub, GitLab, Jira, AWS, Azure, Figma, Zapier |
 | **OAuth** | Google OAuth, GitHub OAuth |
-| **MCP** | Home Assistant, Coolify (MetaMCP), Device Control, ElevenLabs, Meilisearch, Qdrant, Bright Data, Exa, E2B, Supabase, Figma, Stripe, Zapier, Linear |
+
+The **MCP** tab of the Connections page lists ready-made entries for other MCP servers, see [MCP servers of others](#mcp-servers-of-others).
 
 ## Native MCP Integration Tools
 
@@ -61,35 +94,36 @@ Six productivity platforms expose native MCP tools that let agents interact with
 
 ### How credentials are resolved
 
-**OAuth-based** (Google Calendar, Google Workspace): Tokens are stored by the OAuth flow in Settings > Connections > OAuth. The `OAuthTokenService` automatically refreshes expired tokens. Google Workspace shares the same token as Gmail (provider `google` or `gdrive`).
+**OAuth-based** (Google Calendar, Google Workspace): In the gateway, tokens are stored when you sign in with Google. For the calendar tools, open `/api/v1/auth/oauth/googlecalendar` of the gateway in the browser; the dashboard has no button for it. The `OAuthTokenService` automatically refreshes expired tokens. The Google Workspace tools do not work yet: they do not find the token of the sign-in with Google Drive, and the plain Google account has no right to files.
 
-**Integration-config-based** (Linear, Todoist, Jira, Notion): Credentials are stored in the connection config when you create the integration in Settings > Connections. The route handler finds the first enabled integration for the platform and extracts the API key/token.
+**Integration-config-based** (Linear, Todoist, Jira, Notion): Credentials are stored in the connection config when you create the integration under Connections > Integrations. The route handler finds the first enabled integration for the platform and extracts the API key/token.
+
+**With `sy-core`**, the credentials come from a stored integration or from the environment: `GOOGLE_CALENDAR_OAUTH_TOKEN`, `LINEAR_API_KEY`, `TODOIST_API_KEY`, `NOTION_API_KEY`, and `JIRA_BASE_URL` with `JIRA_EMAIL` and `JIRA_API_TOKEN`. It has no sign-in with Google and no Google Workspace tools (`gdrive_*`, `gsheets_*`, `gdocs_*`).
 
 ### Multi-Search Aggregation
 
 The `web_search_multi` MCP tool fans out a query to all available search providers simultaneously:
 
-- **Built-in backends**: DuckDuckGo (no key needed), SerpAPI, Tavily, Brave Search, Bing, Exa, SearxNG
-- **MCP bridge**: Discovers connected MCP search servers (e.g., Brave Search, Exa prebuilts) and includes their results
+- **Built-in backends**: DuckDuckGo (no key needed), SerpAPI, Tavily, Brave Search, Bing, Exa, SearxNG. SerpAPI and Tavily share `MCP_WEB_SEARCH_API_KEY`: only the one that `MCP_WEB_SEARCH_PROVIDER` names takes part
 - **Deduplication**: Results from multiple providers are deduplicated by URL (domain + path)
 - **Ranking**: Results seen by more providers rank higher
 
-Configure API keys via the **Service Keys** panel in Settings > Security, or via environment variables.
+The web tools are off by default: set `MCP_EXPOSE_WEB=true` for the MCP service. Configure API keys in the dashboard under Administration > Secrets, or via environment variables.
 
 ### Secrets Management
 
 Service API keys can be managed in two ways:
 
-1. **Dashboard** (recommended): Settings > Security > Service Keys — categorized UI with inline edit/remove
+1. **Dashboard** (gateway only): Administration > Secrets > Service API Keys — categorized UI with inline edit/remove
 2. **Environment variables**: `MCP_BRAVE_SEARCH_API_KEY`, `MCP_EXA_API_KEY`, etc. (env vars take precedence over stored secrets)
 
-The MCP service resolves secrets at startup via `enrichConfigWithSecrets()`, which calls the core's SecretsManager.
+The MCP service asks core for the stored keys when it starts, so restart it after a change. `sy-core` gives them only to the service that signs in with `MCP_CORE_API_KEY`, and only the keys that the service has a setting for.
 
 ---
 
 ## Common Setup Pattern
 
-Most integrations follow the same lifecycle. Create via the dashboard or API, then test and start:
+Most integrations follow the same lifecycle. Create via the dashboard or API, then start and test:
 
 ```bash
 # Create an integration
@@ -103,50 +137,16 @@ curl -X POST http://localhost:18789/api/v1/integrations \
     "config": { ... }
   }'
 
-# Test credentials without starting
-POST /api/v1/integrations/:id/test
-
 # Start receiving/sending messages
 POST /api/v1/integrations/:id/start
+
+# Test the credentials (on the gateway, start the integration first)
+POST /api/v1/integrations/:id/test
 ```
 
 Platform-specific `config` objects are documented in each section below.
 
----
-
-## Device Control
-
-The Device Control prebuilt connects to [`mcp-device-server`](https://github.com/akshitsinha/mcp-device-server) — a Python MCP server that exposes locally attached peripherals (webcams, printers, microphones, speakers, displays) as MCP tools. No API keys required; the server auto-detects connected hardware.
-
-| Category | Tools |
-|----------|-------|
-| Camera | List cameras, get info, capture image, start/stop video recording |
-| Printer | List printers, print file, convert to PDF, list/cancel print jobs |
-| Audio | List input/output devices, start/stop microphone recording, play audio file |
-| Screen | List displays, take screenshot, start/stop screen recording |
-
-### Prerequisites
-
-```bash
-# uv (Python package manager)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# ffmpeg (camera and screen recording)
-brew install ffmpeg            # macOS
-sudo apt install ffmpeg        # Ubuntu/Debian
-sudo dnf install ffmpeg        # Fedora
-
-# PortAudio (audio recording/playback)
-brew install portaudio         # macOS
-sudo apt install portaudio19-dev  # Ubuntu/Debian
-sudo dnf install portaudio-devel  # Fedora
-```
-
-### Setup
-
-In the Dashboard, go to **Connections > MCP** tab, find **Device Control**, click **Connect**, review the prerequisite note, then click **Connect** again. The server starts via `uvx mcp-device-server` over stdio.
-
-Feature flags (`ENABLE_CAMERA`, `ENABLE_PRINTER`, `ENABLE_AUDIO`, `ENABLE_SCREEN`) can be set in your shell environment to restrict categories (all enabled by default).
+> **Webhook endpoints need a secret, not a sign-in.** The proof is the signature or the secret token that the platform sends. Set the same secret in the platform and as `webhookSecret` in the `config` of the integration (`secret` for the generic Webhook). Without one the gateway answers `503`, and with a wrong one `401`. A delivery that arrives a second time is acknowledged but not processed again. The body can have at most 1 MB.
 
 ---
 
@@ -167,7 +167,7 @@ The CLI integration represents the built-in REST API interface as a dashboard-vi
 1. Create a bot via [@BotFather](https://t.me/BotFather) and copy the token
 
 ```json
-{ "platform": "telegram", "config": { "botToken": "123456:ABC-DEF..." } }
+{ "platform": "telegram", "config": { "botToken": "123456:ABC-DEF...", "allowedSenders": "123456789" } }
 ```
 
 **Commands**: `/start` (welcome), `/help` (commands), `/status` (agent status)
@@ -186,14 +186,13 @@ The CLI integration represents the built-in REST API interface as a dashboard-vi
 }
 ```
 
-**Slash commands**: `/ask <question>`, `/status`, `/help`
+**Slash commands**: `/ask <question>`, `/status`, `/help`, `/feedback`
 
 ## Slack
 
-1. Create a Slack app at [api.slack.com](https://api.slack.com/apps)
-2. Enable **Socket Mode** and generate an app-level token (`xapp-...`)
-3. Add bot token scopes: `chat:write`, `app_mentions:read`, `im:history`
-4. Install to workspace and copy the bot token (`xoxb-...`)
+1. Create a Slack app [from a manifest](https://api.slack.com/apps?new_app=1) with the manifest below. For an app that exists, edit it under **App Manifest** in the app settings and reinstall the app when Slack asks for it
+2. Under **Basic Information > App-Level Tokens**, generate a token with the scope `connections:write` (`xapp-...`)
+3. Install the app and copy the bot token (`xoxb-...`)
 
 ```json
 {
@@ -202,14 +201,86 @@ The CLI integration represents the built-in REST API interface as a dashboard-vi
 }
 ```
 
-**Slash commands** (register in Slack app settings): `/secureyeoman <message>`, `/secureyeoman-status`
+**App manifest** ([format](https://docs.slack.dev/reference/app-manifest)): change the display name as you like, but not the commands, the function's name `friday_process` or the names of its inputs, because the integration listens for exactly these.
+
+```json
+{
+  "_metadata": { "major_version": 1 },
+  "display_information": { "name": "FRIDAY" },
+  "features": {
+    "bot_user": { "display_name": "FRIDAY" },
+    "slash_commands": [
+      { "command": "/friday", "description": "Send a message", "usage_hint": "<message>" },
+      { "command": "/friday-status", "description": "Show the connection status" },
+      { "command": "/friday-modal", "description": "Describe a task in a dialog" }
+    ]
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": [
+        "app_mentions:read",
+        "channels:history",
+        "chat:write",
+        "commands",
+        "files:read",
+        "groups:history",
+        "im:history",
+        "mpim:history"
+      ]
+    }
+  },
+  "settings": {
+    "org_deploy_enabled": true,
+    "socket_mode_enabled": true,
+    "function_runtime": "remote",
+    "interactivity": { "is_enabled": true },
+    "event_subscriptions": {
+      "bot_events": [
+        "app_mention",
+        "function_executed",
+        "message.channels",
+        "message.groups",
+        "message.im",
+        "message.mpim"
+      ]
+    }
+  },
+  "functions": {
+    "friday_process": {
+      "title": "Process a task",
+      "description": "Hands a task to the agent",
+      "input_parameters": {
+        "task": {
+          "type": "string",
+          "title": "Task",
+          "description": "What the agent should do",
+          "is_required": true,
+          "name": "task"
+        },
+        "channel": {
+          "type": "slack#/types/channel_id",
+          "title": "Channel",
+          "description": "Where the answer goes",
+          "is_required": false,
+          "name": "channel"
+        }
+      },
+      "output_parameters": {}
+    }
+  }
+}
+```
+
+**Slash commands**: `/friday <message>`, `/friday-status`, `/friday-modal`
+
+**Workflow Builder**: the function `friday_process` appears as a step of the app, with the input `task` and the optional input `channel`. The answer goes to that channel, and nowhere without one. The step ends as soon as the task has been handed over and has no output. Slack requires `org_deploy_enabled` for an app with functions, does not offer custom steps on the Free plan, and in an Enterprise organization the app has to be installed for the organization and added to a workspace ([details](https://docs.slack.dev/workflows/workflow-steps)). Slack retired the older "steps from apps" on September 26, 2024: a workflow that used one needs this step instead.
+
+To leave out the Workflow Builder step, remove `functions`, `function_runtime`, `org_deploy_enabled` and the event `function_executed`.
 
 ## GitHub
 
 1. Generate a [Personal Access Token](https://github.com/settings/tokens) with `repo` scope
-2. Create a webhook: repo Settings > Webhooks
-3. URL: `https://your-domain/api/v1/webhooks/github/:integrationId`, Content-Type: `application/json`
-4. Select events: Push, Pull requests, Issues, Issue comments
+2. Choose a webhook secret. The gateway does not start the integration without one
 
 ```json
 {
@@ -218,21 +289,27 @@ The CLI integration represents the built-in REST API interface as a dashboard-vi
 }
 ```
 
-**Supported events**: `push`, `pull_request`, `issues`, `issue_comment`
-
 **chatId format**: `owner/repo/issues/123` or `owner/repo/pulls/456`
+
+To receive events, add a webhook to the repository (Settings > Webhooks) with the address `https://your-secureyeoman.example.com/api/v1/webhooks/github/<integration-id>`, the content type `application/json` and the same secret.
+
+> To start a workflow from a GitHub event, use the [CI/CD webhooks](cicd-integration.md#webhook-setup-inbound-events).
 
 ## Gmail
 
 Gmail uses OAuth2 for secure access. SecureYeoman polls via the Gmail History API and sends via the Gmail REST API.
 
+### Sign-in with Google (gateway only)
+1. Open `/api/v1/auth/oauth/gmail` of the gateway in the browser. The dashboard has no button for it
+2. Grant the permissions. The account then appears under **Connections > Integrations > OAuth**
+
+This is enough for the `gmail_*` tools, see [Gmail & Twitter MCP Tools](gmail-twitter-mcp.md). To receive messages, create the integration through the API, see [API Setup](#api-setup).
+
 ### Dashboard Setup
-1. **Dashboard > Connections > Email** tab > **Connect with Google**
-2. Grant permissions, configure display name, read/send toggles, label filter
-3. Click **Finish Setup**
+**Connections > Integrations > Email** > **Connect Gmail** asks for an access token. This works with `sy-core`. The gateway does not start the integration, because it needs a refresh token too.
 
 ### Config Options
-- `enableRead` — Poll inbox (default: on)
+- `enableRead` — Poll inbox (default: off)
 - `enableSend` — Allow sending (default: off)
 - `labelFilter` — `all`, `label` (existing), or `custom` (auto-created)
 - `labelName` — Label name when using `label` or `custom` filter
@@ -247,9 +324,9 @@ GMAIL_OAUTH_CLIENT_SECRET=<YOUR_GOOGLE_CLIENT_SECRET>
 
 > **Docker users:** Pass `--env-file` when starting the stack so these values are picked up for variable substitution:
 > ```bash
-> docker compose --env-file .env --profile dev up -d
+> docker compose --env-file .env.dev --profile dev up -d
 > ```
-> Without `--env-file`, the compose file's `${GMAIL_OAUTH_CLIENT_ID:-}` entries resolve to empty. See [Troubleshooting](../troubleshooting.md#oauth--docker-issues).
+> Without `--env-file`, the compose file's `${GMAIL_OAUTH_CLIENT_ID:-}` entries resolve to empty. See [Troubleshooting](../../troubleshooting.md#oauth--docker-issues).
 
 ### API Setup
 ```json
@@ -272,7 +349,7 @@ Rate limit: 2 msg/s
 Connects to any standard IMAP/SMTP mail server (ProtonMail Bridge, Outlook, Yahoo, Fastmail, self-hosted). Uses IMAP IDLE for real-time notifications with fallback polling. Outbound via SMTP/nodemailer.
 
 ### Dashboard Setup
-1. **Dashboard > Connections > Email** tab > **Connect** on Email (IMAP/SMTP)
+1. **Dashboard > Connections > Integrations > Email** tab > **Connect** on Email (IMAP/SMTP), gateway only
 2. Select a provider preset or use Custom
 3. Fill in IMAP/SMTP host, port, username, password, TLS settings
 4. Click **Connect**
@@ -302,7 +379,7 @@ Connects to any standard IMAP/SMTP mail server (ProtonMail Bridge, Outlook, Yaho
 | `username` | string | *(required)* | Login username (usually email address) |
 | `password` | string | *(required)* | Login password or app-specific password |
 | `fromAddress` | string | *(username)* | Sender address for outbound mail |
-| `enableRead` | boolean | `true` | Poll IMAP for new messages |
+| `enableRead` | boolean | `false` (on in the dashboard) | Poll IMAP for new messages |
 | `enableSend` | boolean | `false` | Allow sending via SMTP |
 | `mailbox` | string | `INBOX` | IMAP mailbox to monitor |
 | `pollIntervalMs` | number | `30000` | Fallback polling interval (ms) |
@@ -386,11 +463,11 @@ Launch Bridge, sign in, and note the generated credentials (not your Proton pass
 ```
 
 - `spaceId` (optional) — Default space to post messages to
-- Features: text messages, card messages with buttons, thread replies
+- Sends text messages and card messages. It does not receive messages
 
 ## Webhook
 
-Generic HTTP bridge for external services. Outbound messages POSTed to a configurable URL; inbound via dedicated endpoint with optional HMAC-SHA256 verification.
+Generic HTTP bridge for external services. Outbound messages POSTed to a configurable URL; inbound via dedicated endpoint with HMAC-SHA256 verification.
 
 ```json
 {
@@ -400,7 +477,7 @@ Generic HTTP bridge for external services. Outbound messages POSTed to a configu
 ```
 
 - `webhookUrl` (optional) — URL to POST outbound messages
-- `secret` (optional) — HMAC-SHA256 shared secret
+- `secret` — HMAC-SHA256 shared secret. Inbound webhooks need it; without one, outbound messages are not signed
 
 ### Inbound Webhooks
 ```
@@ -409,6 +486,7 @@ POST /api/v1/webhooks/custom/:integrationId
 
 ```json
 {
+  "id": "build-42",
   "senderId": "external-system",
   "senderName": "CI Pipeline",
   "chatId": "channel-1",
@@ -417,7 +495,7 @@ POST /api/v1/webhooks/custom/:integrationId
 }
 ```
 
-If a `secret` is configured, include `X-Webhook-Signature: sha256=<hex digest>`.
+Send `X-Webhook-Signature: sha256=<hex digest>`, the HMAC-SHA256 of the body as sent with the `secret`. `id` is optional: with one, a message that is sent again is not processed a second time.
 
 ### Outbound Messages
 POSTed to `webhookUrl`:
@@ -473,7 +551,7 @@ Rate limit: 30 msg/s
 - **Outbound**: Creates events via Quick Add API (natural language)
 - Rate limit: 10 req/s
 
-> **Docker users:** See the [Gmail Prerequisites note](#prerequisites-1) — the same `--env-file` requirement applies.
+> **Docker users:** See the [Gmail Prerequisites note](#prerequisites) — the same `--env-file` requirement applies.
 
 ## Notion
 
@@ -555,86 +633,11 @@ Rate limit: 30 msg/s
 
 ---
 
-## Home Assistant (MCP)
+## MCP servers of others
 
-Home Assistant ships a native MCP server since version 2025.2. Connect via **Connections > MCP** tab.
+The **MCP** tab of the Connections page lists entries for Home Assistant, Coolify (MetaMCP), Device Control, ElevenLabs, Meilisearch, Qdrant, Linear and others, and has a form for your own.
 
-### Dashboard Setup
-1. Find **Home Assistant** under Featured MCP Servers
-2. Enter your HA URL (e.g. `https://homeassistant.local:8123`)
-3. Generate a Long-Lived Access Token: HA Profile > Security > Create Token
-4. Paste token and click **Connect**
-
-### Home Assistant Setup
-1. Settings > Devices & Services > Add **Model Context Protocol Server**
-2. Expose entities via Settings > Voice assistants > Expose entities — only exposed entities appear as MCP tools
-
-### Manual API Setup
-```bash
-curl -X POST http://localhost:18789/api/v1/mcp/servers \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "Home Assistant",
-    "transport": "streamable-http",
-    "url": "https://homeassistant.local:8123/api/mcp",
-    "env": { "HA_TOKEN": "your-long-lived-token" },
-    "enabled": true
-  }'
-```
-
----
-
-## Coolify — MetaMCP (MCP)
-
-[MetaMCP](https://github.com/metatool-ai/metamcp) is an MCP aggregator that groups multiple MCP servers behind a single HTTP endpoint.
-
-1. Deploy MetaMCP on Coolify from the service catalog
-2. Note the endpoint URL and generate an API key
-3. **Connections > MCP** tab > **Coolify (MetaMCP)** > enter URL + API key > **Connect**
-
-Provides a single MCP connection proxying all servers configured in MetaMCP.
-
----
-
-## Meilisearch (MCP)
-
-Fast, self-hostable hybrid search engine (BM25 + vector). Uses the official `meilisearch-mcp` Python package.
-
-> **Prerequisite**: Install `uv`: `curl -LsSf https://astral.sh/uv/install.sh | sh`
-
-1. Start Meilisearch: `docker run -p 7700:7700 getmeili/meilisearch`
-2. **Connections > MCP** tab > **Meilisearch** > enter URL + Master Key > **Connect**
-
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `MEILI_HTTP_ADDR` | `http://localhost:7700` | Meilisearch instance URL |
-| `MEILI_MASTER_KEY` | *(optional for local)* | Required for remote/production |
-
-**Tools**: index management, document CRUD, search (standard, multi, facet), settings.
-
-**vs Brain module**: Brain is semantic memory with LLM consolidation (pure vector). Meilisearch is for application search with hybrid BM25 + vector, typo tolerance, facets, multi-language.
-
----
-
-## Qdrant (MCP)
-
-High-performance vector database. Uses the official `mcp-server-qdrant` Python package.
-
-> **Prerequisite**: Install `uv`: `curl -LsSf https://astral.sh/uv/install.sh | sh`
-
-1. Start Qdrant: `docker run -p 6333:6333 qdrant/qdrant`
-2. **Connections > MCP** tab > **Qdrant** > enter URL, API key, collection name > **Connect**
-
-| Env var | Default | Description |
-|---------|---------|-------------|
-| `QDRANT_URL` | `http://localhost:6333` | Qdrant instance URL |
-| `QDRANT_API_KEY` | *(optional)* | Required for Qdrant Cloud |
-| `COLLECTION_NAME` | *(required)* | Default search collection |
-
-**Tools**: `qdrant-store` (store with embeddings), `qdrant-find` (semantic search), filtered queries by payload.
-
-**vs Brain module**: Brain is managed agent memory with automated consolidation/decay. Qdrant MCP queries your own application collections not managed by SecureYeoman.
+> Connecting one only stores its address or command and its settings. Neither server starts such an MCP server or asks it for its tools, so chat does not get them. To use such a server today, connect it to another MCP client.
 
 ---
 
@@ -649,7 +652,7 @@ MCP_ALLOWED_PATHS=/path/to/your/ObsidianVault
 
 **Tools**: `fs_read`, `fs_write`, `fs_list`, `fs_search`
 
-Combine with the Brain module for richer recall: ingest vault content via `knowledge_store` and query with `knowledge_search` / `memory_recall`.
+For chat, also turn on **Filesystem** for the MCP server and for the personality. To let the assistant recall notes without reading files, store them with `knowledge_store` and query with `knowledge_search`.
 
 ---
 
@@ -673,17 +676,22 @@ DELETE /api/v1/integrations/:id
 ```
 POST /api/v1/integrations/:id/start
 POST /api/v1/integrations/:id/stop
+POST /api/v1/integrations/:id/test
+POST /api/v1/integrations/:id/reload     # gateway only
 ```
 
 ### Messages
 ```
-GET  /api/v1/integrations/:id/messages
+GET  /api/v1/integrations/:id/messages     # gateway only
 POST /api/v1/integrations/:id/messages
 ```
 
-### Webhooks
+### Webhooks (gateway only)
 ```
 POST /api/v1/webhooks/github/:id
+POST /api/v1/webhooks/gitlab/:id
+POST /api/v1/webhooks/jira/:id
+POST /api/v1/webhooks/azure/:id
 POST /api/v1/webhooks/custom/:id
 ```
 
@@ -691,27 +699,27 @@ POST /api/v1/webhooks/custom/:id
 
 ## MCP Service (`@secureyeoman/mcp`)
 
-The MCP service is a standalone MCP server exposing SecureYeoman's capabilities as MCP tools, resources, and prompts. Supports Claude Desktop (stdio), browser clients (SSE), and API access (Streamable HTTP).
+The MCP service is a standalone MCP server exposing SecureYeoman's capabilities as MCP tools, resources, and prompts. Supports Claude Desktop (stdio) and API access (Streamable HTTP at `/mcp/v1`).
 
 ### Prerequisites
 - A running SecureYeoman core instance
 
 ### Quick Start
 
-The MCP service authenticates to core via an auto-provisioned API key (`sck_…` prefix). On startup, MCP polls core's localhost-only bootstrap endpoint (`GET /api/v1/internal/mcp-bootstrap`) with retries until the key is available. No shared secrets or manual token setup needed.
+The MCP service signs in to core with `MCP_CORE_API_KEY`, a key of at least 32 characters that you give to both services. Docker Compose generates one on first boot and shares it. Without Compose, generate one with `openssl rand -hex 32` and set the same value for core and for the MCP service, which does not start without it or with a shorter one.
 
 ```bash
 # Local development
 npm run dev:mcp
 
-# Docker (core + MCP)
-docker compose --env-file .env --profile mcp up
-
 # Docker (core + dashboard + MCP)
-docker compose --env-file .env --profile full up
+docker compose --env-file .env.dev --profile dev up -d
+
+# Docker (MCP only, for a core that already runs)
+docker compose --env-file .env.dev --profile mcp up -d
 ```
 
-> In Docker, `MCP_CORE_URL` is automatically set to `http://core:18789`. Do not override in `.env`.
+> In Docker, `MCP_CORE_URL` is automatically set to `http://sy-core:18789`. Do not override it in `.env.dev`.
 
 **Claude Desktop** (`~/.config/claude/claude_desktop_config.json`):
 
@@ -720,10 +728,11 @@ docker compose --env-file .env --profile full up
   "mcpServers": {
     "secureyeoman": {
       "command": "node",
-      "args": ["/path/to/secureyeoman/packages/mcp/dist/cli.js", "--transport", "stdio"],
+      "args": ["/path/to/secureyeoman/packages/mcp/dist/cli.js"],
       "env": {
+        "MCP_TRANSPORT": "stdio",
         "MCP_CORE_URL": "http://127.0.0.1:18789",
-        "SECUREYEOMAN_TOKEN_SECRET": "<your-token-secret>"
+        "MCP_CORE_API_KEY": "<the same key as core>"
       }
     }
   }
@@ -733,7 +742,7 @@ docker compose --env-file .env --profile full up
 ### Verify
 
 ```bash
-curl http://localhost:3001/dashboard                                    # Server status
+curl http://localhost:3001/health                                       # MCP service
 curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers  # Core registration
 ```
 
@@ -744,11 +753,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers
 | `MCP_ENABLED` | `true` | Master kill switch |
 | `MCP_PORT` | `3001` | HTTP server port |
 | `MCP_HOST` | `127.0.0.1` | Bind address |
-| `MCP_TRANSPORT` | `streamable-http` | Transport: `stdio`, `sse`, `streamable-http` |
+| `MCP_TRANSPORT` | `streamable-http` | Transport: `stdio`, `streamable-http` |
 | `MCP_AUTO_REGISTER` | `true` | Auto-register with core on startup |
 | `MCP_CORE_URL` | `http://127.0.0.1:18789` | Core gateway URL |
-| `SECUREYEOMAN_TOKEN_SECRET` | *(required)* | Shared JWT secret |
-| `MCP_EXPOSE_FILESYSTEM` | `false` | Enable filesystem tools (admin-only) |
+| `MCP_CORE_API_KEY` | *(required)* | Key to sign in to core with; the same value there, at least 32 characters |
+| `MCP_EXPOSE_FILESYSTEM` | `false` | Enable filesystem tools |
 | `MCP_ALLOWED_PATHS` | *(empty)* | Comma-separated allowed fs paths |
 | `MCP_RATE_LIMIT_PER_TOOL` | `30` | Max tool calls/second/tool |
 | `MCP_LOG_LEVEL` | `info` | Log level |
@@ -761,9 +770,13 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers
 | **Tasks** | `task_create`, `task_list`, `task_get`, `task_cancel` | Create and manage agent tasks |
 | **System** | `system_health`, `system_metrics`, `system_config` | Monitor system health and configuration |
 | **Integrations** | `integration_list`, `integration_send`, `integration_status` | Manage platform integrations |
-| **Soul** | `personality_get`, `personality_switch`, `skill_list`, `skill_execute` | Interact with personality and skills |
+| **Soul** | `personality_get`, `personality_switch`, `skill_list` | Read and switch personalities, list skills |
 | **Audit** | `audit_query`, `audit_verify`, `audit_stats` | Query and verify the audit chain |
-| **Filesystem** | `fs_read`, `fs_write`, `fs_list`, `fs_search` | File operations (opt-in, admin-only, path-restricted) |
+| **Filesystem** | `fs_read`, `fs_write`, `fs_list`, `fs_search` | File operations (opt-in, path-restricted) |
+
+These are the basic tools; [Tool guides](../tools/README.md) and the guides next to this one describe more.
+
+> The MCP service signs in to core with few rights: brain, soul, integrations and MCP. Core refuses its requests for tasks, for metrics, for the audit log, and for switching the personality, so `task_*`, `system_metrics`, `audit_*`, `personality_switch` and the `secureyeoman://audit/…` resources fail.
 
 ### Available Resources
 
@@ -777,6 +790,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers
 | `secureyeoman://audit/recent` | Recent audit log entries |
 | `secureyeoman://audit/stats` | Audit statistics |
 
+`secureyeoman://personality/{id}` needs `sy-core`: the gateway has no route for a single personality.
+
 ### Available Prompts
 
 | Prompt | Description |
@@ -788,11 +803,10 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers
 
 ### Security
 
-- All tool calls authenticated via core's `POST /api/v1/auth/verify` JWT validation
-- RBAC permissions enforced per-tool using the same model as core API endpoints
-- Every tool call logged to the audit chain
+- The service has core check the token of every caller (`POST /api/v1/auth/verify`): it must be valid and give the right to execute MCP tools (`mcp:execute`)
+- Every tool call is reported to the audit log of core. The gateway refuses these records; the MCP service then writes a line to its own log. `sy-core` stores them
 - Tool outputs passed through a secret-redactor (strips tokens, keys, passwords)
-- Filesystem tools disabled by default; require `admin` role + explicit path allowlist
+- Filesystem tools disabled by default; require an explicit path allowlist
 - Input validation detects SQL injection, command injection, XSS, and template injection
 - Rate limiting applied per-tool (default: 30 calls/second)
 
@@ -801,10 +815,10 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers
 **MCP service can't connect to core:**
 - Verify core is running: `curl http://localhost:18789/health`
 - Check `MCP_CORE_URL` matches core's actual address
-- In Docker, use `http://core:18789` (not `localhost`)
+- In Docker, use `http://sy-core:18789` (not `localhost`)
 
 **Authentication failures:**
-- Ensure `SECUREYEOMAN_TOKEN_SECRET` matches core's value
+- Ensure `MCP_CORE_API_KEY` has the same value for core and for the MCP service, and at least 32 characters
 
 **Auto-registration not working:**
 - Set `MCP_AUTO_REGISTER=true` (default)
@@ -812,4 +826,3 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:18789/api/v1/mcp/servers
 
 **Filesystem tools not available:**
 - Set `MCP_EXPOSE_FILESYSTEM=true` and `MCP_ALLOWED_PATHS=/path/one,/path/two`
-- Requires `admin` role on the authenticating token

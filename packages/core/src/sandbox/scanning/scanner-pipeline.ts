@@ -140,11 +140,25 @@ export class ScannerPipeline {
             }
           }
         }
-        // Rejected scanners are silently skipped (logged upstream)
+      }
+
+      // What a scanner that failed would have found is not known: no findings is not a pass then
+      const failed = results.filter((result) => result.status === 'rejected');
+      if (failed.length > 0 && !this.config.policy.failOpen) {
+        allFindings.push({
+          id: randomUUID(),
+          scanner: 'scanner-pipeline',
+          severity: 'high',
+          category: 'scan_error',
+          message: `Scanner error: ${failed.map((result) => String(result.reason)).join('; ')}`,
+        });
       }
 
       const worst = worstSeverity(allFindings);
       let verdict = severityToVerdict(worst, allFindings.length, this.config);
+      if (failed.length > 0 && !this.config.policy.failOpen && verdict !== 'block') {
+        verdict = 'quarantine';
+      }
       const scanDurationMs = Date.now() - startTime;
 
       // Run threat classifier if available and there are findings

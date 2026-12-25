@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import { registerAuthRoutes } from './auth-routes.js';
 import { AuthError } from '../security/auth.js';
 import type { AuthService } from '../security/auth.js';
-import type { RBAC } from '../security/rbac.js';
+import { RBAC } from '../security/rbac.js';
 import type { RateLimiterLike } from '../security/rate-limiter.js';
 
 // ── Mock data ────────────────────────────────────────────────────────
@@ -54,6 +54,7 @@ function makeMockAuthService(overrides?: Partial<AuthService>): AuthService {
     ]),
     validateToken: vi.fn().mockResolvedValue(AUTH_USER),
     revokeApiKey: vi.fn().mockResolvedValue(true),
+    revokeApiKeysOf: vi.fn().mockResolvedValue(2),
     ...overrides,
   } as unknown as AuthService;
 }
@@ -80,23 +81,23 @@ function makeMockRateLimiter(): RateLimiterLike {
 function buildApp(
   authOverrides?: Partial<AuthService>,
   rbacOverrides?: Partial<RBAC>,
-  withAuthUser = true
+  authUser: object | false = AUTH_USER
 ) {
   const app = Fastify();
 
   // Decorate request with authUser for routes that require authentication
   app.decorateRequest('authUser', null);
 
-  if (withAuthUser) {
+  if (authUser) {
     app.addHook('preHandler', async (request) => {
-      (request as any).authUser = AUTH_USER;
+      (request as any).authUser = authUser;
     });
   }
 
   registerAuthRoutes(app, {
     authService: makeMockAuthService(authOverrides),
     rateLimiter: makeMockRateLimiter(),
-    rbac: makeMockRBAC(rbacOverrides),
+    rbac: rbacOverrides instanceof RBAC ? rbacOverrides : makeMockRBAC(rbacOverrides),
   });
 
   return app;
@@ -293,15 +294,18 @@ describe('POST /api/v1/auth/verify', () => {
     expect(res.json().valid).toBe(true);
   });
 
-  it('returns valid: false for invalid token', async () => {
-    const app = buildApp({ validateToken: vi.fn().mockRejectedValue(new Error('invalid')) });
+  it('does not call a token invalid when the database did not answer', async () => {
+    const app = buildApp({
+      validateToken: vi.fn().mockRejectedValue(new Error('connection refused')),
+      validateApiKey: vi.fn().mockRejectedValue(new AuthError('Invalid API key', 401)),
+    });
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/verify',
-      payload: { token: 'bad-token' },
+      payload: { token: 'good-token' },
     });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().valid).toBe(false);
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).not.toHaveProperty('valid');
   });
 
   it('returns 400 when token missing', async () => {
@@ -331,8 +335,8 @@ describe('POST /api/v1/auth/verify', () => {
 
   it('returns valid: false when both JWT and API key validation fail', async () => {
     const app = buildApp({
-      validateToken: vi.fn().mockRejectedValue(new Error('not a jwt')),
-      validateApiKey: vi.fn().mockRejectedValue(new Error('invalid api key')),
+      validateToken: vi.fn().mockRejectedValue(new AuthError('Invalid token', 401)),
+      validateApiKey: vi.fn().mockRejectedValue(new AuthError('Invalid API key', 401)),
     });
     const res = await app.inject({
       method: 'POST',
@@ -341,6 +345,35 @@ describe('POST /api/v1/auth/verify', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().valid).toBe(false);
+  });
+});
+
+describe('POST /api/v1/auth/verify with a permission to check', () => {
+  const ask = async (role: string, payload: Record<string, string>) => {
+    const user = { ...AUTH_USER, role: role as typeof AUTH_USER.role };
+    const rbac = new RBAC();
+    const app = buildApp(
+      { validateToken: vi.fn().mockResolvedValue(user) },
+      { checkPermission: rbac.checkPermission.bind(rbac) }
+    );
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/verify',
+      payload: { token: 'valid-token', ...payload },
+    });
+    return res.json();
+  };
+
+  it('says whether the role may run tools, which the MCP service asks', async () => {
+    const execute = { resource: 'mcp', action: 'execute' };
+    expect(await ask('admin', execute)).toMatchObject({ valid: true, authorized: true });
+    expect(await ask('service', execute)).toMatchObject({ valid: true, authorized: true });
+    expect(await ask('viewer', execute)).toMatchObject({ valid: true, authorized: false });
+  });
+
+  it('says nothing on permissions when it is not asked', async () => {
+    expect(await ask('admin', {})).not.toHaveProperty('authorized');
+    expect(await ask('admin', { resource: 'mcp' })).not.toHaveProperty('authorized');
   });
 });
 
@@ -379,17 +412,66 @@ describe('GET /api/v1/auth/roles', () => {
 });
 
 describe('POST /api/v1/auth/roles', () => {
-  it('creates a role and returns 201', async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/auth/roles',
-      payload: {
-        name: 'customrole',
-        permissions: [{ resource: 'chat', actions: ['read'] }],
-      },
-    });
-    expect(res.statusCode).toBe(201);
+  const create = (payload: object, rbac = new RBAC()) =>
+    buildApp(undefined, rbac).inject({ method: 'POST', url: '/api/v1/auth/roles', payload });
+
+  it('creates a role from what the dashboard sends and from what the CLI sends', async () => {
+    const both = [
+      [
+        { resource: 'chat', action: 'read' },
+        { resource: 'chat', action: 'write' },
+        { resource: 'tasks', action: 'read' },
+      ],
+      [
+        { resource: 'chat', actions: ['read', 'write'] },
+        { resource: 'tasks', actions: ['read'] },
+      ],
+    ];
+    for (const permissions of both) {
+      const rbac = new RBAC();
+      const res = await create({ name: 'Support Team', permissions }, rbac);
+      expect(res.statusCode).toBe(201);
+      expect(res.json().role).toMatchObject({
+        id: 'role_support_team',
+        isBuiltin: false,
+        permissions: both[0],
+      });
+      const may = (resource: string, action: string) =>
+        rbac.checkPermission('support_team', { resource, action }).granted;
+      expect(may('chat', 'write')).toBe(true);
+      expect(may('tasks', 'write')).toBe(false);
+    }
+  });
+
+  it('refuses the name of a built-in role, which it would replace', async () => {
+    const rbac = new RBAC();
+    for (const name of ['Viewer', 'viewer', 'role_viewer', 'Service', 'Capture Operator']) {
+      const res = await create({ name, permissions: [{ resource: '*', action: '*' }] }, rbac);
+      expect(res.statusCode).toBe(403);
+    }
+    expect(rbac.checkPermission('viewer', { resource: 'auth', action: 'write' }).granted).toBe(
+      false
+    );
+  });
+
+  it('answers 409 for a role that exists', async () => {
+    const rbac = new RBAC();
+    const role = { name: 'Support', permissions: [{ resource: 'chat', action: 'read' }] };
+    expect((await create(role, rbac)).statusCode).toBe(201);
+    expect((await create(role, rbac)).statusCode).toBe(409);
+  });
+
+  it('lets nobody but an administrator change roles and who has them', async () => {
+    const app = buildApp(undefined, undefined, { ...AUTH_USER, role: 'operator' });
+    for (const [method, url, payload] of [
+      ['POST', '/api/v1/auth/roles', { name: 'x', permissions: [] }],
+      ['PUT', '/api/v1/auth/roles/role_custom', { name: 'x' }],
+      ['DELETE', '/api/v1/auth/roles/role_custom', undefined],
+      ['POST', '/api/v1/auth/assignments', { userId: 'u', roleId: 'role_custom' }],
+      ['DELETE', '/api/v1/auth/assignments/u', undefined],
+    ] as const) {
+      expect((await app.inject({ method, url, payload })).statusCode, url).toBe(403);
+    }
   });
 
   it('returns 400 when name missing', async () => {
@@ -487,6 +569,22 @@ describe('POST /api/v1/auth/assignments', () => {
     expect(res.statusCode).toBe(201);
   });
 
+  it('assigns a role that is given by its name', async () => {
+    const assignUserRole = vi.fn().mockResolvedValue(undefined);
+    const app = buildApp(undefined, {
+      getRole: vi.fn().mockReturnValue({ id: 'role_viewer', name: 'Viewer', permissions: [] }),
+      assignUserRole,
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/assignments',
+      payload: { userId: 'user-1', roleId: 'viewer' },
+    });
+    expect(res.statusCode).toBe(201);
+    expect(res.json().assignment.roleId).toBe('role_viewer');
+    expect(assignUserRole).toHaveBeenCalledWith('user-1', 'role_viewer', expect.any(String));
+  });
+
   it('returns 400 when userId missing', async () => {
     const app = buildApp();
     const res = await app.inject({
@@ -516,6 +614,8 @@ describe('DELETE /api/v1/auth/assignments/:userId', () => {
       url: '/api/v1/auth/assignments/user-1',
     });
     expect(res.statusCode).toBe(200);
+    // Keys that the user has made with the role go with it
+    expect(res.json().revokedKeys).toBe(2);
   });
 
   it('returns 404 when no assignment found', async () => {

@@ -1,30 +1,13 @@
 /**
- * GpuStatusPanel — Displays GPU devices, local models, and routing policy.
+ * GpuStatusPanel — Displays GPU devices and local models.
  *
- * Shows detected GPUs with VRAM usage bars, locally available models with
- * capabilities, and the privacy routing policy selector.
+ * Shows detected GPUs with VRAM usage bars and locally available models with
+ * capabilities.
  */
 
-import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Cpu, HardDrive, Shield, RefreshCw, Wifi, WifiOff, ChevronDown } from 'lucide-react';
+import { Cpu, HardDrive, RefreshCw, Wifi, WifiOff } from 'lucide-react';
 import * as api from '../api/client';
-
-type RoutingPolicy = 'auto' | 'local-preferred' | 'local-only' | 'cloud-only';
-
-const POLICY_LABELS: Record<RoutingPolicy, string> = {
-  auto: 'Auto (smart routing)',
-  'local-preferred': 'Prefer Local',
-  'local-only': 'Local Only',
-  'cloud-only': 'Cloud Only',
-};
-
-const POLICY_DESCRIPTIONS: Record<RoutingPolicy, string> = {
-  auto: 'Route to local GPU when capable, fall back to cloud',
-  'local-preferred': 'Always prefer local models when available',
-  'local-only': 'Never send data to cloud providers',
-  'cloud-only': 'Always use cloud providers',
-};
 
 function VramBar({ used, total }: { used: number; total: number }) {
   // Missing or zero totals (unknown device memory) render no bar rather than NaN%.
@@ -67,20 +50,25 @@ function CapabilityBadge({ cap }: { cap: string }) {
 export default function GpuStatusPanel() {
   const queryClient = useQueryClient();
 
-  const { data: gpu, isLoading: gpuLoading } = useQuery({
+  const {
+    data: gpu,
+    isLoading: gpuLoading,
+    error: gpuError,
+  } = useQuery({
     queryKey: ['gpu-status'],
     queryFn: () => api.fetchGpuStatus(),
     refetchInterval: 30_000,
   });
 
-  const { data: localModels, isLoading: modelsLoading } = useQuery({
+  const {
+    data: localModels,
+    isLoading: modelsLoading,
+    error: modelsError,
+  } = useQuery({
     queryKey: ['local-models'],
     queryFn: () => api.fetchLocalModels(),
     refetchInterval: 60_000,
   });
-
-  const [routingPolicy, setRoutingPolicy] = useState<RoutingPolicy>('auto');
-  const [policyOpen, setPolicyOpen] = useState(false);
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: ['gpu-status'] });
@@ -121,7 +109,11 @@ export default function GpuStatusPanel() {
         <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
           GPU Devices
         </h4>
-        {!gpu?.available ? (
+        {gpuLoading ? null : gpuError ? (
+          <p role="alert" className="text-xs text-destructive py-2">
+            The GPUs could not be read: {gpuError.message}
+          </p>
+        ) : !gpu?.available ? (
           <div className="text-xs text-muted-foreground flex items-center gap-1.5 py-2">
             <WifiOff className="w-3.5 h-3.5" />
             No GPU detected
@@ -153,9 +145,13 @@ export default function GpuStatusPanel() {
       {/* Local Models */}
       <div className="space-y-2">
         <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-          Local Models ({models.length})
+          Local Models{localModels && ` (${models.length})`}
         </h4>
-        {models.length === 0 ? (
+        {modelsLoading ? null : modelsError ? (
+          <p role="alert" className="text-xs text-destructive py-2">
+            The local models could not be read: {modelsError.message}
+          </p>
+        ) : models.length === 0 ? (
           <div className="text-xs text-muted-foreground py-2">
             No local models detected. Install Ollama, LM Studio, or LocalAI.
           </div>
@@ -212,54 +208,6 @@ export default function GpuStatusPanel() {
             </span>
           )}
         </div>
-      </div>
-
-      {/* Routing Policy */}
-      <div className="space-y-2">
-        <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wider flex items-center gap-1">
-          <Shield className="w-3 h-3" />
-          Privacy Routing Policy
-        </h4>
-        <div className="relative">
-          <button
-            onClick={() => {
-              setPolicyOpen(!policyOpen);
-            }}
-            className="w-full flex items-center justify-between p-2 rounded-lg border border-border bg-card text-xs hover:bg-muted/50 transition-colors"
-          >
-            <span>{POLICY_LABELS[routingPolicy]}</span>
-            <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform ${policyOpen ? 'rotate-180' : ''}`}
-            />
-          </button>
-          {policyOpen && (
-            <div className="absolute z-10 w-full mt-1 rounded-lg border border-border bg-card shadow-lg">
-              {(Object.keys(POLICY_LABELS) as RoutingPolicy[]).map((policy) => (
-                <button
-                  key={policy}
-                  onClick={() => {
-                    setRoutingPolicy(policy);
-                    setPolicyOpen(false);
-                  }}
-                  className={`w-full text-left p-2 text-xs hover:bg-muted/50 first:rounded-t-lg last:rounded-b-lg ${
-                    policy === routingPolicy ? 'bg-primary/10 text-primary' : ''
-                  }`}
-                >
-                  <div className="font-medium">{POLICY_LABELS[policy]}</div>
-                  <div className="text-[10px] text-muted-foreground">
-                    {POLICY_DESCRIPTIONS[policy]}
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-        {gpu?.localInferenceViable && (
-          <div className="text-[10px] text-green-500 flex items-center gap-1">
-            <Shield className="w-3 h-3" />
-            Local inference available — sensitive content will be processed on-device
-          </div>
-        )}
       </div>
     </div>
   );

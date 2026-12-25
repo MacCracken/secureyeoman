@@ -1,12 +1,23 @@
-# Multi-Instance Federation Guide (Phase 79)
+# Multi-Instance Federation Guide
 
-Federation allows multiple SecureYeoman instances to share knowledge, marketplace skills, and personality configurations securely.
+Federation lets SecureYeoman instances share marketplace skills and personality configurations.
+
+| | TypeScript gateway | `sy-core` |
+|---|---|---|
+| Register, list and remove peers, check their health | Yes | Yes |
+| Check the health of all peers every 60 seconds | Yes | No, only on request |
+| Let a peer read the marketplace and search the knowledge base | Yes | No |
+| Browse a peer's marketplace and install skills | Yes, through the API | No |
+| Export a personality bundle | Yes, through the API | No |
+| Import a personality bundle | Yes | No, answers 501 |
+
+An instance that runs `sy-core` can be a peer of another one, but the two can only see whether the other is up.
 
 ## Concepts
 
 - **Peer**: another SecureYeoman instance you trust
 - **Shared Secret**: a random string (e.g. `openssl rand -hex 32`) agreed by both sides
-- **Feature Flags**: per-peer toggles for knowledge sharing, marketplace access, and personality bundle exchange
+- **Feature Flags**: per-peer switches for knowledge, marketplace and personalities. They say what the peer may do here: search the whole knowledge base, and read the whole marketplace. A new peer may do both until you switch it off; the peer then gets a 403. The switch for personalities has no effect, because no peer can fetch a personality
 
 ## Setting Up Federation
 
@@ -42,35 +53,37 @@ curl -X POST https://instance-b.example.com/api/v1/federation/peers \
   }'
 ```
 
-Both instances are now peers. The status will be checked every 60 seconds automatically.
+Both instances are now peers. The TypeScript gateway checks the status every 60 seconds. On `sy-core`, a peer is `unknown` until you check it:
+
+```bash
+curl -X POST https://instance-a.example.com/api/v1/federation/peers/<id>/health \
+  -H "Authorization: Bearer <your-jwt>"
+```
 
 ## Dashboard — Federation Tab
 
 In **Connections → Federation**:
 - View all peers with their status badges (online/offline/unknown) and last-seen time
 - **Add Peer** — enter URL, name, and shared secret
-- **Check Health** — manually trigger a health ping
-- **Browse Marketplace** — view a peer's published skills and install them locally
-- **Feature Toggles** — enable/disable knowledge, marketplace, or personality exchange per peer
-- **Personality Bundles** — export/import personalities as encrypted `.syi` files
+- **Check health** — manually trigger a health check
+- **Feature Sharing** — the feature flags of a peer, see [Concepts](#concepts)
+- **Bundles** — import a personality from an encrypted bundle (TypeScript gateway). The file picker shows files ending in `.bundle`, so rename an exported `.syi` file first
 
-## Federated Knowledge Search (MCP)
+## Marketplace of a Peer (TypeScript Gateway)
 
-The `knowledge_search` MCP tool now accepts an optional `instanceId` parameter:
+```bash
+# What a peer offers
+curl -H "Authorization: Bearer <jwt>" \
+  "https://instance-a.example.com/api/v1/federation/peers/<peer-id>/marketplace?query=git"
 
-```json
-{
-  "name": "knowledge_search",
-  "arguments": {
-    "query": "deployment best practices",
-    "instanceId": "peer-uuid-here"
-  }
-}
+# Install one of its skills here
+curl -X POST https://instance-a.example.com/api/v1/federation/peers/<peer-id>/marketplace/<skill-id>/install \
+  -H "Authorization: Bearer <jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"personalityId": "<optional personality id>"}'
 ```
 
-This searches the remote instance's knowledge base through the federation proxy.
-
-## Personality Bundles
+## Personality Bundles (TypeScript Gateway)
 
 Export a personality from Instance A:
 ```bash
@@ -91,11 +104,13 @@ curl -X POST https://instance-b.example.com/api/v1/federation/personalities/impo
   -d "{\"bundle\": \"${BUNDLE}\", \"passphrase\": \"my-strong-passphrase\", \"nameOverride\": \"Imported from A\"}"
 ```
 
-> **Note**: `integrationAccess` settings are automatically downgraded to `suggest` mode on import to prevent unintended write access.
+The bundle contains the personality and up to 500 knowledge entries, its own and the shared ones, so give the passphrase only to people who may read them. On the other instance the entries belong to the imported personality. Bundles that were exported with version 0.5.5 or earlier hold no usable knowledge. Skills are not part of a bundle.
+
+The personality arrives without the rights it had on the other instance. Its integrations are lowered to `suggest`; one without a list of integrations uses all of them, like every new personality. MCP servers and tools, creation rights, capabilities, the shared memory pool, proactive work and everything that loosens a guardrail or rate limit are switched off; switch on what it needs here.
 
 ## Security Notes
 
-- Shared secrets are stored AES-256-GCM encrypted at rest (HKDF-SHA256 key derivation)
-- SSRF protection blocks private/loopback addresses (RFC-1918, 127.x.x.x, etc.)
+- Shared secrets are stored AES-256-GCM encrypted at rest. The key is derived from the first token secret of the server, which is kept when that secret is [rotated](../security/secrets-management.md#secret-rotation-gateway)
+- Peer URLs with a private or loopback address (RFC-1918, 127.x.x.x, etc.) are refused. Host names are not resolved for this check
 - Peer-incoming routes only accept Bearer tokens matching a stored peer's shared secret hash
-- TLS is required for production peers (use `https://` URLs)
+- The shared secret is sent with every request to a peer. Use `https://` URLs; `http://` is accepted but sends it in the clear

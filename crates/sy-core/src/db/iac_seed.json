@@ -1,0 +1,152 @@
+[
+  {
+    "id": "builtin-aws-guardduty",
+    "name": "aws-guardduty-org",
+    "description": "Enable GuardDuty across AWS Organization with delegated admin",
+    "tool": "terraform",
+    "cloudProvider": "aws",
+    "category": "security",
+    "version": "1.0.0",
+    "files": [
+      {
+        "path": "main.tf",
+        "content": "resource \"aws_guardduty_detector\" \"primary\" {\n  enable = true\n\n  datasources {\n    s3_logs {\n      enable = true\n    }\n    kubernetes {\n      audit_logs {\n        enable = true\n      }\n    }\n    malware_protection {\n      scan_ec2_instance_with_findings {\n        ebs_volumes {\n          enable = true\n        }\n      }\n    }\n  }\n}\n\nresource \"aws_guardduty_organization_admin_account\" \"admin\" {\n  admin_account_id = var.security_account_id\n}\n\nresource \"aws_guardduty_organization_configuration\" \"org\" {\n  auto_enable_organization_members = \"ALL\"\n  detector_id                      = aws_guardduty_detector.primary.id\n}\n",
+        "sha256": "3fdd42a3b7189fb13558af9cfe90afc64f3c6dbf7ed93e4d3ef8638ebbd0db33"
+      },
+      {
+        "path": "variables.tf",
+        "content": "variable \"security_account_id\" {\n  description = \"AWS account ID for the delegated GuardDuty admin\"\n  type        = string\n}\n",
+        "sha256": "4cee018f73c03ea93b60b468aeca21b1537c46de0e6bb60423e324f97be6fa3e"
+      }
+    ],
+    "variables": [],
+    "tags": [
+      "builtin",
+      "sra",
+      "aws"
+    ],
+    "sraControlIds": [
+      "aws-sra-002"
+    ]
+  },
+  {
+    "id": "builtin-aws-cloudtrail",
+    "name": "aws-cloudtrail-org",
+    "description": "Organization-wide CloudTrail with centralized S3 logging",
+    "tool": "terraform",
+    "cloudProvider": "aws",
+    "category": "security",
+    "version": "1.0.0",
+    "files": [
+      {
+        "path": "main.tf",
+        "content": "resource \"aws_s3_bucket\" \"trail\" {\n  bucket = var.trail_bucket_name\n\n  tags = {\n    Purpose = \"CloudTrail organization trail\"\n  }\n}\n\nresource \"aws_s3_bucket_versioning\" \"trail\" {\n  bucket = aws_s3_bucket.trail.id\n  versioning_configuration {\n    status = \"Enabled\"\n  }\n}\n\nresource \"aws_s3_bucket_server_side_encryption_configuration\" \"trail\" {\n  bucket = aws_s3_bucket.trail.id\n  rule {\n    apply_server_side_encryption_by_default {\n      sse_algorithm     = \"aws:kms\"\n      kms_master_key_id = var.kms_key_arn\n    }\n  }\n}\n\nresource \"aws_cloudtrail\" \"org\" {\n  name                       = \"organization-trail\"\n  s3_bucket_name             = aws_s3_bucket.trail.id\n  is_organization_trail      = true\n  is_multi_region_trail      = true\n  enable_log_file_validation = true\n  kms_key_id                 = var.kms_key_arn\n\n  event_selector {\n    read_write_type           = \"All\"\n    include_management_events = true\n  }\n}\n",
+        "sha256": "24958bd506682fcc04c8f4cdc31d0665c16a44c499535f009631d7c5fdaa2bcf"
+      },
+      {
+        "path": "variables.tf",
+        "content": "variable \"trail_bucket_name\" {\n  description = \"S3 bucket name for CloudTrail logs\"\n  type        = string\n}\n\nvariable \"kms_key_arn\" {\n  description = \"KMS key ARN for CloudTrail encryption\"\n  type        = string\n}\n",
+        "sha256": "263e6f53d941fe8e929fada5aefa665d31645db7cd023bbb227cfeea79e810ba"
+      }
+    ],
+    "variables": [],
+    "tags": [
+      "builtin",
+      "sra",
+      "aws"
+    ],
+    "sraControlIds": [
+      "aws-sra-003"
+    ]
+  },
+  {
+    "id": "builtin-aws-config",
+    "name": "aws-config-org",
+    "description": "AWS Config with organization-level compliance rules",
+    "tool": "terraform",
+    "cloudProvider": "aws",
+    "category": "security",
+    "version": "1.0.0",
+    "files": [
+      {
+        "path": "main.tf",
+        "content": "resource \"aws_config_configuration_recorder\" \"main\" {\n  name     = \"default\"\n  role_arn = aws_iam_role.config.arn\n\n  recording_group {\n    all_supported                 = true\n    include_global_resource_types = true\n  }\n}\n\nresource \"aws_config_delivery_channel\" \"main\" {\n  name           = \"default\"\n  s3_bucket_name = var.config_bucket_name\n\n  snapshot_delivery_properties {\n    delivery_frequency = \"TwentyFour_Hours\"\n  }\n}\n\nresource \"aws_config_configuration_recorder_status\" \"main\" {\n  name       = aws_config_configuration_recorder.main.name\n  is_enabled = true\n}\n\nresource \"aws_config_config_rule\" \"encrypted_volumes\" {\n  name = \"encrypted-volumes\"\n  source {\n    owner             = \"AWS\"\n    source_identifier = \"ENCRYPTED_VOLUMES\"\n  }\n}\n\nresource \"aws_config_config_rule\" \"root_mfa\" {\n  name = \"root-account-mfa-enabled\"\n  source {\n    owner             = \"AWS\"\n    source_identifier = \"ROOT_ACCOUNT_MFA_ENABLED\"\n  }\n}\n",
+        "sha256": "65902a37da0f4f5e30b59a73762a62b46808ce3e0730bb6feea0232409b2d4ec"
+      },
+      {
+        "path": "variables.tf",
+        "content": "variable \"config_bucket_name\" {\n  description = \"S3 bucket for AWS Config delivery\"\n  type        = string\n}\n",
+        "sha256": "e96b7bd2918d73eeedccfd0fc39be5b8277d20e64142706ff2fe20188046ee7b"
+      }
+    ],
+    "variables": [],
+    "tags": [
+      "builtin",
+      "sra",
+      "aws"
+    ],
+    "sraControlIds": [
+      "aws-sra-004"
+    ]
+  },
+  {
+    "id": "builtin-azure-security-center",
+    "name": "azure-defender",
+    "description": "Enable Microsoft Defender for Cloud across subscriptions",
+    "tool": "terraform",
+    "cloudProvider": "azure",
+    "category": "security",
+    "version": "1.0.0",
+    "files": [
+      {
+        "path": "main.tf",
+        "content": "resource \"azurerm_security_center_subscription_pricing\" \"servers\" {\n  tier          = \"Standard\"\n  resource_type = \"VirtualMachines\"\n}\n\nresource \"azurerm_security_center_subscription_pricing\" \"storage\" {\n  tier          = \"Standard\"\n  resource_type = \"StorageAccounts\"\n}\n\nresource \"azurerm_security_center_subscription_pricing\" \"sql\" {\n  tier          = \"Standard\"\n  resource_type = \"SqlServers\"\n}\n\nresource \"azurerm_security_center_subscription_pricing\" \"keyvault\" {\n  tier          = \"Standard\"\n  resource_type = \"KeyVaults\"\n}\n\nresource \"azurerm_security_center_auto_provisioning\" \"auto\" {\n  auto_provision = \"On\"\n}\n\nresource \"azurerm_security_center_contact\" \"contact\" {\n  email               = var.security_contact_email\n  phone               = var.security_contact_phone\n  alert_notifications = true\n  alerts_to_admins    = true\n}\n",
+        "sha256": "bed439a47fd7aaced093a2fa1b052caf1932e18413705a41c11039d1d799f9eb"
+      },
+      {
+        "path": "variables.tf",
+        "content": "variable \"security_contact_email\" {\n  description = \"Security contact email for Defender alerts\"\n  type        = string\n}\n\nvariable \"security_contact_phone\" {\n  description = \"Security contact phone number\"\n  type        = string\n  default     = \"\"\n}\n",
+        "sha256": "afeef354ba1971064373fe77243470d42fcb08c5946f0f3d6df84b4874361b75"
+      }
+    ],
+    "variables": [],
+    "tags": [
+      "builtin",
+      "sra",
+      "azure"
+    ],
+    "sraControlIds": [
+      "mcra-001"
+    ]
+  },
+  {
+    "id": "builtin-gcp-org-policy",
+    "name": "gcp-org-policies",
+    "description": "GCP organization policies for security baseline",
+    "tool": "terraform",
+    "cloudProvider": "gcp",
+    "category": "security",
+    "version": "1.0.0",
+    "files": [
+      {
+        "path": "main.tf",
+        "content": "resource \"google_organization_policy\" \"disable_sa_key_creation\" {\n  org_id     = var.org_id\n  constraint = \"iam.disableServiceAccountKeyCreation\"\n\n  boolean_policy {\n    enforced = true\n  }\n}\n\nresource \"google_organization_policy\" \"uniform_bucket_access\" {\n  org_id     = var.org_id\n  constraint = \"storage.uniformBucketLevelAccess\"\n\n  boolean_policy {\n    enforced = true\n  }\n}\n\nresource \"google_organization_policy\" \"require_os_login\" {\n  org_id     = var.org_id\n  constraint = \"compute.requireOsLogin\"\n\n  boolean_policy {\n    enforced = true\n  }\n}\n\nresource \"google_project_service\" \"security_center\" {\n  project = var.project_id\n  service = \"securitycenter.googleapis.com\"\n}\n",
+        "sha256": "bd884f9da341c1b021b32bdc76d6fd47947c1594bc16f1642c64e2657f6cabef"
+      },
+      {
+        "path": "variables.tf",
+        "content": "variable \"org_id\" {\n  description = \"GCP organization ID\"\n  type        = string\n}\n\nvariable \"project_id\" {\n  description = \"GCP project ID for Security Command Center\"\n  type        = string\n}\n",
+        "sha256": "5e2ee2e3ae3371f58f1ebb9e28213788f946824c4a4d5ef1c241f1e5ecf93f51"
+      }
+    ],
+    "variables": [],
+    "tags": [
+      "builtin",
+      "sra",
+      "gcp"
+    ],
+    "sraControlIds": [
+      "cisa-zta-001"
+    ]
+  }
+]

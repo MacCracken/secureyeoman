@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { X, ZoomIn, ZoomOut, Download, Maximize2 } from 'lucide-react';
 
 export interface ImagePreviewProps {

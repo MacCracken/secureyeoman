@@ -113,15 +113,19 @@ export class VideoStreamManager {
   private readonly logger: SecureLogger;
   private readonly agnosBridge: AgnosVideoBridge | null;
   private readonly visionAnalyzer: VisionAnalyzer | null;
+  private readonly onSession: SessionCallback | null;
 
   constructor(opts: {
     logger: SecureLogger;
     agnosBridge?: AgnosVideoBridge | null;
     visionAnalyzer?: VisionAnalyzer | null;
+    /** Called when any session starts or stops */
+    onSession?: SessionCallback;
   }) {
     this.logger = opts.logger;
     this.agnosBridge = opts.agnosBridge ?? null;
     this.visionAnalyzer = opts.visionAnalyzer ?? null;
+    this.onSession = opts.onSession ?? null;
   }
 
   // ── Session lifecycle ──────────────────────────────────────────────────
@@ -195,14 +199,8 @@ export class VideoStreamManager {
       'Video stream session started'
     );
 
-    // Notify subscribers
-    for (const cb of sessionSubscribers) {
-      try {
-        cb({ type: 'session_started', session });
-      } catch {
-        /* swallow */
-      }
-    }
+    // Nobody can have subscribed to this session yet
+    this.onSession?.({ type: 'session_started', session });
 
     return session;
   }
@@ -241,6 +239,7 @@ export class VideoStreamManager {
         /* swallow */
       }
     }
+    this.onSession?.({ type: 'session_stopped', session: entry.session });
 
     this.sessions.delete(sessionId);
     this.logger.info(

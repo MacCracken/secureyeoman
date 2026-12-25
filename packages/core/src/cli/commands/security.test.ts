@@ -56,6 +56,13 @@ function makeDockerFailure(code: number, stderr = 'docker error') {
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
+/** What execFile reports when it kills docker because the time is up. */
+function makeDockerTimeout() {
+  return (_cmd: string, _args: string[], _opts: unknown, cb: (...args: unknown[]) => void) => {
+    cb(Object.assign(new Error('Command failed: docker'), { killed: true, code: null }), '', '');
+  };
+}
+
 describe('security command', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -120,6 +127,42 @@ describe('security command', () => {
       expect(getStdout()).toContain('already exists');
     });
 
+    it.each([
+      ['an error without the word "Error"', makeDockerFailure(1, 'manifest unknown'), 'manifest'],
+      ['a timeout', makeDockerTimeout(), 'Command failed'],
+    ])('stops when the pull ends with %s', async (_, pull, reason) => {
+      const execFile = await getExecFileMock();
+      execFile
+        .mockImplementationOnce(makeDockerSuccess('1.2.3')) // docker info
+        .mockImplementationOnce(makeDockerFailure(1)) // docker inspect (not found)
+        .mockImplementationOnce(pull as never) // docker pull
+        .mockImplementation(makeDockerSuccess(''));
+
+      const { stdout, stderr, getStdout, getStderr } = createStreams();
+      const code = await securityCommand.run({ argv: ['setup'], stdout, stderr });
+      expect(code).toBe(1);
+      expect(getStderr()).toContain('Pull failed');
+      expect(getStderr()).toContain(reason);
+      expect(getStdout()).not.toContain('Image pulled');
+    });
+
+    it('does not report a tool installation that ran out of time as complete', async () => {
+      const execFile = await getExecFileMock();
+      execFile
+        .mockImplementationOnce(makeDockerSuccess('1.2.3')) // docker info
+        .mockImplementationOnce(makeDockerFailure(1)) // docker inspect (not found)
+        .mockImplementationOnce(makeDockerSuccess('')) // docker pull
+        .mockImplementationOnce(makeDockerSuccess('container-id')) // docker run
+        .mockImplementationOnce(makeDockerSuccess('')) // apt-get update
+        .mockImplementationOnce(makeDockerTimeout() as never); // apt-get install
+
+      const { stdout, stderr, getStdout, getStderr } = createStreams();
+      const code = await securityCommand.run({ argv: ['setup'], stdout, stderr });
+      expect(code).toBe(1);
+      expect(getStderr()).toContain('Tool installation failed');
+      expect(getStdout()).not.toContain('Setup complete');
+    });
+
     it('outputs config snippet on successful setup', async () => {
       const execFile = await getExecFileMock();
       execFile
@@ -170,12 +213,25 @@ describe('security command', () => {
     it('fails when container is not running', async () => {
       const execFile = await getExecFileMock();
       // docker inspect runs, container exists but not running
-      execFile.mockImplementationOnce(makeDockerSuccess('false')); // inspect Running=false
+      execFile
+        .mockImplementationOnce(makeDockerSuccess('false')) // inspect Running=false
+        .mockImplementationOnce(makeDockerSuccess('1.2.3')); // docker info
 
       const { stdout, stderr, getStderr } = createStreams();
       const code = await securityCommand.run({ argv: ['update'], stdout, stderr });
       expect(code).toBe(1);
       expect(getStderr()).toContain('not running');
+    });
+
+    it('does not send the user to setup when docker cannot be asked', async () => {
+      const execFile = await getExecFileMock();
+      execFile.mockImplementation(makeDockerFailure(1, 'Cannot connect to the Docker daemon'));
+
+      const { stdout, stderr, getStderr } = createStreams();
+      const code = await securityCommand.run({ argv: ['update'], stdout, stderr });
+      expect(code).toBe(1);
+      expect(getStderr()).toContain('Docker is not available');
+      expect(getStderr()).not.toContain('Run setup first');
     });
 
     it('upgrades packages when container is running', async () => {
@@ -196,12 +252,25 @@ describe('security command', () => {
   describe('status', () => {
     it('shows not found when container does not exist', async () => {
       const execFile = await getExecFileMock();
-      execFile.mockImplementationOnce(makeDockerFailure(1)); // docker inspect fails
+      execFile
+        .mockImplementationOnce(makeDockerFailure(1)) // docker inspect fails
+        .mockImplementationOnce(makeDockerSuccess('1.2.3')); // docker info
 
       const { stdout, stderr, getStdout } = createStreams();
       const code = await securityCommand.run({ argv: ['status'], stdout, stderr });
       expect(code).toBe(0);
       expect(getStdout()).toContain('not found');
+    });
+
+    it('fails when docker cannot be asked', async () => {
+      const execFile = await getExecFileMock();
+      execFile.mockImplementation(makeDockerFailure(1, 'Cannot connect to the Docker daemon'));
+
+      const { stdout, stderr, getStdout, getStderr } = createStreams();
+      const code = await securityCommand.run({ argv: ['status'], stdout, stderr });
+      expect(code).toBe(1);
+      expect(getStderr()).toContain('Docker is not available');
+      expect(getStdout()).toBe('');
     });
 
     it('shows running state and config vars when container is running', async () => {
@@ -222,7 +291,9 @@ describe('security command', () => {
 
     it('--json outputs structured JSON when container not found', async () => {
       const execFile = await getExecFileMock();
-      execFile.mockImplementationOnce(makeDockerFailure(1)); // docker inspect fails
+      execFile
+        .mockImplementationOnce(makeDockerFailure(1)) // docker inspect fails
+        .mockImplementationOnce(makeDockerSuccess('1.2.3')); // docker info
 
       const { stdout, stderr, getStdout } = createStreams();
       const code = await securityCommand.run({ argv: ['status', '--json'], stdout, stderr });

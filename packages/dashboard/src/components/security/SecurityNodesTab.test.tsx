@@ -106,6 +106,22 @@ describe('NodeDetailsTab', () => {
     });
   });
 
+  it.each([
+    ['could not be read', () => Promise.reject(new Error('Database unavailable'))],
+    ['was not verified yet', () => Promise.resolve({ totalEntries: 5, chainValid: null })],
+  ])('shows an unknown audit chain when it %s', async (_case, answer) => {
+    mockFetchAuditStats.mockImplementation(answer);
+    const user = userEvent.setup();
+    renderTab();
+    await user.click(await screen.findByText('Audit Chain'));
+    await user.click(screen.getByText('Postgres'));
+    await waitFor(() => {
+      expect(screen.getAllByText('Unknown')).toHaveLength(2);
+    });
+    expect(screen.queryByText('Valid')).not.toBeInTheDocument();
+    expect(screen.queryByText('Invalid')).not.toBeInTheDocument();
+  });
+
   it('shows warning for high memory usage', async () => {
     mockFetchMetrics.mockResolvedValue({
       tasks: { queueDepth: 0, successRate: 1, failureRate: 0 },
@@ -116,7 +132,7 @@ describe('NodeDetailsTab', () => {
     await waitFor(() => {
       expect(screen.getByText('Memory')).toBeInTheDocument();
     });
-    const warnings = screen.getAllByText('Warning');
+    const warnings = await screen.findAllByText('Warning');
     expect(warnings.length).toBeGreaterThanOrEqual(1);
   });
 

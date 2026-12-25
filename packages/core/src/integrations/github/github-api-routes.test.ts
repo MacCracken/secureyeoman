@@ -349,34 +349,32 @@ describe('GitHub API Routes', () => {
     const syncBody = { base: 'main' };
     const syncUrl = '/api/v1/github/repos/myuser/my-fork/sync-fork';
 
-    it('returns 201 with merge commit in auto mode when a merge is performed', async () => {
-      const svc = mockOAuthTokenService();
-      const sm = mockSoulManager('auto');
-      const app = await buildApp(svc, sm);
-      vi.stubGlobal(
-        'fetch',
-        mockFetch({ sha: 'abc123', commit: { message: 'Merge upstream' } }, 201)
-      );
+    it('merges the upstream branch of the same name in auto mode', async () => {
+      const app = await buildApp(mockOAuthTokenService(), mockSoulManager('auto'));
+      const merged = { message: 'Successfully fetched', merge_type: 'fast-forward' };
+      const fetchMock = mockFetch(merged, 200);
+      vi.stubGlobal('fetch', fetchMock);
       const res = await app.inject({ method: 'POST', url: syncUrl, payload: syncBody });
-      expect(res.statusCode).toBe(201);
-      expect(res.json().sha).toBe('abc123');
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(merged);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe('https://api.github.com/repos/myuser/my-fork/merge-upstream');
+      expect(JSON.parse(init.body as string)).toEqual({ branch: 'main' });
     });
 
-    it('returns 204 in auto mode when the branch is already up-to-date', async () => {
-      const svc = mockOAuthTokenService();
-      const sm = mockSoulManager('auto');
-      const app = await buildApp(svc, sm);
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          status: 204,
-          json: () => Promise.resolve(null),
-          text: () => Promise.resolve(''),
-        })
-      );
-      const res = await app.inject({ method: 'POST', url: syncUrl, payload: syncBody });
-      expect(res.statusCode).toBe(204);
+    it('refuses a head or a commit message, which GitHub cannot honour', async () => {
+      const app = await buildApp(mockOAuthTokenService(), mockSoulManager('auto'));
+      const fetchMock = mockFetch({}, 200);
+      vi.stubGlobal('fetch', fetchMock);
+      for (const extra of [{ head: 'upstream:main' }, { commit_message: 'sync' }]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: syncUrl,
+          payload: { ...syncBody, ...extra },
+        });
+        expect(res.statusCode).toBe(400);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it('returns preview JSON in draft mode without syncing', async () => {
@@ -386,13 +384,12 @@ describe('GitHub API Routes', () => {
       const res = await app.inject({
         method: 'POST',
         url: syncUrl,
-        payload: { base: 'main', head: 'upstream:main' },
+        payload: syncBody,
       });
       expect(res.statusCode).toBe(200);
       const body = res.json();
       expect(body.preview).toBe(true);
       expect(body.base).toBe('main');
-      expect(body.head).toBe('upstream:main');
     });
 
     it('returns 403 in suggest mode', async () => {
@@ -408,23 +405,6 @@ describe('GitHub API Routes', () => {
       const app = await buildApp(mockOAuthTokenService({ noTokens: true }));
       const res = await app.inject({ method: 'POST', url: syncUrl, payload: syncBody });
       expect(res.statusCode).toBe(401);
-    });
-
-    it('passes optional head and commit_message to GitHub API', async () => {
-      const svc = mockOAuthTokenService();
-      const sm = mockSoulManager('auto');
-      const app = await buildApp(svc, sm);
-      const fetchMock = mockFetch({ sha: 'def456' }, 201);
-      vi.stubGlobal('fetch', fetchMock);
-      await app.inject({
-        method: 'POST',
-        url: syncUrl,
-        payload: { base: 'main', head: 'upstream:main', commit_message: 'sync with upstream' },
-      });
-      const callBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string);
-      expect(callBody.base).toBe('main');
-      expect(callBody.head).toBe('upstream:main');
-      expect(callBody.commit_message).toBe('sync with upstream');
     });
   });
 

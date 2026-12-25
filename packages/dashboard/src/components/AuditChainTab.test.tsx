@@ -1,12 +1,11 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuditChainTab } from './AuditChainTab';
 
 vi.mock('../api/client', () => ({
   fetchAuditStats: vi.fn(),
-  repairAuditChain: vi.fn(),
 }));
 
 import * as api from '../api/client';
@@ -15,11 +14,12 @@ function renderTab() {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(
+  render(
     <QueryClientProvider client={qc}>
       <AuditChainTab />
     </QueryClientProvider>
   );
+  return qc;
 }
 
 describe('AuditChainTab', () => {
@@ -72,7 +72,7 @@ describe('AuditChainTab', () => {
     expect(screen.getByText('Loading audit stats...')).toBeInTheDocument();
   });
 
-  it('should show Invalid chain with repair button', async () => {
+  it('shows what is wrong with an invalid chain, and offers no repair', async () => {
     vi.mocked(api.fetchAuditStats).mockResolvedValue({
       chainValid: false,
       totalEntries: 500,
@@ -87,28 +87,36 @@ describe('AuditChainTab', () => {
     expect(screen.getByText('Chain integrity failure detected')).toBeInTheDocument();
     expect(screen.getByText('Hash mismatch at entry 42')).toBeInTheDocument();
     expect(screen.getByText(/First broken entry: entry-42-abc/)).toBeInTheDocument();
-    expect(screen.getByText('Repair Chain')).toBeInTheDocument();
+    expect(screen.getByText(/The chain cannot be repaired/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
   });
 
-  it('should call repairAuditChain on Repair click', async () => {
-    vi.mocked(api.fetchAuditStats).mockResolvedValue({
-      chainValid: false,
-      totalEntries: 500,
-    } as never);
-    vi.mocked(api.repairAuditChain).mockResolvedValue({
-      repairedCount: 5,
-      entriesTotal: 500,
-    } as never);
-
+  it('does not call a chain valid or broken when its status could not be read', async () => {
+    vi.mocked(api.fetchAuditStats).mockRejectedValue(new Error('Database unavailable'));
     renderTab();
-    await waitFor(() => {
-      expect(screen.getByText('Repair Chain')).toBeInTheDocument();
-    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(/unknown.*Database unavailable/);
+    expect(screen.queryByText('Valid')).not.toBeInTheDocument();
+    expect(screen.queryByText('Invalid')).not.toBeInTheDocument();
+  });
 
-    fireEvent.click(screen.getByText('Repair Chain'));
+  it('does not go on calling a chain valid that cannot be read any more', async () => {
+    const qc = renderTab();
+    expect(await screen.findByText('Valid')).toBeInTheDocument();
+    vi.mocked(api.fetchAuditStats).mockRejectedValue(new Error('Database unavailable'));
+    await act(() => qc.invalidateQueries());
+    expect(await screen.findByRole('alert')).toHaveTextContent(/unknown.*Database unavailable/);
+    expect(screen.queryByText('Valid')).not.toBeInTheDocument();
+  });
 
-    await waitFor(() => {
-      expect(api.repairAuditChain).toHaveBeenCalled();
+  it('shows a chain that was not verified yet as unknown', async () => {
+    vi.mocked(api.fetchAuditStats).mockResolvedValue({
+      chainValid: null,
+      totalEntries: 7,
+      dbSizeEstimateMb: null,
     });
+    renderTab();
+    expect(await screen.findByText(/Unknown/)).toBeInTheDocument();
+    expect(screen.getByText('7')).toBeInTheDocument();
+    expect(screen.queryByText('Chain integrity failure detected')).not.toBeInTheDocument();
   });
 });

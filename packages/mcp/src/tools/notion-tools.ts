@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { registerApiProxyTool } from './tool-utils.js';
+import { registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerNotionTools(
   server: McpServer,
@@ -50,7 +50,7 @@ export function registerNotionTools(
     inputSchema: {
       pageId: z.string().describe('Notion page ID (UUID)'),
     },
-    buildPath: (args) => `/api/v1/integrations/notion/pages/${args.pageId}`,
+    buildPath: (args) => `/api/v1/integrations/notion/pages/${pathSegment(args.pageId)}`,
   });
 
   // ── notion_create_page ─────────────────────────────────────
@@ -83,7 +83,7 @@ export function registerNotionTools(
       properties: z.string().describe('Page properties to update as a JSON object string'),
     },
     method: 'put',
-    buildPath: (args) => `/api/v1/integrations/notion/pages/${args.pageId}`,
+    buildPath: (args) => `/api/v1/integrations/notion/pages/${pathSegment(args.pageId)}`,
     buildBody: (args) => ({
       pageId: args.pageId,
       properties: JSON.parse(args.properties as string),
@@ -98,7 +98,7 @@ export function registerNotionTools(
     inputSchema: {
       pageId: z.string().describe('Notion page ID (UUID)'),
     },
-    buildPath: (args) => `/api/v1/integrations/notion/pages/${args.pageId}/blocks`,
+    buildPath: (args) => `/api/v1/integrations/notion/pages/${pathSegment(args.pageId)}/blocks`,
   });
 
   // ── notion_append_blocks ───────────────────────────────────
@@ -110,7 +110,7 @@ export function registerNotionTools(
       children: z.string().describe('JSON array of Notion block objects to append'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/integrations/notion/pages/${args.pageId}/blocks`,
+    buildPath: (args) => `/api/v1/integrations/notion/pages/${pathSegment(args.pageId)}/blocks`,
     buildBody: (args) => ({
       pageId: args.pageId,
       children: JSON.parse(args.children as string),
@@ -135,7 +135,8 @@ export function registerNotionTools(
         .describe('Number of results to return (default 25)'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/integrations/notion/databases/${args.databaseId}/query`,
+    buildPath: (args) =>
+      `/api/v1/integrations/notion/databases/${pathSegment(args.databaseId)}/query`,
     buildBody: (args) => ({
       databaseId: args.databaseId,
       filter: args.filter ? JSON.parse(args.filter as string) : undefined,

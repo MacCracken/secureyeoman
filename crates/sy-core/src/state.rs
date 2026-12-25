@@ -2,30 +2,26 @@
 
 use crate::types::CoreConfig;
 use sqlx::PgPool;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 use crate::auth::jwt::JwtConfig;
 use crate::auth::middleware::{AuthContext, AuthMethod};
 use crate::auth::oidc::OidcRuntime;
+use crate::auth::principal::Refusal;
 use crate::brain::embedding::{
     EmbeddingProvider, NoopEmbeddingProvider, OllamaEmbeddingProvider, OpenAiEmbeddingProvider,
 };
 use crate::brain::manager::{BrainConfig, BrainManager};
 use crate::brain::pg_vector::{DynVectorStore, PgVectorStore};
-use crate::integrations::github::GitHubClient;
-use crate::integrations::gmail::GmailClient;
-use crate::integrations::google_calendar::GoogleCalendarClient;
-use crate::integrations::jira::JiraClient;
-use crate::integrations::linear::LinearClient;
-use crate::integrations::notion::NotionClient;
-use crate::integrations::todoist::TodoistClient;
-use crate::integrations::twitter::TwitterClient;
 use crate::middleware::backpressure::BackpressureState;
 use crate::middleware::fingerprinting::FingerprintState;
 use crate::middleware::ip_reputation::IpReputationState;
+use crate::middleware::request_stats::RequestStats;
 use crate::privacy::ClassificationEngine;
+use crate::types::config::env_value;
 use webauthn_rs::Webauthn;
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration};
 
@@ -97,10 +93,26 @@ pub struct BridgeEvent {
     pub source: String,
 }
 
+/// How long an answer to "is the database up" is reused. The probes that ask
+/// are unauthenticated and must not be able to tie up the pool.
+const DB_CHECK_TTL: Duration = Duration::from_secs(3);
+/// Longest wait for a connection and a trivial query together.
+const DB_CHECK_TIMEOUT: Duration = Duration::from_millis(1500);
+
 struct AppStateInner {
     pub config: CoreConfig,
     pub jwt_config: JwtConfig,
+    /// SHA-256 of the MCP service's API key, if one is configured.
+    mcp_key_hash: Option<String>,
     pub db_pool: Option<PgPool>,
+    /// The deployment names a database, so its absence is a fault.
+    pub db_expected: bool,
+    /// When the database was last asked whether it is up, and the answer.
+    db_check: tokio::sync::Mutex<Option<(Instant, bool)>>,
+    /// Counted at the edge of the server, reported by `/metrics`.
+    pub request_stats: RequestStats,
+    /// The built dashboard to serve, if this install has one.
+    pub dashboard_dist: Option<PathBuf>,
     pub started_at: Instant,
     pub version: String,
     pub allow_remote_access: bool,
@@ -127,6 +139,8 @@ struct AppStateInner {
     /// OIDC SSO runtime — `Some` only when `OIDC_*` env vars are configured.
     pub oidc: Option<Arc<OidcRuntime>>,
     pub bridge_tx: broadcast::Sender<BridgeEvent>,
+    /// The texts being edited over `/ws/collab`.
+    collab_rooms: crate::routes::ws_collab::Rooms,
     /// The persistent audit chain (set with the database).
     pub audit: Option<Arc<crate::audit::AuditTrail>>,
     /// The background audit writer's queue, started by the first event.
@@ -134,14 +148,6 @@ struct AppStateInner {
     /// Events dropped because the writer's queue was full.
     audit_dropped: std::sync::atomic::AtomicU64,
     pub brain: Option<Arc<DynBrainManager>>,
-    pub github_client: Option<Arc<GitHubClient>>,
-    pub gmail_client: Option<Arc<GmailClient>>,
-    pub google_calendar_client: Option<Arc<GoogleCalendarClient>>,
-    pub jira_client: Option<Arc<JiraClient>>,
-    pub linear_client: Option<Arc<LinearClient>>,
-    pub notion_client: Option<Arc<NotionClient>>,
-    pub todoist_client: Option<Arc<TodoistClient>>,
-    pub twitter_client: Option<Arc<TwitterClient>>,
 }
 
 /// The well-known development JWT secret that must never sign tokens in an
@@ -173,12 +179,35 @@ fn previous_jwt_secret(current: &str) -> Option<String> {
     Some(previous)
 }
 
+/// The user the MCP service acts as.
+pub const MCP_SERVICE_USER: &str = "mcp-service";
+
+/// The hash of the MCP service's API key, `MCP_CORE_API_KEY`. The key is the
+/// operator's: the same value is set for this server and for the MCP service.
+/// One that is short enough to guess is not accepted.
+fn mcp_service_key_hash() -> Option<String> {
+    let key = std::env::var("MCP_CORE_API_KEY").ok()?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if key.len() < MIN_MCP_KEY_BYTES {
+        tracing::warn!(
+            "MCP_CORE_API_KEY is too weak (need >= {MIN_MCP_KEY_BYTES} bytes); ignoring it, so the \
+             MCP service cannot sign in with it. Generate one with: openssl rand -hex 32"
+        );
+        return None;
+    }
+    Some(crate::crypto::sha256(key.as_bytes()))
+}
+
+const MIN_MCP_KEY_BYTES: usize = 32;
+
 /// Generate a cryptographically-random ephemeral JWT secret (48 bytes, base64).
 fn generate_ephemeral_secret() -> String {
     use base64::Engine;
-    use rand::RngCore;
     let mut bytes = [0u8; 48];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes)
 }
 
@@ -211,9 +240,9 @@ fn build_webauthn() -> Webauthn {
     use webauthn_rs::WebauthnBuilder;
     use webauthn_rs::prelude::Url;
 
-    let rp_id = std::env::var("SECUREYEOMAN_RP_ID").unwrap_or_else(|_| "localhost".to_string());
-    let rp_origin_str = std::env::var("SECUREYEOMAN_RP_ORIGIN")
-        .unwrap_or_else(|_| "http://localhost:18789".to_string());
+    let rp_id = env_value("SECUREYEOMAN_RP_ID").unwrap_or_else(|| "localhost".to_string());
+    let rp_origin_str =
+        env_value("SECUREYEOMAN_RP_ORIGIN").unwrap_or_else(|| "http://localhost:18789".to_string());
 
     let built = Url::parse(&rp_origin_str).ok().and_then(|origin| {
         WebauthnBuilder::new(&rp_id, &origin)
@@ -264,16 +293,16 @@ impl AppState {
         // env secret is absent or weak we synthesize a random ephemeral secret
         // (tokens then don't survive a restart). main() additionally REFUSES to
         // boot exposed (non-loopback / remote-access) without a strong secret.
-        let jwt_secret = match std::env::var("SECUREYEOMAN_JWT_SECRET") {
-            Ok(s) if is_strong_jwt_secret(&s) => s,
-            Ok(_) => {
+        let jwt_secret = match env_value("SECUREYEOMAN_JWT_SECRET") {
+            Some(s) if is_strong_jwt_secret(&s) => s,
+            Some(_) => {
                 tracing::warn!(
                     "SECUREYEOMAN_JWT_SECRET is too weak (need >= 32 bytes and not the dev \
                      placeholder); using a random ephemeral secret for this run"
                 );
                 generate_ephemeral_secret()
             }
-            Err(_) => {
+            None => {
                 tracing::warn!(
                     "SECUREYEOMAN_JWT_SECRET not set; using a random ephemeral secret for this \
                      run — issued tokens will not survive a restart. Set SECUREYEOMAN_JWT_SECRET \
@@ -290,65 +319,20 @@ impl AppState {
             ..Default::default()
         };
 
-        let (bridge_tx, _) = broadcast::channel(1024);
-
-        // Initialize integration clients from environment variables.
-        // These don't require a database connection.
-        let github_client = std::env::var("GITHUB_TOKEN").ok().map(|token| {
-            tracing::info!("GitHub integration client initialized from GITHUB_TOKEN");
-            Arc::new(GitHubClient::new(token))
-        });
-
-        let jira_client = match (
-            std::env::var("JIRA_BASE_URL"),
-            std::env::var("JIRA_EMAIL"),
-            std::env::var("JIRA_API_TOKEN"),
-        ) {
-            (Ok(base_url), Ok(email), Ok(api_token)) => {
-                tracing::info!("Jira integration client initialized from env vars");
-                Some(Arc::new(JiraClient::new(base_url, email, api_token)))
-            }
-            _ => None,
-        };
-
-        let notion_client = std::env::var("NOTION_API_KEY").ok().map(|token| {
-            tracing::info!("Notion integration client initialized from NOTION_API_KEY");
-            Arc::new(NotionClient::new(token))
-        });
-
-        let todoist_client = std::env::var("TODOIST_API_KEY").ok().map(|token| {
-            tracing::info!("Todoist integration client initialized from TODOIST_API_KEY");
-            Arc::new(TodoistClient::new(token))
-        });
-
-        let gmail_client = std::env::var("GMAIL_OAUTH_TOKEN").ok().map(|token| {
-            tracing::info!("Gmail integration client initialized from GMAIL_OAUTH_TOKEN");
-            Arc::new(GmailClient::new(token))
-        });
-
-        let google_calendar_client =
-            std::env::var("GOOGLE_CALENDAR_OAUTH_TOKEN").ok().map(|token| {
-                tracing::info!(
-                    "Google Calendar integration client initialized from GOOGLE_CALENDAR_OAUTH_TOKEN"
-                );
-                Arc::new(GoogleCalendarClient::new(token))
-            });
-
-        let twitter_client = std::env::var("TWITTER_BEARER_TOKEN").ok().map(|token| {
-            tracing::info!("Twitter integration client initialized from TWITTER_BEARER_TOKEN");
-            Arc::new(TwitterClient::new(token))
-        });
-
-        let linear_client = std::env::var("LINEAR_API_KEY").ok().map(|key| {
-            tracing::info!("Linear integration client initialized from LINEAR_API_KEY");
-            Arc::new(LinearClient::new(key))
-        });
+        // The channel keeps this many of the latest events for its slowest
+        // reader, and an event can be a video frame.
+        let (bridge_tx, _) = broadcast::channel(256);
 
         Self {
             inner: Arc::new(AppStateInner {
+                db_expected: config.database_configured(),
                 config,
                 jwt_config,
+                mcp_key_hash: mcp_service_key_hash(),
                 db_pool: None,
+                db_check: tokio::sync::Mutex::new(None),
+                request_stats: RequestStats::default(),
+                dashboard_dist: crate::middleware::dashboard::dist_from_env(),
                 started_at: Instant::now(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 allow_remote_access: std::env::var("SECUREYEOMAN_ALLOW_REMOTE_ACCESS")
@@ -368,38 +352,18 @@ impl AppState {
                 webauthn_auth: Arc::new(WebauthnAuthStore::new()),
                 oidc: build_oidc(),
                 bridge_tx,
+                collab_rooms: Default::default(),
                 audit: None,
                 audit_tx: std::sync::OnceLock::new(),
                 audit_dropped: std::sync::atomic::AtomicU64::new(0),
                 brain: None,
-                github_client,
-                gmail_client,
-                google_calendar_client,
-                jira_client,
-                linear_client,
-                notion_client,
-                todoist_client,
-                twitter_client,
             }),
         }
     }
 
     /// Set the database pool and initialize managers.
     pub fn with_db(mut self, pool: PgPool) -> Self {
-        // Initialize brain manager with appropriate embedding provider
-        let embedding = Self::create_embedding_provider();
-
-        // Use PgVectorStore when database is available, otherwise InMemory
-        let vector_store =
-            DynVectorStore::Postgres(PgVectorStore::new(pool.clone(), "default".to_string()));
-
-        let brain = BrainManager::new(
-            pool.clone(),
-            "default".to_string(),
-            BrainConfig::default(),
-            embedding,
-            vector_store,
-        );
+        let brain = Self::create_brain(&pool, Self::create_embedding_provider());
 
         let inner = Arc::get_mut(&mut self.inner).unwrap();
         // Read here, after main() has loaded persisted secrets from the DB.
@@ -408,6 +372,30 @@ impl AppState {
         )));
         inner.db_pool = Some(pool);
         inner.brain = Some(Arc::new(brain));
+        self
+    }
+
+    fn create_brain(pool: &PgPool, embedding: DynEmbeddingProvider) -> DynBrainManager {
+        let vector_store =
+            DynVectorStore::Postgres(PgVectorStore::new(pool.clone(), "default".to_string()));
+        BrainManager::new(
+            pool.clone(),
+            "default".to_string(),
+            BrainConfig::default(),
+            embedding,
+            vector_store,
+        )
+    }
+
+    /// Embed with `provider` instead of the configured one (useful for
+    /// testing); after [`Self::with_db`].
+    pub fn with_embeddings(mut self, provider: impl EmbeddingProvider + 'static) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).unwrap();
+        inner.brain = inner
+            .db_pool
+            .as_ref()
+            .map(|pool| Self::create_brain(pool, DynEmbeddingProvider::new(provider)))
+            .map(Arc::new);
         self
     }
 
@@ -460,6 +448,43 @@ impl AppState {
 
     pub fn db(&self) -> Option<&PgPool> {
         self.inner.db_pool.as_ref()
+    }
+
+    /// Whether the database answers, asked at most every few seconds. `false`
+    /// without one.
+    pub async fn database_up(&self) -> bool {
+        let Some(pool) = self.db() else {
+            return false;
+        };
+        // Held while asking, so that a burst of probes is one query.
+        let mut last = self.inner.db_check.lock().await;
+        if let Some((at, up)) = *last
+            && at.elapsed() < DB_CHECK_TTL
+        {
+            return up;
+        }
+        let query = sqlx::query("SELECT 1").execute(pool);
+        let up = matches!(
+            tokio::time::timeout(DB_CHECK_TIMEOUT, query).await,
+            Ok(Ok(_))
+        );
+        *last = Some((Instant::now(), up));
+        up
+    }
+
+    /// The texts being edited over `/ws/collab` on this server.
+    pub(crate) fn collab_rooms(&self) -> &crate::routes::ws_collab::Rooms {
+        &self.inner.collab_rooms
+    }
+
+    /// API request counters since the server started.
+    pub fn request_stats(&self) -> &RequestStats {
+        &self.inner.request_stats
+    }
+
+    /// The built dashboard this server hands out, if there is one.
+    pub fn dashboard_dist(&self) -> Option<&PathBuf> {
+        self.inner.dashboard_dist.as_ref()
     }
 
     pub fn allow_remote_access(&self) -> bool {
@@ -523,7 +548,14 @@ impl AppState {
             return Ok(true);
         }
         let Some(pool) = self.db() else {
-            return Ok(false);
+            // Only a server that is meant to run without a database can take
+            // the absence of a revocation list for "nothing was revoked".
+            return if self.inner.db_expected {
+                tracing::error!("no database to look up token revocations in; refusing the token");
+                Err(sqlx::Error::PoolClosed)
+            } else {
+                Ok(false)
+            };
         };
         match crate::db::auth::token_revocation_expiry(pool, jti).await {
             Ok(Some(expires_at)) => {
@@ -544,7 +576,7 @@ impl AppState {
     pub async fn revoke_token(&self, jti: &str, user_id: &str, expires_at: i64) -> bool {
         self.cache_revocation(jti, expires_at);
         let Some(pool) = self.db() else {
-            return true;
+            return !self.inner.db_expected;
         };
         match crate::db::auth::revoke_token(pool, jti, user_id, expires_at).await {
             Ok(()) => true,
@@ -557,33 +589,39 @@ impl AppState {
 
     /// Single-use redemption: atomically revoke `jti` and report whether *this*
     /// call did so. `false` means it was already revoked (a replay, or a token
-    /// ended by logout) — or, fail-closed, that the DB could not record it.
-    pub async fn consume_token(&self, jti: &str, user_id: &str, expires_at: i64) -> bool {
-        use dashmap::mapref::entry::Entry;
-        let first_use = match self.inner.revoked_tokens.entry(jti.to_string()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(v) => {
-                v.insert(expires_at);
-                true
-            }
-        };
-        if !first_use {
-            return false;
+    /// ended by logout). `Err` means the database could not record it: the
+    /// token must be refused for now, but is not used up. Nor is one whose
+    /// request was given up on before the database answered, so the cache only
+    /// learns of the redemption afterwards.
+    pub async fn consume_token(
+        &self,
+        jti: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let revoked = &self.inner.revoked_tokens;
+        if revoked.contains_key(jti) {
+            return Ok(false);
         }
-        match self.db() {
-            // The DB is authoritative across instances and restarts.
-            Some(pool) => {
-                match crate::db::auth::revoke_token_once(pool, jti, user_id, expires_at).await {
-                    Ok(first) => first,
-                    Err(_) => {
-                        // Could not record the redemption: refuse it, but don't
-                        // burn the token so a retry can succeed once the DB is back.
-                        self.inner.revoked_tokens.remove(jti);
-                        false
-                    }
-                }
+        let Some(pool) = self.db() else {
+            return if self.inner.db_expected {
+                tracing::error!("no database to record a token redemption in; refusing the token");
+                Err(sqlx::Error::PoolClosed)
+            } else {
+                // Without a database the cache is the whole list.
+                Ok(revoked.insert(jti.to_string(), expires_at).is_none())
+            };
+        };
+        // The DB is authoritative across instances and restarts.
+        match crate::db::auth::revoke_token_once(pool, jti, user_id, expires_at).await {
+            Ok(first) => {
+                self.cache_revocation(jti, expires_at);
+                Ok(first)
             }
-            None => true,
+            Err(e) => {
+                tracing::error!(error = %e, "could not record a token redemption");
+                Err(e)
+            }
         }
     }
 
@@ -614,6 +652,13 @@ impl AppState {
         self
     }
 
+    /// Serve the dashboard built into `dist` (useful for testing).
+    pub fn with_dashboard_dist(mut self, dist: impl Into<PathBuf>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).unwrap();
+        inner.dashboard_dist = Some(dist.into());
+        self
+    }
+
     /// Override the trusted proxies (useful for testing).
     pub fn with_trusted_proxies(
         mut self,
@@ -632,56 +677,23 @@ impl AppState {
         self
     }
 
+    /// Set the MCP service's API key (useful for testing).
+    pub fn with_mcp_api_key(mut self, key: &str) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).unwrap();
+        inner.mcp_key_hash = Some(crate::crypto::sha256(key.as_bytes()));
+        self
+    }
+
     /// Get the brain manager (memory, knowledge, RAG).
     pub fn brain(&self) -> Option<&Arc<DynBrainManager>> {
         self.inner.brain.as_ref()
     }
 
-    /// Get the GitHub typed client (initialized from `GITHUB_TOKEN` env var).
-    pub fn github(&self) -> Option<&Arc<GitHubClient>> {
-        self.inner.github_client.as_ref()
-    }
-
-    /// Get the Jira typed client (initialized from `JIRA_BASE_URL` + `JIRA_EMAIL` + `JIRA_API_TOKEN`).
-    pub fn jira(&self) -> Option<&Arc<JiraClient>> {
-        self.inner.jira_client.as_ref()
-    }
-
-    /// Get the Notion typed client (initialized from `NOTION_API_KEY` env var).
-    pub fn notion(&self) -> Option<&Arc<NotionClient>> {
-        self.inner.notion_client.as_ref()
-    }
-
-    /// Get the Todoist typed client (initialized from `TODOIST_API_KEY` env var).
-    pub fn todoist(&self) -> Option<&Arc<TodoistClient>> {
-        self.inner.todoist_client.as_ref()
-    }
-
-    /// Get the Gmail typed client (initialized from `GMAIL_OAUTH_TOKEN` env var).
-    pub fn gmail(&self) -> Option<&Arc<GmailClient>> {
-        self.inner.gmail_client.as_ref()
-    }
-
-    /// Get the Google Calendar typed client (initialized from `GOOGLE_CALENDAR_OAUTH_TOKEN` env var).
-    pub fn google_calendar(&self) -> Option<&Arc<GoogleCalendarClient>> {
-        self.inner.google_calendar_client.as_ref()
-    }
-
-    /// Get the Twitter typed client (initialized from `TWITTER_BEARER_TOKEN` env var).
-    pub fn twitter(&self) -> Option<&Arc<TwitterClient>> {
-        self.inner.twitter_client.as_ref()
-    }
-
-    /// Get the Linear typed client (initialized from `LINEAR_API_KEY` env var).
-    pub fn linear(&self) -> Option<&Arc<LinearClient>> {
-        self.inner.linear_client.as_ref()
-    }
-
     /// Create the embedding provider based on environment configuration.
     fn create_embedding_provider() -> DynEmbeddingProvider {
         // Priority: OPENAI_API_KEY → OLLAMA_HOST → HOOSH_URL → noop
-        if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
-            let model = std::env::var("EMBEDDING_MODEL").ok();
+        if let Some(api_key) = env_value("OPENAI_API_KEY") {
+            let model = env_value("EMBEDDING_MODEL");
             tracing::info!(provider = "openai", "embedding provider initialized");
             return DynEmbeddingProvider::new(OpenAiEmbeddingProvider::openai(
                 &api_key,
@@ -689,13 +701,10 @@ impl AppState {
             ));
         }
 
-        if std::env::var("OLLAMA_HOST").is_ok() || std::env::var("OLLAMA_URL").is_ok() {
+        if let Some(base_url) = env_value("OLLAMA_HOST").or_else(|| env_value("OLLAMA_URL")) {
             let config = crate::brain::embedding::OllamaEmbeddingConfig {
-                base_url: std::env::var("OLLAMA_HOST")
-                    .or_else(|_| std::env::var("OLLAMA_URL"))
-                    .unwrap_or_else(|_| "http://localhost:11434".to_string()),
-                model: std::env::var("OLLAMA_EMBED_MODEL")
-                    .unwrap_or_else(|_| "nomic-embed-text".to_string()),
+                base_url,
+                model: env_value("OLLAMA_EMBED_MODEL").unwrap_or_else(|| "all-minilm".to_string()),
             };
             tracing::info!(
                 provider = "ollama",
@@ -705,11 +714,9 @@ impl AppState {
             return DynEmbeddingProvider::new(OllamaEmbeddingProvider::new(config));
         }
 
-        let hoosh_url = std::env::var("HOOSH_URL")
-            .or_else(|_| std::env::var("AGNOS_GATEWAY_URL"))
-            .ok();
+        let hoosh_url = env_value("HOOSH_URL").or_else(|| env_value("AGNOS_GATEWAY_URL"));
         if hoosh_url.is_some() {
-            let api_key = std::env::var("AGNOS_GATEWAY_API_KEY").ok();
+            let api_key = env_value("AGNOS_GATEWAY_API_KEY");
             tracing::info!(provider = "hoosh", "embedding provider initialized");
             return DynEmbeddingProvider::new(OpenAiEmbeddingProvider::hoosh(
                 hoosh_url.as_deref(),
@@ -752,22 +759,47 @@ impl AppState {
         self.inner.bridge_tx.send(event).unwrap_or(0)
     }
 
-    /// Validate an API key by SHA-256 hash lookup against the database.
-    pub async fn validate_api_key(&self, api_key: &str) -> Option<AuthContext> {
-        let pool = self.db()?;
-
+    /// Validate an API key: the MCP service's, else by SHA-256 hash lookup
+    /// against the database. A key that the database cannot look up is
+    /// [`Refusal::Unavailable`], not wrong.
+    pub async fn validate_api_key(&self, api_key: &str) -> Result<AuthContext, Refusal> {
         // SHA-256 hash the incoming key
         let hash = crate::crypto::sha256(api_key.as_bytes());
+
+        if let Some(mcp) = &self.inner.mcp_key_hash
+            && crate::crypto::secure_compare(hash.as_bytes(), mcp.as_bytes())
+        {
+            return Ok(AuthContext {
+                user_id: MCP_SERVICE_USER.to_string(),
+                role: "service".to_string(),
+                // Not in TS, where the service could not store the copies of its
+                // SSH keys that it asks for at its start. This key alone gets it,
+                // not its role, and `/api/v1/secrets` refuses it every other name.
+                role_grants: vec!["secrets:write".to_string()],
+                base_role: "service".to_string(),
+                permissions: Vec::new(),
+                auth_method: AuthMethod::ApiKey,
+                jti: None,
+                exp: None,
+            });
+        }
+
+        const UNKNOWN: Refusal = Refusal::Invalid("Unknown API key");
+        let pool = self.db().ok_or(UNKNOWN)?;
 
         // Look up the hash in the database
         let row = crate::db::auth::find_api_key_by_hash(pool, &hash)
             .await
-            .ok()??;
+            .map_err(|e| {
+                tracing::error!(error = %e, "could not look up an API key; refusing it");
+                Refusal::Unavailable("The API key cannot be checked at the moment")
+            })?
+            .ok_or(UNKNOWN)?;
 
-        // The key acts as its owner, with the role it was minted for. Keys carry
-        // no narrower permission scope of their own, so they inherit the role.
-        let role = row.role.clone();
-        let permissions = Vec::new();
+        // The key acts as its owner, with the role it was minted for and no
+        // more than its owner may do. A deactivated owner's key is refused.
+        let (principal, permissions) =
+            crate::auth::principal::resolve_api_key(pool, &row.user_id, &row.role).await?;
 
         // Update last_used_at in background (don't block auth)
         let pool_clone = pool.clone();
@@ -776,9 +808,11 @@ impl AppState {
             let _ = crate::db::auth::touch_api_key(&pool_clone, &key_id).await;
         });
 
-        Some(AuthContext {
+        Ok(AuthContext {
             user_id: row.user_id,
-            role,
+            base_role: principal.role.clone(),
+            role: principal.role,
+            role_grants: principal.role_grants,
             permissions,
             auth_method: AuthMethod::ApiKey,
             jti: None,

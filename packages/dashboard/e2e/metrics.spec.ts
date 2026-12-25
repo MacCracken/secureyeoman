@@ -1,38 +1,35 @@
-/**
- * E2E: Metrics / Mission Control Page
- *
- * Tests the main dashboard overview page after login.
- */
+/** Mission Control. */
 
-import { test, expect } from '@playwright/test';
-import { loginViaUI, waitForDashboard } from './helpers';
+import { test, expect } from './helpers';
 
-test.describe('Metrics page', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginViaUI(page);
-    await waitForDashboard(page);
-  });
+test('shows what the core measures', async ({ dashboard, api }) => {
+  await dashboard.goto('/mission-control');
+  const sidebar = dashboard.getByRole('complementary');
+  await expect(sidebar.getByText('Connected', { exact: true })).toBeVisible();
+  // The values come by themselves over the WebSocket
+  await expect(sidebar.getByText('Live', { exact: true })).toBeVisible();
+  // The sign-in is in the audit log, so there is at least one entry
+  const { security } = await api<{ security: { auditEntriesTotal: number } }>('GET', '/metrics');
+  expect(security.auditEntriesTotal).toBeGreaterThan(0);
+  const card = dashboard.getByRole('button', { name: /^Audit Entries/ });
+  await expect(card).toContainText('Chain Valid');
+  const count = async () => Number(/\d+/.exec(await card.innerText())?.[0]);
+  await expect.poll(count).toBeGreaterThanOrEqual(security.auditEntriesTotal);
 
-  test('loads the metrics overview', async ({ page }) => {
-    // Navigate to metrics (may already be the default route)
-    await page.goto('/metrics');
-    // Should display some form of dashboard content
-    await expect(page.locator('main, [role="main"]').first()).toBeVisible();
-  });
+  await card.press('Enter');
+  await expect(dashboard.getByRole('heading', { name: 'Audit Log', exact: true })).toBeVisible();
+});
 
-  test('displays KPI cards or statistics', async ({ page }) => {
-    await page.goto('/metrics');
-    // Look for stat cards, numbers, or health indicators
-    const statsArea = page
-      .locator('[data-testid="kpi"], .stat-card, .card, [class*="grid"]')
-      .first();
-    await expect(statsArea).toBeVisible({ timeout: 10000 });
-  });
-
-  test('shows connected status indicator', async ({ page }) => {
-    await page.goto('/metrics');
-    // The sidebar or header should show connection status
-    const connected = page.getByText(/connected|online|healthy/i).first();
-    await expect(connected).toBeVisible({ timeout: 10000 });
-  });
+test('each view has its own content', async ({ dashboard }) => {
+  await dashboard.goto('/mission-control');
+  const views = dashboard.getByRole('tablist', { name: 'Mission Control views' });
+  for (const [view, content] of [
+    ['Costs', 'Provider Breakdown'],
+    ['Full Metrics', 'Task Performance'],
+    ['Analytics', 'Sentiment Trend'],
+  ]) {
+    await views.getByRole('tab', { name: view }).click();
+    await expect(views.getByRole('tab', { name: view })).toHaveAttribute('aria-selected', 'true');
+    await expect(dashboard.locator('main').getByText(content).first()).toBeVisible();
+  }
 });

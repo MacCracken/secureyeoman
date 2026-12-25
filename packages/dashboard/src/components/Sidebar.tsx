@@ -60,7 +60,11 @@ interface NavItem {
 }
 
 const BASE_TOP_ITEMS: NavItem[] = [
-  { to: '/metrics', label: 'Mission Control', icon: <LayoutDashboard className="w-5 h-5" /> },
+  {
+    to: '/mission-control',
+    label: 'Mission Control',
+    icon: <LayoutDashboard className="w-5 h-5" />,
+  },
   { to: '/security', label: 'Security', icon: <ShieldAlert className="w-5 h-5" /> },
   { to: '/chat', label: 'Chat', icon: <MessagesSquare className="w-5 h-5" /> },
   { to: '/personality', label: 'Personality', icon: <Brain className="w-5 h-5" /> },
@@ -281,11 +285,11 @@ export function Sidebar({
 
   const sidebarContent = (
     <div className="flex flex-col h-full">
-      <div className="flex items-center gap-2.5 px-4 py-5 border-b border-border">
+      <div className="flex items-center gap-2 px-4 py-5 border-b border-border">
         <Logo size={28} />
         <span
-          className={`font-bold text-lg whitespace-nowrap transition-opacity duration-200 flex-1 ${
-            collapsed ? 'opacity-0 w-0 overflow-hidden' : 'opacity-100'
+          className={`font-bold text-base truncate transition-opacity duration-200 flex-1 min-w-0 ${
+            collapsed ? 'opacity-0 w-0' : 'opacity-100'
           }`}
         >
           SecureYeoman
@@ -354,7 +358,7 @@ export function Sidebar({
             className={`w-3.5 h-3.5 ${wsConnected ? 'text-success' : 'text-muted-foreground'}`}
           />
           <span className={`text-xs text-muted-foreground ${collapsed ? 'hidden' : ''}`}>
-            {reconnecting ? 'Reconnecting...' : 'Live'}
+            {reconnecting ? 'Reconnecting...' : wsConnected ? 'Live' : 'Polling'}
           </span>
         </div>
         <div className={`flex items-center gap-1.5 ${collapsed ? '' : 'pr-2'}`}>

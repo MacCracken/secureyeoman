@@ -18,8 +18,8 @@ describe('createRouter', () => {
     router.register(makeCommand('start'));
 
     const result = router.resolve(['node', 'cli']);
-    expect(result.command.name).toBe('start');
-    expect(result.rest).toEqual([]);
+    expect(result?.command.name).toBe('start');
+    expect(result?.rest).toEqual([]);
   });
 
   it('should resolve default command when argv[2] starts with -', () => {
@@ -27,8 +27,8 @@ describe('createRouter', () => {
     router.register(makeCommand('start'));
 
     const result = router.resolve(['node', 'cli', '--port', '3001']);
-    expect(result.command.name).toBe('start');
-    expect(result.rest).toEqual(['--port', '3001']);
+    expect(result?.command.name).toBe('start');
+    expect(result?.rest).toEqual(['--port', '3001']);
   });
 
   it('should resolve named command', () => {
@@ -37,8 +37,8 @@ describe('createRouter', () => {
     router.register(makeCommand('health'));
 
     const result = router.resolve(['node', 'cli', 'health']);
-    expect(result.command.name).toBe('health');
-    expect(result.rest).toEqual([]);
+    expect(result?.command.name).toBe('health');
+    expect(result?.rest).toEqual([]);
   });
 
   it('should pass remaining args as rest for named command', () => {
@@ -54,8 +54,8 @@ describe('createRouter', () => {
       '--url',
       'http://localhost:3001',
     ]);
-    expect(result.command.name).toBe('health');
-    expect(result.rest).toEqual(['--json', '--url', 'http://localhost:3001']);
+    expect(result?.command.name).toBe('health');
+    expect(result?.rest).toEqual(['--json', '--url', 'http://localhost:3001']);
   });
 
   it('should resolve by alias', () => {
@@ -64,16 +64,26 @@ describe('createRouter', () => {
     router.register(makeCommand('config', ['cfg']));
 
     const result = router.resolve(['node', 'cli', 'cfg']);
-    expect(result.command.name).toBe('config');
+    expect(result?.command.name).toBe('config');
   });
 
-  it('should fall back to default for unknown subcommand', () => {
+  it('should not start the default command for an unknown name', () => {
     const router = createRouter('start');
     router.register(makeCommand('start'));
 
-    const result = router.resolve(['node', 'cli', 'unknown']);
-    expect(result.command.name).toBe('start');
-    expect(result.rest).toEqual(['unknown']);
+    expect(router.resolve(['node', 'cli', 'unknown'])).toBeUndefined();
+  });
+
+  it.each(['--help', '-h'])('should resolve %s to the help command', (flag) => {
+    const router = createRouter('start');
+    router.register(makeCommand('start'));
+    router.register(makeCommand('help'));
+
+    expect(router.resolve(['node', 'cli', flag])?.command.name).toBe('help');
+    // The help of the default command stays within reach.
+    const start = router.resolve(['node', 'cli', 'start', flag]);
+    expect(start?.command.name).toBe('start');
+    expect(start?.rest).toEqual([flag]);
   });
 
   it('should throw when default command not registered', () => {
@@ -116,7 +126,7 @@ describe('createRouter', () => {
     router.register(makeCommand('start'));
 
     const result = router.resolve(['node', 'cli', '--version']);
-    expect(result.command.name).toBe('start');
-    expect(result.rest).toEqual(['--version']);
+    expect(result?.command.name).toBe('start');
+    expect(result?.rest).toEqual(['--version']);
   });
 });

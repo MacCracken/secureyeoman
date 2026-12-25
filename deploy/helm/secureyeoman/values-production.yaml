@@ -20,9 +20,6 @@ mcp:
       cpu: "2"
       memory: 2Gi
 
-dashboard:
-  replicaCount: 2
-
 ingress:
   enabled: true
   className: nginx
@@ -35,18 +32,6 @@ ingress:
     - host: secureyeoman.example.com
       paths:
         - path: /
-          pathType: Prefix
-          service: dashboard
-        - path: /api
-          pathType: Prefix
-          service: core
-        - path: /ws
-          pathType: Prefix
-          service: core
-        - path: /health
-          pathType: Prefix
-          service: core
-        - path: /metrics
           pathType: Prefix
           service: core
   tls:

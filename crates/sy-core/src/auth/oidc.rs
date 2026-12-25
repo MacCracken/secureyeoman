@@ -20,6 +20,8 @@ use openidconnect::{
 };
 use tokio::sync::Mutex;
 
+use crate::types::config::env_value;
+
 /// Re-discover provider metadata at most this often (honors key rotation).
 const METADATA_TTL: Duration = Duration::from_secs(3600);
 
@@ -35,23 +37,11 @@ pub struct OidcConfig {
 impl OidcConfig {
     /// Build from env. Returns `None` unless all four variables are present.
     pub fn from_env() -> Option<Self> {
-        let issuer = std::env::var("OIDC_ISSUER_URL")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        let client_id = std::env::var("OIDC_CLIENT_ID")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        let client_secret = std::env::var("OIDC_CLIENT_SECRET")
-            .ok()
-            .filter(|s| !s.is_empty())?;
-        let redirect_uri = std::env::var("OIDC_REDIRECT_URI")
-            .ok()
-            .filter(|s| !s.is_empty())?;
         Some(Self {
-            issuer,
-            client_id,
-            client_secret,
-            redirect_uri,
+            issuer: env_value("OIDC_ISSUER_URL")?,
+            client_id: env_value("OIDC_CLIENT_ID")?,
+            client_secret: env_value("OIDC_CLIENT_SECRET")?,
+            redirect_uri: env_value("OIDC_REDIRECT_URI")?,
         })
     }
 }
@@ -64,6 +54,10 @@ pub struct OidcIdentity {
     pub subject: String,
     /// Only `Some` when the IdP asserted the email AND `email_verified` is true.
     pub email: Option<String>,
+    /// The email and user name as the IdP asserted them, verified or not, in
+    /// lower case. Good for finding out that a user is barred, never for
+    /// granting them anything.
+    pub names: Vec<String>,
 }
 
 /// Runtime OIDC state: config, a redirect-disabled HTTP client, and cached
@@ -88,6 +82,10 @@ impl OidcRuntime {
             http,
             metadata: Mutex::new(None),
         })
+    }
+
+    pub fn config(&self) -> &OidcConfig {
+        &self.config
     }
 
     /// Lazily discover (and TTL-cache) the provider metadata. Only the metadata
@@ -206,10 +204,16 @@ impl OidcRuntime {
             None
         };
 
+        let names = [
+            claims.email().map(|e| e.as_str()),
+            claims.preferred_username().map(|u| u.as_str()),
+        ];
+
         Ok(OidcIdentity {
             issuer: self.config.issuer.clone(),
             subject: claims.subject().as_str().to_string(),
             email,
+            names: names.into_iter().flatten().map(str::to_lowercase).collect(),
         })
     }
 }

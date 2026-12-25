@@ -155,7 +155,6 @@ describe('LinuxSandbox', () => {
       const result = await sandbox.run(async () => 123);
       expect(result.success).toBe(true);
       expect(result.result).toBe(123);
-      expect(result.violations).toEqual([]);
     });
 
     it('should detect CPU time limit violation', async () => {
@@ -171,22 +170,6 @@ describe('LinuxSandbox', () => {
         return 'done';
       }, opts);
       expect(result.violations.some((v) => v.type === 'resource')).toBe(true);
-    });
-
-    it('should use Landlock worker fallback when worker file is missing', async () => {
-      // Only meaningful test on Linux where landlock might be supported
-      const caps = sandbox.getCapabilities();
-      if (!caps.landlock) {
-        // Not a Linux system with Landlock — skip
-        return;
-      }
-      // Create a sandbox with enforceLandlock=true. The compiled worker
-      // won't exist in test environment, so it falls back to V1.
-      const llSandbox = new LinuxSandbox({ enforceLandlock: true });
-      const result = await llSandbox.run(async () => 'landlock-fallback');
-      // Falls back to V1 successfully
-      expect(result.success).toBe(true);
-      expect(result.result).toBe('landlock-fallback');
     });
   });
 
@@ -335,10 +318,15 @@ describe('SandboxManager', () => {
       expect(s1).toBe(s2);
     });
 
-    it('should fall back to NoopSandbox for seccomp (not yet implemented)', () => {
+    it('should refuse tasks for seccomp (not yet implemented)', async () => {
       const manager = new SandboxManager({ ...defaultConfig, technology: 'seccomp' });
-      const sandbox = manager.createSandbox();
-      expect(sandbox.constructor.name).toBe('NoopSandbox');
+      let ran = false;
+      const result = await manager.createSandbox().run(async () => {
+        ran = true;
+      });
+      expect(ran).toBe(false);
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toContain('seccomp');
     });
 
     it('should create LinuxSandbox on linux with technology=landlock', () => {

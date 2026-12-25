@@ -16,7 +16,6 @@ interface ExtensionRow {
   version: string;
   hooks: string; // JSON text
   created_at: string;
-  updated_at: string;
 }
 
 interface HookRow {
@@ -35,7 +34,6 @@ interface WebhookRow {
   secret: string | null;
   enabled: boolean;
   created_at: string;
-  updated_at: string;
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
@@ -120,8 +118,7 @@ export class ExtensionStorage extends PgBaseStorage {
        ON CONFLICT (id) DO UPDATE SET
          name = EXCLUDED.name,
          version = EXCLUDED.version,
-         hooks = EXCLUDED.hooks,
-         updated_at = now()
+         hooks = EXCLUDED.hooks
        RETURNING *`,
       [id, manifest.name, manifest.version, JSON.stringify(manifest.hooks)]
     );
@@ -233,7 +230,6 @@ export class ExtensionStorage extends PgBaseStorage {
 
     if (updates.length === 0) return webhookFromRow(existing);
 
-    updates.push('updated_at = now()');
     values.push(id);
 
     const row = await this.queryOne<WebhookRow>(

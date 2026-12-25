@@ -3,8 +3,9 @@
 //! Tiers:
 //! - auth: 5 req/min (credential endpoints: login, refresh, token exchange)
 //! - chat: 30 req/min (chat and streaming endpoints)
-//! - general: 120 req/min (everything else)
+//! - general: 600 req/min (everything else)
 //!
+//! Health probes are not limited, and the dashboard's files never get here.
 //! Returns 429 Too Many Requests with Retry-After header when exceeded.
 
 use std::future::Future;
@@ -98,8 +99,10 @@ impl RateLimitState {
                 max_requests: 30,
                 window: Duration::from_secs(60),
             },
+            // Room for several people behind one address: a dashboard tab
+            // polls some 60 times a minute, and a page load adds 20 or so.
             general_tier: RateTier {
-                max_requests: 120,
+                max_requests: 600,
                 window: Duration::from_secs(60),
             },
             check_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -178,7 +181,7 @@ pub struct RateLimitLayer {
     state: RateLimitState,
     /// The proxies trusted to report the client address in `X-Forwarded-For`.
     proxies: TrustedProxies,
-    /// Optional IP-reputation state — 429s feed violation points when present.
+    /// Optional IP-reputation state — 429s of the auth tier feed it.
     ip_reputation: Option<IpReputationState>,
 }
 
@@ -239,6 +242,11 @@ where
         let ip_reputation = self.ip_reputation.clone();
         let mut inner = self.inner.clone();
 
+        // A refused probe reads as a dead server and gets it restarted.
+        if path == "/health" || path.starts_with("/health/") {
+            return Box::pin(async move { Ok(inner.call(req).await?.map(Body::new)) });
+        }
+
         Box::pin(async move {
             match state.check(&ip, &path) {
                 Ok(remaining) => {
@@ -253,11 +261,14 @@ where
                     Ok(mapped)
                 }
                 Err(retry_after) => {
-                    // Feed the rate-limit violation into IP reputation (10 points
-                    // per the module contract) so repeat abusers accrue toward an
-                    // auto-block. Skipped for the "unknown" bucket.
+                    // Keeping at a credential endpoint past its limit counts
+                    // toward an IP block. Busy traffic elsewhere is only slowed
+                    // down: a block takes the whole address, so everybody
+                    // behind it, out for an hour. Skipped for the "unknown"
+                    // bucket.
                     if let Some(rep) = &ip_reputation
                         && ip != "unknown"
+                        && is_credential_endpoint(&path)
                     {
                         rep.record_violation(&ip, 10.0, "rate_limit_exceeded");
                     }

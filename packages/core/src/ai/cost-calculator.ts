@@ -21,17 +21,52 @@ import { LettaProvider } from './providers/letta.js';
 import { GroqProvider } from './providers/groq.js';
 import { OpenRouterProvider } from './providers/openrouter.js';
 
-interface ModelPricing {
+interface TokenPrices {
   inputPer1M: number;
   outputPer1M: number;
   cachedInputPer1M?: number;
 }
 
-// Static pricing table — update as providers change pricing
+interface ModelPricing extends TokenPrices {
+  /** Prices of the whole request once its prompt is longer than `above` tokens. */
+  longPrompt?: TokenPrices & { above: number };
+}
+
+// Static pricing table — update as providers change pricing.
+// Only models in the model registry are offered for selection. The others here are
+// priced because the Anthropic API still lists them, or because past usage needs it.
 const PRICING: Record<string, ModelPricing> = {
   // Anthropic Claude
+  'claude-opus-5-6': { inputPer1M: 4, outputPer1M: 20, cachedInputPer1M: 0.2 },
+  'claude-sonnet-5-6': { inputPer1M: 2, outputPer1M: 10, cachedInputPer1M: 0.1 },
+  'claude-haiku-5-5': {
+    inputPer1M: 0.1,
+    outputPer1M: 0.5,
+    cachedInputPer1M: 0.01,
+    longPrompt: { above: 100_000, inputPer1M: 0.5, outputPer1M: 2.5, cachedInputPer1M: 0.05 },
+  },
+  'claude-opus-4-6': { inputPer1M: 5, outputPer1M: 25, cachedInputPer1M: 0.5 },
+  'claude-sonnet-4-6': { inputPer1M: 3, outputPer1M: 15, cachedInputPer1M: 0.3 },
+  'claude-haiku-4-5': { inputPer1M: 1, outputPer1M: 5, cachedInputPer1M: 0.1 },
+
+  // Anthropic Claude — still served, not in the registry
+  'claude-fable-5-2': { inputPer1M: 8, outputPer1M: 40, cachedInputPer1M: 0.2 },
+  'claude-fable-5-1': { inputPer1M: 10, outputPer1M: 50, cachedInputPer1M: 0.25 },
+  'claude-fable-5': { inputPer1M: 10, outputPer1M: 50, cachedInputPer1M: 1 },
+  'claude-opus-5-5': { inputPer1M: 4, outputPer1M: 20, cachedInputPer1M: 0.2 },
+  'claude-opus-5': { inputPer1M: 5, outputPer1M: 25, cachedInputPer1M: 0.5 },
+  'claude-opus-4-8': { inputPer1M: 5, outputPer1M: 25, cachedInputPer1M: 0.5 },
+  'claude-opus-4-7': { inputPer1M: 5, outputPer1M: 25, cachedInputPer1M: 0.5 },
+  'claude-opus-4-5': { inputPer1M: 5, outputPer1M: 25, cachedInputPer1M: 0.5 },
+  'claude-sonnet-5-5': { inputPer1M: 2, outputPer1M: 10, cachedInputPer1M: 0.1 },
+  'claude-sonnet-5': { inputPer1M: 2, outputPer1M: 10, cachedInputPer1M: 0.2 },
+
+  // Anthropic Claude — retired, or never a valid id; kept to price past usage
+  'claude-opus-4-1': { inputPer1M: 15, outputPer1M: 75, cachedInputPer1M: 1.5 },
+  'claude-opus-4-0': { inputPer1M: 15, outputPer1M: 75, cachedInputPer1M: 1.5 },
   'claude-opus-4-20250514': { inputPer1M: 15, outputPer1M: 75, cachedInputPer1M: 1.5 },
   'claude-sonnet-4-20250514': { inputPer1M: 3, outputPer1M: 15, cachedInputPer1M: 0.3 },
+  'claude-sonnet-4-5': { inputPer1M: 3, outputPer1M: 15, cachedInputPer1M: 0.3 },
   'claude-haiku-3-5-20241022': { inputPer1M: 0.8, outputPer1M: 4, cachedInputPer1M: 0.08 },
 
   // OpenAI
@@ -49,8 +84,6 @@ const PRICING: Record<string, ModelPricing> = {
 
   // OpenCode Zen
   'gpt-5.2': { inputPer1M: 1.75, outputPer1M: 14 },
-  'claude-sonnet-4-5': { inputPer1M: 3, outputPer1M: 15 },
-  'claude-haiku-4-5': { inputPer1M: 1, outputPer1M: 5 },
   'gemini-3-flash': { inputPer1M: 0.5, outputPer1M: 3 },
   'qwen3-coder': { inputPer1M: 0.45, outputPer1M: 1.5 },
   'big-pickle': { inputPer1M: 0, outputPer1M: 0 },
@@ -69,6 +102,9 @@ const PRICING: Record<string, ModelPricing> = {
   // Letta (stateful agent platform — model IDs use provider/model-id format)
   'openai/gpt-4o': { inputPer1M: 2.5, outputPer1M: 10 },
   'openai/gpt-4o-mini': { inputPer1M: 0.15, outputPer1M: 0.6 },
+  'anthropic/claude-sonnet-4-6': { inputPer1M: 3, outputPer1M: 15 },
+  'anthropic/claude-haiku-4-5-20251001': { inputPer1M: 1, outputPer1M: 5 },
+  // Retired or never valid; kept to price past usage
   'anthropic/claude-sonnet-4-20250514': { inputPer1M: 3, outputPer1M: 15 },
   'anthropic/claude-haiku-3-5-20241022': { inputPer1M: 0.8, outputPer1M: 4 },
 
@@ -78,6 +114,11 @@ const PRICING: Record<string, ModelPricing> = {
   'mixtral-8x7b-32768': { inputPer1M: 0.24, outputPer1M: 0.24 },
   'gemma2-9b-it': { inputPer1M: 0.2, outputPer1M: 0.2 },
 };
+
+/** Listed price of a model, also for the dated form of its id ("claude-haiku-4-5-20251001"). */
+function listedPrice(model: string): ModelPricing | undefined {
+  return PRICING[model] ?? PRICING[model.replace(/-\d{8}$/, '')];
+}
 
 // Fallback pricing per provider when model is unknown
 const FALLBACK_PRICING: Record<string, ModelPricing> = {
@@ -105,30 +146,12 @@ export interface AvailableModel {
 }
 
 import { resolveProvider } from './model-registry.js';
+import { PROVIDER_KEY_ENV } from './provider-keys.js';
 
 // MODEL_PROVIDER_MAP is now derived from the centralized model-registry.
 // Use resolveProvider() for model→provider lookups.
 
-/**
- * Default environment variable name for each provider's API key.
- * Ollama requires no key (local inference).
- */
-export const PROVIDER_KEY_ENV: Record<string, string | null> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  openai: 'OPENAI_API_KEY',
-  gemini: 'GOOGLE_GENERATIVE_AI_API_KEY',
-  opencode: 'OPENCODE_API_KEY',
-  ollama: 'OLLAMA_HOST', // presence indicates Ollama is configured
-  lmstudio: 'LMSTUDIO_BASE_URL', // presence indicates LM Studio is configured
-  localai: 'LOCALAI_BASE_URL', // presence indicates LocalAI is configured
-  deepseek: 'DEEPSEEK_API_KEY',
-  mistral: 'MISTRAL_API_KEY',
-  grok: 'XAI_API_KEY',
-  letta: 'LETTA_API_KEY',
-  groq: 'GROQ_API_KEY',
-  openrouter: 'OPENROUTER_API_KEY',
-  hoosh: 'HOOSH_API_KEY',
-};
+export { PROVIDER_KEY_ENV };
 
 /**
  * Returns all known models grouped by provider.
@@ -139,7 +162,8 @@ export function getAvailableModels(onlyAvailable = false): Record<string, Availa
   const grouped: Record<string, AvailableModel[]> = {};
 
   for (const [model, pricing] of Object.entries(PRICING)) {
-    const provider = resolveProvider(model) ?? 'unknown';
+    const provider = resolveProvider(model);
+    if (!provider) continue; // priced, but not offered (see PRICING)
     if (!grouped[provider]) {
       grouped[provider] = [];
     }
@@ -236,7 +260,7 @@ async function _fetchAvailableModels(): Promise<Record<string, AvailableModel[]>
       provider: 'anthropic',
       promise: AnthropicProvider.fetchAvailableModels(anthropicKey).then((models) =>
         models.map((m) => {
-          const knownPricing = PRICING[m.id];
+          const knownPricing = listedPrice(m.id);
           const fallback = FALLBACK_PRICING.anthropic!;
           return {
             provider: 'anthropic',
@@ -522,28 +546,40 @@ export class CostCalculator {
       return 0;
     }
 
-    const pricing = this.getPricing(provider, model);
+    const listed = this.getPricing(provider, model);
+    const pricing =
+      listed.longPrompt && usage.inputTokens > listed.longPrompt.above ? listed.longPrompt : listed;
 
     const nonCachedInput = Math.max(0, usage.inputTokens - usage.cachedTokens);
     const inputCost = (nonCachedInput / 1_000_000) * pricing.inputPer1M;
-    const cachedCost = pricing.cachedInputPer1M
-      ? (usage.cachedTokens / 1_000_000) * pricing.cachedInputPer1M
-      : 0;
+    // Without a listed price for cached input, count it in full rather than as free.
+    const cachedCost =
+      (usage.cachedTokens / 1_000_000) * (pricing.cachedInputPer1M ?? pricing.inputPer1M);
+    // Part of the input tokens; Anthropic charges a quarter more for them.
+    const cacheWriteSurcharge =
+      ((usage.cacheWriteTokens ?? 0) / 1_000_000) * pricing.inputPer1M * 0.25;
     const outputCost = (usage.outputTokens / 1_000_000) * pricing.outputPer1M;
 
-    return inputCost + cachedCost + outputCost;
+    return inputCost + cachedCost + cacheWriteSurcharge + outputCost;
   }
 
   /**
    * Look up pricing for a model, falling back to provider defaults.
    */
   getPricing(provider: AIProviderName, model: string): ModelPricing {
-    // Exact match
-    if (PRICING[model]) {
-      return PRICING[model];
+    const exact = listedPrice(model);
+    if (exact) {
+      return exact;
     }
 
-    // Prefix match (e.g. "claude-sonnet-4-20250514" matches "claude-sonnet-4-*")
+    // Another form of a listed id. The longest one counts, or "gpt-4o-2024-11-20"
+    // would have the price of gpt-4o-mini.
+    const base = Object.keys(PRICING)
+      .filter((key) => model.startsWith(`${key}-`))
+      .sort((a, b) => b.length - a.length)[0];
+    if (base) return PRICING[base]!;
+
+    // Another version of the family ("claude-sonnet-4-7" has the price of a claude-sonnet-4-*)
     for (const [key, pricing] of Object.entries(PRICING)) {
       if (model.startsWith(key.split('-').slice(0, -1).join('-')) && key.split('-').length > 2) {
         return pricing;

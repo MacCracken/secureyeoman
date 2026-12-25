@@ -5,6 +5,10 @@
  * Scans all *-routes.ts files for Fastify route registrations (app.get, app.post, etc.)
  * and emits a valid OpenAPI 3.1 YAML spec at docs/api/openapi.yaml.
  *
+ * It reads only the gateway (packages/core). The notes on what sy-core does differently and
+ * the corrected status codes in that file were written by hand: compare the output with
+ * `git diff` and keep them.
+ *
  * Usage:
  *   npx tsx scripts/generate-openapi.ts
  *   npx tsx scripts/generate-openapi.ts --json   # output JSON instead of YAML
@@ -118,7 +122,9 @@ function buildSpec(routes: RouteEntry[]): OpenAPISpec {
   const paths: Record<string, Record<string, unknown>> = {};
 
   // Sort routes for deterministic output
-  const sorted = [...routes].sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method));
+  const sorted = [...routes].sort(
+    (a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method)
+  );
 
   for (const route of sorted) {
     const oaPath = toOpenAPIPath(route.path);
@@ -181,7 +187,7 @@ function buildSpec(routes: RouteEntry[]): OpenAPISpec {
         'Generated from route source files — schemas are placeholder objects. ' +
         'See docs/api/rest-api.md for detailed request/response examples.',
     },
-    servers: [{ url: 'http://localhost:4100', description: 'Local development' }],
+    servers: [{ url: 'http://localhost:18789', description: 'Local development' }],
     tags,
     paths,
   };
@@ -213,25 +219,33 @@ function toYaml(obj: unknown, indent = 0): string {
 
   if (Array.isArray(obj)) {
     if (obj.length === 0) return '[]';
-    return obj.map((item) => {
-      const val = toYaml(item, indent + 1);
-      if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
-        return `${pad}- ${val.trimStart()}`;
-      }
-      return `${pad}- ${val}`;
-    }).join('\n');
+    return obj
+      .map((item) => {
+        const val = toYaml(item, indent + 1);
+        if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+          return `${pad}- ${val.trimStart()}`;
+        }
+        return `${pad}- ${val}`;
+      })
+      .join('\n');
   }
 
   if (typeof obj === 'object') {
     const entries = Object.entries(obj as Record<string, unknown>);
     if (entries.length === 0) return '{}';
-    return entries.map(([key, val]) => {
-      const yamlVal = toYaml(val, indent + 1);
-      if (typeof val === 'object' && val !== null && (Array.isArray(val) ? val.length > 0 : Object.keys(val).length > 0)) {
-        return `${pad}${key}:\n${yamlVal}`;
-      }
-      return `${pad}${key}: ${yamlVal}`;
-    }).join('\n');
+    return entries
+      .map(([key, val]) => {
+        const yamlVal = toYaml(val, indent + 1);
+        if (
+          typeof val === 'object' &&
+          val !== null &&
+          (Array.isArray(val) ? val.length > 0 : Object.keys(val).length > 0)
+        ) {
+          return `${pad}${key}:\n${yamlVal}`;
+        }
+        return `${pad}${key}: ${yamlVal}`;
+      })
+      .join('\n');
   }
 
   return String(obj);

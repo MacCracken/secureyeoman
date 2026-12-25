@@ -94,7 +94,7 @@ describe('DriftDetectionManager', () => {
         .mockResolvedValueOnce({ rows: [{ avg: 0.85, stddev: 0.05, count: '100' }], rowCount: 1 }) // compute stats
         .mockResolvedValueOnce({ rows: [row], rowCount: 1 }); // insert
 
-      const baseline = await manager.computeBaseline('p-1');
+      const baseline = (await manager.computeBaseline('p-1'))!;
       expect(baseline.id).toBe('baseline-1');
       expect(baseline.baselineMean).toBe(0.85);
       expect(baseline.baselineStddev).toBe(0.05);
@@ -107,7 +107,7 @@ describe('DriftDetectionManager', () => {
         .mockResolvedValueOnce({ rows: [{ avg: 0.8, stddev: 0.1, count: '50' }], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [row], rowCount: 1 });
 
-      const baseline = await manager.computeBaseline('p-42');
+      const baseline = (await manager.computeBaseline('p-42'))!;
       expect(baseline.personalityId).toBe('p-42');
     });
 
@@ -118,8 +118,17 @@ describe('DriftDetectionManager', () => {
         .mockResolvedValueOnce({ rows: [{ avg: 0.8, stddev: 0.1, count: '50' }], rowCount: 1 })
         .mockResolvedValueOnce({ rows: [row], rowCount: 1 });
 
-      const baseline = await manager.computeBaseline('p-1', 3.0);
+      const baseline = (await manager.computeBaseline('p-1', 3.0))!;
       expect(baseline.threshold).toBe(3.0);
+    });
+
+    it('stores nothing when no conversation is scored', async () => {
+      pool.query = vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [{ avg: null, stddev: 0, count: '0' }], rowCount: 1 });
+
+      expect(await manager.computeBaseline('p-1')).toBeNull();
+      expect(pool.query).toHaveBeenCalledOnce();
     });
   });
 

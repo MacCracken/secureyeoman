@@ -190,6 +190,21 @@ describe('McpPrebuilts', () => {
     expect(screen.queryByText(/Requires uv/)).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['Exa', 1],
+    ['Home Assistant', 0],
+  ])(
+    'says for a server that runs as a command that nothing starts it (%s)',
+    async (name, notes) => {
+      const user = userEvent.setup();
+      renderComponent();
+      await openPickerAndSelect(user, name);
+      expect(screen.queryAllByText(/does not start servers that run as a command/)).toHaveLength(
+        notes
+      );
+    }
+  );
+
   // ── URL vs password input rendering ───────────────────────────────────────
 
   it('renders URL fields as text inputs for Home Assistant URL', async () => {
@@ -341,10 +356,61 @@ describe('McpPrebuilts', () => {
     expect(mockAddMcpServer).not.toHaveBeenCalled();
   });
 
+  it('connects AGNOS Runtime without the keys that are optional', async () => {
+    const user = userEvent.setup();
+    renderComponent();
+    await openPickerAndSelect(user, 'AGNOS Runtime');
+    const [runtime, gateway] = screen.getAllByPlaceholderText('https://');
+    await user.type(runtime, 'http://127.0.0.1:8090');
+    await user.type(gateway, 'http://127.0.0.1:8088');
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() => {
+      expect(mockAddMcpServer).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAddMcpServer.mock.calls[0][0]).toMatchObject({
+      url: 'http://127.0.0.1:8090',
+      env: {
+        AGNOS_RUNTIME_URL: 'http://127.0.0.1:8090',
+        AGNOS_GATEWAY_URL: 'http://127.0.0.1:8088',
+      },
+    });
+    expect(mockAddMcpServer.mock.calls[0][0].env).not.toHaveProperty('AGNOS_RUNTIME_API_KEY');
+  });
+
   it('shows MCP_ALLOWED_TARGETS env var field for Security Toolkit', async () => {
     const user = userEvent.setup();
     renderComponent();
     await openPickerAndSelect(user, 'Security Toolkit (Kali)');
     expect(screen.getByPlaceholderText('MCP_ALLOWED_TARGETS')).toBeInTheDocument();
+  });
+
+  it('gives the Security Toolkit what it needs to sign in to the server', async () => {
+    const user = userEvent.setup();
+    renderComponent();
+    await openPickerAndSelect(user, 'Security Toolkit (Kali)');
+    await user.type(screen.getByPlaceholderText('MCP_ALLOWED_TARGETS'), '10.0.0.0/24');
+    await user.type(screen.getByPlaceholderText('https://'), 'http://host.docker.internal:18789');
+    const key = screen.getByPlaceholderText('MCP_CORE_API_KEY');
+    await user.type(key, 'too-short');
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(await screen.findByText(/must have at least 32 characters/)).toBeInTheDocument();
+    expect(key).toHaveValue('too-short');
+    expect(mockAddMcpServer).not.toHaveBeenCalled();
+
+    await user.clear(key);
+    await user.type(key, 'k'.repeat(32));
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    await waitFor(() => {
+      expect(mockAddMcpServer).toHaveBeenCalledTimes(1);
+    });
+    const { command, env } = mockAddMcpServer.mock.calls[0][0];
+    expect(env).toEqual({
+      MCP_ALLOWED_TARGETS: '10.0.0.0/24',
+      MCP_CORE_URL: 'http://host.docker.internal:18789',
+      MCP_CORE_API_KEY: 'k'.repeat(32),
+    });
+    // Docker hands on only the variables that the command names.
+    for (const name of Object.keys(env!)) expect(command).toContain(`-e ${name} `);
+    expect(command).toMatch(/ security-toolkit$/);
   });
 });

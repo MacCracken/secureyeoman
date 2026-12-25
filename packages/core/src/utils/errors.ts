@@ -3,7 +3,7 @@
  * Use in route catch blocks: `reply.code(400).send({ error: toErrorMessage(err) })`
  */
 export function toErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : 'Unknown error';
+  return err instanceof Error ? errorToString(err) : 'Unknown error';
 }
 
 /**
@@ -12,6 +12,11 @@ export function toErrorMessage(err: unknown): string {
  * error value for logging or debugging.
  */
 export function errorToString(err: unknown): string {
+  // A refused connection to a name with several addresses, as localhost has, comes
+  // without a message of its own.
+  if (err instanceof AggregateError && !err.message) {
+    return err.errors.map(errorToString).join('; ');
+  }
   return err instanceof Error ? err.message : String(err);
 }
 

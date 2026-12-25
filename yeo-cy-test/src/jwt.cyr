@@ -1,0 +1,245 @@
+# jwt.cyr — HS256 token issue and validation.
+#
+# Port of crates/sy-core/src/auth/jwt.rs, with the rules of the jsonwebtoken crate it calls: the
+# algorithm must be HS256, `exp` is required and has 60 s of leeway, and an issuer or audience is
+# refused only when it is present and wrong. HMAC is sigil's, base64url and JSON are bayan's.
+#
+# Stricter than sy-core's jsonwebtoken 11.1.0: a token whose header has `crit` is refused, as version 12
+# does; so is a time past i64, and JSON that serde would skip in a member nobody reads (a repeated name, a
+# number past f64, a lone surrogate, text that is not UTF-8, deep nesting). The fields inside a `jwk` header
+# are not checked, where the crate reads them.
+
+var JWT_LEEWAY_SECS = 60;
+var DEV_JWT_PLACEHOLDER = "dev-jwt-secret-change-in-production!!";
+
+struct JwtConfig {
+    key: Str;               # the signing secret
+    previous_key: Str;   # 0 when no rotation is in progress
+    issuer: Str;
+    audience: Str;
+    access_secs;
+    refresh_secs;
+}
+
+struct TokenClaims {
+    sub: Str;
+    role: Str;
+    permissions;            # vec of Str: "resource:action1,action2"
+    jti: Str;
+    token_type: Str;        # "access" or "refresh"
+    iat;
+    exp;
+    iss: Str;               # 0 when absent
+    aud: Str;               # 0 when absent
+}
+
+fn jwt_config_new(key: Str): *JwtConfig {
+    var c: JwtConfig = alloc(sizeof(JwtConfig));
+    c.key = key;
+    c.previous_key = 0;
+    c.issuer = str_lit("secureyeoman");
+    c.audience = str_lit("secureyeoman-api");
+    c.access_secs = 900;
+    c.refresh_secs = 604800;
+    return c;
+}
+
+# May this secret sign tokens? At least 32 bytes, and not the published development one.
+fn jwt_secret_is_strong(key: Str): i64 {
+    if (str_len(key) < 32) { return 0; }
+    return str_eq_cstr(key, DEV_JWT_PLACEHOLDER) == 0;
+}
+
+# A UUID v7 (RFC 9562): 48 bits of Unix milliseconds, then random bits.
+fn uuid_v7(): Str {
+    var b[16];
+    crypto_fill_random(&b, 16);
+    var ms = clock_epoch_ns() / 1000000;
+    var i = 0;
+    while (i < 6) { store8(&b + i, (ms >> (40 - 8 * i)) & 255); i = i + 1; }
+    store8(&b + 6, (load8(&b + 6) & 0x0F) | 0x70);
+    store8(&b + 8, (load8(&b + 8) & 0x3F) | 0x80);
+    return uuid_format(&b);
+}
+
+# base64url(HMAC-SHA256(key, text)), without padding.
+fn _jwt_mac(key: Str, text, len): Str {
+    var mac[32];
+    hmac_sha256(str_data(key), str_len(key), text, len, &mac);
+    return str_from(bayan_base64url_encode(&mac, 32));
+}
+
+# The signed token for a payload that is already JSON.
+fn jwt_sign(key: Str, payload: Str): Str {
+    var header = "{\"typ\":\"JWT\",\"alg\":\"HS256\"}";
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, bayan_base64url_encode(header, strlen(header)));
+    str_builder_putc(sb, '.');
+    str_builder_add_cstr(sb, bayan_base64url_encode(str_data(payload), str_len(payload)));
+    var signed = str_builder_build(sb);
+    return str_cat(str_cat(signed, str_lit(".")), _jwt_mac(key, str_data(signed), str_len(signed)));
+}
+
+fn _jwt_issue(cfg: *JwtConfig, user_id: Str, role: Str, permissions, token_type, ttl): Str {
+    var now = clock_epoch_secs();
+    var perms = json_v_arr_new();
+    var i = 0;
+    while (i < vec_len(permissions)) { json_v_arr_push(perms, json_v_str_new(vec_get(permissions, i))); i = i + 1; }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("sub"), json_v_str_new(user_id));
+    json_v_obj_set(o, str_lit("role"), json_v_str_new(role));
+    json_v_obj_set(o, str_lit("permissions"), perms);
+    json_v_obj_set(o, str_lit("jti"), json_v_str_new(uuid_v7()));
+    json_v_obj_set(o, str_lit("type"), json_v_str_new(str_lit(token_type)));
+    json_v_obj_set(o, str_lit("iat"), json_v_int_new(now));
+    json_v_obj_set(o, str_lit("exp"), json_v_int_new(now + ttl));
+    json_v_obj_set(o, str_lit("iss"), json_v_str_new(cfg.issuer));
+    json_v_obj_set(o, str_lit("aud"), json_v_str_new(cfg.audience));
+    return jwt_sign(cfg.key, json_v_build(o));
+}
+
+fn jwt_issue_access(cfg: *JwtConfig, user_id: Str, role: Str, permissions): Str {
+    return _jwt_issue(cfg, user_id, role, permissions, "access", cfg.access_secs);
+}
+
+# A refresh token carries no permissions, as in Rust.
+fn jwt_issue_refresh(cfg: *JwtConfig, user_id: Str, role: Str): Str {
+    return _jwt_issue(cfg, user_id, role, vec_new(), "refresh", cfg.refresh_secs);
+}
+
+# Parses one base64url segment as a JSON object: the object, or 0. Padding is refused.
+fn _jwt_segment(p, n): i64 {
+    if ((n <= 0) || (load8(p + n - 1) == '=')) { return 0; }
+    var raw = bayan_base64url_decode(p, n);
+    if (raw == 0) { return 0; }
+    var v = json_v_parse_buf(load64(raw), load64(raw + 8));
+    if (bayan_json_v_is_obj(v) == false) { return 0; }
+    return v;
+}
+
+# (1, value) for a claim that is a string, (1, 0) for an optional one that is absent or null, else
+# (0, 0). A claim given twice is refused, as serde refuses it.
+fn _claim_str(o, name, optional): (i64, Str) {
+    var count = bayan_json_v_obj_count_by_cstr(o, name);
+    if (count > 1) { return (0, 0); }
+    var v = bayan_json_v_obj_get_by_cstr(o, name);
+    if ((optional == 1) && ((count == 0) || (bayan_json_v_is_null(v) == true))) { return (1, 0); }
+    if (bayan_json_v_is_str(v) == false) { return (0, 0); }
+    return (1, bayan_json_v_str(v));
+}
+
+# A required time claim, or -1. Rust reads a u64; one past i64 is refused here.
+fn _claim_time(o, name): i64 {
+    if (bayan_json_v_obj_count_by_cstr(o, name) != 1) { return 0 - 1; }
+    var v = bayan_json_v_obj_get_by_cstr(o, name);
+    if (bayan_json_v_is_int(v) == false) { return 0 - 1; }
+    return bayan_json_v_int(v);
+}
+
+# The payload's claims, or 0 when one is missing or has the wrong type.
+fn _jwt_claims(o): *TokenClaims {
+    var c: TokenClaims = alloc(sizeof(TokenClaims));
+    var ok1, sub = _claim_str(o, "sub", 0);
+    var ok2, role = _claim_str(o, "role", 0);
+    var ok3, jti = _claim_str(o, "jti", 0);
+    var ok4, token_type = _claim_str(o, "type", 0);
+    var ok5, iss = _claim_str(o, "iss", 1);
+    var ok6, aud = _claim_str(o, "aud", 1);
+    if ((ok1 & ok2 & ok3 & ok4 & ok5 & ok6) == 0) { return 0; }
+    c.sub = sub;
+    c.role = role;
+    c.jti = jti;
+    c.token_type = token_type;
+    c.iss = iss;
+    c.aud = aud;
+    c.iat = _claim_time(o, "iat");
+    c.exp = _claim_time(o, "exp");
+    if ((c.iat < 0) || (c.exp < 0)) { return 0; }
+    # sy-core does not check it, and the crate refuses only what it cannot skip as one value.
+    var nbf = bayan_json_v_obj_get_by_cstr(o, "nbf");
+    if (bayan_json_v_arr_len(nbf) + bayan_json_v_obj_len(nbf) > 0) { return 0; }
+    c.permissions = vec_new();
+    var count = bayan_json_v_obj_count_by_cstr(o, "permissions");
+    if (count == 0) { return c; }
+    var perms = bayan_json_v_obj_get_by_cstr(o, "permissions");
+    if ((count > 1) || (bayan_json_v_is_arr(perms) == false)) { return 0; }
+    var i = 0;
+    while (i < bayan_json_v_arr_len(perms)) {
+        var s = bayan_json_v_str(bayan_json_v_arr_get(perms, i));
+        if (s == 0) { return 0; }
+        vec_push(c.permissions, s);
+        i = i + 1;
+    }
+    return c;
+}
+
+# Is member `name` of `o` text, null or absent, and there no more than once?
+fn json_opt_str(o, name): i64 {
+    if (bayan_json_v_obj_count_by_cstr(o, name) > 1) { return 0; }
+    var v = bayan_json_v_obj_get_by_cstr(o, name);
+    return (v == 0) || (bayan_json_v_is_null(v) == true) || (bayan_json_v_is_str(v) == true);
+}
+
+# Do the header's other standard fields have the types the crate reads them as?
+fn _jwt_header_typed(h): i64 {
+    var ok = json_opt_str(h, "typ") & json_opt_str(h, "cty") & json_opt_str(h, "jku") & json_opt_str(h, "kid")
+    & json_opt_str(h, "x5u") & json_opt_str(h, "x5t") & json_opt_str(h, "x5t#S256") & json_opt_str(h, "enc")
+    & json_opt_str(h, "zip") & json_opt_str(h, "url") & json_opt_str(h, "nonce");
+    if (ok == 0) { return 0; }
+    var jwk = bayan_json_v_obj_get_by_cstr(h, "jwk");
+    if ((jwk != 0) && (bayan_json_v_is_null(jwk) == false) && (bayan_json_v_is_obj(jwk) == false)) { return 0; }
+    var chain = bayan_json_v_obj_get_by_cstr(h, "x5c");
+    if ((chain == 0) || (bayan_json_v_is_null(chain) == true)) { return 1; }
+    if (bayan_json_v_is_arr(chain) == false) { return 0; }
+    var i = 0;
+    while (i < bayan_json_v_arr_len(chain)) {
+        if (bayan_json_v_is_str(bayan_json_v_arr_get(chain, i)) == false) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The claims of a live token signed with `key`, or 0.
+fn _jwt_open(token: Str, key: Str): *TokenClaims {
+    var p = str_data(token);
+    var n = str_len(token);
+    var d1 = str_index_of(token, '.');
+    if (d1 < 0) { return 0; }
+    var d2 = d1 + 1;
+    while ((d2 < n) && (load8(p + d2) != '.')) { d2 = d2 + 1; }
+    # A third dot lands in the signature, which then cannot match.
+    if (d2 >= n) { return 0; }
+    # Comparing the encoded text also refuses a second spelling of the same signature.
+    var want = _jwt_mac(key, p, d2);
+    if (ct_eq_bytes_lens(p + d2 + 1, n - d2 - 1, str_data(want), str_len(want)) != 1) { return 0; }
+    var header = _jwt_segment(p, d1);
+    if (header == 0) { return 0; }
+    var alg = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(header, "alg"));
+    if (alg == 0) { return 0; }
+    if (str_eq_cstr(alg, "HS256") == 0) { return 0; }
+    # `crit` names extensions the reader must know; none is supported.
+    if (bayan_json_v_obj_count_by_cstr(header, "crit") > 0) { return 0; }
+    if (_jwt_header_typed(header) == 0) { return 0; }
+    var payload = _jwt_segment(p + d1 + 1, d2 - d1 - 1);
+    if (payload == 0) { return 0; }
+    var c: *TokenClaims = _jwt_claims(payload);
+    if (c == 0) { return 0; }
+    if (c.exp < clock_epoch_secs() - JWT_LEEWAY_SECS) { return 0; }
+    return c;
+}
+
+# The claims of a valid token, or 0 ("Invalid or expired token"). A token signed with the current
+# secret is accepted whatever its issuer and audience: Rust tries it a last time without them, for
+# tokens from before those claims. One signed with the previous secret (a rotation in progress) must
+# not name another issuer or audience, and a weak previous secret is never trusted.
+fn jwt_validate(cfg: *JwtConfig, token: Str): *TokenClaims {
+    var c: *TokenClaims = _jwt_open(token, cfg.key);
+    if (c != 0) { return c; }
+    if (cfg.previous_key == 0) { return 0; }
+    if (jwt_secret_is_strong(cfg.previous_key) == 0) { return 0; }
+    c = _jwt_open(token, cfg.previous_key);
+    if (c == 0) { return 0; }
+    if (c.iss != 0) { if (str_eq(c.iss, cfg.issuer) == 0) { return 0; } }
+    if (c.aud != 0) { if (str_eq(c.aud, cfg.audience) == 0) { return 0; } }
+    return c;
+}

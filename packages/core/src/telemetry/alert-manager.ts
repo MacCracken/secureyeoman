@@ -88,7 +88,7 @@ export class AlertManager {
         if (rule.lastFiredAt && now - rule.lastFiredAt < rule.cooldownSeconds * 1000) continue;
 
         // Fire!
-        await this._fire(rule, value, now);
+        await this._fire(rule, value, now, now - rule.cooldownSeconds * 1000);
       } catch (err) {
         this.logger.error(
           {
@@ -125,6 +125,11 @@ export class AlertManager {
     return { fired, value };
   }
 
+  /** Whether any enabled rule looks at the metrics of the server, not just at finished jobs. */
+  async watchesMetrics(): Promise<boolean> {
+    return (await this._getEnabledRules()).some((rule) => !rule.metricPath.startsWith('jobs.'));
+  }
+
   // ── Internal helpers ────────────────────────────────────────────────────────
 
   private async _getEnabledRules(): Promise<AlertRule[]> {
@@ -142,11 +147,17 @@ export class AlertManager {
     this._cacheExpiry = 0;
   }
 
-  private async _fire(rule: AlertRule, value: number, firedAt: number): Promise<void> {
+  private async _fire(
+    rule: AlertRule,
+    value: number,
+    firedAt: number,
+    cooledDownAt = firedAt
+  ): Promise<void> {
     // Persist fired-at
-    await this.storage.markFired(rule.id, firedAt);
+    const isFirst = await this.storage.markFired(rule.id, firedAt, cooledDownAt);
     // Invalidate cache so lastFiredAt is refreshed
     this._invalidateCache();
+    if (!isFirst) return;
 
     const body =
       `Alert "${rule.name}" fired: metric "${rule.metricPath}" = ${value} ` +

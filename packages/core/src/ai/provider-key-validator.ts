@@ -35,6 +35,12 @@ const PROVIDER_MODEL_URLS: Record<string, string> = {
   letta: 'https://api.letta.com/v1/models',
 };
 
+/** Where a request to the account's own address goes; Anthropic and Gemini know only theirs. */
+function modelsUrlAt(provider: string, baseUrl?: string): string | undefined {
+  if (!baseUrl || provider === 'anthropic' || provider === 'gemini') return undefined;
+  return `${baseUrl.replace(/\/+$/, '')}${provider === 'letta' ? '/v1' : ''}/models`;
+}
+
 export class ProviderKeyValidator {
   /**
    * Validate an API key for a specific provider.
@@ -54,7 +60,7 @@ export class ProviderKeyValidator {
       return { valid: true };
     }
 
-    return this.validateCloud(provider, apiKey, baseUrl ?? url);
+    return this.validateCloud(provider, apiKey, modelsUrlAt(provider, baseUrl) ?? url);
   }
 
   private async validateLocal(provider: string, baseUrl?: string): Promise<KeyValidationResult> {

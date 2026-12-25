@@ -96,7 +96,7 @@ describe('photisnadi-tools', () => {
       vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve(mockResponse),
+        text: () => Promise.resolve(JSON.stringify(mockResponse)),
       })
     );
 
@@ -124,7 +124,7 @@ describe('photisnadi-tools', () => {
       vi.fn().mockResolvedValue({
         ok: true,
         status: 201,
-        json: () => Promise.resolve(created),
+        text: () => Promise.resolve(JSON.stringify(created)),
       })
     );
 
@@ -151,7 +151,8 @@ describe('photisnadi-tools', () => {
   it('photisnadi_analytics computes stats correctly', async () => {
     const tasks = [
       { status: 'todo', priority: 'high', due_date: '2020-01-01' },
-      { status: 'done', priority: 'low', due_date: null },
+      { status: 'done', priority: 'low', due_date: null, modified_at: new Date().toISOString() },
+      { status: 'done', priority: 'low', due_date: '2999-01-01', modified_at: '2020-01-01' },
       { status: 'blocked', priority: 'medium', due_date: null },
       { status: 'todo', priority: 'high', due_date: null },
     ];
@@ -160,7 +161,7 @@ describe('photisnadi-tools', () => {
       vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve(tasks),
+        text: () => Promise.resolve(JSON.stringify(tasks)),
       })
     );
 
@@ -175,7 +176,9 @@ describe('photisnadi-tools', () => {
 
     const result = await handlers.photisnadi_analytics({});
     const analytics = JSON.parse(result.content[0].text);
-    expect(analytics.total).toBe(4);
+    expect(analytics.total).toBe(5);
+    // Finished today without a due date counts; finished years ago does not.
+    expect(analytics.doneModifiedThisWeek).toBe(1);
     expect(analytics.blocked).toBe(1);
     expect(analytics.overdue).toBe(1); // 2020-01-01 is past due, status !== done
     expect(analytics.statusDistribution.todo).toBe(2);
@@ -195,7 +198,7 @@ describe('photisnadi-tools', () => {
         return Promise.resolve({
           ok: true,
           status: 200,
-          json: () => Promise.resolve(data),
+          text: () => Promise.resolve(JSON.stringify(data)),
         });
       })
     );
@@ -230,6 +233,7 @@ describe('photisnadi-tools', () => {
     registerPhotisnadiTools(server, makeConfig(), noopMiddleware());
 
     const result = await handlers.photisnadi_list_tasks({});
+    expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('not configured');
   });
 });

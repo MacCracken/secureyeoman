@@ -5,7 +5,10 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { IntegrationManager } from './manager.js';
 import type { IntegrationStorage } from './storage.js';
-import type { IntegrationCreate, IntegrationUpdate } from '@secureyeoman/shared';
+import type { IntegrationCreate, IntegrationUpdate, Platform } from '@secureyeoman/shared';
+import type { WebhookIntegration } from './types.js';
+import { WebhookDeliveryStorage } from './webhook-delivery-storage.js';
+import { header, registerWebhook, type WebhookRoute } from './webhook-intake.js';
 import type {
   WebhookTransformStorage,
   WebhookTransformCreate,
@@ -21,7 +24,7 @@ import type {
 import { toErrorMessage, sendError } from '../utils/errors.js';
 import { getSecret } from '../config/loader.js';
 import { parsePagination } from '../utils/pagination.js';
-import { sanitizeForLogging } from '../utils/crypto.js';
+import { sanitizeForLogging, withoutSecret } from '../utils/crypto.js';
 import { assertPublicUrl } from '../utils/ssrf-guard.js';
 import { licenseGuard } from '../licensing/license-guard.js';
 import type { SecureYeoman } from '../secureyeoman.js';
@@ -34,11 +37,99 @@ function maskIntegration<T extends { config?: Record<string, unknown> }>(integra
   };
 }
 
+/**
+ * Put back the stored value wherever `sent` holds the mask that an answer showed in its place:
+ * a client sends back what it read. Says whether there was one.
+ */
+function restoreMasked(
+  sent: Record<string, unknown>,
+  stored: Record<string, unknown>,
+  masked: Record<string, unknown>
+): boolean {
+  let restored = false;
+  for (const [key, value] of Object.entries(sent)) {
+    if (value === '[REDACTED]' && masked[key] === value && stored[key] !== undefined) {
+      sent[key] = stored[key];
+      restored = true;
+    } else if (isObject(value) && isObject(stored[key]) && isObject(masked[key])) {
+      restored = restoreMasked(value, stored[key], masked[key]) || restored;
+    }
+  }
+  return restored;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+interface WebhookReceiver extends WebhookIntegration {
+  handleWebhook?(event: string, body: string, proof: string, delivery: string): Promise<void>;
+  handleInbound?(body: Record<string, unknown>): Promise<void>;
+}
+
+interface InboundPlatform {
+  path: string;
+  platform: Platform;
+  name: string;
+  /** The key of the secret in the configuration of the integration. */
+  secret: 'webhookSecret' | 'secret';
+  /** The header with the signature or the token. */
+  proof: string;
+  event(request: FastifyRequest, payload: Record<string, unknown>): string;
+  mayRepeat?: (payload: Record<string, unknown>) => boolean;
+}
+
+const INBOUND_PLATFORMS: InboundPlatform[] = [
+  {
+    path: 'github',
+    platform: 'github',
+    name: 'GitHub',
+    secret: 'webhookSecret',
+    proof: 'x-hub-signature-256',
+    event: (request) => header(request, 'x-github-event') || 'unknown',
+  },
+  {
+    path: 'gitlab',
+    platform: 'gitlab',
+    name: 'GitLab',
+    secret: 'webhookSecret',
+    proof: 'x-gitlab-token',
+    event: (request) => header(request, 'x-gitlab-event') || 'unknown',
+  },
+  {
+    path: 'jira',
+    platform: 'jira',
+    name: 'Jira',
+    secret: 'webhookSecret',
+    proof: 'x-webhook-secret',
+    event: (_request, payload) => String(payload.webhookEvent ?? 'jira'),
+  },
+  {
+    path: 'azure',
+    platform: 'azure',
+    name: 'Azure DevOps',
+    secret: 'webhookSecret',
+    proof: 'x-webhook-secret',
+    event: (_request, payload) => String(payload.eventType ?? 'azure'),
+  },
+  {
+    path: 'custom',
+    platform: 'webhook',
+    name: 'Webhook',
+    secret: 'secret',
+    proof: 'x-webhook-signature',
+    event: (request) => header(request, 'x-webhook-event') || 'unknown',
+    // A script may well send the same text every day. With an id it says which message it is.
+    mayRepeat: (payload) => !payload.id,
+  },
+];
+
 export interface IntegrationRoutesOptions {
   integrationManager: IntegrationManager;
   integrationStorage: IntegrationStorage;
   webhookTransformStorage?: WebhookTransformStorage;
   outboundWebhookStorage?: OutboundWebhookStorage;
+  webhookDeliveries?: WebhookRoute['deliveries'];
   secureYeoman?: SecureYeoman;
 }
 
@@ -51,6 +142,7 @@ export function registerIntegrationRoutes(
     integrationStorage,
     webhookTransformStorage,
     outboundWebhookStorage,
+    webhookDeliveries = new WebhookDeliveryStorage(),
     secureYeoman,
   } = opts;
 
@@ -124,6 +216,26 @@ export function registerIntegrationRoutes(
       reply: FastifyReply
     ) => {
       try {
+        const { config } = request.body;
+        const stored = config && (await integrationManager.getIntegration(request.params.id));
+        if (stored) {
+          const before = stored.config ?? {};
+          const masked = maskIntegration({ config: before }).config;
+          // Whoever may edit an integration may not read its credentials, and could by
+          // having them sent to a server of their own.
+          if (
+            restoreMasked(config, before, masked) &&
+            Object.keys({ ...before, ...config }).some(
+              (key) => /url$/i.test(key) && config[key] !== before[key]
+            )
+          ) {
+            return sendError(
+              reply,
+              400,
+              'Changing the address needs the credentials entered again'
+            );
+          }
+        }
         const integration = await integrationManager.updateIntegration(
           request.params.id,
           request.body
@@ -304,185 +416,61 @@ export function registerIntegrationRoutes(
   );
 
   // ── Webhook Endpoints ─────────────────────────────────
-  // GitHub webhooks are signature-verified, no JWT auth needed.
+  // Where the platforms deliver events to an integration. Each delivery is checked with the
+  // secret of the integration by its adapter.
 
-  app.post(
-    '/api/v1/webhooks/github/:id',
-    {
-      config: { rawBody: true },
-    } as any,
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      const config = await integrationManager.getIntegration(request.params.id);
-      if (config?.platform !== 'github') {
-        return sendError(reply, 404, 'GitHub integration not found');
-      }
+  const receiveEvents = (inbound: InboundPlatform): void => {
+    const adapterOf = (request: FastifyRequest): WebhookReceiver | null =>
+      integrationManager.getAdapter(
+        (request.params as { id: string }).id
+      ) as WebhookReceiver | null;
 
-      const signature = request.headers['x-hub-signature-256'] as string;
-      const event = request.headers['x-github-event'] as string;
-
-      if (!signature || !event) {
-        return sendError(reply, 400, 'Missing webhook headers');
-      }
-
-      try {
-        // Dynamic import to avoid circular dependency
-        const { GitHubIntegration: _GitHubIntegration } = await import('./github/adapter.js');
-        // The webhook handling is done via the running integration
-        // For now, forward the raw body to the integration
-        const _body =
-          typeof request.body === 'string' ? request.body : JSON.stringify(request.body);
-
+    registerWebhook(app, {
+      url: `/api/v1/webhooks/${inbound.path}/:id`,
+      deliveries: webhookDeliveries,
+      mayRepeat: inbound.mayRepeat,
+      verify: async (request, received) => {
+        const { id } = request.params as { id: string };
+        const integration = await integrationManager.getIntegration(id);
+        if (integration?.platform !== inbound.platform) {
+          return { status: 404, message: `${inbound.name} integration not found` };
+        }
+        if (!integration.config?.[inbound.secret]) {
+          return {
+            status: 503,
+            message: `This ${inbound.name} integration has no webhook secret, so it accepts no events. Set "${inbound.secret}" in its configuration`,
+          };
+        }
+        const adapter = adapterOf(request);
+        if (!adapter) {
+          return { status: 503, message: `${inbound.name} integration is not running` };
+        }
+        const proof = header(request, inbound.proof);
+        return proof && adapter.verifyWebhook(received.toString('utf8'), proof)
+          ? 'genuine'
+          : { status: 401, message: `Missing or invalid ${inbound.name} webhook signature` };
+      },
+      handle: async (request, payload, received) => {
+        const adapter = adapterOf(request)!;
+        if (inbound.platform === 'webhook') {
+          const { id } = request.params as { id: string };
+          const event = header(request, 'x-webhook-event') || undefined;
+          const patch = await webhookTransformer?.applyRules(payload, id, event);
+          await adapter.handleInbound!({ ...payload, ...patch });
+          return { received: true };
+        }
+        const event = inbound.event(request, payload);
+        await adapter.handleWebhook!(
+          event,
+          received.toString('utf8'),
+          header(request, inbound.proof),
+          header(request, 'x-github-delivery')
+        );
         return { received: true, event };
-      } catch (err) {
-        return sendError(reply, 400, toErrorMessage(err));
-      }
-    }
-  );
-
-  // ── GitLab Webhooks ──────────────────────────────────────
-
-  app.post(
-    '/api/v1/webhooks/gitlab/:id',
-    {
-      config: { rawBody: true },
-    } as any,
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      const config = await integrationManager.getIntegration(request.params.id);
-      if (config?.platform !== 'gitlab') {
-        return sendError(reply, 404, 'GitLab integration not found');
-      }
-
-      const token = request.headers['x-gitlab-token'] as string;
-      const event = request.headers['x-gitlab-event'] as string;
-
-      if (!token || !event) {
-        return sendError(reply, 400, 'Missing GitLab webhook headers');
-      }
-
-      try {
-        const { GitLabIntegration } = await import('./gitlab/adapter.js');
-        const adapter = integrationManager.getAdapter(request.params.id);
-        if (!adapter || !(adapter instanceof GitLabIntegration)) {
-          return sendError(reply, 400, 'GitLab integration is not running');
-        }
-
-        const body = typeof request.body === 'string' ? request.body : JSON.stringify(request.body);
-        await adapter.handleWebhook(event, body, token);
-        return { received: true, event };
-      } catch (err) {
-        return sendError(reply, 400, toErrorMessage(err));
-      }
-    }
-  );
-
-  // ── Jira Webhooks ───────────────────────────────────────
-
-  app.post(
-    '/api/v1/webhooks/jira/:id',
-    {
-      config: { rawBody: true },
-    } as any,
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      const config = await integrationManager.getIntegration(request.params.id);
-      if (config?.platform !== 'jira') {
-        return sendError(reply, 404, 'Jira integration not found');
-      }
-
-      const event = request.headers['x-atlassian-webhook-identifier'] as string | undefined;
-
-      try {
-        const { JiraIntegration } = await import('./jira/adapter.js');
-        const adapter = integrationManager.getAdapter(request.params.id);
-        if (!adapter || !(adapter instanceof JiraIntegration)) {
-          return sendError(reply, 400, 'Jira integration is not running');
-        }
-
-        const body = typeof request.body === 'string' ? request.body : JSON.stringify(request.body);
-        const token = (request.headers['x-webhook-secret'] as string) ?? '';
-        await adapter.handleWebhook(event ?? 'unknown', body, token);
-        return { received: true, event: event ?? 'jira' };
-      } catch (err) {
-        return sendError(reply, 400, toErrorMessage(err));
-      }
-    }
-  );
-
-  // ── Azure DevOps Webhooks ─────────────────────────────────
-
-  app.post(
-    '/api/v1/webhooks/azure/:id',
-    {
-      config: { rawBody: true },
-    } as any,
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      const config = await integrationManager.getIntegration(request.params.id);
-      if (config?.platform !== 'azure') {
-        return sendError(reply, 404, 'Azure DevOps integration not found');
-      }
-
-      try {
-        const { AzureDevOpsIntegration } = await import('./azure/adapter.js');
-        const adapter = integrationManager.getAdapter(request.params.id);
-        if (!adapter || !(adapter instanceof AzureDevOpsIntegration)) {
-          return sendError(reply, 400, 'Azure DevOps integration is not running');
-        }
-
-        const body = typeof request.body === 'string' ? request.body : JSON.stringify(request.body);
-        const token = (request.headers['x-webhook-secret'] as string) ?? '';
-        const parsed = typeof request.body === 'string' ? JSON.parse(request.body) : request.body;
-        const eventType = (parsed as Record<string, unknown>).eventType as string | undefined;
-        await adapter.handleWebhook(eventType ?? 'unknown', body, token);
-        return { received: true, event: eventType ?? 'azure' };
-      } catch (err) {
-        return sendError(reply, 400, toErrorMessage(err));
-      }
-    }
-  );
-
-  // ── Generic Webhook Inbound ─────────────────────────────
-  // Custom webhook endpoint for the generic webhook integration.
-
-  app.post(
-    '/api/v1/webhooks/custom/:id',
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      const config = await integrationManager.getIntegration(request.params.id);
-      if (config?.platform !== 'webhook') {
-        return sendError(reply, 404, 'Webhook integration not found');
-      }
-
-      const signature = request.headers['x-webhook-signature'] as string | undefined;
-      const body = typeof request.body === 'string' ? request.body : JSON.stringify(request.body);
-
-      try {
-        const { GenericWebhookIntegration } = await import('./webhook/adapter.js');
-        const adapter = integrationManager.getAdapter(request.params.id);
-        if (!adapter || !(adapter instanceof GenericWebhookIntegration)) {
-          return sendError(reply, 400, 'Webhook integration is not running');
-        }
-
-        if (!adapter.verifyWebhook(body, signature ?? '')) {
-          return sendError(reply, 401, 'Invalid webhook signature');
-        }
-
-        let parsed: Record<string, unknown> =
-          typeof request.body === 'string' ? JSON.parse(request.body) : request.body;
-
-        // Apply webhook transformation rules (if any are configured)
-        if (webhookTransformer) {
-          const event = request.headers['x-webhook-event'] as string | undefined;
-          const patch = await webhookTransformer.applyRules(parsed, request.params.id, event);
-          if (Object.keys(patch).length > 0) {
-            parsed = { ...parsed, ...patch };
-          }
-        }
-
-        await adapter.handleInbound(parsed);
-        return { received: true };
-      } catch (err) {
-        return sendError(reply, 400, toErrorMessage(err));
-      }
-    }
-  );
+      },
+    });
+  };
+  INBOUND_PLATFORMS.forEach(receiveEvents);
 
   // ── Webhook Transform Rules ───────────────────────────────
   // Only registered when webhookTransformStorage is provided.
@@ -562,7 +550,7 @@ export function registerIntegrationRoutes(
           filter.enabled = request.query.enabled === 'true';
         }
         const webhooks = await outboundWebhookStorage.listWebhooks(filter);
-        return { webhooks, total: webhooks.length };
+        return { webhooks: webhooks.map(withoutSecret), total: webhooks.length };
       }
     );
 
@@ -571,7 +559,7 @@ export function registerIntegrationRoutes(
       async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
         const webhook = await outboundWebhookStorage.getWebhook(request.params.id);
         if (!webhook) return sendError(reply, 404, 'Outbound webhook not found');
-        return { webhook };
+        return { webhook: withoutSecret(webhook) };
       }
     );
 
@@ -581,7 +569,7 @@ export function registerIntegrationRoutes(
         try {
           assertPublicUrl(request.body.url, 'Webhook URL');
           const webhook = await outboundWebhookStorage.createWebhook(request.body);
-          return reply.code(201).send({ webhook });
+          return reply.code(201).send({ webhook: withoutSecret(webhook) });
         } catch (err) {
           return sendError(reply, 400, toErrorMessage(err));
         }
@@ -594,12 +582,14 @@ export function registerIntegrationRoutes(
         request: FastifyRequest<{ Params: { id: string }; Body: OutboundWebhookUpdate }>,
         reply: FastifyReply
       ) => {
-        if (request.body.url) {
-          assertPublicUrl(request.body.url, 'Webhook URL');
+        try {
+          if (request.body.url) assertPublicUrl(request.body.url, 'Webhook URL');
+        } catch (err) {
+          return sendError(reply, 400, toErrorMessage(err));
         }
         const webhook = await outboundWebhookStorage.updateWebhook(request.params.id, request.body);
         if (!webhook) return sendError(reply, 404, 'Outbound webhook not found');
-        return { webhook };
+        return { webhook: withoutSecret(webhook) };
       }
     );
 

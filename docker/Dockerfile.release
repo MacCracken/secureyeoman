@@ -42,6 +42,9 @@ RUN chmod +x /usr/local/bin/secureyeoman
 # SQL migration files
 COPY binaries/migrations/ /usr/local/bin/migrations/
 
+# The dashboard, where the server looks for it
+COPY binaries/dashboard/ /usr/share/secureyeoman/dashboard/
+
 # Embedded PostgreSQL config
 COPY docker/postgresql.conf /etc/postgresql/postgresql.conf
 RUN mkdir -p /etc/postgresql /var/lib/postgresql/data /run/postgresql \
@@ -62,8 +65,9 @@ ENV SECUREYEOMAN_LOG_FORMAT=json
 
 EXPOSE 18789 443 5432 8088 8090
 
+# curl instead of `secureyeoman health`, which has to start the whole binary for one request.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD secureyeoman health --json || exit 1
+  CMD curl -sf http://127.0.0.1:18789/health || exit 1
 
 # Entrypoint runs as root for PG init; supervisord drops to secureyeoman/postgres per program.
 ENTRYPOINT ["tini", "--", "/usr/local/bin/entrypoint-combined.sh"]

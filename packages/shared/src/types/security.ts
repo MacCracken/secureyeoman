@@ -8,6 +8,8 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from './deep-partial.js';
+import { IpAddressSchema } from './ip-address.js';
 
 // Severity levels for security events
 export const Severity = {
@@ -62,14 +64,14 @@ export const SecurityEventTypeSchema = z.enum([
 
 // Security event schema
 export const SecurityEventSchema = z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   type: SecurityEventTypeSchema,
   severity: SeveritySchema,
   message: z.string().max(1024),
 
   // Context (all optional, sanitized)
   userId: z.string().optional(),
-  ipAddress: z.string().ip().optional(),
+  ipAddress: IpAddressSchema.optional(),
   userAgent: z.string().max(512).optional(),
   resource: z.string().max(256).optional(),
   action: z.string().max(128).optional(),
@@ -110,7 +112,7 @@ export const PermissionSchema = z.object({
       z.object({
         field: z.string(),
         operator: z.enum(['eq', 'neq', 'in', 'nin', 'gt', 'gte', 'lt', 'lte']),
-        value: z.unknown(),
+        value: z.unknown().optional(),
       })
     )
     .optional(),
@@ -132,8 +134,8 @@ export type RoleDefinition = z.infer<typeof RoleDefinitionSchema>;
 // Audit log entry with chain integrity
 export const AuditEntrySchema = z.object({
   // Identification
-  id: z.string().uuid(),
-  correlationId: z.string().uuid().optional(),
+  id: z.guid(),
+  correlationId: z.guid().optional(),
 
   // Event data
   event: z.string(),
@@ -142,7 +144,7 @@ export const AuditEntrySchema = z.object({
 
   // Context
   userId: z.string().optional(),
-  taskId: z.string().uuid().optional(),
+  taskId: z.guid().optional(),
 
   // Sanitized metadata (no secrets)
   metadata: z.record(z.string(), z.unknown()).optional(),
@@ -167,7 +169,7 @@ export const RateLimitRuleSchema = z.object({
   maxRequests: z.number().int().positive(),
   keyType: z.enum(['ip', 'user', 'api_key', 'global']),
   onExceed: z.enum(['reject', 'delay', 'log_only']).default('reject'),
-  skipIf: z.function().args(z.unknown()).returns(z.boolean()).optional(),
+  skipIf: z.custom<(context: unknown) => boolean>((v) => typeof v === 'function').optional(),
 });
 
 export type RateLimitRule = z.infer<typeof RateLimitRuleSchema>;
@@ -179,7 +181,7 @@ export const TokenPayloadSchema = z.object({
   permissions: z.array(z.string()),
   iat: z.number().int().positive(), // Issued at
   exp: z.number().int().positive(), // Expiry
-  jti: z.string().uuid(), // Token ID for revocation
+  jti: z.guid(), // Token ID for revocation
   // Optional enrichment fields (non-breaking — absent on admin tokens)
   email: z.string().optional(),
   displayName: z.string().optional(),
@@ -210,7 +212,7 @@ export const UserCreateSchema = z.object({
 
 export type UserCreate = z.infer<typeof UserCreateSchema>;
 
-export const UserUpdateSchema = UserCreateSchema.partial().omit({ id: true });
+export const UserUpdateSchema = partialWithoutDefaults(UserCreateSchema).omit({ id: true });
 export type UserUpdate = z.infer<typeof UserUpdateSchema>;
 
 // ── Input Validation Result Types ─────────────────────────────────────────────

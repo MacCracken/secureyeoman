@@ -58,6 +58,33 @@ async fn wait_for_event(pool: &PgPool, event: &str, after: i64) -> audit::AuditE
     panic!("no {event} audit entry was recorded");
 }
 
+/// A valid chain of one entry per timestamp, as the server would have written
+/// it with its clock showing those times.
+async fn write_chain(pool: &PgPool, key: &str, timestamps: &[i64]) {
+    let entries: Vec<_> = timestamps
+        .iter()
+        .map(|_| NewAuditEntry::new("test", "info", "an old event"))
+        .collect();
+    let rows = audit::append_batch(pool, key, &entries).await.unwrap();
+    let mut previous = audit::GENESIS_HASH.to_string();
+    for (mut row, at) in rows.into_iter().zip(timestamps) {
+        row.timestamp = *at;
+        row.integrity_previous_hash = previous;
+        previous = audit::entry_hash(&row);
+        sqlx::query(
+            "UPDATE audit.entries SET \"timestamp\" = $2, integrity_previous_hash = $3,
+                 integrity_signature = $4 WHERE id = $1",
+        )
+        .bind(&row.id)
+        .bind(row.timestamp)
+        .bind(&row.integrity_previous_hash)
+        .bind(audit::sign(&previous, &row.integrity_previous_hash, key))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn the_audit_chain_is_written_verified_and_served() {
     let Some(state) = common::db_state().await else {
@@ -272,6 +299,9 @@ async fn the_audit_chain_is_written_verified_and_served() {
     assert!(v.valid, "retention is accounted for: {v:?}");
     let record = wait_for_event(&pool, audit::RETENTION_EVENT, mark).await;
     assert_eq!(record.user_id.as_deref(), Some("admin"));
+    let path = format!("/api/v1/security/events/{}", record.id);
+    let (status, body) = call(&app, &auditor, "GET", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "a shortened log is seen: {body}");
 
     // Someone deleting the oldest retained entry is caught.
     let oldest: audit::AuditEntryRow = sqlx::query_as(
@@ -290,6 +320,104 @@ async fn the_audit_chain_is_written_verified_and_served() {
         .unwrap();
     let v = audit::verify_chain(&pool, &key).await.unwrap();
     assert!(!v.valid, "a deleted start of history is caught: {v:?}");
+
+    // ── Age-based retention only takes the start of the chain ──
+    // Entries 3 and 4 were written while the clock ran years behind.
+    sqlx::query("DELETE FROM audit.entries")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let old = now - 400 * 86_400_000;
+    write_chain(&pool, &key, &[old, now, old, old, now]).await;
+    let (deleted, remaining) = audit::enforce_retention(&pool, &key, 365, 1000, None)
+        .await
+        .unwrap();
+    assert_eq!((deleted, remaining), (1, 5), "four retained, one record");
+    let v = audit::verify_chain(&pool, &key).await.unwrap();
+    assert!(v.valid, "no gap in the middle: {v:?}");
+
+    // Nothing recent enough: the chain starts again from its record.
+    sqlx::query("DELETE FROM audit.entries")
+        .execute(&pool)
+        .await
+        .unwrap();
+    write_chain(&pool, &key, &[old, old]).await;
+    let (deleted, remaining) = audit::enforce_retention(&pool, &key, 365, 1000, None)
+        .await
+        .unwrap();
+    assert_eq!((deleted, remaining), (2, 1));
+    let v = audit::verify_chain(&pool, &key).await.unwrap();
+    assert!(v.valid, "{v:?}");
+
+    // ── A row cannot hide from the walk behind its seq, which no hash covers ──
+    // Someone removes the start of history and adds an unsigned record that
+    // says the chain starts later.
+    sqlx::query("DELETE FROM audit.entries")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let entries = vec![NewAuditEntry::new("test", "info", "an event"); 1001];
+    let rows = audit::append_batch(&pool, &key, &entries).await.unwrap();
+    let forge = async |event: &str, metadata: serde_json::Value, seq: i64| {
+        sqlx::query(
+            "INSERT INTO audit.entries (id, event, level, message, metadata, \"timestamp\",
+                 integrity_version, integrity_signature, integrity_previous_hash, seq)
+             VALUES ('forged', $1, 'info', 'forged', $2, 1, '1.0.0', 'none', 'none', $3)",
+        )
+        .bind(event)
+        .bind(metadata)
+        .bind(seq)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    // The 1000th entry's own seq, and the lowest there is.
+    for seq in [rows[999].seq, i64::MIN] {
+        forge("test", serde_json::json!({}), seq).await;
+        let v = audit::verify_chain(&pool, &key).await.unwrap();
+        assert!(!v.valid, "a forged entry with seq {seq}: {v:?}");
+        sqlx::query("DELETE FROM audit.entries WHERE id = 'forged'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let v = audit::verify_chain(&pool, &key).await.unwrap();
+        assert!(v.valid && v.entries_checked == 1001, "{v:?}");
+    }
+    sqlx::query("DELETE FROM audit.entries WHERE seq < $1")
+        .bind(rows[5].seq)
+        .execute(&pool)
+        .await
+        .unwrap();
+    forge(
+        audit::RETENTION_EVENT,
+        serde_json::json!({
+            "firstRetainedId": rows[5].id,
+            "firstRetainedPreviousHash": rows[5].integrity_previous_hash,
+        }),
+        i64::MIN,
+    )
+    .await;
+    let v = audit::verify_chain(&pool, &key).await.unwrap();
+    assert!(!v.valid, "a forged start of the chain: {v:?}");
+
+    // ── Retention does not launder a chain that was tampered with ──
+    // The forged row is the oldest, so an ordinary retention removes it.
+    let (deleted, _) = audit::enforce_retention(&pool, &key, 3650, 500, None)
+        .await
+        .unwrap();
+    assert!(deleted > 0);
+    let v = audit::verify_chain(&pool, &key).await.unwrap();
+    assert!(v.valid, "{v:?}");
+    let filter = audit::EntryFilter {
+        events: vec![audit::RETENTION_EVENT],
+        ..Default::default()
+    };
+    let (records, _) = audit::list_entries(&pool, &filter, 1, 0).await.unwrap();
+    assert_eq!(records[0].level, "error");
+    let metadata = records[0].metadata.as_ref().unwrap();
+    assert_eq!(metadata["chainValid"], false);
+    assert_eq!(metadata["brokenAt"], "forged");
 
     // Leave a verifiable chain behind.
     sqlx::query("DELETE FROM audit.entries")

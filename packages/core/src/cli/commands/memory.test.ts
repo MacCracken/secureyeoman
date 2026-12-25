@@ -1,1021 +1,368 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import Fastify from 'fastify';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerAuditRoutes, rateLimitWindows } from '../../brain/audit/audit-routes.js';
+import type { MemoryAuditStorage } from '../../brain/audit/audit-store.js';
+import type { MemoryAuditScheduler } from '../../brain/audit/scheduler.js';
+import { registerBrainRoutes, type BrainRoutesOptions } from '../../brain/brain-routes.js';
+import type { CognitiveStats, KnowledgeEntry, Memory } from '../../brain/types.js';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { memoryCommand } from './memory.js';
 
-function createStreams() {
-  let stdoutBuf = '';
-  let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  return { stdout, stderr, getStdout: () => stdoutBuf, getStderr: () => stderrBuf };
-}
+const local = vi.hoisted(() => ({
+  boot: vi.fn(),
+  cleanup: vi.fn(async () => undefined),
+  getStats: vi.fn(),
+  queryMemories: vi.fn(),
+  queryKnowledge: vi.fn(),
+  getCognitiveStats: vi.fn(),
+}));
+vi.mock('../lite-bootstrap.js', () => ({ liteBootstrap: local.boot }));
+vi.mock('../../brain/storage.js', () => ({
+  BrainStorage: class {
+    getStats = local.getStats;
+    queryMemories = local.queryMemories;
+    queryKnowledge = local.queryKnowledge;
+  },
+}));
+vi.mock('../../brain/cognitive-memory-store.js', () => ({
+  CognitiveMemoryStorage: class {
+    getCognitiveStats = local.getCognitiveStats;
+  },
+}));
 
-function mockFetch(data: unknown, status = 200) {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn().mockResolvedValue({
-      ok: status >= 200 && status < 300,
-      status,
-      headers: { get: () => 'application/json' },
-      json: async () => data,
-    })
-  );
-}
+const ID = '01890a5d-ac96-774b-bcce-b302099a8057';
+const memory: Memory = {
+  id: ID,
+  personalityId: null,
+  type: 'semantic',
+  content: 'x'.repeat(250),
+  source: 'chat',
+  context: {},
+  importance: 0.75,
+  accessCount: 1,
+  lastAccessedAt: null,
+  expiresAt: null,
+  createdAt: 0,
+  updatedAt: 0,
+};
+const knowledge: KnowledgeEntry = {
+  id: ID,
+  personalityId: null,
+  topic: 'tea brewing',
+  content: 'Steep for three minutes',
+  source: 'user',
+  confidence: 0.9,
+  supersedes: null,
+  createdAt: 0,
+  updatedAt: 0,
+};
+const stats = {
+  memories: { total: 7, byType: { semantic: 7 } },
+  knowledge: { total: 3 },
+  skills: { total: 1 },
+};
+const activation: CognitiveStats = {
+  topMemories: [{ id: ID, activation: 1.23456 }],
+  topDocuments: [{ id: 'doc-1', activation: 0.5 }],
+  associationCount: 4,
+  avgAssociationWeight: 0.25,
+  accessTrend: [{ day: '2026-01-31', count: 9 }],
+};
+const report = {
+  id: ID,
+  scope: 'weekly',
+  status: 'completed',
+  startedAt: Date.UTC(2026, 0, 31),
+  error: null,
+};
+const consolidation = {
+  totalCandidates: 5,
+  summary: { merged: 2, replaced: 1, updated: 0, keptSeparate: 2, skipped: 0 },
+};
 
-describe('memory command', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
+const brain = {
+  recall: vi.fn(async (_query: object) => [memory]),
+  queryKnowledge: vi.fn(async (_query: object) => [knowledge]),
+  getStats: vi.fn(async () => stats),
+  runConsolidation: vi.fn(async () => consolidation),
+  vectorEnabled: true,
+  reindex: vi.fn(async () => ({ memories: 7, knowledge: 3 })),
+};
+const cognitive = { getCognitiveStats: vi.fn(async () => activation) };
+const scheduler = {
+  runManualAudit: vi.fn(async (_scope: string, _personalityId?: string): Promise<object> => report),
+  getSchedules: vi.fn(() => ({ daily: '30 3 * * *' })),
+  setSchedule: vi.fn(async () => undefined),
+};
+const store = {
+  listReports: vi.fn(async (_query: object) => [report]),
+  getReport: vi.fn(async (id: string) => (id === ID ? report : null)),
+  approveReport: vi.fn(async (id: string, _by: string) => (id === ID ? report : null)),
+  getHealthMetrics: vi.fn(async () => ({
+    healthScore: 88,
+    avgImportance: 0.6,
+    expiringWithin7Days: 2,
+    lastAuditAt: null as number | null,
+  })),
+};
+
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  rateLimitWindows.clear();
+  local.boot.mockResolvedValue({ cleanup: local.cleanup });
+  const app = Fastify();
+  registerBrainRoutes(app, {
+    brainManager: brain,
+    cognitiveMemoryManager: cognitive,
+  } as unknown as BrainRoutesOptions);
+  registerAuditRoutes(app, {
+    auditScheduler: scheduler as unknown as MemoryAuditScheduler,
+    auditStorage: store as unknown as MemoryAuditStorage,
+  });
+  await app.ready();
+  server = servedBy(app);
+});
+
+const run = (...argv: string[]) => runCommand(memoryCommand, argv, server);
+
+describe('memory', () => {
+  it('shows help', async () => {
+    for (const flag of ['--help', '-h']) {
+      const { code, out } = await run(flag);
+      expect(code).toBe(0);
+      for (const word of ['reindex', 'schedule', '--token', '--local', '--limit', '--scope']) {
+        expect(out).toContain(word);
+      }
+    }
   });
 
-  // ── metadata ──────────────────────────────────────────────────────────
-
-  it('has correct name', () => {
-    expect(memoryCommand.name).toBe('memory');
-  });
-
-  it('has alias "mem"', () => {
-    expect(memoryCommand.aliases).toContain('mem');
-  });
-
-  // ── help ──────────────────────────────────────────────────────────────
-
-  it('should print help with --help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('search');
-    expect(getStdout()).toContain('stats');
-  });
-
-  it('should print help with -h', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['-h'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Usage');
-  });
-
-  it('help includes all subcommands', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    await memoryCommand.run({ argv: ['--help'], stdout, stderr });
-    const out = getStdout();
-    expect(out).toContain('search');
-    expect(out).toContain('memories');
-    expect(out).toContain('knowledge');
-    expect(out).toContain('stats');
-    expect(out).toContain('consolidate');
-    expect(out).toContain('reindex');
-  });
-
-  it('should include --json in help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    await memoryCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(getStdout()).toContain('--json');
-  });
-
-  it('should include --limit in help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    await memoryCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(getStdout()).toContain('--limit');
-  });
-
-  // ── no subcommand ─────────────────────────────────────────────────────
-
-  it('returns 1 when no subcommand is given', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: [], stdout, stderr });
+  it.each([
+    [],
+    ['nope'],
+    ['search'],
+    ['audit', 'show'],
+    ['audit', 'approve'],
+    ['audit', 'nope'],
+    ['schedule', 'nope'],
+    ['schedule', 'set', '--scope', 'daily'],
+    ['schedule', 'set', '--cron', '0 0 * * *'],
+    ['memories', '--limit', 'many'],
+    ['memories', '--limit', '0'],
+    ['memories', '--limit', '201'],
+  ])('refuses wrong arguments without a request (%#)', async (...argv) => {
+    const { code, err, requests } = await run(...argv);
     expect(code).toBe(1);
-    expect(getStderr()).toContain('--help');
+    expect(err).not.toBe('');
+    expect(requests).toEqual([]);
   });
 
-  // ── unknown subcommand ────────────────────────────────────────────────
-
-  it('returns 1 for unknown subcommand', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['bogus'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Unknown subcommand');
-    expect(getStderr()).toContain('bogus');
-  });
-
-  // ── search ────────────────────────────────────────────────────────────
-
-  it('should search memories', async () => {
-    mockFetch([
-      { id: 'mem-1', content: 'User prefers dark mode', similarity: 0.95 },
-      { id: 'mem-2', content: 'User likes coffee', similarity: 0.82 },
-    ]);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['search', 'preferences'], stdout, stderr });
+  it('searches the memories and shows their text', async () => {
+    const { code, out, requests } = await run('search', 'green', 'tea & milk');
+    expect(requests[0]).toMatchObject({ method: 'GET', path: '/api/v1/brain/memories' });
+    expect(brain.recall).toHaveBeenCalledWith({ search: 'green tea & milk', limit: 10 });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('mem-1');
-    expect(getStdout()).toContain('95.0%');
+    expect(out).toContain(`[semantic] ${ID}\n${'x'.repeat(200)}...\n`);
+    brain.recall.mockResolvedValueOnce([]);
+    expect((await run('search', 'tea')).out).toContain('No similar memories found');
   });
 
-  it('search shows no results message for empty array', async () => {
-    mockFetch([]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['search', 'nothing'], stdout, stderr });
+  it('lists the memories with full IDs', async () => {
+    const { code, out } = await run('memories', '--limit', '50');
+    expect(brain.recall).toHaveBeenCalledWith({ limit: 50 });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('No similar memories found');
+    expect(out).toMatch(new RegExp(`${ID} +semantic +0\\.75 +${'x'.repeat(40)}\\.\\.\\.\n`));
+    expect(out).not.toContain('there may be more');
+    brain.recall.mockResolvedValueOnce([]);
+    expect((await run('memories')).out).toBe('No memories found.\n');
   });
 
-  it('search truncates long content to 200 chars', async () => {
-    const longContent = 'x'.repeat(300);
-    mockFetch([{ id: 'mem-1', content: longContent, similarity: 0.9 }]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['search', 'test'], stdout, stderr });
+  it('lists the knowledge with its topics', async () => {
+    const { code, out } = await run('knowledge', '--limit', '1');
+    expect(brain.queryKnowledge).toHaveBeenCalledWith({ limit: 1 });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('...');
+    expect(out).toMatch(new RegExp(`${ID} +tea brewing +Steep for three minutes`));
+    expect(out).toContain('Only 1 shown (--limit)');
+    brain.queryKnowledge.mockResolvedValueOnce([]);
+    expect((await run('knowledge')).out).toBe('No knowledge entries found.\n');
   });
 
-  it('search does not truncate content <= 200 chars', async () => {
-    const shortContent = 'short content here';
-    mockFetch([{ id: 'mem-1', content: shortContent, similarity: 0.9 }]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['search', 'test'], stdout, stderr });
+  it('shows the statistics and the health', async () => {
+    const { code, out } = await run('stats');
     expect(code).toBe(0);
-    expect(getStdout()).toContain(shortContent);
-    // Count occurrences of '...' should be 0
-    expect(getStdout()).not.toContain('...');
-  });
-
-  it('search joins multi-word query', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => [{ id: 'r1', content: 'result', similarity: 0.5 }],
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    await memoryCommand.run({ argv: ['search', 'hello', 'world', 'test'], stdout, stderr });
-
-    // Verify the fetch was called with a body containing the joined query
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as { query: string };
-    expect(body.query).toBe('hello world test');
-  });
-
-  it('search fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['search', 'test'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Search failed');
-  });
-
-  it('should output JSON with --json for search', async () => {
-    mockFetch([{ id: 'mem-1', content: 'hello', similarity: 0.9 }]);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['search', 'hello', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ id: string }>;
-    expect(parsed[0]?.id).toBe('mem-1');
-  });
-
-  // ── memories ──────────────────────────────────────────────────────────
-
-  it('should list memories', async () => {
-    mockFetch([{ id: 'mem-1', type: 'conversation', content: 'Hello world', importance: 0.8 }]);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['memories'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('mem-1');
-  });
-
-  it('memories shows no results message for empty array', async () => {
-    mockFetch([]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['memories'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No memories found');
-  });
-
-  it('memories truncates long content', async () => {
-    const longContent = 'a'.repeat(100);
-    mockFetch([{ id: 'mem-1', type: 'fact', content: longContent, importance: 0.5 }]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['memories'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('...');
-  });
-
-  it('memories fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['memories'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch memories');
-  });
-
-  it('should output JSON with --json for memories', async () => {
-    mockFetch([{ id: 'mem-1', type: 'conversation', content: 'hi', importance: 0.8 }]);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['memories', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ id: string }>;
-    expect(parsed[0]?.id).toBe('mem-1');
-  });
-
-  // ── knowledge ─────────────────────────────────────────────────────────
-
-  it('should list knowledge entries', async () => {
-    mockFetch([
-      { id: 'k-1', title: 'API Documentation', content: 'Endpoint details here' },
-      { id: 'k-2', title: 'Architecture Notes', content: 'System design overview' },
-    ]);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['knowledge'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('k-1');
-    expect(getStdout()).toContain('API Documen'); // truncated title
-  });
-
-  it('knowledge shows no results message for empty array', async () => {
-    mockFetch([]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['knowledge'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No knowledge entries found');
-  });
-
-  it('knowledge truncates long content and title', async () => {
-    const longContent = 'b'.repeat(100);
-    const longTitle = 'c'.repeat(100);
-    mockFetch([{ id: 'k-1', title: longTitle, content: longContent }]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['knowledge'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('...');
-  });
-
-  it('knowledge fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['knowledge'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch knowledge');
-  });
-
-  it('knowledge --json outputs raw JSON', async () => {
-    const data = [{ id: 'k-1', title: 'Test', content: 'Content' }];
-    mockFetch(data);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['knowledge', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ id: string }>;
-    expect(parsed[0]?.id).toBe('k-1');
-  });
-
-  // ── stats ─────────────────────────────────────────────────────────────
-
-  it('should show stats', async () => {
-    mockFetch({ totalMemories: 150, totalKnowledge: 25, vectorIndexSize: 142 });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('totalMemories');
-    expect(getStdout()).toContain('Memory Statistics');
-  });
-
-  it('should return 1 on stats error', async () => {
-    mockFetch({}, 500);
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch stats');
-  });
-
-  it('should output JSON with --json for stats', async () => {
-    mockFetch({ totalMemories: 150 });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { totalMemories: number };
-    expect(parsed.totalMemories).toBe(150);
-  });
-
-  it('stats displays each key-value pair', async () => {
-    mockFetch({ memories: 10, knowledge: 5, embeddings: 100 });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('memories');
-    expect(getStdout()).toContain('knowledge');
-    expect(getStdout()).toContain('embeddings');
-  });
-
-  // ── consolidate ───────────────────────────────────────────────────────
-
-  it('should trigger consolidation', async () => {
-    mockFetch({ success: true });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['consolidate'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('successfully');
-  });
-
-  it('consolidate fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['consolidate'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('500');
-  });
-
-  it('consolidate --json outputs raw JSON on success', async () => {
-    mockFetch({ consolidated: 5, removed: 2 });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['consolidate', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    // Spinner stop message comes first, then JSON
-    expect(out).toContain('"consolidated": 5');
-  });
-
-  it('should show spinner output on consolidate (non-TTY)', async () => {
-    mockFetch({ success: true });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['consolidate'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('✓');
-    expect(getStdout()).toContain('consolidation');
-  });
-
-  // ── reindex ───────────────────────────────────────────────────────────
-
-  it('should show spinner output on reindex (non-TTY)', async () => {
-    mockFetch({ success: true });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['reindex'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('✓');
-    expect(getStdout()).toContain('index');
-  });
-
-  it('reindex fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['reindex'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('500');
-  });
-
-  it('reindex --json outputs raw JSON on success', async () => {
-    mockFetch({ reindexed: 42 });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['reindex', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    // Spinner stop message comes first, then JSON
-    expect(out).toContain('"reindexed": 42');
-  });
-
-  // ── error handling ────────────────────────────────────────────────────
-
-  it('catches thrown errors and returns 1', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network failure')));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Network failure');
-  });
-
-  it('catches non-Error thrown values', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue('string error'));
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('string error');
-  });
-
-  // ── audit ──────────────────────────────────────────────────────────────
-
-  it('audit run calls with default scope daily', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ report: { id: 'rpt-1', scope: 'daily', status: 'completed' } }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'run'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Report ID: rpt-1');
-    expect(getStdout()).toContain('Scope: daily');
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as { scope: string };
-    expect(body.scope).toBe('daily');
-  });
-
-  it('audit with no action defaults to run', async () => {
-    mockFetch({ report: { id: 'rpt-2', scope: 'daily', status: 'completed' } });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Report ID: rpt-2');
-  });
-
-  it('audit run --scope weekly passes weekly scope', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ report: { id: 'rpt-w', scope: 'weekly', status: 'completed' } }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'run', '--scope', 'weekly'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Scope: weekly');
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as { scope: string };
-    expect(body.scope).toBe('weekly');
-  });
-
-  it('audit run --scope monthly passes monthly scope', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ report: { id: 'rpt-m', scope: 'monthly', status: 'completed' } }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'run', '--scope', 'monthly'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Scope: monthly');
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as { scope: string };
-    expect(body.scope).toBe('monthly');
-  });
-
-  it('audit run --scope daily --personality-id p-1 passes personalityId', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ report: { id: 'rpt-p', scope: 'daily', status: 'completed' } }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'run', '--scope', 'daily', '--personality-id', 'p-1'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as {
-      scope: string;
-      personalityId: string;
-    };
-    expect(body.scope).toBe('daily');
-    expect(body.personalityId).toBe('p-1');
-  });
-
-  it('audit run fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'run'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('500');
-  });
-
-  it('audit run --json outputs raw JSON', async () => {
-    mockFetch({ report: { id: 'rpt-j', scope: 'daily', status: 'completed' } });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'run', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).toContain('"id": "rpt-j"');
-  });
-
-  it('audit history displays table of reports', async () => {
-    mockFetch({
-      reports: [
-        { id: 'rpt-h1', scope: 'daily', status: 'completed', startedAt: 1709500000000 },
-        { id: 'rpt-h2', scope: 'weekly', status: 'pending', startedAt: 1709600000000 },
-      ],
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'history'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).toContain('rpt-h1');
-    expect(out).toContain('rpt-h2');
-    expect(out).toContain('daily');
-    expect(out).toContain('weekly');
-  });
-
-  it('audit history with empty results shows message', async () => {
-    mockFetch({ reports: [] });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'history'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No audit reports found');
-  });
-
-  it('audit history fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'history'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch audit history');
-  });
-
-  it('audit history --json outputs raw JSON', async () => {
-    mockFetch({
-      reports: [{ id: 'rpt-hj', scope: 'daily', status: 'completed' }],
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'history', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ id: string }>;
-    expect(parsed[0]?.id).toBe('rpt-hj');
-  });
-
-  it('audit show <id> displays report details', async () => {
-    mockFetch({ report: { id: 'rpt-s1', scope: 'daily', status: 'completed', findings: [] } });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'show', 'rpt-s1'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).toContain('rpt-s1');
-    expect(out).toContain('completed');
-  });
-
-  it('audit show calls correct API endpoint with id', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ report: { id: 'rpt-s2', scope: 'weekly' } }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    await memoryCommand.run({ argv: ['audit', 'show', 'rpt-s2'], stdout, stderr });
-
-    const [url] = fetchMock.mock.calls[0] as [string];
-    expect(url).toContain('/api/v1/brain/audit/reports/rpt-s2');
-  });
-
-  it('audit show with missing id shows usage error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'show'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('audit show fails on HTTP error', async () => {
-    mockFetch({}, 404);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'show', 'rpt-bad'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch report');
-  });
-
-  it('audit approve <id> approves report', async () => {
-    mockFetch({ ok: true });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'approve', 'rpt-a1'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Report approved successfully');
-  });
-
-  it('audit approve calls correct API endpoint with POST', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ ok: true }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    await memoryCommand.run({ argv: ['audit', 'approve', 'rpt-a2'], stdout, stderr });
-
-    const [url, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toContain('/api/v1/brain/audit/reports/rpt-a2/approve');
-    expect(opts.method).toBe('POST');
-  });
-
-  it('audit approve with missing id shows usage error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['audit', 'approve'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('audit approve fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['audit', 'approve', 'rpt-fail'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to approve report');
-  });
-
-  // ── schedule ───────────────────────────────────────────────────────────
-
-  it('schedule show displays audit schedules', async () => {
-    mockFetch({ schedules: { daily: '0 3 * * *', weekly: '0 4 * * 0', monthly: '0 5 1 * *' } });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['schedule', 'show'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).toContain('Audit Schedules');
-    expect(out).toContain('daily');
-    expect(out).toContain('0 3 * * *');
-    expect(out).toContain('weekly');
-    expect(out).toContain('0 4 * * 0');
-  });
-
-  it('schedule with no action defaults to show', async () => {
-    mockFetch({ schedules: { daily: '0 2 * * *' } });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['schedule'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('daily');
-    expect(getStdout()).toContain('0 2 * * *');
-  });
-
-  it('schedule show --json outputs raw JSON', async () => {
-    mockFetch({ schedules: { daily: '0 3 * * *' } });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['schedule', 'show', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Record<string, string>;
-    expect(parsed.daily).toBe('0 3 * * *');
-  });
-
-  it('schedule show fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['schedule', 'show'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch schedule');
-  });
-
-  it('schedule set --scope daily --cron updates schedule', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ ok: true }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['schedule', 'set', '--scope', 'daily', '--cron', '0 3 * * *'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Schedule for daily updated to: 0 3 * * *');
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(opts.method).toBe('PUT');
-    const body = JSON.parse((opts as { body: string }).body) as {
-      scope: string;
-      schedule: string;
-    };
-    expect(body.scope).toBe('daily');
-    expect(body.schedule).toBe('0 3 * * *');
-  });
-
-  it('schedule set --scope weekly --cron works', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({ ok: true }),
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['schedule', 'set', '--scope', 'weekly', '--cron', '0 4 * * 0'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Schedule for weekly updated to: 0 4 * * 0');
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as {
-      scope: string;
-      schedule: string;
-    };
-    expect(body.scope).toBe('weekly');
-    expect(body.schedule).toBe('0 4 * * 0');
-  });
-
-  it('schedule set with missing --scope shows usage error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['schedule', 'set', '--cron', '0 3 * * *'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('schedule set with missing --cron shows usage error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['schedule', 'set', '--scope', 'daily'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('schedule set with no params shows usage error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['schedule', 'set'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('schedule set fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['schedule', 'set', '--scope', 'daily', '--cron', '0 3 * * *'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to update schedule');
-  });
-
-  it('schedule unknown action shows usage error', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['schedule', 'bogus'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  // ── --limit flag ──────────────────────────────────────────────────────
-
-  it('search uses custom limit from --limit flag', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => [{ id: 'r1', content: 'result', similarity: 0.5 }],
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    await memoryCommand.run({ argv: ['search', 'test', '--limit', '5'], stdout, stderr });
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as { limit: number };
-    expect(body.limit).toBe(5);
-  });
-
-  it('defaults limit to 10 when --limit is not provided', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => [{ id: 'r1', content: 'result', similarity: 0.5 }],
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const { stdout, stderr } = createStreams();
-    await memoryCommand.run({ argv: ['search', 'test'], stdout, stderr });
-
-    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse((opts as { body: string }).body) as { limit: number };
-    expect(body.limit).toBe(10);
-  });
-
-  // ── --local mode ────────────────────────────────────────────────────────
-
-  it('--local rejects non-read-only subcommand', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['consolidate', '--local'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('--local mode only supports');
-    expect(getStderr()).toContain('consolidate');
-  });
-
-  it('--local rejects search subcommand', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({
-      argv: ['search', 'test', '--local'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('--local mode only supports');
-  });
-
-  // ── activation subcommand ─────────────────────────────────────────────
-
-  it('activation displays stats', async () => {
-    mockFetch({
-      stats: {
-        topMemories: [{ id: 'mem-1', activation: 0.95 }],
-        topDocuments: [{ id: 'doc-1', activation: 0.8 }],
-        associationCount: 42,
-        avgAssociationWeight: 0.65,
-        accessTrend: [{ day: '2026-03-01', count: 10 }],
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['activation'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).toContain('Cognitive Memory Activation');
-    expect(out).toContain('42');
-    expect(out).toContain('0.650');
-    expect(out).toContain('mem-1');
-    expect(out).toContain('doc-1');
-    expect(out).toContain('2026-03-01');
-  });
-
-  it('activation --json outputs raw JSON', async () => {
-    mockFetch({
-      stats: {
-        topMemories: [],
-        topDocuments: [],
-        associationCount: 0,
-        avgAssociationWeight: 0,
-        accessTrend: [],
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['activation', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout());
-    expect(parsed.associationCount).toBe(0);
-  });
-
-  it('activation fails on HTTP error', async () => {
-    mockFetch({}, 500);
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await memoryCommand.run({ argv: ['activation'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to fetch stats');
-  });
-
-  it('activation hides empty sections', async () => {
-    mockFetch({
-      stats: {
-        topMemories: [],
-        topDocuments: [],
-        associationCount: 5,
-        avgAssociationWeight: 0.5,
-        accessTrend: [],
-      },
-    });
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['activation'], stdout, stderr });
-    expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).not.toContain('Top Activated Memories');
-    expect(out).not.toContain('Top Activated Documents');
-    expect(out).not.toContain('7-Day Access Trend');
-  });
-
-  // ── stats with health snapshot ─────────────────────────────────────────
-
-  it('stats includes health snapshot when available', async () => {
-    let _callCount = 0;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation(async (url: string) => {
-        _callCount++;
-        if (url.includes('/audit/health')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: { get: () => 'application/json' },
-            json: async () => ({
-              health: {
-                healthScore: 85,
-                avgImportance: 0.7,
-                expiringWithin7Days: 3,
-                lastAuditAt: 1709600000000,
-              },
-            }),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: () => 'application/json' },
-          json: async () => ({ totalMemories: 50 }),
-        };
-      })
+    expect(out).toContain('  memories: {"total":7,"byType":{"semantic":7}}\n');
+    expect(out).toContain('  knowledge: {"total":3}\n');
+    expect(out).toContain('Health Score: 88/100');
+    expect(out).toContain('Last Audit: Never');
+  });
+
+  it('shows the statistics of sy-core, which has no health', async () => {
+    const { code, out } = await runCommand(memoryCommand, ['stats'], ({ path }) =>
+      path === '/api/v1/brain/stats' ? { memoriesTotal: 7, knowledgeTotal: 3 } : undefined
     );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
     expect(code).toBe(0);
-    const out = getStdout();
-    expect(out).toContain('Memory Health');
-    expect(out).toContain('Health Score: 85');
-    expect(out).toContain('Avg Importance: 0.7');
-    expect(out).toContain('Expiring (7 days): 3');
+    expect(out).toBe('\nMemory Statistics:\n  memoriesTotal: 7\n  knowledgeTotal: 3\n\n');
   });
 
-  it('stats health snapshot shows Never when no lastAuditAt', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockImplementation(async (url: string) => {
-        if (url.includes('/audit/health')) {
-          return {
-            ok: true,
-            status: 200,
-            headers: { get: () => 'application/json' },
-            json: async () => ({
-              health: {
-                healthScore: 50,
-                avgImportance: 0.3,
-                expiringWithin7Days: 0,
-                lastAuditAt: null,
-              },
-            }),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: () => 'application/json' },
-          json: async () => ({ totalMemories: 10 }),
-        };
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await memoryCommand.run({ argv: ['stats'], stdout, stderr });
+  it('consolidates', async () => {
+    const { code, out } = await run('consolidate');
     expect(code).toBe(0);
-    expect(getStdout()).toContain('Last Audit: Never');
+    expect(out).toContain('Candidates: 5  (merged 2, replaced 1, updated 0, kept separate 2');
+    const quiet = await runCommand(
+      memoryCommand,
+      ['consolidate'],
+      () => new Response(null, { status: 204 })
+    );
+    expect(quiet).toMatchObject({ code: 0, out: '' });
+    expect(quiet.err).toContain('Memory consolidation triggered');
+  });
+
+  it('rebuilds the index, and says how much there is to do', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const { code, out, requests } = await run('reindex');
+    expect(requests[0]).toMatchObject({ method: 'POST', path: '/api/v1/brain/reindex' });
+    // The answer comes once all is indexed
+    expect(timeout.mock.lastCall![0]).toBeGreaterThan(60_000);
+    timeout.mockRestore();
+    expect(code).toBe(0);
+    expect(out).toBe('Reindex finished: 7 memories, 3 knowledge entries\n');
+    // As sy-core answers when there is nothing to do.
+    const nothing = { message: 'Everything is indexed', memoriesCount: 0, knowledgeCount: 0 };
+    expect((await runCommand(memoryCommand, ['reindex'], () => nothing)).out).toBe(
+      'Everything is indexed: 0 memories, 0 knowledge entries\n'
+    );
+  });
+
+  it('runs an audit', async () => {
+    const { code, out } = await run('audit', 'run', '--scope', 'weekly', '--personality-id', 'p-1');
+    expect(scheduler.runManualAudit).toHaveBeenCalledWith('weekly', 'p-1');
+    expect(code).toBe(0);
+    expect(out).toContain(`Report ID: ${ID}\n`);
+    await run('audit');
+    expect(scheduler.runManualAudit).toHaveBeenLastCalledWith('daily', undefined);
+  });
+
+  it('fails when the audit has failed', async () => {
+    scheduler.runManualAudit.mockResolvedValue({ ...report, status: 'failed', error: 'no model' });
+    const { code, out, err } = await run('audit', 'run');
+    expect(code).toBe(1);
+    expect(out).toContain('Error: no model');
+    expect(err).toContain('✗ Memory audit failed');
+    const json = await run('audit', 'run', '--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out)).toMatchObject({ report: { error: 'no model' } });
+    scheduler.runManualAudit.mockResolvedValue(report);
+  });
+
+  it('lists the audits with the IDs that show and approve need', async () => {
+    const { code, out } = await run('audit', 'history', '--limit', '5');
+    expect(store.listReports).toHaveBeenCalledWith(expect.objectContaining({ limit: 5 }));
+    expect(code).toBe(0);
+    expect(out).toMatch(new RegExp(`${ID} +weekly +completed +2026-01-31 00:00:00`));
+
+    expect(JSON.parse((await run('audit', 'show', ID)).out)).toEqual(report);
+    expect((await run('audit', 'approve', ID)).out).toBe('Report approved successfully.\n');
+    expect(store.approveReport).toHaveBeenCalledWith(ID, 'admin');
+    store.listReports.mockResolvedValueOnce([]);
+    expect((await run('audit', 'history')).out).toBe('No audit reports found.\n');
+  });
+
+  it('shows and sets the schedule', async () => {
+    expect((await run('schedule')).out).toContain('  daily: 30 3 * * *\n');
+    const { code, out } = await run('schedule', 'set', '--scope', 'weekly', '--cron', '0 1 * * 0');
+    expect(scheduler.setSchedule).toHaveBeenCalledWith('weekly', '0 1 * * 0');
+    expect(code).toBe(0);
+    expect(out).toBe('Schedule for weekly updated to: 0 1 * * 0\n');
+  });
+
+  it('shows the activation', async () => {
+    const { code, out } = await run('activation');
+    expect(code).toBe(0);
+    expect(out).toContain('Associations: 4  |  Avg Weight: 0.250');
+    expect(out).toMatch(new RegExp(`Top Activated Memories:\n.*\n.*\n${ID} +1\\.235`));
+    expect(out).toMatch(/2026-01-31 +9/);
+    const fromSyCore = await runCommand(memoryCommand, ['activation'], () => ({
+      memoryCount: 7,
+      knowledgeCount: 3,
+      avgRelevance: 0.4,
+    }));
+    expect(fromSyCore.code).toBe(0);
+    expect(fromSyCore.out).toContain('  memoryCount: 7\n');
+  });
+
+  it.each([
+    ['search', 'tea'],
+    ['memories'],
+    ['knowledge'],
+    ['stats'],
+    ['consolidate'],
+    ['reindex'],
+    ['activation'],
+    ['audit', 'run'],
+    ['audit', 'history'],
+    ['audit', 'show', ID],
+    ['audit', 'approve', ID],
+    ['schedule', 'show'],
+    ['schedule', 'set', '--scope', 'daily', '--cron', '0 0 * * *'],
+  ])('%s: sends the token, prints JSON and shows why it fails (%#)', async (...argv) => {
+    const { code, out, requests } = await run(...argv, '--json', '--token', 'sck_1');
+    expect(code).toBe(0);
+    expect(() => JSON.parse(out)).not.toThrow();
+    expect(requests.every((r) => r.headers['X-API-Key'] === 'sck_1')).toBe(true);
+
+    const failed = await runCommand(memoryCommand, argv, () =>
+      gatewayError(400, 'Bad Request', 'The reason')
+    );
+    expect(failed.code).toBe(1);
+    expect(failed.err).toContain('The reason (HTTP 400)');
+  });
+
+  it('encodes the ID of a report', async () => {
+    const { code, err, requests } = await run('audit', 'approve', 'a/b');
+    expect(requests[0]!.path).toBe('/api/v1/brain/audit/reports/a%2Fb/approve');
+    expect(code).toBe(1);
+    expect(err).toContain('Report not found or not pending approval (HTTP 404)');
+  });
+
+  describe('--local', () => {
+    it('only reads', async () => {
+      for (const argv of [['consolidate'], ['search', 'tea']]) {
+        const { code, err } = await run(...argv, '--local');
+        expect(code).toBe(1);
+        expect(err).toContain('--local mode only supports');
+      }
+      expect(local.boot).not.toHaveBeenCalled();
+    });
+
+    it('reads from the database', async () => {
+      local.getStats.mockResolvedValue(stats);
+      local.queryMemories.mockResolvedValue([memory]);
+      local.queryKnowledge.mockResolvedValue([knowledge]);
+      local.getCognitiveStats.mockResolvedValue(activation);
+      for (const [name, shown] of [
+        ['stats', 'knowledge: {"total":3}'],
+        ['memories', 'semantic'],
+        ['knowledge', 'tea brewing'],
+        ['activation', 'Avg Weight: 0.250'],
+      ] as const) {
+        const { code, out, requests } = await run(name, '--local', '--limit', '3');
+        expect(code, name).toBe(0);
+        expect(out).toContain(shown);
+        expect(requests).toEqual([]);
+        const json = await run(name, '--local', '--json');
+        expect(() => JSON.parse(json.out)).not.toThrow();
+      }
+      expect(local.queryMemories).toHaveBeenCalledWith({ limit: 3 });
+      expect(local.cleanup).toHaveBeenCalledTimes(8);
+    });
+
+    it('says when the database cannot be reached', async () => {
+      local.boot.mockRejectedValueOnce(new Error('no database'));
+      expect(await run('stats', '--local')).toMatchObject({ code: 1, err: 'no database\n' });
+      local.getStats.mockRejectedValueOnce(new Error('no table'));
+      const { code, err } = await run('stats', '--local');
+      expect(code).toBe(1);
+      expect(err).toBe('Local mode error: no table\n');
+    });
   });
 });

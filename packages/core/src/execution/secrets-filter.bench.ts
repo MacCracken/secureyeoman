@@ -6,7 +6,7 @@
  * Run:  cd packages/core && npx vitest bench
  */
 
-import { bench, describe, beforeEach, afterEach } from 'vitest';
+import { test } from 'vitest';
 import { createSecretsFilter } from './secrets-filter.js';
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -31,69 +31,56 @@ const LONG_INPUT = 'Data processing log entry with details. '.repeat(200);
 
 // ── Benchmarks ────────────────────────────────────────────────────────────────
 
-describe('SecretsFilter — 10 secrets', () => {
-  let filter: (line: string) => string;
-
-  beforeEach(() => {
-    setupSecrets(10);
-    filter = createSecretsFilter();
-  });
-
-  afterEach(() => {
+test('SecretsFilter — 10 secrets', async ({ bench }) => {
+  setupSecrets(10);
+  try {
+    const filter = createSecretsFilter();
+    await bench.compare(
+      bench('short input (hit)', () => {
+        filter(SHORT_INPUT);
+      }),
+      bench('medium input (hit)', () => {
+        filter(MEDIUM_INPUT);
+      }),
+      bench('long input (miss)', () => {
+        filter(LONG_INPUT);
+      })
+    );
+  } finally {
     cleanupSecrets(10);
-  });
-
-  bench('short input (hit)', () => {
-    filter(SHORT_INPUT);
-  });
-
-  bench('medium input (hit)', () => {
-    filter(MEDIUM_INPUT);
-  });
-
-  bench('long input (miss)', () => {
-    filter(LONG_INPUT);
-  });
+  }
 });
 
-describe('SecretsFilter — 50 secrets', () => {
-  let filter: (line: string) => string;
-
-  beforeEach(() => {
-    setupSecrets(50);
-    filter = createSecretsFilter();
-  });
-
-  afterEach(() => {
+test('SecretsFilter — 50 secrets', async ({ bench }) => {
+  setupSecrets(50);
+  try {
+    const filter = createSecretsFilter();
+    await bench.compare(
+      bench('short input', () => {
+        filter(SHORT_INPUT);
+      }),
+      bench('medium input', () => {
+        filter(MEDIUM_INPUT);
+      })
+    );
+  } finally {
     cleanupSecrets(50);
-  });
-
-  bench('short input', () => {
-    filter(SHORT_INPUT);
-  });
-
-  bench('medium input', () => {
-    filter(MEDIUM_INPUT);
-  });
+  }
 });
 
-describe('SecretsFilter — 200 secrets (at cap)', () => {
-  let filter: (line: string) => string;
-
-  beforeEach(() => {
-    setupSecrets(200);
-    filter = createSecretsFilter();
-  });
-
-  afterEach(() => {
+test('SecretsFilter — 200 secrets (at cap)', async ({ bench }) => {
+  setupSecrets(200);
+  try {
+    const filter = createSecretsFilter();
+    await bench.compare(
+      bench('short input', () => {
+        filter(SHORT_INPUT);
+      }),
+      bench('medium input', () => {
+        filter(MEDIUM_INPUT);
+      })
+    );
+  } finally {
     cleanupSecrets(200);
-  });
-
-  bench('short input', () => {
-    filter(SHORT_INPUT);
-  });
-
-  bench('medium input', () => {
-    filter(MEDIUM_INPUT);
-  });
+  }
 });

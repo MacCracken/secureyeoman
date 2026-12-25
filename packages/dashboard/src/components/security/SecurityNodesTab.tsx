@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Shield, Activity, Server, Database, Cpu, Network, Link, ChevronDown } from 'lucide-react';
 import { fetchHealth, fetchMetrics, fetchAuditStats, fetchMcpServers } from '../../api/client';
 import type { MetricsSnapshot, HealthStatus, McpServerConfig } from '../../types';
+import { figure } from '../../utils/figure';
 
 interface NodeDef {
   id: string;
@@ -21,39 +22,54 @@ const NODE_DEFS: NodeDef[] = [
   { id: 'mcp', label: 'MCP Servers', icon: <Link className="w-4 h-4" /> },
 ];
 
+type NodeStatus = 'ok' | 'warning' | 'error' | 'unknown';
+
 function getNodeStatus(
   nodeId: string,
   health?: HealthStatus,
   metrics?: MetricsSnapshot,
   mcpServers?: McpServerConfig[]
-): 'ok' | 'warning' | 'error' {
+): NodeStatus {
+  const check = (ok: boolean | undefined): NodeStatus =>
+    ok === undefined ? 'unknown' : ok ? 'ok' : 'error';
+  // A figure that is not measured says nothing about the node
+  const below = (value: number | null | undefined, limit: number): NodeStatus =>
+    value == null ? 'unknown' : value > limit ? 'warning' : 'ok';
   switch (nodeId) {
     case 'agent':
-      return health?.status === 'ok' ? 'ok' : 'error';
+      return health ? check(health.status === 'ok') : 'unknown';
     case 'tasks':
-      return (metrics?.tasks?.queueDepth ?? 0) > 10 ? 'warning' : 'ok';
+      return below(metrics?.tasks?.queueDepth, 10);
     case 'database':
-      return health?.checks?.database ? 'ok' : 'error';
+      return check(health?.checks?.database);
     case 'audit':
-      return health?.checks?.auditChain ? 'ok' : 'error';
+      return check(health?.checks?.auditChain);
     case 'resources':
-      return (metrics?.resources?.memoryPercent ?? 0) > 80 ? 'warning' : 'ok';
+      return below(metrics?.resources?.memoryPercent, 80);
     case 'security':
-      return (metrics?.security?.injectionAttemptsTotal ?? 0) > 0 ? 'warning' : 'ok';
+      return below(metrics?.security?.injectionAttemptsTotal, 0);
     case 'mcp': {
-      const total = mcpServers?.length ?? 0;
-      const enabled = mcpServers?.filter((s) => s.enabled).length ?? 0;
-      return total === 0 ? 'warning' : enabled > 0 ? 'ok' : 'error';
+      if (!mcpServers) return 'unknown';
+      if (mcpServers.length === 0) return 'warning';
+      return mcpServers.some((s) => s.enabled) ? 'ok' : 'error';
     }
     default:
       return 'ok';
   }
 }
 
-const NODE_STATUS_BADGE: Record<string, { className: string; label: string }> = {
-  ok: { className: 'badge-success', label: 'OK' },
-  warning: { className: 'badge-warning', label: 'Warning' },
-  error: { className: 'badge-error', label: 'Error' },
+const NODE_STATUS_BADGE: Record<
+  NodeStatus,
+  { className: string; label: string; iconClassName: string }
+> = {
+  ok: { className: 'badge-success', label: 'OK', iconClassName: 'text-green-500' },
+  warning: { className: 'badge-warning', label: 'Warning', iconClassName: 'text-warning' },
+  error: { className: 'badge-error', label: 'Error', iconClassName: 'text-destructive' },
+  unknown: {
+    className: 'bg-muted text-muted-foreground',
+    label: 'Unknown',
+    iconClassName: 'text-muted-foreground',
+  },
 };
 
 function DetailRow({ label, value }: { label: string; value: React.ReactNode }) {
@@ -69,6 +85,10 @@ function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms.toFixed(0)}ms`;
   return `${(ms / 1000).toFixed(2)}s`;
 }
+
+const percent = (share: number) => `${(share * 100).toFixed(1)}%`;
+const megabytes = (value: number) => `${value.toFixed(1)} MB`;
+const usd = (value: number) => `$${value.toFixed(4)}`;
 
 function formatNodeUptime(ms: number): string {
   const hours = Math.floor(ms / 3_600_000);
@@ -96,8 +116,8 @@ function NodePanel({
     totalEntries: number;
     oldestEntry?: number;
     lastVerification?: number;
-    chainValid: boolean;
-    dbSizeEstimateMb?: number;
+    chainValid: boolean | null;
+    dbSizeEstimateMb?: number | null;
   };
   mcpServers?: McpServerConfig[];
   expanded: boolean;
@@ -105,6 +125,8 @@ function NodePanel({
 }) {
   const status = getNodeStatus(def.id, health, metrics, mcpServers);
   const badge = NODE_STATUS_BADGE[status];
+  // null: not verified yet; undefined: the status could not be read
+  const chainValid = auditStats?.chainValid;
 
   const renderDetails = () => {
     switch (def.id) {
@@ -117,54 +139,59 @@ function NodePanel({
               label="Uptime"
               value={health?.uptime ? formatNodeUptime(health.uptime) : '-'}
             />
-            <DetailRow label="Active Tasks" value={metrics?.tasks?.inProgress ?? 0} />
-            <DetailRow label="Queue Depth" value={metrics?.tasks?.queueDepth ?? 0} />
-            <DetailRow
-              label="Success Rate"
-              value={`${((metrics?.tasks?.successRate ?? 0) * 100).toFixed(1)}%`}
-            />
+            <DetailRow label="Active Tasks" value={figure(metrics?.tasks?.inProgress)} />
+            <DetailRow label="Queue Depth" value={figure(metrics?.tasks?.queueDepth)} />
+            <DetailRow label="Success Rate" value={figure(metrics?.tasks?.successRate, percent)} />
           </>
         );
       case 'tasks':
         return (
           <>
-            <DetailRow label="Queue Depth" value={metrics?.tasks?.queueDepth ?? 0} />
-            <DetailRow label="In Progress" value={metrics?.tasks?.inProgress ?? 0} />
-            <DetailRow label="Total Tasks" value={metrics?.tasks?.total ?? 0} />
-            <DetailRow
-              label="Success Rate"
-              value={`${((metrics?.tasks?.successRate ?? 0) * 100).toFixed(1)}%`}
-            />
-            <DetailRow
-              label="Failure Rate"
-              value={`${((metrics?.tasks?.failureRate ?? 0) * 100).toFixed(1)}%`}
-            />
+            <DetailRow label="Queue Depth" value={figure(metrics?.tasks?.queueDepth)} />
+            <DetailRow label="In Progress" value={figure(metrics?.tasks?.inProgress)} />
+            <DetailRow label="Total Tasks" value={figure(metrics?.tasks?.total)} />
+            <DetailRow label="Success Rate" value={figure(metrics?.tasks?.successRate, percent)} />
+            <DetailRow label="Failure Rate" value={figure(metrics?.tasks?.failureRate, percent)} />
             <DetailRow
               label="Avg Duration"
-              value={formatDuration(metrics?.tasks?.avgDurationMs ?? 0)}
+              value={figure(metrics?.tasks?.avgDurationMs, formatDuration)}
             />
             <DetailRow
               label="P95 Duration"
-              value={formatDuration(metrics?.tasks?.p95DurationMs ?? 0)}
+              value={figure(metrics?.tasks?.p95DurationMs, formatDuration)}
             />
             <DetailRow
               label="P99 Duration"
-              value={formatDuration(metrics?.tasks?.p99DurationMs ?? 0)}
+              value={figure(metrics?.tasks?.p99DurationMs, formatDuration)}
             />
           </>
         );
       case 'database':
         return (
           <>
-            <DetailRow label="Connection" value={health?.checks?.database ? 'Connected' : 'Down'} />
-            <DetailRow label="Audit Entries" value={auditStats?.totalEntries ?? 0} />
-            <DetailRow label="Chain Valid" value={auditStats?.chainValid ? 'Yes' : 'No'} />
+            <DetailRow
+              label="Connection"
+              value={
+                health?.checks?.database === undefined
+                  ? 'Unknown'
+                  : health.checks.database
+                    ? 'Connected'
+                    : 'Down'
+              }
+            />
+            <DetailRow label="Audit Entries" value={auditStats?.totalEntries ?? '-'} />
+            <DetailRow
+              label="Chain Valid"
+              value={chainValid == null ? 'Unknown' : chainValid ? 'Yes' : 'No'}
+            />
             <DetailRow
               label="Last Verification"
               value={
-                auditStats?.lastVerification
-                  ? new Date(auditStats.lastVerification).toLocaleString()
-                  : 'Never'
+                !auditStats
+                  ? '-'
+                  : auditStats.lastVerification
+                    ? new Date(auditStats.lastVerification).toLocaleString()
+                    : 'Never'
               }
             />
             <DetailRow
@@ -184,8 +211,11 @@ function NodePanel({
       case 'audit':
         return (
           <>
-            <DetailRow label="Chain Status" value={auditStats?.chainValid ? 'Valid' : 'Invalid'} />
-            <DetailRow label="Total Entries" value={auditStats?.totalEntries ?? 0} />
+            <DetailRow
+              label="Chain Status"
+              value={chainValid == null ? 'Unknown' : chainValid ? 'Valid' : 'Invalid'}
+            />
+            <DetailRow label="Total Entries" value={auditStats?.totalEntries ?? '-'} />
             <DetailRow
               label="Oldest Entry"
               value={
@@ -195,9 +225,11 @@ function NodePanel({
             <DetailRow
               label="Last Verification"
               value={
-                auditStats?.lastVerification
-                  ? new Date(auditStats.lastVerification).toLocaleString()
-                  : 'Never'
+                !auditStats
+                  ? '-'
+                  : auditStats.lastVerification
+                    ? new Date(auditStats.lastVerification).toLocaleString()
+                    : 'Never'
               }
             />
             <DetailRow
@@ -218,18 +250,24 @@ function NodePanel({
         const r = metrics?.resources;
         return (
           <>
-            <DetailRow label="Memory Used" value={`${(r?.memoryUsedMb ?? 0).toFixed(1)} MB`} />
-            <DetailRow label="Memory Limit" value={`${(r?.memoryLimitMb ?? 0).toFixed(0)} MB`} />
-            <DetailRow label="Memory %" value={`${(r?.memoryPercent ?? 0).toFixed(1)}%`} />
-            <DetailRow label="CPU %" value={`${(r?.cpuPercent ?? 0).toFixed(1)}%`} />
-            <DetailRow label="Disk Used" value={`${(r?.diskUsedMb ?? 0).toFixed(1)} MB`} />
-            <DetailRow label="Tokens Today" value={r?.tokensUsedToday ?? 0} />
-            <DetailRow label="Cached Tokens" value={r?.tokensCachedToday ?? 0} />
-            <DetailRow label="API Calls" value={r?.apiCallsTotal ?? 0} />
-            <DetailRow label="API Errors" value={r?.apiErrorsTotal ?? 0} />
-            <DetailRow label="API Latency" value={formatDuration(r?.apiLatencyAvgMs ?? 0)} />
-            <DetailRow label="Cost Today" value={`$${(r?.costUsdToday ?? 0).toFixed(4)}`} />
-            <DetailRow label="Cost Month" value={`$${(r?.costUsdMonth ?? 0).toFixed(4)}`} />
+            <DetailRow label="Memory Used" value={figure(r?.memoryUsedMb, megabytes)} />
+            <DetailRow
+              label="Memory Limit"
+              value={figure(r?.memoryLimitMb, (v) => `${v.toFixed(0)} MB`)}
+            />
+            <DetailRow
+              label="Memory %"
+              value={figure(r?.memoryPercent, (v) => `${v.toFixed(1)}%`)}
+            />
+            <DetailRow label="CPU %" value={figure(r?.cpuPercent, (v) => `${v.toFixed(1)}%`)} />
+            <DetailRow label="Disk Used" value={figure(r?.diskUsedMb, megabytes)} />
+            <DetailRow label="Tokens Today" value={figure(r?.tokensUsedToday)} />
+            <DetailRow label="Cached Tokens" value={figure(r?.tokensCachedToday)} />
+            <DetailRow label="API Calls" value={figure(r?.apiCallsTotal)} />
+            <DetailRow label="API Errors" value={figure(r?.apiErrorsTotal)} />
+            <DetailRow label="API Latency" value={figure(r?.apiLatencyAvgMs, formatDuration)} />
+            <DetailRow label="Cost Today" value={figure(r?.costUsdToday, usd)} />
+            <DetailRow label="Cost Month" value={figure(r?.costUsdMonth, usd)} />
           </>
         );
       }
@@ -237,13 +275,13 @@ function NodePanel({
         const s = metrics?.security;
         return (
           <>
-            <DetailRow label="Auth Attempts" value={s?.authAttemptsTotal ?? 0} />
-            <DetailRow label="Auth Success" value={s?.authSuccessTotal ?? 0} />
-            <DetailRow label="Auth Failures" value={s?.authFailuresTotal ?? 0} />
-            <DetailRow label="Active Sessions" value={s?.activeSessions ?? 0} />
-            <DetailRow label="Blocked Requests" value={s?.blockedRequestsTotal ?? 0} />
-            <DetailRow label="Injection Attempts" value={s?.injectionAttemptsTotal ?? 0} />
-            <DetailRow label="Rate Limit Hits" value={s?.rateLimitHitsTotal ?? 0} />
+            <DetailRow label="Auth Attempts" value={figure(s?.authAttemptsTotal)} />
+            <DetailRow label="Auth Success" value={figure(s?.authSuccessTotal)} />
+            <DetailRow label="Auth Failures" value={figure(s?.authFailuresTotal)} />
+            <DetailRow label="Active Sessions" value={figure(s?.activeSessions)} />
+            <DetailRow label="Blocked Requests" value={figure(s?.blockedRequestsTotal)} />
+            <DetailRow label="Injection Attempts" value={figure(s?.injectionAttemptsTotal)} />
+            <DetailRow label="Rate Limit Hits" value={figure(s?.rateLimitHitsTotal)} />
             {s?.eventsBySeverity && Object.keys(s.eventsBySeverity).length > 0 && (
               <DetailRow
                 label="Events by Severity"
@@ -260,7 +298,10 @@ function NodePanel({
         const enabled = servers.filter((s) => s.enabled).length;
         return (
           <>
-            <DetailRow label="Enabled / Total" value={`${enabled} / ${servers.length}`} />
+            <DetailRow
+              label="Enabled / Total"
+              value={figure(mcpServers?.length, (total) => `${enabled} / ${total}`)}
+            />
             {servers.map((s) => (
               <DetailRow
                 key={s.id}
@@ -291,17 +332,7 @@ function NodePanel({
         className="w-full flex items-center justify-between p-4 text-left hover:bg-muted/30 transition-colors"
       >
         <div className="flex items-center gap-3">
-          <span
-            className={
-              status === 'ok'
-                ? 'text-green-500'
-                : status === 'warning'
-                  ? 'text-warning'
-                  : 'text-destructive'
-            }
-          >
-            {def.icon}
-          </span>
+          <span className={badge.iconClassName}>{def.icon}</span>
           <span className="font-semibold text-sm">{def.label}</span>
           <span className={`badge ${badge.className} text-xs`}>{badge.label}</span>
         </div>

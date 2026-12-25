@@ -14,7 +14,6 @@ import type {
   Skill,
   SkillCreate,
   OnboardingStatus,
-  PromptPreview,
   ApiKey,
   ApiKeyCreateRequest,
   ApiKeyCreateResponse,
@@ -33,6 +32,7 @@ import type {
   HeartbeatStatus,
   HeartbeatLogEntry,
   Memory,
+  MemoryMatch,
   AutonomyOverview,
   AuditRun,
   AuditItemStatus,
@@ -41,7 +41,6 @@ import type {
   RiskAssessment,
   ExternalFeed,
   ExternalFinding,
-  CreateRiskAssessmentOptions,
   CreateExternalFeedOptions,
   CreateExternalFindingOptions,
   BackupRecord,
@@ -52,7 +51,6 @@ import type {
   ApiKeyUsageSummary,
   ApiKeyUsageRow,
   KbDocument,
-  KnowledgeHealthStats,
   AlertRule,
   CatalogSkill,
   WorkflowExport,
@@ -90,6 +88,8 @@ const API_BASE = '/api/v1';
 const REQUEST_TIMEOUT_MS = 30_000;
 /** Shorter timeout for token refresh — we need a fast fail so auth doesn't stall. */
 const REFRESH_TIMEOUT_MS = 10_000;
+/** How long another tab may take to store the tokens it has just been given. */
+const OTHER_TAB_WAIT_MS = 1_000;
 
 class APIError extends Error {
   constructor(
@@ -107,7 +107,6 @@ class APIError extends Error {
 let _accessToken: string | null = null;
 let _refreshToken: string | null = null;
 let _onAuthFailure: (() => void) | null = null;
-let _isRefreshing = false;
 let _refreshPromise: Promise<boolean> | null = null;
 
 export function setAuthTokens(accessToken: string, refreshToken: string): void {
@@ -118,23 +117,59 @@ export function setAuthTokens(accessToken: string, refreshToken: string): void {
 }
 
 export function clearAuthTokens(): void {
+  // Someone else may have signed in in another tab; that session goes on.
+  if (storedTokensAreOurs()) {
+    localStorage.removeItem('accessToken');
+    localStorage.removeItem('refreshToken');
+  }
   _accessToken = null;
   _refreshToken = null;
-  localStorage.removeItem('accessToken');
-  localStorage.removeItem('refreshToken');
+}
+
+/** What a token says about itself; empty for one that is not a JWT. */
+function tokenClaims(token: string | null): { sub?: string; exp?: number } {
+  try {
+    const payload = token!.split('.')[1].replaceAll('-', '+').replaceAll('_', '/');
+    return JSON.parse(atob(payload)) as { sub?: string; exp?: number };
+  } catch {
+    return {};
+  }
+}
+
+function storedTokensAreOurs(): boolean {
+  const stored = localStorage.getItem('accessToken');
+  return !_accessToken || tokenClaims(stored).sub === tokenClaims(_accessToken).sub;
+}
+
+/**
+ * All tabs share the stored tokens, but each has a copy in memory. Take over those that another
+ * tab has stored for the same user since: a refresh token works only once, so the copy is used
+ * up. Tells whether there was a new access token.
+ */
+function adoptStoredTokens(): boolean {
+  const accessToken = localStorage.getItem('accessToken');
+  const refreshToken = localStorage.getItem('refreshToken');
+  if (!accessToken || !refreshToken || !storedTokensAreOurs()) return false;
+  const isNew = accessToken !== _accessToken;
+  _accessToken = accessToken;
+  _refreshToken = refreshToken;
+  return isNew;
+}
+
+/** Both at once: read later, the refresh token could be that of someone else by then. */
+function loadStoredTokens(): void {
+  if (_accessToken) return;
+  _accessToken = localStorage.getItem('accessToken');
+  _refreshToken = localStorage.getItem('refreshToken');
 }
 
 export function getAccessToken(): string | null {
-  if (!_accessToken) {
-    _accessToken = localStorage.getItem('accessToken');
-  }
+  loadStoredTokens();
   return _accessToken;
 }
 
 export function getRefreshToken(): string | null {
-  if (!_refreshToken) {
-    _refreshToken = localStorage.getItem('refreshToken');
-  }
+  loadStoredTokens();
   return _refreshToken;
 }
 
@@ -144,8 +179,8 @@ export function setOnAuthFailure(callback: () => void): void {
 
 /**
  * Verify the current session token with the server.
- * Returns true if the token is valid, false otherwise.
- * On failure, clears stale tokens from localStorage.
+ * Returns false when there is no session or the server rejects it. A check that could not be
+ * made (offline, rate limited, server error) says nothing about the token: the user stays in.
  */
 export async function verifySession(): Promise<boolean> {
   const token = getAccessToken();
@@ -153,51 +188,95 @@ export async function verifySession(): Promise<boolean> {
   try {
     await request('/metrics');
     return true;
-  } catch {
+  } catch (err) {
     // request() already handles 401 → refresh → clearAuthTokens → onAuthFailure
-    return false;
+    return !(err instanceof APIError && err.status === 401);
   }
 }
 
 // ── Token refresh ─────────────────────────────────────────────────────
 
+/**
+ * Resolves with false when the session is over: no refresh token, or a 401 for it. Rejects when
+ * the refresh failed for another reason, because the refresh token may still be good then.
+ */
 async function attemptTokenRefresh(): Promise<boolean> {
-  const refreshToken = getRefreshToken();
+  if (adoptStoredTokens() && (tokenClaims(_accessToken).exp ?? Infinity) * 1000 > Date.now()) {
+    return true;
+  }
+  const refreshToken = _refreshToken;
   if (!refreshToken) return false;
 
-  try {
-    const response = await fetch(`${API_BASE}/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken }),
-      signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
-    });
-
-    if (!response.ok) return false;
-
-    const data = await response.json();
-    setAuthTokens(data.accessToken, data.refreshToken ?? refreshToken);
-    return true;
-  } catch {
-    return false;
+  const response = await fetch(`${API_BASE}/auth/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refreshToken }),
+    signal: AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+  });
+  if (response.status === 401) {
+    // Without a lock, another tab may have used the token up just now and still be about to
+    // store the new one.
+    if (!tabLocks()) await new Promise((resolve) => setTimeout(resolve, OTHER_TAB_WAIT_MS));
+    return adoptStoredTokens();
   }
+  if (!response.ok) {
+    throw new APIError(
+      `The session could not be renewed (HTTP ${response.status}). Try again in a minute.`,
+      response.status
+    );
+  }
+
+  const data = await response.json();
+  if (localStorage.getItem('accessToken') && !storedTokensAreOurs()) {
+    // Someone else has signed in in another tab: theirs stay stored, ours stay in this tab.
+    _accessToken = data.accessToken;
+    _refreshToken = data.refreshToken ?? refreshToken;
+  } else {
+    setAuthTokens(data.accessToken, data.refreshToken ?? refreshToken);
+  }
+  return true;
+}
+
+/** Locks shared by all tabs. Browsers have them only on https and localhost. */
+function tabLocks(): LockManager | undefined {
+  return (navigator as { locks?: LockManager }).locks;
+}
+
+/**
+ * Get a new access token. Concurrent callers share a single refresh, and tabs take turns. When
+ * the session is over it is cleared, the auth-failure handler runs and the result is false.
+ */
+export async function refreshSession(): Promise<boolean> {
+  _refreshPromise ??= (
+    tabLocks()?.request('secureyeoman-token-refresh', attemptTokenRefresh) ?? attemptTokenRefresh()
+  )
+    .then((renewed) => {
+      if (!renewed) {
+        clearAuthTokens();
+        _onAuthFailure?.();
+      }
+      return renewed;
+    })
+    .finally(() => {
+      _refreshPromise = null;
+    });
+  return _refreshPromise;
 }
 
 // ── Core request function ─────────────────────────────────────────────
 
 /**
  * fetch() with the access token in the Authorization header. On a 401 the
- * token is refreshed once — concurrent 401s share a single refresh — and the
- * call is retried with the new token. When the refresh fails the session is
- * cleared, the auth-failure handler runs and an APIError(401) is thrown.
+ * token is refreshed once and the call is retried with the new token. When the
+ * session is over an APIError(401) is thrown.
  *
  * `signal` is called once per attempt, so a timeout restarts for the retry.
  * Any other error status is returned to the caller, not thrown.
  */
-async function authorizedFetch(
+export async function authorizedFetch(
   url: string,
-  init: RequestInit,
-  signal: () => AbortSignal,
+  init: RequestInit = {},
+  signal?: () => AbortSignal,
   skipAuth = false
 ): Promise<Response> {
   const headers: Record<string, string> = {
@@ -208,33 +287,16 @@ async function authorizedFetch(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const response = await fetch(url, { ...init, headers, signal: signal() });
+  const response = await fetch(url, { ...init, headers, signal: signal?.() });
   if (response.status !== 401 || skipAuth) return response;
 
-  // Deduplicate concurrent refreshes: all in-flight 401s await the same
-  // promise, and `finally` guarantees the flags are cleared regardless of
-  // whether the refresh succeeded, failed, or threw an exception.
-  if (!_isRefreshing) {
-    _isRefreshing = true;
-    _refreshPromise = attemptTokenRefresh().finally(() => {
-      _isRefreshing = false;
-      _refreshPromise = null;
-    });
-  }
-
-  const refreshed = await _refreshPromise;
-  if (!refreshed) {
-    // Refresh failed — clear auth and notify
-    clearAuthTokens();
-    _onAuthFailure?.();
-    throw new APIError('Authentication failed', 401);
-  }
+  if (!(await refreshSession())) throw new APIError('Authentication failed', 401);
 
   // Retry the original request with the new token
   return fetch(url, {
     ...init,
     headers: { ...headers, Authorization: `Bearer ${getAccessToken()}` },
-    signal: signal(),
+    signal: signal?.(),
   });
 }
 
@@ -277,16 +339,28 @@ async function request<T>(
     skipAuth
   );
 
-  if (!response.ok) {
-    const error = await response.json().catch(() => ({ message: `HTTP ${response.status}` }));
-    throw new APIError(
-      error.message || error.error || `HTTP ${response.status}`,
-      response.status,
-      error.error || error.code
-    );
-  }
+  if (!response.ok) throw await responseError(response);
 
   return parseResponseBody(response);
+}
+
+/** The error of a failed response, with the server's own message when it sent one. */
+async function responseError(response: Response): Promise<APIError> {
+  const error = await response.json().catch(() => ({ message: `HTTP ${response.status}` }));
+  return new APIError(
+    error.message || error.error || `HTTP ${response.status}`,
+    response.status,
+    error.error || error.code
+  );
+}
+
+/** GET a document (a report as JSON, HTML, Markdown or CSV) as the text the server wrote. */
+async function requestDocument(endpoint: string): Promise<string> {
+  const response = await authorizedFetch(`${API_BASE}${endpoint}`, {}, () =>
+    AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  );
+  if (!response.ok) throw await responseError(response);
+  return response.text();
 }
 
 /** Parse a response body, returning undefined for 204 / empty responses. */
@@ -394,10 +468,14 @@ function waitOrAbort(ms: number, signal: AbortSignal): Promise<void> {
  * headers, and a token in the query string ends up in server and proxy logs.
  *
  * Like EventSource, a dropped connection is retried; an error status or a
- * response that is not `text/event-stream` ends the subscription. Returns a
- * function that closes the stream.
+ * response that is not `text/event-stream` ends the subscription, and
+ * `onRefused` gets the reason. Returns a function that closes the stream.
  */
-function subscribeEventStream(endpoint: string, onMessage: (data: string) => void): () => void {
+function subscribeEventStream(
+  endpoint: string,
+  onMessage: (data: string) => void,
+  onRefused?: (error: Error) => void
+): () => void {
   const controller = new AbortController();
   const { signal } = controller;
   const deliver = (data: string) => {
@@ -415,15 +493,21 @@ function subscribeEventStream(endpoint: string, onMessage: (data: string) => voi
         );
       } catch (err) {
         // An auth failure is final (the handler has already logged the user
-        // out); anything else is a network error worth retrying.
-        if (signal.aborted || err instanceof APIError) return;
+        // out); anything else is worth retrying.
+        if (signal.aborted || (err instanceof APIError && err.status === 401)) return;
         await waitOrAbort(EVENT_STREAM_RETRY_MS, signal);
         continue;
       }
 
       const contentType = response.headers.get('content-type') ?? '';
-      if (!response.ok || !response.body || !contentType.includes('text/event-stream')) {
+      if (!response.ok) {
+        const error = await responseError(response);
+        if (!signal.aborted) onRefused?.(error);
+        return;
+      }
+      if (!response.body || !contentType.includes('text/event-stream')) {
         void response.body?.cancel().catch(() => undefined);
+        if (!signal.aborted) onRefused?.(new Error('The server did not send an event stream'));
         return;
       }
 
@@ -475,6 +559,7 @@ export async function logout(): Promise<void> {
   try {
     // Hand over the refresh token so the server revokes it along with the
     // access token; otherwise it could keep minting sessions until it expires.
+    adoptStoredTokens();
     const refreshToken = getRefreshToken();
     await request<{ message: string }>('/auth/logout', {
       method: 'POST',
@@ -488,84 +573,21 @@ export async function logout(): Promise<void> {
 
 // ── Health check (unauthenticated) ────────────────────────────────────
 
+/** Status 'error' says that the server does not answer. It answers 200 as long as it runs. */
 export async function fetchHealth(): Promise<HealthStatus> {
   try {
     const response = await fetch('/health');
-    if (!response.ok) {
-      return {
-        status: 'error',
-        version: 'unknown',
-        uptime: 0,
-        checks: { database: false, auditChain: false },
-      };
-    }
-    return response.json();
+    if (response.ok) return (await response.json()) as HealthStatus;
   } catch {
-    return {
-      status: 'error',
-      version: 'unknown',
-      uptime: 0,
-      checks: { database: false, auditChain: false },
-    };
+    // Not reached
   }
+  return { status: 'error', version: 'unknown', uptime: 0, checks: {} };
 }
 
 // ── Metrics ───────────────────────────────────────────────────────────
 
 export async function fetchMetrics(): Promise<MetricsSnapshot> {
-  try {
-    return await request<MetricsSnapshot>('/metrics');
-  } catch {
-    return {
-      timestamp: Date.now(),
-      tasks: {
-        total: 0,
-        byStatus: {},
-        byType: {},
-        successRate: 0,
-        failureRate: 0,
-        avgDurationMs: 0,
-        minDurationMs: 0,
-        maxDurationMs: 0,
-        p50DurationMs: 0,
-        p95DurationMs: 0,
-        p99DurationMs: 0,
-        queueDepth: 0,
-        inProgress: 0,
-      },
-      resources: {
-        cpuPercent: 0,
-        memoryUsedMb: 0,
-        memoryLimitMb: 0,
-        memoryPercent: 0,
-        diskUsedMb: 0,
-        inputTokensToday: 0,
-        outputTokensToday: 0,
-        tokensUsedToday: 0,
-        tokensCachedToday: 0,
-        costUsdToday: 0,
-        costUsdMonth: 0,
-        apiCallsTotal: 0,
-        apiErrorsTotal: 0,
-        apiLatencyAvgMs: 0,
-      },
-      security: {
-        authAttemptsTotal: 0,
-        authSuccessTotal: 0,
-        authFailuresTotal: 0,
-        activeSessions: 0,
-        permissionChecksTotal: 0,
-        permissionDenialsTotal: 0,
-        blockedRequestsTotal: 0,
-        rateLimitHitsTotal: 0,
-        injectionAttemptsTotal: 0,
-        eventsBySeverity: {},
-        eventsByType: {},
-        auditEntriesTotal: 0,
-        auditChainValid: true,
-      },
-    };
-  }
+  return request('/metrics');
 }
 
 // ── Tasks ─────────────────────────────────────────────────────────────
@@ -587,13 +609,27 @@ export async function fetchTasks(params?: {
   if (params?.offset) query.set('offset', params.offset.toString());
 
   const queryString = query.toString();
-  try {
-    return await requestList<{ tasks: Task[]; total: number }>(
-      `/tasks${queryString ? `?${queryString}` : ''}`,
-      'tasks'
-    );
-  } catch {
-    return { tasks: [], total: 0 };
+  return requestList<{ tasks: Task[]; total: number }>(
+    `/tasks${queryString ? `?${queryString}` : ''}`,
+    'tasks'
+  );
+}
+
+/** Every task that matches, for an export. A request returns 100 at most. */
+export async function fetchAllTasks(filter: {
+  status?: string;
+  type?: string;
+  from?: string;
+  to?: string;
+}): Promise<Task[]> {
+  const limit = 100;
+  const tasks: Task[] = [];
+  // Without an end, tasks created in the meantime would shift the pages.
+  const to = filter.to ?? new Date().toISOString();
+  for (;;) {
+    const page = await fetchTasks({ ...filter, to, limit, offset: tasks.length });
+    tasks.push(...page.tasks);
+    if (page.tasks.length < limit) return tasks;
   }
 }
 
@@ -649,29 +685,25 @@ export async function fetchSecurityEvents(params?: {
   if (params?.offset !== undefined) query.set('offset', params.offset.toString());
 
   const queryString = query.toString();
-  try {
-    const raw = await request<{ events: Record<string, unknown>[]; total: number }>(
-      `/security/events${queryString ? `?${queryString}` : ''}`
-    );
-    // Map audit-chain entries to the dashboard SecurityEvent shape
-    const events: SecurityEvent[] = (raw.events ?? []).map((e) => ({
-      id: (e.id as string) ?? '',
-      type: (e.type as string) ?? (e.event as string) ?? 'unknown',
-      severity: mapLevelToSeverity((e.severity as string) ?? (e.level as string)),
-      message: (e.message as string) ?? '',
-      userId:
-        (e.userId as string) ??
-        ((e.metadata as Record<string, unknown>)?.userId as string | undefined),
-      ipAddress:
-        (e.ipAddress as string) ??
-        ((e.metadata as Record<string, unknown>)?.ip as string | undefined),
-      timestamp: (e.timestamp as number) ?? 0,
-      acknowledged: false,
-    }));
-    return { events, total: raw.total };
-  } catch {
-    return { events: [], total: 0 };
-  }
+  const raw = await request<{ events: Record<string, unknown>[]; total: number }>(
+    `/security/events${queryString ? `?${queryString}` : ''}`
+  );
+  // Map audit-chain entries to the dashboard SecurityEvent shape
+  const events: SecurityEvent[] = (raw.events ?? []).map((e) => ({
+    id: (e.id as string) ?? '',
+    type: (e.type as string) ?? (e.event as string) ?? 'unknown',
+    severity: mapLevelToSeverity((e.severity as string) ?? (e.level as string)),
+    message: (e.message as string) ?? '',
+    userId:
+      (e.userId as string) ??
+      ((e.metadata as Record<string, unknown>)?.userId as string | undefined),
+    ipAddress:
+      (e.ipAddress as string) ??
+      ((e.metadata as Record<string, unknown>)?.ip as string | undefined),
+    timestamp: (e.timestamp as number) ?? 0,
+    acknowledged: false,
+  }));
+  return { events, total: raw.total };
 }
 
 function mapLevelToSeverity(level: string): SecurityEvent['severity'] {
@@ -709,24 +741,7 @@ export async function fetchMlSummary(params?: {
   period?: '24h' | '7d' | '30d';
 }): Promise<MlSecuritySummary> {
   const qs = params?.period ? `?period=${params.period}` : '';
-  try {
-    return await request<MlSecuritySummary>(`/security/ml/summary${qs}`);
-  } catch {
-    return {
-      enabled: false,
-      period: params?.period ?? '7d',
-      riskScore: 0,
-      riskLevel: 'low',
-      detections: {
-        anomaly: 0,
-        injectionAttempt: 0,
-        sandboxViolation: 0,
-        secretAccess: 0,
-        total: 0,
-      },
-      trend: [],
-    };
-  }
+  return request<MlSecuritySummary>(`/security/ml/summary${qs}`);
 }
 
 export async function fetchAuditEntries(params?: {
@@ -755,11 +770,7 @@ export async function fetchAuditEntries(params?: {
   if (params?.offset !== undefined) query.set('offset', params.offset.toString());
 
   const queryString = query.toString();
-  try {
-    return await request(`/audit${queryString ? `?${queryString}` : ''}`);
-  } catch {
-    return { entries: [], total: 0, limit: params?.limit ?? 50, offset: params?.offset ?? 0 };
-  }
+  return request(`/audit${queryString ? `?${queryString}` : ''}`);
 }
 
 export async function verifyAuditChain(): Promise<{
@@ -767,14 +778,9 @@ export async function verifyAuditChain(): Promise<{
   entriesChecked: number;
   error?: string;
 }> {
-  try {
-    return await request<{ valid: boolean; entriesChecked: number; error?: string }>(
-      '/audit/verify',
-      { method: 'POST' }
-    );
-  } catch {
-    return { valid: false, entriesChecked: 0, error: 'Failed to verify' };
-  }
+  return request<{ valid: boolean; entriesChecked: number; error?: string }>('/audit/verify', {
+    method: 'POST',
+  });
 }
 
 // ─── Soul API ──────────────────────────────────────────────────────
@@ -839,7 +845,13 @@ export async function installCommunityPersonality(
 }
 
 export async function fetchActivePersonality(): Promise<{ personality: Personality | null }> {
-  return request('/soul/personality');
+  try {
+    return await request('/soul/personality');
+  } catch (err) {
+    // None is active
+    if (err instanceof APIError && err.status === 404) return { personality: null };
+    throw err;
+  }
 }
 
 export async function createPersonality(
@@ -885,27 +897,26 @@ export async function clearDefaultPersonality(): Promise<{ success: boolean }> {
   return request('/soul/personalities/clear-default', { method: 'POST' });
 }
 
+/** The server has no route for files: the picture is stored in the personality, as a data URL. */
 export async function uploadPersonalityAvatar(
   id: string,
   file: File
 ): Promise<{ personality: Personality }> {
-  const formData = new FormData();
-  formData.append('avatar', file);
-  const token = getAccessToken();
-  const response = await fetch(`${API_BASE}/soul/personalities/${id}/avatar`, {
-    method: 'POST',
-    body: formData,
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  const avatarUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(reader.result as string);
+    };
+    reader.onerror = () => {
+      reject(new Error(`Could not read ${file.name}`));
+    };
+    reader.readAsDataURL(file);
   });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({ message: 'Upload failed' }));
-    throw new Error(err.message ?? 'Upload failed');
-  }
-  return response.json();
+  return updatePersonality(id, { avatarUrl });
 }
 
 export async function deletePersonalityAvatar(id: string): Promise<{ personality: Personality }> {
-  return request(`/soul/personalities/${id}/avatar`, { method: 'DELETE' });
+  return updatePersonality(id, { avatarUrl: null });
 }
 
 export async function fetchSkills(params?: {
@@ -956,11 +967,6 @@ export async function rejectSkill(id: string): Promise<void> {
   await request(`/soul/skills/${id}/reject`, { method: 'POST' });
 }
 
-export async function fetchPromptPreview(personalityId?: string): Promise<PromptPreview> {
-  const query = personalityId ? `?personalityId=${personalityId}` : '';
-  return request(`/soul/prompt/preview${query}`);
-}
-
 // ─── API Keys ─────────────────────────────────────────────────────────
 
 export async function fetchApiKeys(): Promise<{ keys: ApiKey[] }> {
@@ -1000,19 +1006,12 @@ export async function fetchIntegrations(): Promise<{
   total: number;
   running: number;
 }> {
-  try {
-    return await request('/integrations');
-  } catch {
-    return { integrations: [], total: 0, running: 0 };
-  }
+  return request('/integrations');
 }
 
+/** The ids of the platforms the server can connect to. */
 export async function fetchAvailablePlatforms(): Promise<{ platforms: string[] }> {
-  try {
-    return await request('/integrations/platforms');
-  } catch {
-    return { platforms: [] };
-  }
+  return request('/integrations/platforms');
 }
 
 export async function createIntegration(data: {
@@ -1032,40 +1031,15 @@ export async function updateIntegration(
   id: string,
   data: Partial<{ displayName: string; enabled: boolean; config: Record<string, unknown> }>
 ): Promise<IntegrationInfo> {
-  return request(`/integrations/${id}`, {
+  const result = await request<{ integration: IntegrationInfo }>(`/integrations/${id}`, {
     method: 'PUT',
     body: JSON.stringify(data),
   });
+  return result.integration;
 }
 
 export async function deleteIntegration(id: string): Promise<void> {
   await request(`/integrations/${id}`, { method: 'DELETE' });
-}
-
-export async function claimGmailOAuth(data: {
-  connectionToken: string;
-  displayName: string;
-  enableRead: boolean;
-  enableSend: boolean;
-  labelFilter: 'all' | 'label' | 'custom';
-  labelName?: string;
-}): Promise<{
-  success: boolean;
-  config: {
-    platform: string;
-    displayName: string;
-    enabled: boolean;
-    config: Record<string, unknown>;
-  };
-}> {
-  return request(
-    '/auth/oauth/claim',
-    {
-      method: 'POST',
-      body: JSON.stringify(data),
-    },
-    true
-  );
 }
 
 export async function testIntegration(id: string): Promise<{ ok: boolean; message: string }> {
@@ -1099,21 +1073,17 @@ export async function exportTrainingDataset(opts: {
   personalityIds?: string[];
   limit?: number;
 }): Promise<{ url: string; filename: string }> {
-  const token = getAccessToken();
-  const response = await fetch('/api/v1/training/export', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  const response = await authorizedFetch(
+    `${API_BASE}/training/export`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
     },
-    body: JSON.stringify(opts),
-    signal: AbortSignal.timeout(300_000),
-  });
+    () => AbortSignal.timeout(300_000)
+  );
 
-  if (!response.ok) {
-    const err = (await response.json()) as { message?: string };
-    throw new Error(err.message ?? `Export failed: ${response.statusText}`);
-  }
+  if (!response.ok) throw await responseError(response);
 
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
@@ -1249,11 +1219,15 @@ export async function registerFinetuneAdapter(
 
 /**
  * Subscribe to the live training telemetry stream (server-sent events).
- * `onMessage` receives the raw `data` of each event; the returned function
- * closes the stream. See {@link subscribeEventStream}.
+ * `onMessage` receives the raw `data` of each event, `onRefused` the reason
+ * when the server offers no stream; the returned function closes the stream.
+ * See {@link subscribeEventStream}.
  */
-export function subscribeTrainingStream(onMessage: (data: string) => void): () => void {
-  return subscribeEventStream('/training/stream', onMessage);
+export function subscribeTrainingStream(
+  onMessage: (data: string) => void,
+  onRefused?: (error: Error) => void
+): () => void {
+  return subscribeEventStream('/training/stream', onMessage, onRefused);
 }
 
 export interface QualityScore {
@@ -1490,23 +1464,12 @@ export async function fetchAiHealth(): Promise<AiHealthStatus> {
 // ─── OAuth Connected Tokens ────────────────────────────────────────
 
 export async function fetchOAuthConfig(): Promise<{ providers: { id: string; name: string }[] }> {
-  try {
-    return await request<{ providers: { id: string; name: string }[] }>('/auth/oauth/config');
-  } catch {
-    return { providers: [] };
-  }
+  return request<{ providers: { id: string; name: string }[] }>('/auth/oauth/config');
 }
 
 export async function fetchOAuthTokens(): Promise<OAuthConnectedToken[]> {
-  try {
-    const data = await requestList<{ tokens: OAuthConnectedToken[] }>(
-      '/auth/oauth/tokens',
-      'tokens'
-    );
-    return data.tokens;
-  } catch {
-    return [];
-  }
+  const data = await requestList<{ tokens: OAuthConnectedToken[] }>('/auth/oauth/tokens', 'tokens');
+  return data.tokens;
 }
 
 export async function revokeOAuthToken(id: string): Promise<void> {
@@ -1535,11 +1498,7 @@ export interface RoleInfo {
 }
 
 export async function fetchRoles(): Promise<{ roles: RoleInfo[] }> {
-  try {
-    return await request('/auth/roles');
-  } catch {
-    return { roles: [] };
-  }
+  return request('/auth/roles');
 }
 
 export async function createRole(data: {
@@ -1579,11 +1538,7 @@ export interface AssignmentInfo {
 }
 
 export async function fetchAssignments(): Promise<{ assignments: AssignmentInfo[] }> {
-  try {
-    return await request('/auth/assignments');
-  } catch {
-    return { assignments: [] };
-  }
+  return request('/auth/assignments');
 }
 
 export async function assignRole(data: {
@@ -1606,6 +1561,7 @@ export interface UserInfo {
   id: string;
   email: string;
   displayName: string;
+  /** Says nothing about what the user may do, which their role decides. */
   isAdmin: boolean;
   isBuiltin?: boolean;
   createdAt: number;
@@ -1613,18 +1569,13 @@ export interface UserInfo {
 }
 
 export async function fetchUsers(): Promise<{ users: UserInfo[] }> {
-  try {
-    return await request('/auth/users');
-  } catch {
-    return { users: [] };
-  }
+  return request('/auth/users');
 }
 
+/** Add an account. It has no password: the server signs nobody in with one. */
 export async function createUser(data: {
   email: string;
   displayName: string;
-  password: string;
-  isAdmin?: boolean;
 }): Promise<{ user: UserInfo }> {
   return request('/auth/users', {
     method: 'POST',
@@ -1634,7 +1585,7 @@ export async function createUser(data: {
 
 export async function updateUser(
   id: string,
-  data: { displayName?: string; isAdmin?: boolean }
+  data: { displayName?: string }
 ): Promise<{ user: UserInfo }> {
   return request(`/auth/users/${encodeURIComponent(id)}`, {
     method: 'PUT',
@@ -1652,23 +1603,13 @@ export async function fetchAuditStats(): Promise<{
   totalEntries: number;
   oldestEntry?: number;
   lastVerification?: number;
-  chainValid: boolean;
-  dbSizeEstimateMb?: number;
+  /** null: not verified yet */
+  chainValid: boolean | null;
+  dbSizeEstimateMb?: number | null;
   chainError?: string;
   chainBrokenAt?: string;
 }> {
-  try {
-    return await request('/audit/stats');
-  } catch {
-    return { totalEntries: 0, chainValid: true };
-  }
-}
-
-export async function repairAuditChain(): Promise<{
-  repairedCount: number;
-  entriesTotal: number;
-}> {
-  return request('/audit/repair', { method: 'POST' });
+  return request('/audit/stats');
 }
 
 // ─── Audit Retention & Export ─────────────────────────────────
@@ -1684,14 +1625,8 @@ export async function enforceRetention(data: {
 }
 
 export async function exportAuditBackup(): Promise<Blob> {
-  const base =
-    (window as unknown as { __FRIDAY_API_BASE__?: string }).__FRIDAY_API_BASE__ ||
-    `${window.location.protocol}//${window.location.hostname}:18789/api/v1`;
-  const headers: Record<string, string> = {};
-  const token = getAccessToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${base}/audit/export`, { headers });
-  if (!res.ok) throw new Error(`Export failed: ${res.status}`);
+  const res = await authorizedFetch(`${API_BASE}/audit/export`);
+  if (!res.ok) throw await responseError(res);
   return res.blob();
 }
 
@@ -1705,19 +1640,16 @@ export async function exportAuditLog(opts: {
   userId?: string;
   limit?: number;
 }): Promise<Blob> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}/audit/export`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(opts),
-    signal: AbortSignal.timeout(120_000), // large exports may take time
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new APIError(text || 'Export failed', res.status);
-  }
+  const res = await authorizedFetch(
+    `${API_BASE}/audit/export`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(opts),
+    },
+    () => AbortSignal.timeout(120_000) // large exports may take time
+  );
+  if (!res.ok) throw await responseError(res);
   return res.blob();
 }
 
@@ -1765,16 +1697,36 @@ export async function submitFeedback(
 export async function fetchMemories(opts?: {
   search?: string;
   personalityId?: string | null;
+  limit?: number;
 }): Promise<{ memories: Memory[] }> {
   const params = new URLSearchParams();
   if (opts?.search) params.set('search', opts.search);
   if (opts?.personalityId) params.set('personalityId', opts.personalityId);
+  if (opts?.limit) params.set('limit', String(opts.limit));
   const qs = params.toString();
-  try {
-    return await request(`/brain/memories${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { memories: [] };
-  }
+  return request(`/brain/memories${qs ? `?${qs}` : ''}`);
+}
+
+/** The memories that match best, by meaning and by words; without an embedding model by words. */
+export async function searchMemories(opts: {
+  query: string;
+  personalityId?: string | null;
+  limit?: number;
+}): Promise<MemoryMatch[]> {
+  const params = new URLSearchParams({ q: opts.query });
+  if (opts.personalityId) params.set('personalityId', opts.personalityId);
+  if (opts.limit) params.set('limit', String(opts.limit));
+  return request(`/brain/search?${params.toString()}`);
+}
+
+export async function fetchBrainStats(): Promise<{
+  memoriesTotal: number;
+  knowledgeTotal: number;
+}> {
+  const { stats } = await request<{
+    stats: { memories: { total: number }; knowledge: { total: number } };
+  }>('/brain/stats');
+  return { memoriesTotal: stats.memories.total, knowledgeTotal: stats.knowledge.total };
 }
 
 export async function addMemory(data: {
@@ -1810,19 +1762,14 @@ export async function switchModel(data: {
   });
 }
 
-export async function patchModelConfig(data: {
-  localFirst: boolean;
-}): Promise<{ success: boolean; localFirst: boolean }> {
-  return request('/model/config', {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  });
-}
-
 // ─── Ollama Model Lifecycle ────────────────────────────────────
 
+/** A download may take hours, but the server sends at least a keep-alive every 10 seconds. */
+const PULL_IDLE_MS = 60_000;
+
 export interface OllamaPullProgress {
-  status: string;
+  /** Missing in an error; `success` in the last line of a finished download. */
+  status?: string;
   digest?: string;
   total?: number;
   completed?: number;
@@ -1832,29 +1779,37 @@ export interface OllamaPullProgress {
 export async function* fetchOllamaPull(
   model: string
 ): AsyncGenerator<OllamaPullProgress, void, unknown> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (_accessToken) headers.Authorization = `Bearer ${_accessToken}`;
+  const controller = new AbortController();
+  const response = await authorizedFetch(
+    `${API_BASE}/model/ollama/pull`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model }),
+    },
+    () => controller.signal
+  );
 
-  const response = await fetch(`${API_BASE}/model/ollama/pull`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ model }),
-    signal: AbortSignal.timeout(300_000),
-  });
-
+  if (!response.ok) throw await responseError(response);
   if (!response.body) throw new Error('No response body');
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let idle: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+    for (let done = false; !done;) {
+      idle = setTimeout(() => {
+        controller.abort(new Error('The server has stopped answering'));
+      }, PULL_IDLE_MS);
+      const chunk = await reader.read();
+      clearTimeout(idle);
+      done = chunk.done;
+      buffer += decoder.decode(chunk.value, { stream: !done });
       const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
+      // The last line is complete only when nothing follows.
+      buffer = done ? '' : (lines.pop() ?? '');
       for (const line of lines) {
         const trimmed = line.replace(/^data: /, '').trim();
         if (!trimmed) continue;
@@ -1866,7 +1821,8 @@ export async function* fetchOllamaPull(
       }
     }
   } finally {
-    reader.releaseLock();
+    clearTimeout(idle);
+    reader.cancel().catch(() => {});
   }
 }
 
@@ -1875,22 +1831,15 @@ export async function deleteOllamaModel(model: string): Promise<void> {
   await request(`/model/ollama/${encodedName}`, { method: 'DELETE' });
 }
 
-// ─── Provider Health (Phase 119) ──────────────────────────────
+// ─── Model Health ─────────────────────────────────────────────
 
-export interface ProviderHealthEntry {
-  errorRate: number;
-  p95LatencyMs: number;
-  status: 'healthy' | 'degraded' | 'unhealthy';
-  consecutiveFailures: number;
-  totalRequests: number;
+export interface ModelHealth {
+  status: 'ok' | 'degraded';
+  ollama: 'ok' | 'unavailable';
 }
 
-export async function fetchProviderHealth(): Promise<Record<string, ProviderHealthEntry>> {
-  try {
-    return await request<Record<string, ProviderHealthEntry>>('/model/health');
-  } catch {
-    return {};
-  }
+export async function fetchModelHealth(): Promise<ModelHealth> {
+  return request('/model/health');
 }
 
 // ─── Model Default (persistent) ───────────────────────────────
@@ -1901,11 +1850,7 @@ export interface ModelDefaultResponse {
 }
 
 export async function fetchModelDefault(): Promise<ModelDefaultResponse> {
-  try {
-    return await request<ModelDefaultResponse>('/model/default');
-  } catch {
-    return { provider: null, model: null };
-  }
+  return request('/model/default');
 }
 
 export async function setModelDefault(data: {
@@ -1925,11 +1870,7 @@ export async function clearModelDefault(): Promise<{ success: boolean }> {
 // ─── Spirit API ───────────────────────────────────────────────
 
 export async function fetchPassions(): Promise<{ passions: Passion[] }> {
-  try {
-    return await request('/spirit/passions');
-  } catch {
-    return { passions: [] };
-  }
+  return request('/spirit/passions');
 }
 
 export async function createPassion(data: {
@@ -1959,11 +1900,7 @@ export async function deletePassion(id: string): Promise<void> {
 }
 
 export async function fetchInspirations(): Promise<{ inspirations: Inspiration[] }> {
-  try {
-    return await request('/spirit/inspirations');
-  } catch {
-    return { inspirations: [] };
-  }
+  return request('/spirit/inspirations');
 }
 
 export async function createInspiration(data: {
@@ -1993,11 +1930,7 @@ export async function deleteInspiration(id: string): Promise<void> {
 }
 
 export async function fetchPains(): Promise<{ pains: Pain[] }> {
-  try {
-    return await request('/spirit/pains');
-  } catch {
-    return { pains: [] };
-  }
+  return request('/spirit/pains');
 }
 
 export async function createPainEntry(data: {
@@ -2030,15 +1963,16 @@ export async function deletePain(id: string): Promise<void> {
 
 export async function fetchKnowledge(opts?: {
   personalityId?: string | null;
+  /** Only entries with one of these words. */
+  search?: string;
+  limit?: number;
 }): Promise<{ knowledge: KnowledgeEntry[] }> {
   const params = new URLSearchParams();
+  if (opts?.search) params.set('q', opts.search);
+  if (opts?.limit) params.set('limit', String(opts.limit));
   if (opts?.personalityId) params.set('personalityId', opts.personalityId);
   const qs = params.toString();
-  try {
-    return await request(`/brain/knowledge${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { knowledge: [] };
-  }
+  return request(`/brain/knowledge${qs ? `?${qs}` : ''}`);
 }
 
 export async function learnKnowledge(
@@ -2066,36 +2000,11 @@ export async function deleteKnowledge(id: string): Promise<{ message: string }> 
 }
 
 export async function fetchHeartbeatTasks(): Promise<{ tasks: HeartbeatTask[] }> {
-  try {
-    return await request('/brain/heartbeat/tasks');
-  } catch {
-    return { tasks: [] };
-  }
+  return request('/brain/heartbeat/tasks');
 }
 
 export async function fetchHeartbeatStatus(): Promise<HeartbeatStatus> {
-  try {
-    return await request<HeartbeatStatus>('/brain/heartbeat/status');
-  } catch {
-    return {
-      running: false,
-      enabled: false,
-      intervalMs: 0,
-      beatCount: 0,
-      lastBeat: null,
-      tasks: [],
-    };
-  }
-}
-
-export async function updateHeartbeatTask(
-  name: string,
-  data: { intervalMs?: number; enabled?: boolean; config?: Record<string, unknown> }
-): Promise<{ task: HeartbeatTask }> {
-  return request(`/brain/heartbeat/tasks/${encodeURIComponent(name)}`, {
-    method: 'PUT',
-    body: JSON.stringify(data),
-  });
+  return request('/brain/heartbeat/status');
 }
 
 export async function fetchHeartbeatLog(params?: {
@@ -2110,69 +2019,13 @@ export async function fetchHeartbeatLog(params?: {
   if (params?.limit !== undefined) q.set('limit', String(params.limit));
   if (params?.offset !== undefined) q.set('offset', String(params.offset));
   const qs = q.toString();
-  try {
-    return await request(`/proactive/heartbeat/log${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { entries: [], total: 0 };
-  }
-}
-
-export async function fetchExternalSyncStatus(): Promise<{
-  configured: boolean;
-  provider?: string;
-  path?: string;
-  lastSync?: { timestamp: number; entriesExported: number; errors: string[] } | null;
-  error?: string;
-}> {
-  try {
-    const result = await request<Record<string, unknown>>('/brain/sync/status');
-    return { configured: true, ...result };
-  } catch {
-    return { configured: false };
-  }
-}
-
-export async function triggerExternalSync(): Promise<{ result: Record<string, unknown> }> {
-  return request('/brain/sync', { method: 'POST' });
-}
-
-export interface ExternalBrainConfig {
-  configured: boolean;
-  enabled?: boolean;
-  provider?: string;
-  path?: string;
-}
-
-export async function fetchExternalBrainConfig(): Promise<ExternalBrainConfig> {
-  try {
-    const result = await request<ExternalBrainConfig>('/brain/sync/config');
-    return result;
-  } catch {
-    return { configured: false };
-  }
-}
-
-export async function updateExternalBrainConfig(config: {
-  enabled?: boolean;
-  provider?: string;
-  path?: string;
-  subdir?: string;
-  syncIntervalMs?: number;
-}): Promise<{ success: boolean }> {
-  return request('/brain/sync/config', {
-    method: 'PUT',
-    body: JSON.stringify(config),
-  });
+  return request(`/proactive/heartbeat/log${qs ? `?${qs}` : ''}`);
 }
 
 // ─── MCP Servers ──────────────────────────────────────────────
 
 export async function fetchMcpServers(): Promise<{ servers: McpServerConfig[]; total: number }> {
-  try {
-    return await request('/mcp/servers');
-  } catch {
-    return { servers: [], total: 0 };
-  }
+  return request('/mcp/servers');
 }
 
 export async function addMcpServer(data: {
@@ -2206,11 +2059,15 @@ export async function patchMcpServer(
 }
 
 export async function fetchMcpTools(): Promise<{ tools: McpToolDef[]; total: number }> {
-  try {
-    return await request('/mcp/tools');
-  } catch {
-    return { tools: [], total: 0 };
-  }
+  return request('/mcp/tools');
+}
+
+/** Run a tool of an MCP server. */
+export async function callMcpTool(
+  name: string,
+  args: Record<string, unknown> = {}
+): Promise<{ result?: unknown[] }> {
+  return request('/mcp/tools/call', { method: 'POST', body: JSON.stringify({ name, args }) });
 }
 
 export async function fetchMcpResources(): Promise<{ resources: McpResourceDef[] }> {
@@ -2270,54 +2127,11 @@ export interface McpConfigResponse {
   exposeDeltaTools: boolean;
   exposeVoiceTools: boolean;
   exposeEdgeTools: boolean;
+  exposeShrutiTools: boolean;
 }
 
 export async function fetchMcpConfig(): Promise<McpConfigResponse> {
-  try {
-    return await request('/mcp/config');
-  } catch {
-    return {
-      exposeGit: false,
-      exposeFilesystem: false,
-      exposeWeb: false,
-      exposeWebScraping: true,
-      exposeWebSearch: true,
-      exposeBrowser: false,
-      exposeDesktopControl: false,
-      exposeNetworkTools: false,
-      exposeTwingateTools: false,
-      exposeOrgIntentTools: false,
-      respectContentSignal: true,
-      allowedUrls: [],
-      webRateLimitPerMinute: 10,
-      proxyEnabled: false,
-      proxyProviders: [],
-      proxyStrategy: 'round-robin',
-      proxyDefaultCountry: '',
-      exposeSecurityTools: false,
-      allowedTargets: [],
-      exposeGmail: false,
-      exposeTwitter: false,
-      exposeGithub: false,
-      alwaysSendFullSchemas: false,
-      exposeKnowledgeBase: false,
-      exposeDockerTools: false,
-      exposeGithubActions: false,
-      exposeJenkins: false,
-      exposeGitlabCi: false,
-      gitlabUrl: 'https://gitlab.com',
-      exposeNorthflank: false,
-      exposeTerminal: false,
-      exposeAgnosticTools: false,
-      exposeAgnosTools: false,
-      exposeBullshiftTools: false,
-      exposePhotisnadiTools: false,
-      exposeIfranTools: false,
-      exposeDeltaTools: false,
-      exposeVoiceTools: false,
-      exposeEdgeTools: false,
-    };
-  }
+  return request('/mcp/config');
 }
 
 export async function fetchCicdConfig(): Promise<import('../types').CicdPlatformConfig> {
@@ -2443,8 +2257,9 @@ export interface ForgePipeline {
   id: string;
   name: string;
   status: string;
-  ref: string;
-  sha: string;
+  /** null where the forge does not name the branch or the commit. */
+  ref: string | null;
+  sha: string | null;
   url: string | null;
   createdAt: string;
 }
@@ -2606,8 +2421,8 @@ export interface MarketQuoteResponse {
 }
 
 export interface MarketHistoricalResponse {
-  provider: string;
   symbol: string;
+  /** The market data provider's own answer. */
   data: Record<string, unknown>;
 }
 
@@ -2619,7 +2434,11 @@ export async function fetchMarketHistorical(
   symbol: string,
   days = 100
 ): Promise<MarketHistoricalResponse> {
-  return request(`/trading/historical?symbol=${encodeURIComponent(symbol)}&days=${days}`);
+  const body = await request<Record<string, unknown>>(
+    `/trading/historical?symbol=${encodeURIComponent(symbol)}&days=${days}`
+  );
+  // sy-core up to 0.5.5 passes the provider's answer through instead of putting it in `data`.
+  return { symbol, data: (body.data as Record<string, unknown> | undefined) ?? body };
 }
 
 export async function fetchMarketSearch(keywords: string): Promise<MarketQuoteResponse> {
@@ -2771,39 +2590,6 @@ export async function fetchCommunityStatus(): Promise<{
   return request('/marketplace/community/status');
 }
 
-// ─── Personality Export/Import API (Phase 107-D) ──────────────────────
-
-export async function exportPersonality(id: string, format: 'md' | 'json' = 'md'): Promise<Blob> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}/soul/personalities/${id}/export?format=${format}`, {
-    headers,
-  });
-  if (!res.ok) throw new Error(`Export failed: ${res.status}`);
-  return res.blob();
-}
-
-export async function importPersonality(
-  file: File
-): Promise<{ personality: { id: string; name: string }; warnings: string[] }> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const formData = new FormData();
-  formData.append('file', file);
-  const res = await fetch(`${API_BASE}/soul/personalities/import`, {
-    method: 'POST',
-    headers,
-    body: formData,
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error((err as { error?: string }).error ?? `Import failed: ${res.status}`);
-  }
-  return res.json();
-}
-
 // ─── Reports API ────────────────────────────────────────────────
 
 export interface ReportSummary {
@@ -2816,11 +2602,7 @@ export interface ReportSummary {
 }
 
 export async function fetchReports(): Promise<{ reports: ReportSummary[]; total: number }> {
-  try {
-    return await request('/reports');
-  } catch {
-    return { reports: [], total: 0 };
-  }
+  return request('/reports');
 }
 
 export async function generateReport(opts: {
@@ -2834,15 +2616,20 @@ export async function generateReport(opts: {
 }
 
 export async function downloadReport(reportId: string): Promise<Blob> {
-  const headers: Record<string, string> = {};
-  const token = getAccessToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}/reports/${reportId}/download`, { headers });
-  if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+  const res = await authorizedFetch(`${API_BASE}/reports/${reportId}/download`);
+  if (!res.ok) throw await responseError(res);
   return res.blob();
 }
 
 // ─── Terminal API ───────────────────────────────────────────────
+
+/** Whether the server has a sandbox to run commands in. */
+export async function fetchTerminalHealth(): Promise<{
+  status: string;
+  sandboxAvailable: boolean;
+}> {
+  return request('/terminal/health');
+}
 
 export interface TerminalCommandResult {
   output: string;
@@ -2918,17 +2705,9 @@ export async function exportConversation(
   id: string,
   format: ConversationExportFormat = 'markdown'
 ): Promise<void> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await authorizedFetch(`${API_BASE}/conversations/${id}/export?format=${format}`);
 
-  const response = await fetch(`${API_BASE}/conversations/${id}/export?format=${format}`, {
-    headers,
-  });
-
-  if (!response.ok) {
-    throw new Error(`Export failed: ${response.statusText}`);
-  }
+  if (!response.ok) throw await responseError(response);
 
   const blob = await response.blob();
 
@@ -2980,7 +2759,9 @@ export async function searchSimilar(params: {
   type?: string;
   limit?: number;
   personalityId?: string | null;
-}): Promise<{ results: { id: string; score: number; metadata?: Record<string, unknown> }[] }> {
+}): Promise<{
+  results: { id: string; score: number; content: string; metadata?: Record<string, unknown> }[];
+}> {
   const queryParams = new URLSearchParams();
   queryParams.set('query', params.query);
   if (params.threshold !== undefined) queryParams.set('threshold', String(params.threshold));
@@ -2990,6 +2771,7 @@ export async function searchSimilar(params: {
   return request(`/brain/search/similar?${queryParams.toString()}`);
 }
 
+/** Give the entries stored without an embedding model their vectors; how many wait for one. */
 export async function reindexBrain(): Promise<{
   message: string;
   memoriesCount: number;
@@ -3024,11 +2806,7 @@ export async function fetchConsolidationHistory(): Promise<{
     durationMs: number;
   }[];
 }> {
-  try {
-    return await request('/brain/consolidation/history');
-  } catch {
-    return { history: [] };
-  }
+  return request('/brain/consolidation/history');
 }
 
 // ─── Memory Audit API (Phase 118) ─────────────────────────────────
@@ -3056,11 +2834,7 @@ export async function fetchAuditReports(opts?: {
   if (opts?.status) params.set('status', opts.status);
   if (opts?.limit) params.set('limit', String(opts.limit));
   const qs = params.toString();
-  try {
-    return await request(`/brain/audit/reports${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { reports: [] };
-  }
+  return request(`/brain/audit/reports${qs ? `?${qs}` : ''}`);
 }
 
 export async function fetchAuditReport(id: string): Promise<{ report: Record<string, unknown> }> {
@@ -3074,11 +2848,7 @@ export async function approveAuditReport(id: string): Promise<{ report: Record<s
 export async function fetchAuditSchedules(): Promise<{
   schedules: Record<string, string>;
 }> {
-  try {
-    return await request('/brain/audit/schedule');
-  } catch {
-    return { schedules: { daily: '30 3 * * *', weekly: '0 4 * * 0', monthly: '0 5 1 * *' } };
-  }
+  return request('/brain/audit/schedule');
 }
 
 export async function updateAuditSchedule(
@@ -3106,24 +2876,7 @@ export async function fetchMemoryHealth(personalityId?: string): Promise<{
   };
 }> {
   const qs = personalityId ? `?personalityId=${encodeURIComponent(personalityId)}` : '';
-  try {
-    return await request(`/brain/audit/health${qs}`);
-  } catch {
-    return {
-      health: {
-        healthScore: 0,
-        totalMemories: 0,
-        totalKnowledge: 0,
-        avgImportance: 0,
-        expiringWithin7Days: 0,
-        lowImportanceRatio: 0,
-        duplicateEstimate: 0,
-        lastAuditAt: null,
-        lastAuditScope: null,
-        compressionSavings: 0,
-      },
-    };
-  }
+  return request(`/brain/audit/health${qs}`);
 }
 
 // ─── History Compression API ──────────────────────────────────────
@@ -3292,11 +3045,7 @@ export interface ActiveDelegationInfo {
 }
 
 export async function fetchAgentProfiles(): Promise<{ profiles: AgentProfileInfo[] }> {
-  try {
-    return await request('/agents/profiles');
-  } catch {
-    return { profiles: [] };
-  }
+  return request('/agents/profiles');
 }
 
 export async function createAgentProfile(data: {
@@ -3330,8 +3079,8 @@ export async function updateAgentProfile(
   });
 }
 
-export async function deleteAgentProfile(id: string): Promise<{ success: boolean }> {
-  return request(`/agents/profiles/${id}`, { method: 'DELETE' });
+export async function deleteAgentProfile(id: string): Promise<void> {
+  await request(`/agents/profiles/${id}`, { method: 'DELETE' });
 }
 
 export async function delegateTask(data: {
@@ -3345,6 +3094,8 @@ export async function delegateTask(data: {
   return request('/agents/delegate', {
     method: 'POST',
     body: JSON.stringify(data),
+    // The answer comes when the sub-agent is done, which the server allows five minutes for.
+    signal: AbortSignal.timeout((data.timeout ?? 300_000) + REQUEST_TIMEOUT_MS),
   });
 }
 
@@ -3360,57 +3111,49 @@ export async function fetchDelegations(params?: {
   if (params?.limit) query.set('limit', params.limit.toString());
   if (params?.offset) query.set('offset', params.offset.toString());
   const qs = query.toString();
-  try {
-    return await request(`/agents/delegations${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { delegations: [], total: 0 };
-  }
+  return request(`/agents/delegations${qs ? `?${qs}` : ''}`);
 }
 
 export async function fetchActiveDelegations(): Promise<{ delegations: ActiveDelegationInfo[] }> {
-  try {
-    return await request('/agents/delegations/active');
-  } catch {
-    return { delegations: [] };
-  }
+  return request('/agents/delegations/active');
 }
 
 export async function fetchDelegation(
   id: string
-): Promise<{ delegation: DelegationInfo; tree: DelegationInfo[] } | null> {
-  try {
-    return await request(`/agents/delegations/${id}`);
-  } catch {
-    return null;
-  }
+): Promise<{ delegation: DelegationInfo; tree: DelegationInfo[] }> {
+  return request(`/agents/delegations/${id}`);
 }
 
-export async function cancelDelegation(id: string): Promise<{ success: boolean }> {
-  return request(`/agents/delegations/${id}/cancel`, { method: 'POST' });
+export async function cancelDelegation(id: string): Promise<void> {
+  await request(`/agents/delegations/${id}/cancel`, { method: 'POST' });
+}
+
+/** One that calls tools, or holds what they answered, can be without a `content`. */
+export interface DelegationMessage {
+  id: string;
+  delegationId: string;
+  role: string;
+  content: string | null;
+  toolCalls: unknown;
+  toolResult: unknown;
+  tokenCount: number;
+  createdAt: number;
 }
 
 export async function fetchDelegationMessages(
   delegationId: string
-): Promise<{ messages: Record<string, unknown>[] }> {
-  try {
-    return await requestList<{ messages: Record<string, unknown>[] }>(
-      `/agents/delegations/${delegationId}/messages`,
-      'messages'
-    );
-  } catch {
-    return { messages: [] };
-  }
+): Promise<{ messages: DelegationMessage[] }> {
+  return requestList<{ messages: DelegationMessage[] }>(
+    `/agents/delegations/${delegationId}/messages`,
+    'messages'
+  );
 }
 
 export async function fetchAgentConfig(): Promise<{
   config: Record<string, unknown>;
   allowedBySecurityPolicy: boolean;
 }> {
-  try {
-    return await request('/agents/config');
-  } catch {
-    return { config: {}, allowedBySecurityPolicy: false };
-  }
+  return request('/agents/config');
 }
 
 export async function updateAgentConfig(data: { enabled?: boolean }): Promise<{
@@ -3457,75 +3200,26 @@ export interface SecurityPolicy {
   allowTrainingExport: boolean;
   promptGuardMode: 'block' | 'warn' | 'disabled';
   responseGuardMode: 'block' | 'warn' | 'disabled';
-  jailbreakThreshold: number;
-  jailbreakAction: 'block' | 'warn' | 'audit_only';
+  jailbreakThreshold: number | null;
+  jailbreakAction: 'block' | 'warn' | 'audit_only' | null;
   strictSystemPromptConfidentiality: boolean;
   abuseDetectionEnabled: boolean;
   contentGuardrailsEnabled: boolean;
   contentGuardrailsPiiMode: 'disabled' | 'detect_only' | 'redact';
   contentGuardrailsToxicityEnabled: boolean;
-  contentGuardrailsToxicityMode: 'block' | 'warn' | 'audit_only';
-  contentGuardrailsToxicityClassifierUrl?: string;
-  contentGuardrailsToxicityThreshold: number;
+  contentGuardrailsToxicityMode: 'block' | 'warn' | 'audit_only' | null;
+  contentGuardrailsToxicityClassifierUrl?: string | null;
+  contentGuardrailsToxicityThreshold: number | null;
   contentGuardrailsBlockList: string[];
   contentGuardrailsBlockedTopics: string[];
   contentGuardrailsGroundingEnabled: boolean;
-  contentGuardrailsGroundingMode: 'flag' | 'block';
+  contentGuardrailsGroundingMode: 'flag' | 'block' | null;
+  /** Settings this server has no code for: they are off, and a PATCH of one answers 501. */
+  notEnforced?: string[];
 }
 
 export async function fetchSecurityPolicy(): Promise<SecurityPolicy> {
-  try {
-    return await request('/security/policy');
-  } catch {
-    return {
-      allowSubAgents: false,
-      allowA2A: false,
-      allowSwarms: false,
-      allowExtensions: false,
-      allowExecution: true,
-      allowProactive: false,
-      allowWorkflows: false,
-      allowCommunityGitFetch: false,
-      allowExperiments: false,
-      allowStorybook: false,
-      allowMultimodal: false,
-      allowDesktopControl: false,
-      allowCamera: false,
-      allowDynamicTools: false,
-      sandboxDynamicTools: true,
-      allowAnomalyDetection: false,
-      allowSimulation: false,
-      sandboxFirecracker: false,
-      sandboxGvisor: false,
-      sandboxWasm: false,
-      sandboxCredentialProxy: false,
-      allowNetworkTools: false,
-      allowNetBoxWrite: false,
-      allowTwingate: false,
-      allowOrgIntent: false,
-      allowIntent: false,
-      allowIntentEditor: false,
-      allowKnowledgeBase: false,
-      allowCodeEditor: false,
-      allowAdvancedEditor: false,
-      allowTrainingExport: false,
-      promptGuardMode: 'block',
-      responseGuardMode: 'block',
-      jailbreakThreshold: 0.5,
-      jailbreakAction: 'block',
-      strictSystemPromptConfidentiality: false,
-      abuseDetectionEnabled: true,
-      contentGuardrailsEnabled: true,
-      contentGuardrailsPiiMode: 'redact',
-      contentGuardrailsToxicityEnabled: true,
-      contentGuardrailsToxicityMode: 'block',
-      contentGuardrailsToxicityThreshold: 0.7,
-      contentGuardrailsBlockList: [],
-      contentGuardrailsBlockedTopics: [],
-      contentGuardrailsGroundingEnabled: true,
-      contentGuardrailsGroundingMode: 'block',
-    };
-  }
+  return request('/security/policy');
 }
 
 export async function updateSecurityPolicy(data: Partial<SecurityPolicy>): Promise<SecurityPolicy> {
@@ -3635,85 +3329,6 @@ export async function checkPrivacyRoute(
   });
 }
 
-// ─── Agnostic Platform API ────────────────────────────────────────
-
-export interface AgnosticPreset {
-  name: string;
-  domain: string;
-  size: string;
-  description: string;
-  agent_count: number;
-  agents: { key: string; role: string; goal: string }[];
-}
-
-export interface AgnosticCrew {
-  id: string;
-  title: string;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
-  preset?: string;
-  domain?: string;
-  created_at: string;
-  completed_at?: string;
-  agent_results?: unknown[];
-}
-
-export interface AgnosticWidgetData {
-  status: 'healthy' | 'degraded' | 'offline';
-  tasks: { pending: number; running: number; completed: number; failed: number };
-  agents: { total: number; active: number };
-  presets?: { name: string; domain: string; agent_count: number }[];
-  recentTasks: { id: string; title: string; status: string; domain: string; createdAt: string }[];
-}
-
-export async function fetchAgnosticWidget(): Promise<AgnosticWidgetData> {
-  return request('/integrations/agnostic/widget');
-}
-
-export async function fetchAgnosticPresets(params?: {
-  domain?: string;
-  size?: string;
-}): Promise<{ presets: AgnosticPreset[] }> {
-  const query = new URLSearchParams();
-  if (params?.domain) query.set('domain', params.domain);
-  if (params?.size) query.set('size', params.size);
-  const qs = query.toString();
-  return request(`/integrations/agnostic/presets${qs ? `?${qs}` : ''}`);
-}
-
-export async function fetchAgnosticPresetDetail(name: string): Promise<AgnosticPreset> {
-  return request(`/integrations/agnostic/presets/${encodeURIComponent(name)}`);
-}
-
-export async function fetchAgnosticCrews(params?: {
-  status?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<{ crews: AgnosticCrew[]; total: number }> {
-  const query = new URLSearchParams();
-  if (params?.status) query.set('status', params.status);
-  if (params?.limit) query.set('limit', String(params.limit));
-  if (params?.offset) query.set('offset', String(params.offset));
-  const qs = query.toString();
-  return request(`/integrations/agnostic/crews${qs ? `?${qs}` : ''}`);
-}
-
-export async function submitAgnosticCrew(data: {
-  title: string;
-  description: string;
-  preset?: string;
-  priority?: string;
-  target_url?: string;
-}): Promise<{ crew_id: string; status: string }> {
-  return request('/integrations/agnostic/crews', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function cancelAgnosticCrew(crewId: string): Promise<{ status: string }> {
-  return request(`/integrations/agnostic/crews/${crewId}/cancel`, { method: 'POST' });
-}
-
 // ─── Sandbox API ─────────────────────────────────────────────────
 
 export async function fetchSandboxCapabilities(): Promise<{
@@ -3767,11 +3382,7 @@ export async function fetchExtensions(): Promise<{
     createdAt: number;
   }[];
 }> {
-  try {
-    return await request('/extensions');
-  } catch {
-    return { extensions: [] };
-  }
+  return request('/extensions');
 }
 
 export async function registerExtension(data: {
@@ -3800,11 +3411,7 @@ export async function fetchExtensionHooks(): Promise<{
     enabled: boolean;
   }[];
 }> {
-  try {
-    return await request('/extensions/hooks');
-  } catch {
-    return { hooks: [] };
-  }
+  return request('/extensions/hooks');
 }
 
 export async function registerExtensionHook(data: {
@@ -3826,11 +3433,7 @@ export async function removeExtensionHook(id: string): Promise<{ success: boolea
 export async function fetchExtensionWebhooks(): Promise<{
   webhooks: { id: string; url: string; hookPoints: string[]; enabled: boolean }[];
 }> {
-  try {
-    return await request('/extensions/webhooks');
-  } catch {
-    return { webhooks: [] };
-  }
+  return request('/extensions/webhooks');
 }
 
 export async function registerExtensionWebhook(data: {
@@ -3901,11 +3504,7 @@ export async function fetchHookExecutionLog(
   const params = new URLSearchParams();
   if (hookPoint) params.set('hookPoint', hookPoint);
   params.set('limit', String(limit));
-  try {
-    return await requestList(`/extensions/hooks/log?${params.toString()}`, 'entries');
-  } catch {
-    return { entries: [] };
-  }
+  return requestList(`/extensions/hooks/log?${params.toString()}`, 'entries');
 }
 
 export async function testHookPoint(data: { hookPoint: string; data?: unknown }): Promise<{
@@ -3946,11 +3545,7 @@ export async function fetchExecutionSessions(): Promise<{
     lastActivity: number;
   }[];
 }> {
-  try {
-    return await requestList('/execution/sessions', 'sessions');
-  } catch {
-    return { sessions: [] };
-  }
+  return requestList('/execution/sessions', 'sessions');
 }
 
 export async function fetchExecutionSession(id: string): Promise<{
@@ -3992,11 +3587,7 @@ export async function fetchExecutionHistory(params?: {
   if (params?.limit) query.set('limit', params.limit.toString());
   if (params?.offset) query.set('offset', params.offset.toString());
   const qs = query.toString();
-  try {
-    return await requestList(`/execution/history${qs ? `?${qs}` : ''}`, 'executions');
-  } catch {
-    return { executions: [], total: 0 };
-  }
+  return requestList(`/execution/history${qs ? `?${qs}` : ''}`, 'executions');
 }
 
 export async function approveExecution(id: string): Promise<{ approval: Record<string, unknown> }> {
@@ -4008,11 +3599,7 @@ export async function rejectExecution(id: string): Promise<{ approval: Record<st
 }
 
 export async function fetchExecutionConfig(): Promise<{ config: Record<string, unknown> }> {
-  try {
-    return await request('/execution/config');
-  } catch {
-    return { config: {} };
-  }
+  return request('/execution/config');
 }
 
 // ─── A2A Protocol API (Phase 6.5) ─────────────────────────────────
@@ -4028,11 +3615,7 @@ export async function fetchA2APeers(): Promise<{
     capabilities: { name: string; description: string; version: string }[];
   }[];
 }> {
-  try {
-    return await requestList('/a2a/peers', 'peers');
-  } catch {
-    return { peers: [] };
-  }
+  return requestList('/a2a/peers', 'peers');
 }
 
 export async function addA2APeer(data: {
@@ -4059,28 +3642,10 @@ export async function updateA2ATrust(
   });
 }
 
-export async function discoverA2APeers(): Promise<{ peers: Record<string, unknown>[] }> {
-  return request('/a2a/discover', { method: 'POST' });
-}
-
 export async function fetchA2ACapabilities(): Promise<{
   capabilities: { name: string; description: string; version: string }[];
 }> {
-  try {
-    return await request('/a2a/capabilities');
-  } catch {
-    return { capabilities: [] };
-  }
-}
-
-export async function delegateA2ATask(data: {
-  peerId: string;
-  task: string;
-}): Promise<{ message: Record<string, unknown> }> {
-  return request('/a2a/delegate', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
+  return request('/a2a/capabilities');
 }
 
 export async function fetchA2AMessages(params?: {
@@ -4103,19 +3668,11 @@ export async function fetchA2AMessages(params?: {
   if (params?.limit) query.set('limit', params.limit.toString());
   if (params?.offset) query.set('offset', params.offset.toString());
   const qs = query.toString();
-  try {
-    return await request(`/a2a/messages${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { messages: [], total: 0 };
-  }
+  return request(`/a2a/messages${qs ? `?${qs}` : ''}`);
 }
 
 export async function fetchA2AConfig(): Promise<{ config: Record<string, unknown> }> {
-  try {
-    return await request('/a2a/config');
-  } catch {
-    return { config: {} };
-  }
+  return request('/a2a/config');
 }
 
 // ─── Proactive Assistance API (Phase 7.2) ──────────────────────────
@@ -4170,22 +3727,14 @@ export async function fetchProactiveTriggers(filter?: {
   if (filter?.type) query.set('type', filter.type);
   if (filter?.enabled !== undefined) query.set('enabled', String(filter.enabled));
   const qs = query.toString();
-  try {
-    return await requestList<{ triggers: ProactiveTriggerData[] }>(
-      `/proactive/triggers${qs ? `?${qs}` : ''}`,
-      'triggers'
-    );
-  } catch {
-    return { triggers: [] };
-  }
+  return requestList<{ triggers: ProactiveTriggerData[] }>(
+    `/proactive/triggers${qs ? `?${qs}` : ''}`,
+    'triggers'
+  );
 }
 
 export async function fetchBuiltinTriggers(): Promise<{ triggers: ProactiveTriggerData[] }> {
-  try {
-    return await request('/proactive/triggers/builtin');
-  } catch {
-    return { triggers: [] };
-  }
+  return request('/proactive/triggers/builtin');
 }
 
 export async function createProactiveTrigger(
@@ -4239,14 +3788,10 @@ export async function fetchProactiveSuggestions(filter?: {
   if (filter?.limit) query.set('limit', String(filter.limit));
   if (filter?.offset) query.set('offset', String(filter.offset));
   const qs = query.toString();
-  try {
-    return await requestList<{ suggestions: ProactiveSuggestionData[]; total: number }>(
-      `/proactive/suggestions${qs ? `?${qs}` : ''}`,
-      'suggestions'
-    );
-  } catch {
-    return { suggestions: [], total: 0 };
-  }
+  return requestList<{ suggestions: ProactiveSuggestionData[]; total: number }>(
+    `/proactive/suggestions${qs ? `?${qs}` : ''}`,
+    'suggestions'
+  );
 }
 
 export async function approveProactiveSuggestion(
@@ -4264,14 +3809,7 @@ export async function clearExpiredSuggestions(): Promise<{ deleted: number }> {
 }
 
 export async function fetchProactivePatterns(): Promise<{ patterns: ProactivePatternData[] }> {
-  try {
-    return await requestList<{ patterns: ProactivePatternData[] }>(
-      '/proactive/patterns',
-      'patterns'
-    );
-  } catch {
-    return { patterns: [] };
-  }
+  return requestList<{ patterns: ProactivePatternData[] }>('/proactive/patterns', 'patterns');
 }
 
 export async function convertPatternToTrigger(patternId: string): Promise<ProactiveTriggerData> {
@@ -4279,11 +3817,7 @@ export async function convertPatternToTrigger(patternId: string): Promise<Proact
 }
 
 export async function fetchProactiveStatus(): Promise<Record<string, unknown>> {
-  try {
-    return await request('/proactive/status');
-  } catch {
-    return { initialized: false, enabled: false };
-  }
+  return request('/proactive/status');
 }
 
 export async function fetchProactiveConfig(): Promise<{ config: Record<string, unknown> }> {
@@ -4297,11 +3831,7 @@ export async function fetchProactiveConfig(): Promise<{ config: Record<string, u
 // ─── Multimodal API (Phase 7.3) ───────────────────────────────────
 
 export async function fetchMultimodalConfig(): Promise<Record<string, unknown>> {
-  try {
-    return await request('/multimodal/config');
-  } catch {
-    return { enabled: false };
-  }
+  return request('/multimodal/config');
 }
 
 export async function fetchMultimodalJobs(params?: {
@@ -4310,17 +3840,13 @@ export async function fetchMultimodalJobs(params?: {
   limit?: number;
   offset?: number;
 }): Promise<{ jobs: Record<string, unknown>[]; total: number }> {
-  try {
-    const query = new URLSearchParams();
-    if (params?.type) query.set('type', params.type);
-    if (params?.status) query.set('status', params.status);
-    if (params?.limit) query.set('limit', String(params.limit));
-    if (params?.offset) query.set('offset', String(params.offset));
-    const qs = query.toString();
-    return await request(`/multimodal/jobs${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { jobs: [], total: 0 };
-  }
+  const query = new URLSearchParams();
+  if (params?.type) query.set('type', params.type);
+  if (params?.status) query.set('status', params.status);
+  if (params?.limit) query.set('limit', String(params.limit));
+  if (params?.offset) query.set('offset', String(params.offset));
+  const qs = query.toString();
+  return request(`/multimodal/jobs${qs ? `?${qs}` : ''}`);
 }
 
 export async function analyzeImage(data: {
@@ -4385,17 +3911,12 @@ export async function synthesizeSpeechStream(data: {
   model?: string;
   responseFormat?: string;
 }): Promise<string> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`${API_BASE}/multimodal/audio/speak/stream`, {
+  const response = await authorizedFetch(`${API_BASE}/multimodal/audio/speak/stream`, {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!response.ok) {
-    throw new Error(`TTS stream error: ${response.status}`);
-  }
+  if (!response.ok) throw await responseError(response);
   const blob = await response.blob();
   return URL.createObjectURL(blob);
 }
@@ -4415,20 +3936,16 @@ export async function fetchBrowserSessions(params?: {
   limit?: number;
   offset?: number;
 }): Promise<{ sessions: Record<string, unknown>[]; total: number }> {
-  try {
-    const query = new URLSearchParams();
-    if (params?.status) query.set('status', params.status);
-    if (params?.toolName) query.set('toolName', params.toolName);
-    if (params?.limit) query.set('limit', String(params.limit));
-    if (params?.offset) query.set('offset', String(params.offset));
-    const qs = query.toString();
-    return await requestList<{ sessions: Record<string, unknown>[]; total: number }>(
-      `/browser/sessions${qs ? `?${qs}` : ''}`,
-      'sessions'
-    );
-  } catch {
-    return { sessions: [], total: 0 };
-  }
+  const query = new URLSearchParams();
+  if (params?.status) query.set('status', params.status);
+  if (params?.toolName) query.set('toolName', params.toolName);
+  if (params?.limit) query.set('limit', String(params.limit));
+  if (params?.offset) query.set('offset', String(params.offset));
+  const qs = query.toString();
+  return requestList<{ sessions: Record<string, unknown>[]; total: number }>(
+    `/browser/sessions${qs ? `?${qs}` : ''}`,
+    'sessions'
+  );
 }
 
 export async function fetchBrowserSession(id: string): Promise<Record<string, unknown> | null> {
@@ -4439,12 +3956,8 @@ export async function fetchBrowserSession(id: string): Promise<Record<string, un
   }
 }
 
-export async function closeBrowserSession(id: string): Promise<Record<string, unknown> | null> {
-  try {
-    return await request(`/browser/sessions/${id}/close`, { method: 'POST' });
-  } catch {
-    return null;
-  }
+export async function closeBrowserSession(id: string): Promise<Record<string, unknown>> {
+  return request(`/browser/sessions/${id}/close`, { method: 'POST' });
 }
 
 export async function fetchBrowserConfig(): Promise<Record<string, unknown>> {
@@ -4479,11 +3992,7 @@ export interface CostBreakdownResponse {
 }
 
 export async function fetchCostBreakdown(): Promise<CostBreakdownResponse> {
-  try {
-    return await request<CostBreakdownResponse>('/costs/breakdown');
-  } catch {
-    return { byProvider: {}, recommendations: [] };
-  }
+  return request<CostBreakdownResponse>('/costs/breakdown');
 }
 
 export interface CostHistoryRow {
@@ -4531,14 +4040,7 @@ export async function fetchCostHistory(
   if (params.groupBy) qs.set('groupBy', params.groupBy);
 
   const query = qs.toString();
-  try {
-    return await request<CostHistoryResponse>(`/costs/history${query ? `?${query}` : ''}`);
-  } catch {
-    return {
-      records: [],
-      totals: { inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, calls: 0 },
-    };
-  }
+  return request<CostHistoryResponse>(`/costs/history${query ? `?${query}` : ''}`);
 }
 
 export async function resetUsageStat(stat: 'errors' | 'latency'): Promise<{ success: boolean }> {
@@ -4598,18 +4100,12 @@ export interface SwarmRun {
   startedAt: number | null;
   completedAt: number | null;
   initiatedBy: string | null;
+  /** Only in the answer to fetchSwarmRun. */
   members?: SwarmMember[];
 }
 
 export async function fetchSwarmTemplates(): Promise<{ templates: SwarmTemplate[] }> {
-  try {
-    return await requestList<{ templates: SwarmTemplate[] }>(
-      '/agents/swarms/templates',
-      'templates'
-    );
-  } catch {
-    return { templates: [] };
-  }
+  return requestList<{ templates: SwarmTemplate[] }>('/agents/swarms/templates', 'templates');
 }
 
 export async function createSwarmTemplate(data: {
@@ -4641,8 +4137,8 @@ export async function updateSwarmTemplate(
   });
 }
 
-export async function deleteSwarmTemplate(id: string): Promise<{ success: boolean }> {
-  return request(`/agents/swarms/templates/${id}`, { method: 'DELETE' });
+export async function deleteSwarmTemplate(id: string): Promise<void> {
+  await request(`/agents/swarms/templates/${id}`, { method: 'DELETE' });
 }
 
 export async function executeSwarm(data: {
@@ -4667,22 +4163,14 @@ export async function fetchSwarmRuns(params?: {
   if (params?.limit) query.set('limit', params.limit.toString());
   if (params?.offset) query.set('offset', params.offset.toString());
   const qs = query.toString();
-  try {
-    return await requestList<{ runs: SwarmRun[]; total: number }>(
-      `/agents/swarms${qs ? `?${qs}` : ''}`,
-      'runs'
-    );
-  } catch {
-    return { runs: [], total: 0 };
-  }
+  return requestList<{ runs: SwarmRun[]; total: number }>(
+    `/agents/swarms${qs ? `?${qs}` : ''}`,
+    'runs'
+  );
 }
 
-export async function fetchSwarmRun(id: string): Promise<{ run: SwarmRun } | null> {
-  try {
-    return await request(`/agents/swarms/${id}`);
-  } catch {
-    return null;
-  }
+export async function fetchSwarmRun(id: string): Promise<{ run: SwarmRun }> {
+  return request(`/agents/swarms/${id}`);
 }
 
 export async function cancelSwarmRun(id: string): Promise<{ success: boolean }> {
@@ -4728,20 +4216,16 @@ export async function fetchGroupChatChannels(params?: {
   limit?: number;
   offset?: number;
 }): Promise<{ channels: GroupChatChannel[]; total: number }> {
-  try {
-    const qs = new URLSearchParams();
-    if (params?.platform) qs.set('platform', params.platform);
-    if (params?.integrationId) qs.set('integrationId', params.integrationId);
-    if (params?.limit) qs.set('limit', String(params.limit));
-    if (params?.offset) qs.set('offset', String(params.offset));
-    const query = qs.toString();
-    return await requestList<{ channels: GroupChatChannel[]; total: number }>(
-      `/group-chat/channels${query ? `?${query}` : ''}`,
-      'channels'
-    );
-  } catch {
-    return { channels: [], total: 0 };
-  }
+  const qs = new URLSearchParams();
+  if (params?.platform) qs.set('platform', params.platform);
+  if (params?.integrationId) qs.set('integrationId', params.integrationId);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.offset) qs.set('offset', String(params.offset));
+  const query = qs.toString();
+  return requestList<{ channels: GroupChatChannel[]; total: number }>(
+    `/group-chat/channels${query ? `?${query}` : ''}`,
+    'channels'
+  );
 }
 
 export async function fetchGroupChatMessages(
@@ -4749,21 +4233,18 @@ export async function fetchGroupChatMessages(
   chatId: string,
   params?: { limit?: number; offset?: number; before?: number }
 ): Promise<{ messages: GroupChatMessage[]; total: number }> {
-  try {
-    const qs = new URLSearchParams();
-    if (params?.limit) qs.set('limit', String(params.limit));
-    if (params?.offset) qs.set('offset', String(params.offset));
-    if (params?.before) qs.set('before', String(params.before));
-    const query = qs.toString();
-    return await requestList<{ messages: GroupChatMessage[]; total: number }>(
-      `/group-chat/channels/${encodeURIComponent(integrationId)}/${encodeURIComponent(chatId)}/messages${query ? `?${query}` : ''}`,
-      'messages'
-    );
-  } catch {
-    return { messages: [], total: 0 };
-  }
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.offset) qs.set('offset', String(params.offset));
+  if (params?.before) qs.set('before', String(params.before));
+  const query = qs.toString();
+  return requestList<{ messages: GroupChatMessage[]; total: number }>(
+    `/group-chat/channels/${encodeURIComponent(integrationId)}/${encodeURIComponent(chatId)}/messages${query ? `?${query}` : ''}`,
+    'messages'
+  );
 }
 
+/** Send a text to a channel through its integration. */
 export async function sendGroupChatMessage(
   integrationId: string,
   chatId: string,
@@ -4773,6 +4254,49 @@ export async function sendGroupChatMessage(
     `/group-chat/channels/${encodeURIComponent(integrationId)}/${encodeURIComponent(chatId)}/messages`,
     { method: 'POST', body: JSON.stringify({ text }) }
   );
+}
+
+/** An answer that the assistant wrote and may not send without the user. */
+export interface GroupChatDraft {
+  id: string;
+  integrationId: string;
+  chatId: string;
+  mode: 'draft' | 'suggest';
+  /** The message that the text answers. */
+  question: string;
+  senderName: string;
+  text: string;
+  platform: string;
+  integrationName: string;
+  personalityName: string | null;
+  createdAt: number;
+}
+
+export async function fetchGroupChatDrafts(): Promise<{ drafts: GroupChatDraft[]; total: number }> {
+  try {
+    return await requestList<{ drafts: GroupChatDraft[]; total: number }>(
+      '/group-chat/drafts?limit=100',
+      'drafts'
+    );
+  } catch (err) {
+    // sy-core does not answer messages, so it has no drafts
+    if (err instanceof APIError && (err.status === 404 || err.status === 501)) {
+      return { drafts: [], total: 0 };
+    }
+    throw err;
+  }
+}
+
+/** Send a draft, with the text as the user left it. */
+export async function sendGroupChatDraft(id: string, text: string): Promise<{ success: boolean }> {
+  return request(`/group-chat/drafts/${encodeURIComponent(id)}/send`, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
+}
+
+export async function discardGroupChatDraft(id: string): Promise<void> {
+  await request(`/group-chat/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 // ─── Routing Rules (ADR 087) ───────────────────────────────────
@@ -4806,19 +4330,15 @@ export async function fetchRoutingRules(params?: {
   limit?: number;
   offset?: number;
 }): Promise<{ rules: RoutingRule[]; total: number }> {
-  try {
-    const qs = new URLSearchParams();
-    if (params?.enabled !== undefined) qs.set('enabled', String(params.enabled));
-    if (params?.limit) qs.set('limit', String(params.limit));
-    if (params?.offset) qs.set('offset', String(params.offset));
-    const query = qs.toString();
-    return await requestList<{ rules: RoutingRule[]; total: number }>(
-      `/routing-rules${query ? `?${query}` : ''}`,
-      'rules'
-    );
-  } catch {
-    return { rules: [], total: 0 };
-  }
+  const qs = new URLSearchParams();
+  if (params?.enabled !== undefined) qs.set('enabled', String(params.enabled));
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.offset) qs.set('offset', String(params.offset));
+  const query = qs.toString();
+  return requestList<{ rules: RoutingRule[]; total: number }>(
+    `/routing-rules${query ? `?${query}` : ''}`,
+    'rules'
+  );
 }
 
 export async function createRoutingRule(
@@ -4852,6 +4372,51 @@ export async function testRoutingRule(
   }
 ): Promise<{ rule: RoutingRule; matched: boolean; reason?: string }> {
   return request(`/routing-rules/${id}/test`, { method: 'POST', body: JSON.stringify(params) });
+}
+
+// ── A/B experiments ───────────────────────────────────────────────────────
+
+export interface ExperimentVariant {
+  id: string;
+  name: string;
+  config: Record<string, unknown>;
+  trafficPercent: number;
+}
+
+export interface Experiment {
+  id: string;
+  name: string;
+  description: string;
+  status: string;
+  variants: ExperimentVariant[];
+  startedAt: number | null;
+  completedAt: number | null;
+  createdAt: number;
+}
+
+export async function fetchExperiments(): Promise<{ experiments: Experiment[]; total: number }> {
+  return request('/experiments?limit=100');
+}
+
+/** The server gives a variant its id. */
+export async function createExperiment(data: {
+  name: string;
+  description: string;
+  variants: Omit<ExperimentVariant, 'id'>[];
+}): Promise<{ experiment: Experiment }> {
+  return request('/experiments', { method: 'POST', body: JSON.stringify(data) });
+}
+
+export async function startExperiment(id: string): Promise<{ experiment: Experiment }> {
+  return request(`/experiments/${id}/start`, { method: 'POST' });
+}
+
+export async function stopExperiment(id: string): Promise<{ experiment: Experiment }> {
+  return request(`/experiments/${id}/stop`, { method: 'POST' });
+}
+
+export async function deleteExperiment(id: string): Promise<void> {
+  await request(`/experiments/${id}`, { method: 'DELETE' });
 }
 
 // ── Workspaces ────────────────────────────────────────────────────────────
@@ -5009,15 +4574,11 @@ export async function fetchWorkflows(opts?: {
   limit?: number;
   offset?: number;
 }): Promise<{ definitions: WorkflowDefinition[]; total: number }> {
-  try {
-    const query = new URLSearchParams();
-    if (opts?.limit) query.set('limit', String(opts.limit));
-    if (opts?.offset) query.set('offset', String(opts.offset));
-    const qs = query.toString();
-    return await request(`/workflows${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { definitions: [], total: 0 };
-  }
+  const query = new URLSearchParams();
+  if (opts?.limit) query.set('limit', String(opts.limit));
+  if (opts?.offset) query.set('offset', String(opts.offset));
+  const qs = query.toString();
+  return request(`/workflows${qs ? `?${qs}` : ''}`);
 }
 
 export async function fetchWorkflow(id: string): Promise<{ definition: WorkflowDefinition }> {
@@ -5055,15 +4616,18 @@ export async function fetchWorkflowRuns(
   workflowId: string,
   opts?: { limit?: number; offset?: number }
 ): Promise<{ runs: WorkflowRun[]; total: number }> {
-  try {
-    const query = new URLSearchParams();
-    if (opts?.limit) query.set('limit', String(opts.limit));
-    if (opts?.offset) query.set('offset', String(opts.offset));
-    const qs = query.toString();
-    return await request(`/workflows/${workflowId}/runs${qs ? `?${qs}` : ''}`);
-  } catch {
-    return { runs: [], total: 0 };
-  }
+  const query = new URLSearchParams();
+  if (opts?.limit) query.set('limit', String(opts.limit));
+  if (opts?.offset) query.set('offset', String(opts.offset));
+  const qs = query.toString();
+  return request(`/workflows/${workflowId}/runs${qs ? `?${qs}` : ''}`);
+}
+
+/** The latest runs of all workflows, newest first. */
+export async function fetchRecentWorkflowRuns(
+  limit: number
+): Promise<{ runs: WorkflowRun[]; total: number }> {
+  return request(`/workflows/runs?limit=${limit}`);
 }
 
 export async function fetchWorkflowRun(
@@ -5129,7 +4693,12 @@ export async function rejectSoulAction(approvalId: string): Promise<{ approval: 
 // ── Phase 41: Secrets Management ─────────────────────────────────────────────
 
 export async function fetchSecretKeys(): Promise<{ keys: string[] }> {
-  return request('/secrets');
+  const secrets = await request<{ keys: string[] }>('/secrets');
+  // The server answers an empty list without a database too, and only /health tells them apart
+  if (secrets.keys.length === 0 && (await fetchHealth()).checks.database === false) {
+    throw new Error('Database not available');
+  }
+  return secrets;
 }
 
 export async function checkSecret(name: string): Promise<{ name: string; exists: boolean }> {
@@ -5163,10 +4732,6 @@ export interface TlsCertStatus {
 
 export async function fetchTlsStatus(): Promise<TlsCertStatus> {
   return request('/security/tls');
-}
-
-export async function generateTlsCert(): Promise<{ generated: boolean; paths: unknown }> {
-  return request('/security/tls/generate', { method: 'POST' });
 }
 
 // ─── Organizational Intent API (Phase 48) ──────────────────────────────────
@@ -5293,8 +4858,14 @@ export async function fetchIntents(): Promise<{ intents: OrgIntentMeta[] }> {
   return request('/intent');
 }
 
-export async function fetchActiveIntent(): Promise<{ intent: OrgIntentDoc }> {
-  return request('/intent/active');
+/** The active document, or null when none is active. */
+export async function fetchActiveIntent(): Promise<{ intent: OrgIntentDoc } | null> {
+  try {
+    return await request('/intent/active');
+  } catch (err) {
+    if (err instanceof APIError && err.status === 404) return null;
+    throw err;
+  }
 }
 
 export async function fetchIntent(id: string): Promise<{ intent: OrgIntentDoc }> {
@@ -5307,10 +4878,17 @@ export async function createIntent(
   return request('/intent', { method: 'POST', body: JSON.stringify(doc) });
 }
 
+/** A Rego policy of an active document that the policy engine did not take. */
+export interface IntentPolicyError {
+  /** Of the boundary or policy in the document. */
+  id: string;
+  error: string;
+}
+
 export async function updateIntent(
   id: string,
   patch: Record<string, unknown>
-): Promise<{ intent: OrgIntentDoc }> {
+): Promise<{ intent: OrgIntentDoc; policyErrors?: IntentPolicyError[] }> {
   return request(`/intent/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(patch),
@@ -5321,7 +4899,9 @@ export async function deleteIntent(id: string): Promise<void> {
   return request(`/intent/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
-export async function activateIntent(id: string): Promise<{ success: boolean }> {
+export async function activateIntent(
+  id: string
+): Promise<{ success: boolean; policyErrors?: IntentPolicyError[] }> {
   return request(`/intent/${encodeURIComponent(id)}/activate`, { method: 'POST' });
 }
 
@@ -5487,16 +5067,6 @@ export async function deleteNotificationPref(id: string): Promise<void> {
 
 // ── Risk Assessment API (Phase 53) ────────────────────────────────────────
 
-export async function runRiskAssessment(
-  opts: CreateRiskAssessmentOptions
-): Promise<RiskAssessment> {
-  const res = await request<{ assessment: RiskAssessment }>('/risk/assessments', {
-    method: 'POST',
-    body: JSON.stringify(opts),
-  });
-  return res.assessment;
-}
-
 export async function fetchRiskAssessments(params?: {
   limit?: number;
   offset?: number;
@@ -5520,15 +5090,9 @@ export async function fetchRiskAssessment(id: string): Promise<RiskAssessment> {
 }
 
 export async function downloadRiskReport(id: string, format: string): Promise<string> {
-  const url = `/api/v1/risk/assessments/${encodeURIComponent(id)}/report/${encodeURIComponent(format)}`;
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(url, { headers });
-  if (!response.ok) {
-    throw new Error(`Failed to download report: ${response.status}`);
-  }
-  return response.text();
+  return requestDocument(
+    `/risk/assessments/${encodeURIComponent(id)}/report/${encodeURIComponent(format)}`
+  );
 }
 
 export async function fetchRiskFeeds(): Promise<ExternalFeed[]> {
@@ -5624,6 +5188,8 @@ export async function createDepartment(data: {
   description?: string;
   mission?: string;
   parentId?: string;
+  riskAppetite?: Department['riskAppetite'];
+  complianceTargets?: Department['complianceTargets'];
 }): Promise<Department> {
   const res = await request<{ department: Department }>('/risk/departments', {
     method: 'POST',
@@ -5690,6 +5256,8 @@ export async function createRegisterEntry(data: {
   impact: number;
   description?: string;
   owner?: string;
+  /** YYYY-MM-DD, as a date input gives it. */
+  dueDate?: string;
 }): Promise<RegisterEntry> {
   const res = await request<{ entry: RegisterEntry }>('/risk/register', {
     method: 'POST',
@@ -5711,8 +5279,26 @@ export async function fetchRiskTrend(
   );
 }
 
-export async function fetchRiskSummary(): Promise<{ summary: AthiExecutiveSummary }> {
-  return request<{ summary: AthiExecutiveSummary }>('/risk/summary');
+/** The organisation's risk in numbers, with one row per department. */
+export interface DepartmentalRiskSummary {
+  totalDepartments: number;
+  totalOpenRisks: number;
+  totalOverdueRisks: number;
+  totalCriticalRisks: number;
+  appetiteBreaches: number;
+  averageScore: number;
+  departments: {
+    id: string;
+    name: string;
+    score: number;
+    openRisks: number;
+    criticalRisks: number;
+    appetiteBreaches: number;
+  }[];
+}
+
+export async function fetchRiskSummary(): Promise<{ summary: DepartmentalRiskSummary }> {
+  return request<{ summary: DepartmentalRiskSummary }>('/risk/summary');
 }
 
 // Phase 111-D: Report endpoints
@@ -5720,13 +5306,13 @@ export async function fetchDepartmentReport(
   departmentId: string,
   format = 'json'
 ): Promise<string> {
-  return request<string>(
+  return requestDocument(
     `/risk/reports/department/${encodeURIComponent(departmentId)}?format=${format}`
   );
 }
 
 export async function fetchExecutiveReport(format = 'json'): Promise<string> {
-  return request<string>(`/risk/reports/executive?format=${format}`);
+  return requestDocument(`/risk/reports/executive?format=${format}`);
 }
 
 export async function fetchRegisterReport(
@@ -5742,7 +5328,7 @@ export async function fetchRegisterReport(
   if (params.departmentId) qs.set('departmentId', params.departmentId);
   if (params.status) qs.set('status', params.status);
   if (params.category) qs.set('category', params.category);
-  return request<string>(`/risk/reports/register?${qs.toString()}`);
+  return requestDocument(`/risk/reports/register?${qs.toString()}`);
 }
 
 // Phase 111-F: Additional register/department endpoints
@@ -5750,10 +5336,11 @@ export async function updateRegisterEntry(
   id: string,
   data: Record<string, unknown>
 ): Promise<RegisterEntry> {
-  return request<RegisterEntry>(`/risk/register/${encodeURIComponent(id)}`, {
+  const res = await request<{ entry: RegisterEntry }>(`/risk/register/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(data),
   });
+  return res.entry;
 }
 
 export async function deleteRegisterEntry(id: string): Promise<{ deleted: boolean }> {
@@ -5820,14 +5407,10 @@ export async function createBackup(label: string): Promise<{ backup: BackupRecor
 }
 
 export async function downloadBackup(id: string): Promise<Blob> {
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}/admin/backups/${id}/download`, {
-    headers,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new APIError('Download failed', res.status);
+  const res = await authorizedFetch(`${API_BASE}/admin/backups/${id}/download`, {}, () =>
+    AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  );
+  if (!res.ok) throw await responseError(res);
   return res.blob();
 }
 
@@ -5900,17 +5483,16 @@ export async function exportPersonalityBundle(
   personalityId: string,
   passphrase: string
 ): Promise<Blob> {
-  const token = getAccessToken();
-  const res = await fetch(`${API_BASE}/federation/personalities/${personalityId}/export`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  const res = await authorizedFetch(
+    `${API_BASE}/federation/personalities/${personalityId}/export`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passphrase }),
     },
-    body: JSON.stringify({ passphrase }),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!res.ok) throw new APIError(`Export failed: ${res.status}`, res.status);
+    () => AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  );
+  if (!res.ok) throw await responseError(res);
   return res.blob();
 }
 
@@ -5945,45 +5527,10 @@ export async function fetchApiKeyUsageSummary(): Promise<{ summary: ApiKeyUsageS
 
 // ─── Knowledge Base API (Phase 82) ───────────────────────────────────────────
 
-export async function uploadDocument(
-  file: File,
-  opts?: { personalityId?: string; visibility?: string; title?: string; scope?: string }
-): Promise<{ document: KbDocument }> {
-  const formData = new FormData();
-  formData.append('file', file, file.name);
-  if (opts?.personalityId) formData.append('personalityId', opts.personalityId);
-  if (opts?.visibility) formData.append('visibility', opts.visibility);
-  if (opts?.title) formData.append('title', opts.title);
-  if (opts?.scope) formData.append('scope', opts.scope);
-
-  const token = getAccessToken();
-  const res = await fetch(`${API_BASE}/brain/documents/upload`, {
-    method: 'POST',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    body: formData,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { message?: string };
-    throw new APIError(body.message ?? `Upload failed: ${res.status}`, res.status);
-  }
-  return res.json();
-}
-
-export async function ingestUrl(
-  url: string,
-  opts?: { personalityId?: string; visibility?: string; scope?: string }
-): Promise<{ document: KbDocument }> {
-  return request('/brain/documents/ingest-url', {
-    method: 'POST',
-    body: JSON.stringify({ url, ...opts }),
-  });
-}
-
 export async function ingestText(
   text: string,
   title: string,
-  opts?: { personalityId?: string; visibility?: string; scope?: string }
+  opts?: { personalityId?: string; visibility?: 'private' | 'shared' }
 ): Promise<{ document: KbDocument }> {
   return request('/brain/documents/ingest-text', {
     method: 'POST',
@@ -5991,64 +5538,15 @@ export async function ingestText(
   });
 }
 
-export async function ingestGithubWiki(
-  owner: string,
-  repo: string,
-  personalityId?: string,
-  scope?: string
-): Promise<{ documents: KbDocument[] }> {
-  return request('/brain/documents/connectors/github-wiki', {
-    method: 'POST',
-    body: JSON.stringify({ owner, repo, personalityId, scope }),
-  });
-}
-
-export async function syncMnemeKnowledge(opts?: {
-  mnemeUrl?: string;
-  personalityId?: string;
-  visibility?: string;
-  query?: string;
-}): Promise<{ documents: KbDocument[]; count: number }> {
-  return request('/brain/documents/connectors/mneme-sync', {
-    method: 'POST',
-    body: JSON.stringify({
-      mnemeUrl: opts?.mnemeUrl,
-      personalityId: opts?.personalityId,
-      visibility: opts?.visibility,
-      query: opts?.query,
-    }),
-  });
-}
-
 export async function listDocuments(opts?: {
   personalityId?: string;
-  visibility?: string;
-  scope?: string;
+  visibility?: 'private' | 'shared';
 }): Promise<{ documents: KbDocument[]; total: number }> {
   const params = new URLSearchParams();
   if (opts?.personalityId) params.set('personalityId', opts.personalityId);
   if (opts?.visibility) params.set('visibility', opts.visibility);
-  if (opts?.scope) params.set('scope', opts.scope);
   const qs = params.toString() ? `?${params.toString()}` : '';
   return request(`/brain/documents${qs}`);
-}
-
-export async function fetchDocument(
-  id: string
-): Promise<{ document: KbDocument & { content?: string; metadata?: Record<string, unknown> } }> {
-  return request(`/brain/documents/${encodeURIComponent(id)}`);
-}
-
-/** Store an Excalidraw scene as a knowledge-base document. */
-export async function ingestExcalidraw(
-  scene: object,
-  title: string,
-  opts?: { personalityId?: string; visibility?: string }
-): Promise<{ document: KbDocument }> {
-  return request('/brain/documents/ingest-excalidraw', {
-    method: 'POST',
-    body: JSON.stringify({ scene, title, ...opts }),
-  });
 }
 
 export async function deleteDocument(id: string): Promise<void> {
@@ -6085,24 +5583,10 @@ export async function fetchCognitiveStats(): Promise<CognitiveStats | null> {
   return data?.stats ?? null;
 }
 
-export async function fetchKnowledgeHealth(personalityId?: string): Promise<KnowledgeHealthStats> {
-  const qs = personalityId ? `?personalityId=${encodeURIComponent(personalityId)}` : '';
-  return request(`/brain/knowledge-health${qs}`);
-}
-
 // ─── Alert Rules (Phase 83) ────────────────────────────────────────────────
 
 export async function listAlertRules(): Promise<{ rules: AlertRule[] }> {
   return request('/alerts/rules');
-}
-
-export async function createAlertRule(
-  data: Omit<AlertRule, 'id' | 'lastFiredAt' | 'createdAt' | 'updatedAt'>
-): Promise<{ rule: AlertRule }> {
-  return request('/alerts/rules', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
 }
 
 export async function patchAlertRule(
@@ -6117,10 +5601,6 @@ export async function patchAlertRule(
 
 export async function deleteAlertRule(id: string): Promise<void> {
   await request(`/alerts/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
-}
-
-export async function testAlertRule(id: string): Promise<{ fired: boolean; value: number | null }> {
-  return request(`/alerts/rules/${encodeURIComponent(id)}/test`, { method: 'POST' });
 }
 
 // ─── Shareables — Workflow export/import (Phase 89) ───────────────────────────
@@ -6272,7 +5752,8 @@ export interface EngagementMetrics {
   avgConversationLength: number;
   followUpRate: number;
   abandonmentRate: number;
-  toolCallSuccessRate: number;
+  /** null when no tool was called in the period. */
+  toolCallSuccessRate: number | null;
   totalConversations: number;
 }
 
@@ -6354,9 +5835,10 @@ export async function fetchTopEntities(
 
 export async function searchEntities(
   entity: string,
-  entityType = 'concept'
+  /** Any type when left out. */
+  entityType?: string
 ): Promise<{ conversationId: string; title: string | null; mentionCount: number }[]> {
-  const qs = new URLSearchParams({ entity, entityType }).toString();
+  const qs = new URLSearchParams({ entity, ...(entityType && { entityType }) }).toString();
   const { results } = await request<{
     results: { conversationId: string; title: string | null; mentionCount: number }[];
   }>(`/analytics/entities?${qs}`);
@@ -6431,16 +5913,13 @@ export async function exportPreferencesAsDpo(opts?: {
   personalityId?: string;
   source?: string;
 }): Promise<Response> {
-  const token = getAccessToken();
-  const url = `${API_BASE}/training/preferences/export`;
-  return fetch(url, {
+  const res = await authorizedFetch(`${API_BASE}/training/preferences/export`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(opts ?? {}),
   });
+  if (!res.ok) throw await responseError(res);
+  return res;
 }
 
 export async function rateSideBySide(data: {
@@ -7180,11 +6659,7 @@ export async function exportAccountCostsCsv(opts?: {
   if (opts?.to) params.set('to', String(opts.to));
   if (opts?.accountId) params.set('accountId', opts.accountId);
   const qs = params.toString() ? `?${params.toString()}` : '';
-  const token = getAccessToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`/api/v1/provider-accounts/costs/export${qs}`, { headers });
-  return res.text();
+  return requestDocument(`/provider-accounts/costs/export${qs}`);
 }
 
 // ── AGNOS Token Pools ────────────────────────────────────────────────────────
@@ -7227,14 +6702,7 @@ export async function fetchScanHistory(params?: {
   if (params?.sourceContext) query.set('sourceContext', params.sourceContext);
   if (params?.personalityId) query.set('personalityId', params.personalityId);
   const qs = query.toString() ? `?${query.toString()}` : '';
-  try {
-    return await requestList<{ rows: ScanHistoryRow[]; total: number }>(
-      `/sandbox/scans${qs}`,
-      'rows'
-    );
-  } catch {
-    return { rows: [], total: 0 };
-  }
+  return requestList<{ rows: ScanHistoryRow[]; total: number }>(`/sandbox/scans${qs}`, 'rows');
 }
 
 export interface ScanStats {
@@ -7246,19 +6714,11 @@ export interface ScanStats {
 }
 
 export async function fetchScanStats(): Promise<{ stats: ScanStats }> {
-  try {
-    return await request<{ stats: ScanStats }>('/sandbox/scans/stats');
-  } catch {
-    return { stats: { total: 0, byVerdict: {}, bySeverity: {}, avgDurationMs: 0, last24h: 0 } };
-  }
+  return request<{ stats: ScanStats }>('/sandbox/scans/stats');
 }
 
 export async function fetchQuarantineItems(): Promise<{ items: QuarantineEntry[] }> {
-  try {
-    return await requestList<{ items: QuarantineEntry[] }>('/sandbox/quarantine', 'items');
-  } catch {
-    return { items: [] };
-  }
+  return requestList<{ items: QuarantineEntry[] }>('/sandbox/quarantine', 'items');
 }
 
 export async function approveQuarantine(id: string): Promise<void> {
@@ -7286,19 +6746,11 @@ export interface ThreatIntelligenceSummary {
 }
 
 export async function fetchThreatIntelligence(): Promise<ThreatIntelligenceSummary> {
-  try {
-    return await request<ThreatIntelligenceSummary>('/sandbox/threats');
-  } catch {
-    return { patternCount: 0, categories: [], stages: [], patterns: [] };
-  }
+  return request<ThreatIntelligenceSummary>('/sandbox/threats');
 }
 
 export async function fetchSandboxPolicy(): Promise<{ policy: ExternalizationPolicy }> {
-  try {
-    return await request<{ policy: ExternalizationPolicy }>('/sandbox/policy');
-  } catch {
-    return { policy: { enabled: false } as ExternalizationPolicy };
-  }
+  return request<{ policy: ExternalizationPolicy }>('/sandbox/policy');
 }
 
 // ─── Editor Search & Replace API ────────────────────────────────
@@ -7401,7 +6853,7 @@ export async function exportAnnotationsAsDataset(params?: {
   if (params?.personalityId) qs.set('personalityId', params.personalityId);
   if (params?.format) qs.set('format', params.format);
   const q = qs.toString();
-  return request(`/editor/annotations/export${q ? `?${q}` : ''}`);
+  return requestDocument(`/editor/annotations/export${q ? `?${q}` : ''}`);
 }
 
 // ─── Inline AI Completion API ───────────────────────────────────

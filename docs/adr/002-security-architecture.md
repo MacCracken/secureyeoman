@@ -182,7 +182,7 @@ Scenarios link to existing security events from the audit log, enabling traceabi
 
 #### HTTP Security Headers
 
-All HTTP responses carry unconditional security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `X-XSS-Protection: 0`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, and `Strict-Transport-Security` when TLS is active. These are not configurable — there is no legitimate reason to disable them on an API server.
+All HTTP responses carry unconditional security headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `X-XSS-Protection: 0`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy: camera=(), microphone=(self), geolocation=()`, and `Strict-Transport-Security` when TLS is active. These are not configurable — there is no legitimate reason to disable them on an API server.
 
 #### CIDR-Aware Scope Validation
 
@@ -224,7 +224,7 @@ TEE-aware provider routing ensures AI inference runs in hardware-isolated enviro
 
 **REST API.** Three routes under `/api/v1/security/tee`: `GET /providers` (list capabilities + hardware detection), `GET /attestation/:provider` (last attestation result), `POST /verify/:provider` (force re-verify). Convention-based RBAC via `security` resource in PREFIX_RESOURCE_MAP.
 
-**MCP Tools.** Three tools feature-gated by `exposeTee` in `McpFeaturesSchema`: `tee_providers`, `tee_status`, `tee_verify`. Added to `manifest.ts` and `index.ts`.
+**MCP Tools.** Three tools feature-gated by `exposeTee` in `McpFeaturesSchema`: `tee_providers`, `tee_status`, `tee_verify`. Registered in `index.ts`.
 
 **CLI.** `secureyeoman tee` subcommand with `status`, `verify <provider>`, and `hardware` actions. Aliased as `confidential`.
 

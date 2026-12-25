@@ -1,22 +1,12 @@
-/**
- * E2E: Health Check
- *
- * Verifies the dashboard can reach the backend health endpoint.
- * This confirms the Vite proxy and backend connectivity.
- */
+/** The core behind the dashboard. */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from './helpers';
 
-test.describe('Health check', () => {
-  test('backend health endpoint is reachable via proxy', async ({ request }) => {
-    const res = await request.get('/health');
-    expect(res.ok()).toBeTruthy();
-    const body = await res.json();
-    expect(body.status).toBe('ok');
-  });
+test('the core is healthy, and answers no stranger', async ({ request }) => {
+  const health = await request.get('/health');
+  expect(health.ok()).toBe(true);
+  expect(await health.json()).toMatchObject({ status: 'ok', checks: { database: true } });
 
-  test('API endpoint returns 401 without auth', async ({ request }) => {
-    const res = await request.get('/api/v1/metrics');
-    expect(res.status()).toBe(401);
-  });
+  const metrics = await request.get('/api/v1/metrics');
+  expect(metrics.status()).toBe(401);
 });

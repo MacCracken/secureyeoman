@@ -158,7 +158,7 @@ describe('GitPanel', () => {
       if (stageBtn) {
         await user.click(stageBtn);
         await waitFor(() => {
-          expect(mockExec).toHaveBeenCalledWith('git add "newfile.txt"', '/tmp/repo');
+          expect(mockExec).toHaveBeenCalledWith("git add -- 'newfile.txt'", '/tmp/repo');
         });
       }
     }
@@ -184,5 +184,81 @@ describe('GitPanel', () => {
     renderGitPanel({ commitMessage: 'external msg', onCommitMessageChange: onChange });
     const textarea = screen.getByTestId('commit-message-input') as HTMLTextAreaElement;
     expect(textarea.value).toBe('external msg');
+  });
+
+  /** Lets one command fail the way the server does, and the others work as before. */
+  function failOn(start: string, answer: () => ReturnType<typeof executeTerminalCommand>) {
+    const works = mockExec.getMockImplementation()!;
+    mockExec.mockImplementation((cmd, ...rest) =>
+      cmd.startsWith(start) ? answer() : works(cmd, ...rest)
+    );
+  }
+
+  it('says why the status could not be read instead of showing a clean tree', async () => {
+    failOn('git', () => Promise.reject(new Error('Running terminal commands is not implemented')));
+    renderGitPanel();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Running terminal commands is not implemented'
+    );
+    expect(screen.getByText('No staged changes')).not.toBeVisible();
+    expect(screen.getByTestId('commit-btn')).not.toBeVisible();
+  });
+
+  it('shows what git says when there is no repository', async () => {
+    failOn('git', async () => ({
+      output: '',
+      error: 'fatal: not a git repository',
+      exitCode: 128,
+      cwd: '/tmp/repo',
+    }));
+    renderGitPanel();
+    expect(await screen.findByRole('alert')).toHaveTextContent('fatal: not a git repository');
+  });
+
+  it('keeps the message of a commit that failed', async () => {
+    failOn('git commit', async () => ({
+      output: '',
+      error: 'nothing added to commit',
+      exitCode: 1,
+      cwd: '/tmp/repo',
+    }));
+    renderGitPanel();
+    await screen.findByText('main');
+    await userEvent.type(screen.getByTestId('commit-message-input'), 'fix: kept');
+    await userEvent.click(screen.getByTestId('commit-btn'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('nothing added to commit');
+    expect(screen.getByTestId('commit-message-input')).toHaveValue('fix: kept');
+  });
+
+  it('does not leave the output of one commit beside the error of the next', async () => {
+    const outputs = [
+      { output: '[main abc1234] first', error: '', exitCode: 0, cwd: '/tmp/repo' },
+      { output: '', error: 'nothing added to commit', exitCode: 1, cwd: '/tmp/repo' },
+    ];
+    failOn('git commit', async () => outputs.shift()!);
+    renderGitPanel();
+    await screen.findByText('main');
+    await userEvent.type(screen.getByTestId('commit-message-input'), 'first');
+    await userEvent.click(screen.getByTestId('commit-btn'));
+    expect(await screen.findByText('[main abc1234] first')).toBeInTheDocument();
+    await userEvent.type(screen.getByTestId('commit-message-input'), 'second');
+    await userEvent.click(screen.getByTestId('commit-btn'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('nothing added to commit');
+    expect(screen.queryByText('[main abc1234] first')).not.toBeInTheDocument();
+  });
+
+  it('shows why no message could be generated', async () => {
+    renderGitPanel({ onGenerateMessage: vi.fn(), generateError: 'No provider is set' });
+    expect(await screen.findByRole('alert')).toHaveTextContent('No provider is set');
+  });
+
+  it('gives the shell a message as one word', async () => {
+    renderGitPanel();
+    await screen.findByText('main');
+    await userEvent.type(screen.getByTestId('commit-message-input'), "it's $(id)");
+    await userEvent.click(screen.getByTestId('commit-btn'));
+    await waitFor(() => {
+      expect(mockExec).toHaveBeenCalledWith("git commit -m 'it'\\''s $(id)'", '/tmp/repo');
+    });
   });
 });

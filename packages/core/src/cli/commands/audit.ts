@@ -4,31 +4,40 @@
  * Subcommands: reports, show, run, schedule, health, approve
  */
 
+import type {
+  AuditSnapshot,
+  MemoryAuditReport,
+  MemoryAuditScope,
+  MemoryHealthMetrics,
+} from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractBoolFlag,
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatTime,
+  LONG_TIMEOUT_MS,
 } from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman audit <subcommand> [options]
 
 Subcommands:
-  reports                  List audit reports
+  reports                  List the latest audit reports (200 at most)
   show <id>                Show specific audit report
-  run [--scope daily|weekly|monthly]  Trigger manual audit
+  run [--scope daily|weekly|monthly]  Run an audit now and wait for it
   schedule                 Show current audit schedule
   health                   Show memory health metrics
   approve <id>             Approve a pending audit report
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
-  --scope <scope>   Audit scope (daily, weekly, monthly)
+  --scope <scope>   Audit scope: daily (default), weekly, monthly
   -h, --help        Show this help
 `;
 
@@ -67,7 +76,7 @@ export const auditCommand: Command = {
         case 'health':
           return await runHealth(ctx, baseUrl, token, jsonOutput);
         case 'approve':
-          return await runApprove(ctx, baseUrl, token, args);
+          return await runApprove(ctx, baseUrl, token, jsonOutput, args);
         default:
           ctx.stderr.write(`Unknown subcommand: ${sub ?? '(none)'}\n${USAGE}\n`);
           return 1;
@@ -79,6 +88,11 @@ export const auditCommand: Command = {
   },
 };
 
+function colorStatus(c: ReturnType<typeof colorContext>, status: string): string {
+  if (status === 'completed') return c.green(status);
+  return status === 'failed' ? c.red(status) : c.yellow(status);
+}
+
 // ── reports ─────────────────────────────────────────────────────────────────
 
 async function runReports(
@@ -87,16 +101,16 @@ async function runReports(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/brain/audit/reports', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch audit reports\n');
+  const res = await apiCall(baseUrl, '/api/v1/brain/audit/reports?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch audit reports: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const reports = (res.data as any)?.reports ?? [];
+  const { reports } = res.data as { reports: MemoryAuditReport[] };
   const c = colorContext(ctx.stdout);
   if (reports.length === 0) {
     ctx.stdout.write('  No audit reports found.\n');
@@ -104,9 +118,8 @@ async function runReports(
   }
   ctx.stdout.write(`\n  ${c.bold('Audit Reports')} (${reports.length})\n\n`);
   for (const r of reports) {
-    const statusColor = r.status === 'passed' ? c.green : r.status === 'failed' ? c.red : c.yellow;
     ctx.stdout.write(
-      `  ${c.cyan((r.id ?? '').slice(0, 8))}  ${statusColor(r.status ?? 'unknown')}  ${r.scope ?? ''}  ${r.createdAt ?? ''}\n`
+      `  ${c.cyan(r.id)}  ${colorStatus(c, r.status)}  ${r.scope}  ${formatTime(r.startedAt)}\n`
     );
   }
   ctx.stdout.write('\n');
@@ -127,29 +140,52 @@ async function runShow(
     ctx.stderr.write('Usage: secureyeoman audit show <id>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/brain/audit/reports/${id}`, { token });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to fetch report: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(baseUrl, `/api/v1/brain/audit/reports/${encodeURIComponent(id)}`, {
+    token,
+  });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch report: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const report = (res.data as any)?.report ?? res.data;
+  const { report } = res.data as { report: MemoryAuditReport };
+  const { compressionSummary, reorganizationSummary, maintenanceSummary } = report;
+  const counts = (s: AuditSnapshot | null) =>
+    s ? `${s.totalMemories} memories, ${s.totalKnowledge} knowledge entries` : 'n/a';
   const c = colorContext(ctx.stdout);
-  const statusColor =
-    report.status === 'passed' ? c.green : report.status === 'failed' ? c.red : c.yellow;
   ctx.stdout.write(`\n  ${c.bold('Audit Report')}\n\n`);
-  ctx.stdout.write(`  ID:        ${report.id ?? id}\n`);
-  ctx.stdout.write(`  Status:    ${statusColor(report.status ?? 'unknown')}\n`);
-  ctx.stdout.write(`  Scope:     ${report.scope ?? ''}\n`);
-  ctx.stdout.write(`  Created:   ${report.createdAt ?? ''}\n`);
-  if (report.findings?.length) {
-    ctx.stdout.write(`  Findings:  ${report.findings.length}\n`);
+  ctx.stdout.write(`  ID:          ${report.id}\n`);
+  ctx.stdout.write(`  Status:      ${colorStatus(c, report.status)}\n`);
+  if (report.error) ctx.stdout.write(`  Error:       ${report.error}\n`);
+  ctx.stdout.write(`  Scope:       ${report.scope}\n`);
+  ctx.stdout.write(`  Started:     ${formatTime(report.startedAt)}\n`);
+  ctx.stdout.write(`  Completed:   ${formatTime(report.completedAt)}\n`);
+  ctx.stdout.write(`  Before:      ${counts(report.preSnapshot)}\n`);
+  ctx.stdout.write(`  After:       ${counts(report.postSnapshot)}\n`);
+  if (compressionSummary) {
+    const { memoriesCompressed, candidatesFound } = compressionSummary;
+    ctx.stdout.write(`  Compressed:  ${memoriesCompressed} of ${candidatesFound} candidates\n`);
   }
-  if (report.summary) {
-    ctx.stdout.write(`  Summary:   ${report.summary}\n`);
+  if (reorganizationSummary) {
+    const { promoted, demoted, topicsMerged } = reorganizationSummary;
+    ctx.stdout.write(
+      `  Reorganized: ${promoted} promoted, ${demoted} demoted, ${topicsMerged} topics merged\n`
+    );
+  }
+  if (maintenanceSummary) {
+    const { expiredPruned, duplicatesRemoved } = maintenanceSummary;
+    ctx.stdout.write(
+      `  Maintenance: ${expiredPruned} expired and ${duplicatesRemoved} duplicates removed\n`
+    );
+  }
+  for (const error of [
+    ...(compressionSummary?.errors ?? []),
+    ...(reorganizationSummary?.errors ?? []),
+  ]) {
+    ctx.stdout.write(`  ${c.red(error)}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -171,18 +207,29 @@ async function runAudit(
     method: 'POST',
     token,
     body: { scope },
+    // The server answers when the audit, which may ask a model, is done.
+    timeoutMs: LONG_TIMEOUT_MS,
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to trigger audit: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to run audit: ${apiErrorMessage(res)}\n`);
     return 1;
   }
+  const { report } = res.data as { report: MemoryAuditReport };
+  const code = report.status === 'failed' ? 1 : 0;
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
+    return code;
+  }
+  if (code) {
+    ctx.stderr.write(`Audit ${report.id} failed: ${report.error ?? 'no reason given'}\n`);
+    return code;
   }
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`  ${c.green('Audit triggered')} (scope: ${scope})\n`);
-  return 0;
+  ctx.stdout.write(`  Audit ${c.cyan(report.id)}  ${colorStatus(c, report.status)}  ${scope}\n`);
+  if (report.status === 'pending_approval') {
+    ctx.stdout.write(`  Approve it with: secureyeoman audit approve ${report.id}\n`);
+  }
+  return code;
 }
 
 // ── schedule ────────────────────────────────────────────────────────────────
@@ -194,23 +241,20 @@ async function runSchedule(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/brain/audit/schedule', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch audit schedule\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch audit schedule: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const schedule = (res.data as any)?.schedule ?? res.data;
+  const { schedules } = res.data as { schedules: Record<MemoryAuditScope, string> };
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Audit Schedule')}\n\n`);
-  ctx.stdout.write(`  Daily:    ${schedule.daily ?? 'not configured'}\n`);
-  ctx.stdout.write(`  Weekly:   ${schedule.weekly ?? 'not configured'}\n`);
-  ctx.stdout.write(`  Monthly:  ${schedule.monthly ?? 'not configured'}\n`);
-  if (schedule.nextRun) {
-    ctx.stdout.write(`  Next Run: ${schedule.nextRun}\n`);
-  }
+  ctx.stdout.write(`\n  ${c.bold('Audit Schedule')} (cron)\n\n`);
+  ctx.stdout.write(`  Daily:    ${schedules.daily}\n`);
+  ctx.stdout.write(`  Weekly:   ${schedules.weekly}\n`);
+  ctx.stdout.write(`  Monthly:  ${schedules.monthly}\n`);
   ctx.stdout.write('\n');
   return 0;
 }
@@ -224,25 +268,29 @@ async function runHealth(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/brain/audit/health', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch health metrics\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch health metrics: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const health = (res.data as any)?.health ?? res.data;
+  const { health } = res.data as { health: MemoryHealthMetrics };
   const c = colorContext(ctx.stdout);
+  // The server warns of a degraded memory below 50.
+  const score = health.healthScore < 50 ? c.red : c.green;
+  const lastAudit = health.lastAuditAt
+    ? `${formatTime(health.lastAuditAt)} (${health.lastAuditScope})`
+    : 'never';
   ctx.stdout.write(`\n  ${c.bold('Memory Health')}\n\n`);
-  ctx.stdout.write(
-    `  Status:       ${health.status === 'healthy' ? c.green(health.status) : c.red(health.status ?? 'unknown')}\n`
-  );
-  ctx.stdout.write(`  Memory Used:  ${health.memoryUsed ?? 'N/A'}\n`);
-  ctx.stdout.write(`  Uptime:       ${health.uptime ?? 'N/A'}\n`);
-  if (health.lastAudit) {
-    ctx.stdout.write(`  Last Audit:   ${health.lastAudit}\n`);
-  }
+  ctx.stdout.write(`  Score:              ${score(`${health.healthScore} of 100`)}\n`);
+  ctx.stdout.write(`  Memories:           ${health.totalMemories}\n`);
+  ctx.stdout.write(`  Knowledge entries:  ${health.totalKnowledge}\n`);
+  ctx.stdout.write(`  Average importance: ${health.avgImportance}\n`);
+  ctx.stdout.write(`  Low importance:     ${Math.round(health.lowImportanceRatio * 100)}%\n`);
+  ctx.stdout.write(`  Expire in 7 days:   ${health.expiringWithin7Days}\n`);
+  ctx.stdout.write(`  Last audit:         ${lastAudit}\n`);
   ctx.stdout.write('\n');
   return 0;
 }
@@ -253,6 +301,7 @@ async function runApprove(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
+  jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
   const id = args[0];
@@ -260,14 +309,12 @@ async function runApprove(
     ctx.stderr.write('Usage: secureyeoman audit approve <id>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/brain/audit/reports/${id}/approve`, {
-    method: 'POST',
-    token,
-  });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to approve report: ${JSON.stringify((res as any)?.data)}\n`);
+  const path = `/api/v1/brain/audit/reports/${encodeURIComponent(id)}/approve`;
+  const res = await apiCall(baseUrl, path, { method: 'POST', token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to approve report: ${apiErrorMessage(res)}\n`);
     return 1;
   }
-  ctx.stdout.write(`  Approved ${id.slice(0, 8)}\n`);
+  ctx.stdout.write(jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Approved ${id}\n`);
   return 0;
 }

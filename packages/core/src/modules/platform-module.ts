@@ -14,7 +14,7 @@
 import type { AppModule } from './types.js';
 import type { SecureLogger } from '../logging/logger.js';
 import type { Config } from '@secureyeoman/shared';
-import { requireSecret } from '../config/loader.js';
+import { getDataSecret } from '../security/token-encryption.js';
 import { McpStorage } from '../mcp/storage.js';
 import { McpClientManager } from '../mcp/client.js';
 import { McpServer } from '../mcp/server.js';
@@ -69,6 +69,8 @@ export interface PlatformCoreDeps {
   aiClient: AIClient | null;
   pool: Pool | null;
   strategyStorage: StrategyStorage | null;
+  /** What sign-in signs its tokens with now. */
+  getTokenSecret: () => string | undefined;
 }
 
 export interface PlatformLateDeps {
@@ -169,16 +171,12 @@ export class PlatformModule implements AppModule {
     // MCP
     if (this.config.mcp?.enabled) {
       this.mcpStorage = new McpStorage();
-      const mcpTokenSecret = (() => {
-        try {
-          return requireSecret(this.config.gateway.auth.tokenSecret);
-        } catch {
-          return undefined;
-        }
-      })();
       this.mcpClientManager = new McpClientManager(this.mcpStorage, {
         logger: this.logger.child({ component: 'McpClient' }),
-        tokenSecret: mcpTokenSecret,
+        // Asked for each call, as it may be rotated
+        get tokenSecret() {
+          return deps.getTokenSecret();
+        },
       });
       this.mcpServer = new McpServer({
         logger: this.logger.child({ component: 'McpServer' }),
@@ -365,10 +363,9 @@ export class PlatformModule implements AppModule {
 
     // FederationManager
     this.federationStorage = new FederationStorage();
-    const masterSecret = requireSecret(this.config.gateway.auth.tokenSecret);
     this.federationManager = new FederationManager({
       storage: this.federationStorage,
-      masterSecret,
+      masterSecret: getDataSecret(),
       logger: this.logger.child({ component: 'FederationManager' }),
       brainManager: deps.brainManager ?? undefined,
       marketplaceManager: (this.marketplaceManager as any) ?? undefined,

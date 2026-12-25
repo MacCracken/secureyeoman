@@ -126,6 +126,14 @@ export class AuthStorage extends PgBaseStorage {
     );
   }
 
+  /** Revoke every API key a user made. Returns how many there were. */
+  async revokeApiKeysOf(userId: string): Promise<number> {
+    return this.execute(
+      'UPDATE auth.api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL',
+      [Date.now(), userId]
+    );
+  }
+
   async revokeApiKey(id: string, userId?: string): Promise<boolean> {
     if (userId) {
       const changes = await this.execute(
@@ -372,6 +380,33 @@ export class AuthStorage extends PgBaseStorage {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
+  }
+
+  /**
+   * Whether a user still exists, and whether the identity provider has them active. A SCIM
+   * record is theirs when its `externalId` is their id at the provider, or else when it has a
+   * name or email of theirs. Of several by name an active one counts: a person who comes back
+   * may get a new record beside the old.
+   */
+  async getUserStanding(id: string): Promise<{ known: boolean; active: boolean }> {
+    const row = await this.queryOne<{ known: boolean; scim_active: boolean | null }>(
+      `WITH mine AS (
+         SELECT external_subject AS subject, lower(attributes->>'email') AS name
+         FROM auth.identity_mappings WHERE local_user_id = $1
+         UNION ALL SELECT NULL, lower(email) FROM auth.users WHERE id = $1
+       )
+       SELECT
+         EXISTS (SELECT 1 FROM auth.users WHERE id = $1) AS known,
+         (SELECT s.active FROM scim.users s
+          WHERE s.external_id = ANY (ARRAY(SELECT subject FROM mine))
+             OR lower(s.user_name) = ANY (ARRAY(SELECT name FROM mine))
+             OR lower(s.email) = ANY (ARRAY(SELECT name FROM mine))
+          ORDER BY COALESCE(s.external_id = ANY (ARRAY(SELECT subject FROM mine)), false) DESC,
+                   s.active DESC
+          LIMIT 1) AS scim_active`,
+      [id]
+    );
+    return { known: row?.known ?? false, active: row?.scim_active !== false };
   }
 
   async listUsers(): Promise<User[]> {

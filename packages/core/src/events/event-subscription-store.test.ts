@@ -204,7 +204,7 @@ describe('EventSubscriptionStore', () => {
     expect(sql).toContain('INSERT INTO events.deliveries');
   });
 
-  it('getPendingRetries returns deliveries with next_retry_at <= now', async () => {
+  it('claimPendingRetries returns deliveries with next_retry_at <= now', async () => {
     mockQuery.mockResolvedValueOnce({
       rows: [
         {
@@ -226,7 +226,7 @@ describe('EventSubscriptionStore', () => {
       ],
     });
 
-    const deliveries = await store.getPendingRetries(1700000002000);
+    const deliveries = await store.claimPendingRetries(1700000002000);
     expect(deliveries).toHaveLength(1);
     expect(deliveries[0].id).toBe('del-1');
     expect(deliveries[0].status).toBe('retrying');

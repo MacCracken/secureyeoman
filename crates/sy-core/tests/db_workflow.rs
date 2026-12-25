@@ -229,6 +229,7 @@ async fn edits_are_versioned_tagged_diffed_and_rolled_back() {
         let (status, _) = call(&app, &admin, "GET", &path, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
     }
+    delete_created(&app, &admin, &[id]).await;
 }
 
 #[tokio::test]
@@ -361,6 +362,10 @@ async fn runs_and_import_export() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Left behind, they would push others off the first page of the list.
+    let created = [&disabled, &def, &imported["definition"]];
+    let created = created.map(|d| d["id"].as_str().unwrap().to_string());
+    delete_created(&app, &admin, &created).await;
 }
 
 /// Poll a run until it leaves pending/running (or `want` when given).
@@ -424,6 +429,77 @@ async fn start_run(
     started["run"]["id"].as_str().unwrap().to_string()
 }
 
+/// Held by the tests that run agent steps, which one switch of the security
+/// policy allows for the whole server.
+static SUB_AGENTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Turn the switch; how it stood before.
+async fn allow_sub_agents(app: &Router, token: &str, allow: bool) -> bool {
+    let path = "/api/v1/security/policy";
+    let (_, policy) = call(app, token, "GET", path, None).await;
+    let body = serde_json::json!({ "allowSubAgents": allow }).to_string();
+    let (status, _) = call(app, token, "PATCH", path, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK);
+    policy["allowSubAgents"].as_bool().unwrap_or(false)
+}
+
+/// An LLM gateway that takes requests and never answers. It reports `asked`
+/// when one arrives and `hung up` when the caller no longer waits.
+async fn silent_gateway() -> tokio::sync::mpsc::UnboundedReceiver<&'static str> {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // SAFETY: std locks the environment, which only Rust code reads here.
+    unsafe { std::env::set_var("HOOSH_URL", url) };
+    let (report, reports) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut caller, _)) = listener.accept().await {
+            let mut buffer = [0; 4096];
+            let mut asked = false;
+            while caller.read(&mut buffer).await.is_ok_and(|n| n > 0) {
+                if !std::mem::replace(&mut asked, true) {
+                    let _ = report.send("asked");
+                }
+            }
+            let _ = report.send("hung up");
+        }
+    });
+    reports
+}
+
+/// Start a run, have `stop` end it while its agent step waits for the model,
+/// and check that it went no further.
+async fn stop_mid_run(
+    app: &Router,
+    token: &str,
+    created: &mut Vec<String>,
+    stop: impl AsyncFnOnce(&str, &str),
+) {
+    let _turn = SUB_AGENTS.lock().await;
+    let mut gateway = silent_gateway().await;
+    let mut next = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(60), gateway.recv())
+            .await
+            .expect("nothing happened at the gateway")
+    };
+    let allowed_before = allow_sub_agents(app, token, true).await;
+    let steps = serde_json::json!([
+        {"id": "ask", "type": "agent", "config": {"taskTemplate": "take your time"}},
+        {"id": "after", "type": "transform", "dependsOn": ["ask"],
+         "config": {"outputTemplate": "too late"}},
+    ]);
+    let run_id = start_run(app, token, created, steps, serde_json::json!({})).await;
+    assert_eq!(next().await, Some("asked"));
+
+    stop(&run_id, created.last().unwrap()).await;
+    // The step was given up, not left to run on and spend tokens.
+    assert_eq!(next().await, Some("hung up"));
+    let run = wait_for_run(app, token, &run_id, None).await;
+    assert_eq!(run["status"], "cancelled", "{run}");
+    assert_eq!(run["stepRuns"], serde_json::json!([]), "{run}");
+    allow_sub_agents(app, token, allowed_before).await;
+}
+
 #[tokio::test]
 async fn runs_execute_what_the_definition_says() {
     let Some(state) = common::db_state().await else {
@@ -434,17 +510,8 @@ async fn runs_execute_what_the_definition_says() {
     let mut created = Vec::new();
 
     // The kill switch starts off (the default); restore whatever was set.
-    let (_, policy) = call(&app, &admin, "GET", "/api/v1/security/policy", None).await;
-    let sub_agents_before = policy["allowSubAgents"].as_bool().unwrap_or(false);
-    let (status, _) = call(
-        &app,
-        &admin,
-        "PATCH",
-        "/api/v1/security/policy",
-        Some(r#"{"allowSubAgents":false}"#),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let _turn = SUB_AGENTS.lock().await;
+    let allowed_before = allow_sub_agents(&app, &admin, false).await;
 
     // TS-style steps (`type`), a false and a true condition, and an agent
     // step the kill switch refuses (onError: continue).
@@ -531,48 +598,26 @@ async fn runs_execute_what_the_definition_says() {
             .contains("Invalid workflow definition")
     );
 
-    // Cancelling stops the run: had it run on, both steps would be recorded
-    // well within the wait below.
-    let run_id = start_run(
-        &app,
-        &admin,
-        &mut created,
-        serde_json::json!([
-            {"id": "wait", "type": "delay", "config": {"durationMs": 800}},
-            {"id": "after", "type": "transform", "dependsOn": ["wait"],
-             "config": {"outputTemplate": "too late"}},
-        ]),
-        serde_json::json!({}),
-    )
-    .await;
-    wait_for_run(&app, &admin, &run_id, Some("running")).await;
-    let (status, cancelled) = call(
-        &app,
-        &admin,
-        "DELETE",
-        &format!("/api/v1/workflows/runs/{run_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(cancelled["run"]["status"], "cancelled");
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let run = wait_for_run(&app, &admin, &run_id, None).await;
-    assert_eq!(run["status"], "cancelled");
-    assert_eq!(run["stepRuns"], serde_json::json!([]));
-
     delete_created(&app, &admin, &created).await;
+    allow_sub_agents(&app, &admin, allowed_before).await;
+}
 
-    let restore = serde_json::json!({ "allowSubAgents": sub_agents_before }).to_string();
-    let (status, _) = call(
-        &app,
-        &admin,
-        "PATCH",
-        "/api/v1/security/policy",
-        Some(&restore),
-    )
+#[tokio::test]
+async fn cancelling_a_run_stops_it() {
+    let Some(state) = common::db_state().await else {
+        return;
+    };
+    let app = build_router(state);
+    let admin = common::test_token("admin");
+    let mut created = Vec::new();
+    stop_mid_run(&app, &admin, &mut created, async |run_id, _| {
+        let path = format!("/api/v1/workflows/runs/{run_id}");
+        let (status, cancelled) = call(&app, &admin, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancelled["run"]["status"], "cancelled");
+    })
     .await;
-    assert_eq!(status, StatusCode::OK);
+    delete_created(&app, &admin, &created).await;
 }
 
 #[tokio::test]
@@ -586,68 +631,38 @@ async fn emergency_stop_disables_and_cancels() {
     let mut created = Vec::new();
 
     // A workflow mid-run: stopped, disabled, and its run cancelled.
-    let run_id = start_run(
-        &app,
-        &admin,
-        &mut created,
-        serde_json::json!([
-            {"id": "wait", "type": "delay", "config": {"durationMs": 800}},
-            {"id": "after", "type": "transform", "dependsOn": ["wait"],
-             "config": {"outputTemplate": "too late"}},
-        ]),
-        serde_json::json!({}),
-    )
+    stop_mid_run(&app, &admin, &mut created, async |_, workflow_id| {
+        let path = format!("/api/v1/autonomy/emergency-stop/workflow/{workflow_id}");
+        // Not for operators (the route is unmapped in RBAC: admin only).
+        let operator = common::test_token("operator");
+        let (status, _) = call(&app, &operator, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = call(&app, &admin, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["success"], true);
+    })
     .await;
-    let run = wait_for_run(&app, &admin, &run_id, Some("running")).await;
-    let workflow_id = run["workflowId"].as_str().unwrap().to_string();
-
-    // Not for operators (the route is unmapped in RBAC: admin only).
-    let operator = common::test_token("operator");
-    let (status, _) = call(
-        &app,
-        &operator,
-        "POST",
-        &format!("/api/v1/autonomy/emergency-stop/workflow/{workflow_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, body) = call(
-        &app,
-        &admin,
-        "POST",
-        &format!("/api/v1/autonomy/emergency-stop/workflow/{workflow_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["success"], true);
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let run = wait_for_run(&app, &admin, &run_id, None).await;
-    assert_eq!(run["status"], "cancelled", "{run}");
-    assert_eq!(
-        run["stepRuns"],
-        serde_json::json!([]),
-        "the run was stopped"
+    common::audited_by(&pool, "autonomy_emergency_stop", "targetId", &created[0]).await;
+    let feed = "/api/v1/security/events?type=autonomy_emergency_stop&limit=100";
+    let (_, body) = call(&app, &admin, "GET", feed, None).await;
+    let mut events = body["events"].as_array().unwrap().iter();
+    assert!(
+        events.any(|e| e["metadata"]["targetId"] == created[0].as_str()),
+        "not among the security events: {body}"
     );
-    let (_, def) = call(
-        &app,
-        &admin,
-        "GET",
-        &format!("/api/v1/workflows/{workflow_id}"),
-        None,
-    )
-    .await;
+    let path = format!("/api/v1/workflows/{}", created[0]);
+    let (_, def) = call(&app, &admin, "GET", &path, None).await;
     assert_eq!(def["definition"]["isEnabled"], false);
 
-    // A skill: disabled.
+    // A skill of the table the server uses: disabled.
     let skill = unique("skill");
-    sqlx::query("INSERT INTO soul.skills (id, name, created_at, updated_at) VALUES ($1, $1, 0, 0)")
-        .bind(&skill)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO brain.skills (id, name, created_at, updated_at) VALUES ($1, $1, 0, 0)",
+    )
+    .bind(&skill)
+    .execute(&pool)
+    .await
+    .unwrap();
     let (status, _) = call(
         &app,
         &admin,
@@ -657,7 +672,7 @@ async fn emergency_stop_disables_and_cancels() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (enabled,): (bool,) = sqlx::query_as("SELECT enabled FROM soul.skills WHERE id = $1")
+    let (enabled,): (bool,) = sqlx::query_as("SELECT enabled FROM brain.skills WHERE id = $1")
         .bind(&skill)
         .fetch_one(&pool)
         .await
@@ -678,7 +693,7 @@ async fn emergency_stop_disables_and_cancels() {
         let (status, _) = call(&app, &admin, "POST", &path, None).await;
         assert_eq!(status, want, "{path}");
     }
-    sqlx::query("DELETE FROM soul.skills WHERE id = $1")
+    sqlx::query("DELETE FROM brain.skills WHERE id = $1")
         .bind(&skill)
         .execute(&pool)
         .await

@@ -1,27 +1,18 @@
 /**
- * AgnosSandbox — SecureYeoman sandbox backend that delegates to AGNOS daimon.
+ * AgnosSandbox — SecureYeoman sandbox backend for AgnosticOS.
  *
- * When SecureYeoman runs on AgnosticOS, this backend delegates all sandbox
- * enforcement to the OS kernel via daimon's enforcement API (port 8090):
- *
- *   - Landlock filesystem restrictions (kernel-enforced, not userspace)
- *   - Seccomp syscall filtering (real BPF, not detection-only)
- *   - Network namespace isolation
- *   - Credential proxy (secrets never enter sandbox memory)
- *   - Externalization gate (scan outbound data for secrets/PII)
- *
- * Falls back gracefully to in-process execution if daimon is unreachable.
+ * daimon (port 8090) keeps the register of sandboxes and offers the credential proxy and the
+ * externalization gate. It does not confine a process that it did not start: after its
+ * "enforce" call the gateway runs exactly as before. So the task itself runs under the
+ * Landlock of LinuxSandbox, or is refused where that is not possible.
  */
 
 import { existsSync } from 'node:fs';
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
-import type {
-  Sandbox,
-  SandboxCapabilities,
-  SandboxOptions,
-  SandboxResult,
-  SandboxViolation,
-} from './types.js';
+import { errorToString } from '../utils/errors.js';
+import { LinuxSandbox } from './linux-sandbox.js';
+import { refused } from './task-process.js';
+import type { Sandbox, SandboxCapabilities, SandboxOptions, SandboxResult } from './types.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -62,7 +53,7 @@ interface DaimonCredProxyResponse {
 
 export class AgnosSandbox implements Sandbox {
   private logger: SecureLogger | null = null;
-  private available: boolean | null = null;
+  private readonly landlock = new LinuxSandbox({ enforceLandlock: true });
   private readonly agentId: string;
   private readonly daimonUrl: string;
   private readonly daimonToken: string;
@@ -84,91 +75,42 @@ export class AgnosSandbox implements Sandbox {
     return this.logger;
   }
 
-  /**
-   * Check if AGNOS daimon is reachable and the enforcement API is available.
-   */
   isAvailable(): boolean {
-    if (this.available !== null) return this.available;
-
-    // Check for AGNOS markers: filesystem marker or env var
-    if (existsSync('/etc/agnos/version')) {
-      this.available = true;
-      return true;
-    }
-
-    if (process.env.AGNOS_RUNTIME_URL) {
-      this.available = true;
-      return true;
-    }
-
-    this.available = false;
-    return false;
+    return isAgnosticOS() && this.landlock.isAvailable();
   }
 
   getCapabilities(): SandboxCapabilities {
     return {
-      landlock: true, // kernel-enforced via daimon
-      seccomp: true, // real BPF via daimon
-      namespaces: true, // PID/net/mount isolation
-      rlimits: true, // cgroup enforcement
-      platform: 'linux',
+      ...this.landlock.getCapabilities(),
       credentialProxy: true,
       tpm: true, // AGNOS has TPM integration
     };
   }
 
   /**
-   * Run a function inside an AGNOS-enforced sandbox.
-   *
-   * Delegates enforcement to daimon, which applies kernel-level
-   * Landlock, seccomp, namespaces, credential proxy, and
-   * externalization gate.
+   * Register the sandbox with daimon and run the task under Landlock.
    */
   async run<T>(fn: () => Promise<T>, opts?: SandboxOptions): Promise<SandboxResult<T>> {
-    const violations: SandboxViolation[] = [];
-    const startMs = Date.now();
-
-    try {
-      // Step 1: Request sandbox enforcement from daimon
-      const enforceResult = await this.requestEnforcement(opts);
-      if (!enforceResult) {
-        // Daimon unreachable — run unprotected with warning
-        this.getLogger().warn('AGNOS daimon unreachable — running without kernel enforcement');
-        violations.push({
-          type: 'network',
-          description: 'AGNOS daimon unreachable — running without kernel enforcement',
-          timestamp: Date.now(),
-        });
-      }
-
-      // Step 2: Execute the function
-      const result = await fn();
-
-      return {
-        success: true,
-        result,
-        violations,
-        resourceUsage: {
-          memoryPeakMb: 0, // TODO: read from daimon cgroup stats
-          cpuTimeMs: Date.now() - startMs,
-        },
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-        violations,
-        resourceUsage: {
-          memoryPeakMb: 0,
-          cpuTimeMs: Date.now() - startMs,
-        },
-      };
+    if (!this.isAvailable()) {
+      return refused('AGNOS', 'it needs AgnosticOS or AGNOS_RUNTIME_URL, and Landlock');
     }
+    const registered = await this.requestEnforcement(opts);
+    const result = await this.landlock.run(fn, opts);
+    if (!registered) {
+      this.getLogger().warn('AGNOS daimon did not register the sandbox');
+      result.violations.push({
+        type: 'network',
+        description: 'AGNOS daimon did not register the sandbox; Landlock applies without it',
+        timestamp: Date.now(),
+      });
+    }
+    return result;
   }
 
   /**
    * Scan outbound data through AGNOS externalization gate.
-   * Call this before sending any data externally.
+   * Call this before sending any data externally. Data that the gate did not check is not
+   * allowed out.
    */
   async scanEgress(
     data: string
@@ -181,12 +123,13 @@ export class AgnosSandbox implements Sandbox {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
 
-      if (!res.ok) return { allowed: true, findings: [] };
+      // daimon answers 403 when it blocks the data, and the body says why
+      if (!res.ok && res.status !== 403) throw new Error(`daimon answered ${res.status}`);
       const body = (await res.json()) as DaimonScanResponse;
-      return { allowed: body.allowed, findings: body.findings || [] };
-    } catch {
-      // Gate unavailable — allow with warning
-      return { allowed: true, findings: [] };
+      return { allowed: res.ok && body.allowed, findings: body.findings || [] };
+    } catch (err) {
+      this.getLogger().warn({ error: errorToString(err) }, 'Externalization gate unavailable');
+      return { allowed: false, findings: [] };
     }
   }
 

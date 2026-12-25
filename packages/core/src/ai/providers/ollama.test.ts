@@ -1,4 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { createServer, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { OllamaProvider } from './ollama.js';
 import type { AIRequest, ModelConfig } from '@secureyeoman/shared';
 import { ProviderUnavailableError, InvalidResponseError } from '../errors.js';
@@ -296,6 +298,7 @@ describe('OllamaProvider', () => {
         { status: 'pulling manifest' },
         { status: 'downloading', total: 100, completed: 50 },
         { status: 'downloading', total: 100, completed: 100 },
+        { status: 'success' },
       ];
       vi.spyOn(global, 'fetch').mockResolvedValue(
         new Response(makeNdjsonStream(lines), { status: 200 })
@@ -306,7 +309,7 @@ describe('OllamaProvider', () => {
         collected.push(p);
       }
 
-      expect(collected.length).toBe(3);
+      expect(collected.length).toBe(4);
       expect(collected[0].status).toBe('pulling manifest');
       expect(collected[1].completed).toBe(50);
     });
@@ -331,6 +334,91 @@ describe('OllamaProvider', () => {
           // consume
         }
       }).rejects.toThrow('Ollama pull failed: HTTP 500');
+    });
+
+    describe('from a server', () => {
+      let server: Server;
+      let ollama: string;
+      /** What the stand-in for Ollama does with a request. */
+      let respond: (res: ServerResponse) => void;
+      let connectionClosed: Promise<void>;
+
+      beforeEach(async () => {
+        vi.restoreAllMocks();
+        server = createServer((_req, res) => {
+          connectionClosed = new Promise((resolve) => res.on('close', () => resolve()));
+          respond(res);
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        ollama = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      });
+
+      afterEach(async () => {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      });
+
+      const downloading = (completed: number) =>
+        JSON.stringify({ status: 'downloading', total: 10, completed }) + '\n';
+
+      it('has no limit on the whole download', async () => {
+        const timeout = vi.spyOn(AbortSignal, 'timeout');
+        // Takes twice as long as a silence may
+        respond = (res) => {
+          let completed = 0;
+          const timer = setInterval(() => {
+            res.write(downloading(++completed));
+            if (completed < 10) return;
+            clearInterval(timer);
+            res.end('{"status":"success"}');
+          }, 60);
+        };
+        const statuses = [];
+        for await (const p of OllamaProvider.pull(ollama, 'llama3', { silenceMs: 300 })) {
+          statuses.push(p.status);
+        }
+        expect(statuses).toHaveLength(11);
+        expect(statuses.at(-1)).toBe('success');
+        expect(timeout).not.toHaveBeenCalled();
+      });
+
+      it('gives up when Ollama falls silent, and says so', async () => {
+        respond = (res) => res.write(downloading(1));
+        const pull = OllamaProvider.pull(ollama, 'llama3', { silenceMs: 1000 });
+        await pull.next();
+        await expect(pull.next()).rejects.toThrow('Ollama has sent nothing for 1 seconds');
+        await connectionClosed;
+      });
+
+      it('gives up when Ollama does not answer at all', async () => {
+        respond = () => {};
+        const pull = OllamaProvider.pull(ollama, 'llama3', { silenceMs: 100 });
+        await expect(pull.next()).rejects.toThrow('Ollama has sent nothing');
+      });
+
+      it('stops the download of a caller who cancels', async () => {
+        respond = (res) => res.write(downloading(1));
+        const cancel = new AbortController();
+        const pull = OllamaProvider.pull(ollama, 'llama3', { signal: cancel.signal });
+        await pull.next();
+        const next = pull.next();
+        cancel.abort();
+        await expect(next).rejects.toThrow();
+        await connectionClosed;
+      });
+
+      it('stops the download of a caller who stops listening', async () => {
+        respond = (res) => res.write(downloading(1));
+        for await (const _p of OllamaProvider.pull(ollama, 'llama3')) break;
+        await connectionClosed;
+      });
+
+      it('does not take a broken off download for a complete one', async () => {
+        respond = (res) => res.end(downloading(1));
+        const pull = OllamaProvider.pull(ollama, 'llama3');
+        await pull.next();
+        await expect(pull.next()).rejects.toThrow('before it was complete');
+      });
     });
   });
 

@@ -36,6 +36,48 @@ function makeCtx(argv: string[]): CommandContext & { out: string; err: string } 
   return ctx;
 }
 
+const EXPERIMENT = {
+  id: 'chaos-1700000000000-ab12',
+  name: 'Slow search',
+  description: '',
+  status: 'draft',
+  rules: [
+    {
+      id: 'r1',
+      name: 'slow',
+      targetType: 'ai_provider',
+      targetId: 'openai',
+      fault: { type: 'latency', minMs: 1, maxMs: 2 },
+      probability: 1,
+      enabled: true,
+    },
+    {
+      id: 'r2',
+      name: 'down',
+      targetType: 'integration',
+      targetId: 'slack',
+      fault: { type: 'dependency_failure' },
+      probability: 1,
+      enabled: false,
+    },
+  ],
+  durationMs: 60000,
+  createdAt: Date.UTC(2026, 2, 8),
+};
+
+const RESULT = {
+  id: 'result-1',
+  experimentId: EXPERIMENT.id,
+  status: 'passed',
+  startedAt: Date.UTC(2026, 2, 9),
+  completedAt: Date.UTC(2026, 2, 9),
+  durationMs: 1234,
+  faultResults: [],
+  steadyStateValidated: true,
+  summary: "Experiment 'Slow search': passed. 1 faults injected, 1/1 recovered.",
+  metrics: {},
+};
+
 describe('chaos CLI command', () => {
   beforeEach(() => {
     mockApiCall.mockReset();
@@ -79,18 +121,11 @@ describe('chaos CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          experiments: [
-            {
-              id: 'abc12345-1234-1234-1234-1234567890ab',
-              name: 'CPU stress',
-              status: 'running',
-            },
-            {
-              id: 'def67890-1234-1234-1234-1234567890ab',
-              name: 'Network partition',
-              status: 'completed',
-            },
+          items: [
+            { ...EXPERIMENT, name: 'CPU stress', status: 'running' },
+            { ...EXPERIMENT, id: 'chaos-2', name: 'Network partition', status: 'completed' },
           ],
+          total: 260,
         },
       } as any);
       const ctx = makeCtx(['list']);
@@ -99,33 +134,50 @@ describe('chaos CLI command', () => {
       expect(ctx.out).toContain('Chaos Experiments');
       expect(ctx.out).toContain('CPU stress');
       expect(ctx.out).toContain('Network partition');
+      expect(ctx.out).toContain('(2 of 260)');
+      // The other subcommands need the whole ID.
+      expect(ctx.out).toContain(EXPERIMENT.id);
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/chaos/experiments?limit=200');
+    });
+
+    it('reads the bare array of sy-core', async () => {
+      const data = [{ id: 'c1', name: 'Rusty', status: 'draft', target: 'db', faultType: 'error' }];
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data });
+      const ctx = makeCtx(['list']);
+      expect(await chaosCommand.run(ctx)).toBe(0);
+      expect(ctx.out).toContain('Rusty');
     });
 
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { experiments: [{ id: 'e1', name: 'test', status: 'completed' }] },
+        data: { items: [{ id: 'e1', name: 'test', status: 'completed' }], total: 1 },
       } as any);
       const ctx = makeCtx(['--json', 'list']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(0);
       expect(JSON.parse(ctx.out)).toEqual({
-        experiments: [{ id: 'e1', name: 'test', status: 'completed' }],
+        items: [{ id: 'e1', name: 'test', status: 'completed' }],
+        total: 1,
       });
     });
 
     it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
+      mockApiCall.mockResolvedValue({
+        ok: false,
+        status: 401,
+        data: { error: 'Unauthorized', message: 'Missing authentication credentials' },
+      });
       const ctx = makeCtx(['list']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed');
+      expect(ctx.err).toContain('Failed to fetch experiments: Missing authentication credentials');
     });
 
     it('shows empty message when no experiments', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { experiments: [] },
+        data: { items: [], total: 0 },
       } as any);
       const ctx = makeCtx(['list']);
       const code = await chaosCommand.run(ctx);
@@ -140,24 +192,26 @@ describe('chaos CLI command', () => {
     it('displays experiment details', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: {
-          experiment: {
-            id: 'abc12345-1234',
-            name: 'CPU stress',
-            status: 'running',
-            type: 'cpu-stress',
-            target: 'web-server',
-            createdAt: '2026-03-08T00:00:00Z',
-          },
-        },
+        data: EXPERIMENT,
       } as any);
       const ctx = makeCtx(['show', 'abc12345-1234']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Experiment Details');
-      expect(ctx.out).toContain('CPU stress');
-      expect(ctx.out).toContain('cpu-stress');
-      expect(ctx.out).toContain('web-server');
+      expect(ctx.out).toContain('Slow search');
+      expect(ctx.out).toContain('2026-03-08');
+      expect(ctx.out).toContain('latency on ai_provider openai\n');
+      expect(ctx.out).toMatch(/dependency_failure on integration slack.*disabled/);
+    });
+
+    it('displays an experiment of sy-core', async () => {
+      const { rules: _rules, ...row } = EXPERIMENT;
+      const data = { ...row, target: 'web-server', faultType: 'latency' };
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data });
+      const ctx = makeCtx(['show', 'a/b']);
+      expect(await chaosCommand.run(ctx)).toBe(0);
+      expect(ctx.out).toContain('latency on web-server');
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/chaos/experiments/a%2Fb');
     });
 
     it('requires id', async () => {
@@ -180,11 +234,24 @@ describe('chaos CLI command', () => {
 
   describe('run', () => {
     it('executes experiment', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: { started: true } } as any);
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data: RESULT });
       const ctx = makeCtx(['run', 'abc12345-1234']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(0);
-      expect(ctx.out).toContain('started');
+      expect(ctx.out).toContain('passed');
+      expect(ctx.out).toContain('1/1 recovered');
+      expect(mockApiCall.mock.calls[0]?.[2]?.timeoutMs).toBeGreaterThan(60_000);
+    });
+
+    it.each([
+      ['failed', []],
+      ['failed', ['--json']],
+      ['aborted', []],
+    ])('fails when the experiment %s, with %j', async (status, flags) => {
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data: { ...RESULT, status } });
+      const ctx = makeCtx(['run', 'abc12345-1234', ...flags]);
+      expect(await chaosCommand.run(ctx)).toBe(1);
+      expect(ctx.out).toContain(status);
     });
 
     it('requires id', async () => {
@@ -207,11 +274,18 @@ describe('chaos CLI command', () => {
 
   describe('abort', () => {
     it('aborts experiment', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: {} } as any);
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data: { ok: true } });
       const ctx = makeCtx(['abort', 'abc12345-1234']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('aborted');
+    });
+
+    it('outputs JSON with --json', async () => {
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data: { ok: true } });
+      const ctx = makeCtx(['abort', 'abc12345-1234', '--json']);
+      expect(await chaosCommand.run(ctx)).toBe(0);
+      expect(JSON.parse(ctx.out)).toEqual({ ok: true });
     });
 
     it('requires id', async () => {
@@ -229,11 +303,8 @@ describe('chaos CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          results: {
-            outcome: 'passed',
-            durationMs: 5000,
-            findings: ['Service recovered within SLA', 'No data loss detected'],
-          },
+          items: [RESULT, { ...RESULT, status: 'failed', summary: 'nothing recovered' }],
+          total: 2,
         },
       } as any);
       const ctx = makeCtx(['results', 'abc12345-1234']);
@@ -241,8 +312,20 @@ describe('chaos CLI command', () => {
       expect(code).toBe(0);
       expect(ctx.out).toContain('Experiment Results');
       expect(ctx.out).toContain('passed');
-      expect(ctx.out).toContain('5000ms');
-      expect(ctx.out).toContain('Service recovered within SLA');
+      expect(ctx.out).toContain('2026-03-09');
+      expect(ctx.out).toContain('1234ms');
+      expect(ctx.out).toContain('1/1 recovered');
+      expect(ctx.out).toContain('nothing recovered');
+    });
+
+    it.each([
+      { items: [], total: 0 },
+      { id: 'c1', status: 'draft', result: {} },
+    ])('says when there are no results: %j', async (data) => {
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data });
+      const ctx = makeCtx(['results', 'abc12345-1234']);
+      expect(await chaosCommand.run(ctx)).toBe(0);
+      expect(ctx.out).toContain('No results found');
     });
 
     it('requires id', async () => {
@@ -259,29 +342,36 @@ describe('chaos CLI command', () => {
     it('displays status', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { enabled: true, running: 2, completed: 15, failed: 1 },
+        data: { enabled: true, runningExperiments: 2 },
       } as any);
       const ctx = makeCtx(['status']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Chaos System Status');
-      expect(ctx.out).toContain('2');
-      expect(ctx.out).toContain('15');
+      expect(ctx.out).toContain('yes');
+      expect(ctx.out).toMatch(/Running: +2/);
+    });
+
+    it('displays the status of sy-core', async () => {
+      const data = { status: 'degraded', dbConnected: false, maxConcurrentExperiments: 2 };
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data });
+      const ctx = makeCtx(['status']);
+      expect(await chaosCommand.run(ctx)).toBe(0);
+      expect(ctx.out).toContain('degraded');
+      expect(ctx.out).not.toContain('Enabled');
     });
 
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { enabled: true, running: 0, completed: 5, failed: 0 },
+        data: { enabled: true, runningExperiments: 0 },
       } as any);
       const ctx = makeCtx(['--json', 'status']);
       const code = await chaosCommand.run(ctx);
       expect(code).toBe(0);
       expect(JSON.parse(ctx.out)).toEqual({
         enabled: true,
-        running: 0,
-        completed: 5,
-        failed: 0,
+        runningExperiments: 0,
       });
     });
 

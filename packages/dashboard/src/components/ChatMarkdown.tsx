@@ -120,10 +120,11 @@ const MermaidDiagram = memo(function MermaidDiagram({ code, theme }: MermaidDiag
     container.innerHTML =
       '<div style="text-align:center;padding:1rem;opacity:0.5;font-size:0.75rem">Rendering diagram…</div>';
 
-    const mTheme = theme === 'dark' ? 'dark' : 'default';
+    // Mermaid 13 redesigned its "default" and "dark" themes; the classic pair is the earlier look
+    const mTheme = theme === 'dark' ? 'classic-dark' : 'classic';
     const id = `mermaid-${Math.random().toString(36).slice(2)}`;
 
-    // Dynamic import — mermaid (~11 MB) is only loaded when a diagram is rendered
+    // Dynamic import — mermaid is only loaded when a diagram is rendered
     import('mermaid')
       .then((mod) => {
         if (cancelled) return;

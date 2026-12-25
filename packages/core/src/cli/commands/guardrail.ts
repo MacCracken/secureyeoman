@@ -4,13 +4,16 @@
  * Subcommands: filters, toggle, metrics, reset-metrics, test
  */
 
+import type { GuardrailMetricsSnapshot } from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractBoolFlag,
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  handleLicenseError,
 } from '../utils.js';
 
 const USAGE = `
@@ -18,16 +21,17 @@ Usage: secureyeoman guardrail <subcommand> [options]
 
 Subcommands:
   filters                  List all registered guardrail filters
-  toggle <filterId>        Enable/disable a specific filter
+  toggle <filterId>        Switch a filter on or off, until the server restarts
   metrics                  Show filter execution metrics
   reset-metrics            Reset metrics counters
-  test <content> [--direction input|output]  Dry-run test content through pipeline
+  test <content> [--direction input|output]
+                           Show what the filters find in the content
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
-  --direction <dir> Pipeline direction (input or output, default: input)
+  -d, --direction <dir>  Pipeline direction (input or output, default: input)
   -h, --help        Show this help
 `;
 
@@ -62,7 +66,7 @@ export const guardrailCommand: Command = {
         case 'metrics':
           return await runMetrics(ctx, baseUrl, token, jsonOutput);
         case 'reset-metrics':
-          return await runResetMetrics(ctx, baseUrl, token);
+          return await runResetMetrics(ctx, baseUrl, token, jsonOutput);
         case 'test':
           return await runTest(ctx, baseUrl, token, jsonOutput, args);
         default:
@@ -85,8 +89,8 @@ async function runFilters(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/guardrail-pipeline/filters', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch guardrail filters\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch guardrail filters: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -124,13 +128,24 @@ async function runToggle(
     ctx.stderr.write('Usage: secureyeoman guardrail toggle <filterId>\n');
     return 1;
   }
+  // The route sets a state, so the present one is needed first.
+  const list = await apiCall(baseUrl, '/api/v1/security/guardrail-pipeline/filters', { token });
+  if (!list.ok) {
+    ctx.stderr.write(`Failed to toggle filter: ${apiErrorMessage(list)}\n`);
+    return 1;
+  }
+  const filter = (list.data as any).filters.find((f: any) => f.id === filterId);
+  if (!filter) {
+    ctx.stderr.write(`Filter not found: ${filterId}\n`);
+    return 1;
+  }
   const res = await apiCall(
     baseUrl,
-    `/api/v1/security/guardrail-pipeline/filters/${filterId}/toggle`,
-    { method: 'PUT', token }
+    `/api/v1/security/guardrail-pipeline/filters/${encodeURIComponent(filterId)}/toggle`,
+    { method: 'PUT', token, body: { enabled: !filter.enabled } }
   );
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to toggle filter: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to toggle filter: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -153,25 +168,27 @@ async function runMetrics(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/guardrail-pipeline/metrics', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch guardrail metrics\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch guardrail metrics: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const data = res.data as any;
+  const { filters } = res.data as GuardrailMetricsSnapshot;
+  const sum = (key: 'totalExecutions' | 'totalBlocks') => filters.reduce((n, f) => n + f[key], 0);
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Guardrail Metrics')}\n\n`);
-  ctx.stdout.write(`  Total Executions:  ${data?.totalExecutions ?? 0}\n`);
-  ctx.stdout.write(`  Total Blocked:     ${data?.totalBlocked ?? 0}\n`);
-  ctx.stdout.write(`  Avg Latency:       ${data?.avgLatencyMs ?? 0}ms\n`);
-  if (data?.byFilter) {
+  ctx.stdout.write(`  Total Executions:  ${sum('totalExecutions')}\n`);
+  ctx.stdout.write(`  Total Blocked:     ${sum('totalBlocks')}\n`);
+  if (filters.length > 0) {
     ctx.stdout.write(`\n  ${c.bold('By Filter')}\n\n`);
-    for (const [k, v] of Object.entries(data.byFilter)) {
-      const m = v as any;
-      ctx.stdout.write(`  ${c.cyan(k)}  exec=${m.executions ?? 0}  blocked=${m.blocked ?? 0}\n`);
+    for (const f of filters) {
+      ctx.stdout.write(
+        `  ${c.cyan(f.filterId)}  exec=${f.totalExecutions}  blocked=${f.totalBlocks}` +
+          `  findings=${f.totalFindings}  errors=${f.errorCount}  avg=${f.avgDurationMs}ms\n`
+      );
     }
   }
   ctx.stdout.write('\n');
@@ -183,15 +200,21 @@ async function runMetrics(
 async function runResetMetrics(
   ctx: CommandContext,
   baseUrl: string,
-  token: string | undefined
+  token: string | undefined,
+  jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/guardrail-pipeline/metrics/reset', {
     method: 'POST',
     token,
   });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to reset guardrail metrics\n');
+  if (!res.ok) {
+    if (handleLicenseError(res, ctx.stderr)) return 1;
+    ctx.stderr.write(`Failed to reset guardrail metrics: ${apiErrorMessage(res)}\n`);
     return 1;
+  }
+  if (jsonOutput) {
+    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    return 0;
   }
   ctx.stdout.write('  Guardrail metrics reset successfully.\n');
   return 0;
@@ -211,7 +234,7 @@ async function runTest(
   const direction = directionResult.value ?? 'input';
   const content = restArgs[0];
 
-  if (!content) {
+  if (!content || !['input', 'output'].includes(direction)) {
     ctx.stderr.write('Usage: secureyeoman guardrail test <content> [--direction input|output]\n');
     return 1;
   }
@@ -219,10 +242,10 @@ async function runTest(
   const res = await apiCall(baseUrl, '/api/v1/security/guardrail-pipeline/test', {
     method: 'POST',
     token,
-    body: { content, direction },
+    body: { text: content, direction },
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Guardrail test failed: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Guardrail test failed: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -231,18 +254,30 @@ async function runTest(
   }
   const result = res.data as any;
   const c = colorContext(ctx.stdout);
-  const verdictColor =
-    result.verdict === 'pass' ? c.green : result.verdict === 'block' ? c.red : c.yellow;
+  // The test is a dry run, which the server always reports as passed.
+  const blocked =
+    result.findings.some((f: any) => f.action === 'block') ||
+    result.filterMetrics?.some((m: any) => m.action === 'blocked');
+  const verdict = blocked
+    ? c.red('block')
+    : result.findings.length > 0
+      ? c.yellow('findings, not blocked')
+      : c.green('pass');
   ctx.stdout.write(`\n  ${c.bold('Guardrail Test Result')}\n\n`);
   ctx.stdout.write(`  Direction:  ${direction}\n`);
-  ctx.stdout.write(`  Verdict:    ${verdictColor(result.verdict)}\n`);
-  ctx.stdout.write(`  Filters:    ${result.filtersApplied ?? 0}\n`);
-  ctx.stdout.write(`  Duration:   ${result.durationMs ?? 0}ms\n`);
-  if (result.violations?.length > 0) {
-    ctx.stdout.write(`\n  ${c.bold('Violations')}\n\n`);
-    for (const v of result.violations) {
-      ctx.stdout.write(`  ${c.red(`[${v.filterId}]`)} ${v.message}\n`);
+  ctx.stdout.write(`  Verdict:    ${verdict}\n`);
+  if (result.filterMetrics) ctx.stdout.write(`  Filters:    ${result.filterMetrics.length}\n`);
+  if (result.findings.length > 0) {
+    ctx.stdout.write(`\n  ${c.bold('Findings')}\n\n`);
+    for (const f of result.findings) {
+      ctx.stdout.write(`  ${c.red(`[${f.filterId}]`)} ${f.action}: ${f.detail}\n`);
     }
+  } else if (!result.filterMetrics?.length) {
+    // Without this, "pass" of a pipeline that is switched off would look like a clean result.
+    ctx.stderr.write(
+      'The server reports no filter that ran. The pipeline is off unless ' +
+        'security.guardrailPipeline.enabled is set in secureyeoman.yaml.\n'
+    );
   }
   ctx.stdout.write('\n');
   return 0;

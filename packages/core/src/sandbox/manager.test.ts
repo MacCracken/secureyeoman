@@ -1,4 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
+import { FirecrackerSandbox } from './firecracker-sandbox.js';
+import { GVisorSandbox } from './gvisor-sandbox.js';
+import { SevSandbox } from './sev-sandbox.js';
+import { SgxSandbox } from './sgx-sandbox.js';
+import { SyAgnosSandbox } from './sy-agnos-sandbox.js';
 import { SandboxManager } from './manager.js';
 
 const makeLogger = () => ({
@@ -120,53 +125,63 @@ describe('SandboxManager', () => {
     });
   });
 
-  describe('agnos technology', () => {
-    it('falls back to NoopSandbox when AGNOS daimon is not available', () => {
-      const originalUrl = process.env.AGNOS_RUNTIME_URL;
-      delete process.env.AGNOS_RUNTIME_URL;
-      const manager = new SandboxManager(makeConfig({ enabled: true, technology: 'agnos' }), {
-        logger: makeLogger() as any,
+  describe('a technology that is not available', () => {
+    it.each([
+      ['agnos', {}],
+      ['firecracker', { kernelPath: '/nonexistent/vmlinux' }],
+      ['sgx', {}],
+      ['sev', {}],
+      ['seccomp', {}],
+      ['sy-agnos', {}],
+    ])('refuses every task when the owner asked for %s', async (technology, firecracker) => {
+      vi.stubEnv('AGNOS_RUNTIME_URL', '');
+      const logger = makeLogger();
+      const syAgnos = { imageName: 'no-such-image:latest' };
+      const manager = new SandboxManager(makeConfig({ technology, firecracker, syAgnos }), {
+        logger: logger as any,
       });
-      const sandbox = manager.createSandbox();
-      // AGNOS requires /etc/agnos/version or AGNOS_RUNTIME_URL
-      expect(sandbox.constructor.name).toBe('NoopSandbox');
-      if (originalUrl) process.env.AGNOS_RUNTIME_URL = originalUrl;
-    });
+      const task = vi.fn(async () => 'ran without a sandbox');
+      const result = await manager.createSandbox().run(task);
+      vi.unstubAllEnvs();
 
+      expect(task).not.toHaveBeenCalled();
+      expect(result.success).toBe(false);
+      expect(logger.warn).toHaveBeenCalledWith(
+        { technology },
+        expect.stringContaining('every task will be refused')
+      );
+      // The status page must not show the protection that the owner asked for as given
+      expect(manager.getStatus().strength).toBe(0);
+      expect((await manager.healthCheck()).healthy).toBe(false);
+    });
+  });
+
+  describe('agnos technology', () => {
     it('auto-detects AGNOS when AGNOS_RUNTIME_URL is set', () => {
+      // The stronger ones may be installed on the machine that runs this test
+      const stronger = [FirecrackerSandbox, SevSandbox, SgxSandbox, SyAgnosSandbox, GVisorSandbox];
+      const spies = stronger.map((technology) =>
+        vi.spyOn(technology.prototype, 'isAvailable').mockReturnValue(false)
+      );
       const originalUrl = process.env.AGNOS_RUNTIME_URL;
       process.env.AGNOS_RUNTIME_URL = 'http://127.0.0.1:8090';
       const manager = new SandboxManager(makeConfig({ enabled: true, technology: 'auto' }), {
         logger: makeLogger() as any,
       });
       const sandbox = manager.createSandbox();
-      expect(sandbox.constructor.name).toBe('AgnosSandbox');
+      const { landlock } = manager.detect();
+      // Its tasks need Landlock: without it the next technology is better than a refusal
+      expect(sandbox.constructor.name === 'AgnosSandbox').toBe(landlock);
       if (originalUrl) {
         process.env.AGNOS_RUNTIME_URL = originalUrl;
       } else {
         delete process.env.AGNOS_RUNTIME_URL;
       }
+      for (const spy of spies) spy.mockRestore();
     });
   });
 
   describe('firecracker technology', () => {
-    it('falls back to NoopSandbox when firecracker is not available', () => {
-      const manager = new SandboxManager(
-        makeConfig({
-          enabled: true,
-          technology: 'firecracker',
-          firecracker: {
-            kernelPath: '/nonexistent/vmlinux',
-            rootfsPath: '/nonexistent/rootfs.ext4',
-          },
-        }),
-        { logger: makeLogger() as any }
-      );
-      const sandbox = manager.createSandbox();
-      // Firecracker requires /dev/kvm + binary + kernel + rootfs, so falls back
-      expect(sandbox.constructor.name).toBe('NoopSandbox');
-    });
-
     it('accepts firecracker config in SandboxManagerConfig', () => {
       const config = makeConfig({
         technology: 'firecracker',

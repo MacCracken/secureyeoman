@@ -11,9 +11,7 @@ vi.mock('../api/client', () => ({
   addA2APeer: vi.fn(),
   removeA2APeer: vi.fn(),
   updateA2ATrust: vi.fn(),
-  discoverA2APeers: vi.fn(),
   fetchA2ACapabilities: vi.fn(),
-  delegateA2ATask: vi.fn(),
   fetchA2AMessages: vi.fn(),
   fetchA2AConfig: vi.fn(),
   fetchSecurityPolicy: vi.fn(),
@@ -27,7 +25,6 @@ const mockFetchA2APeers = vi.mocked(api.fetchA2APeers);
 const mockFetchA2ACapabilities = vi.mocked(api.fetchA2ACapabilities);
 const mockFetchA2AMessages = vi.mocked(api.fetchA2AMessages);
 const mockRemoveA2APeer = vi.mocked(api.removeA2APeer);
-const mockDiscoverA2APeers = vi.mocked(api.discoverA2APeers);
 
 function createQueryClient() {
   return new QueryClient({
@@ -210,13 +207,15 @@ describe('A2APage', () => {
     });
     renderComponent();
     expect(await screen.findByText('A2A Protocol Not Enabled')).toBeInTheDocument();
+    // The server has no configuration file for it
+    expect(screen.getByText(/A2A Networks in Settings → Security/)).toBeInTheDocument();
   });
 
   it('shows enabled state when only security policy allows', async () => {
     mockFetchA2AConfig.mockResolvedValue({ config: { enabled: false } });
     renderComponent();
     expect(await screen.findByText('Peers')).toBeInTheDocument();
-    expect(screen.getByText('Discover')).toBeInTheDocument();
+    expect(screen.getByText('Add Peer')).toBeInTheDocument();
   });
 
   it('shows enabled state when only config.enabled is true', async () => {
@@ -266,7 +265,7 @@ describe('A2APage', () => {
     });
     renderComponent();
     expect(await screen.findByText('Peers')).toBeInTheDocument();
-    expect(screen.getByText('Discover')).toBeInTheDocument();
+    expect(screen.getByText('Add Peer')).toBeInTheDocument();
   });
 
   // ── Tabs ───────────────────────────────────────────────────
@@ -394,29 +393,5 @@ describe('A2APage', () => {
     await screen.findByText('Research Agent');
     await user.click(screen.getByText('Messages'));
     expect(await screen.findByText('No messages')).toBeInTheDocument();
-  });
-
-  // ── Discover & Delegate ────────────────────────────────────
-
-  it('calls discover when Discover button is clicked', async () => {
-    const user = userEvent.setup();
-    mockDiscoverA2APeers.mockResolvedValue(undefined as never);
-    renderComponent();
-    const discoverBtn = await screen.findByText('Discover');
-    await user.click(discoverBtn);
-    await waitFor(() => {
-      expect(mockDiscoverA2APeers).toHaveBeenCalled();
-    });
-  });
-
-  it('opens Delegate Task inline form when button is clicked', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-    await screen.findByText('Research Agent');
-    // Find the Delegate Task button
-    const delegateButtons = screen.getAllByText('Delegate Task');
-    await user.click(delegateButtons[0]);
-    expect(await screen.findByText('Delegate Task to Peer')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('Describe the task to delegate...')).toBeInTheDocument();
   });
 });

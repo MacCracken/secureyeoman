@@ -26,19 +26,4 @@ spec:
     matchLabels:
       {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "mcp") | nindent 6 }}
 {{- end }}
----
-{{- if .Values.dashboard.enabled }}
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: {{ include "secureyeoman.fullname" . }}-dashboard
-  namespace: {{ include "secureyeoman.namespace" . }}
-  labels:
-    {{- include "secureyeoman.componentLabels" (dict "context" . "component" "dashboard") | nindent 4 }}
-spec:
-  minAvailable: {{ .Values.podDisruptionBudget.dashboard.minAvailable }}
-  selector:
-    matchLabels:
-      {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "dashboard") | nindent 6 }}
-{{- end }}
 {{- end }}

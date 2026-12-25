@@ -6,7 +6,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { ExperimentsPage } from './ExperimentsPage';
 
-vi.mock('../api/client', () => ({
+vi.mock('../api/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api/client')>()),
   fetchSecurityPolicy: vi.fn(),
 }));
 
@@ -33,7 +34,7 @@ function renderComponent() {
 describe('ExperimentsPage', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    // Mock global fetch for experiment API calls (fetchExperiments uses fetch directly)
+    // The answer to the experiment list
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ experiments: [] }), {
         status: 200,

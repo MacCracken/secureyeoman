@@ -18,6 +18,7 @@ import {
   Play,
 } from 'lucide-react';
 import {
+  fetchBrainStats,
   fetchMemoryHealth,
   fetchAuditReports,
   triggerMemoryAudit,
@@ -70,13 +71,28 @@ export default function MemoryHealthTab() {
   const queryClient = useQueryClient();
   const [auditScope, setAuditScope] = useState<'daily' | 'weekly' | 'monthly'>('daily');
 
-  const { data: healthData, isLoading: healthLoading } = useQuery({
+  const {
+    data: healthData,
+    isLoading: healthLoading,
+    error: healthError,
+  } = useQuery({
     queryKey: ['memory-health'],
     queryFn: () => fetchMemoryHealth(),
     refetchInterval: 30000,
   });
 
-  const { data: reportsData, isLoading: reportsLoading } = useQuery({
+  // The totals are there even when the server does not do audits.
+  const { data: totals } = useQuery({
+    queryKey: ['brain-stats'],
+    queryFn: fetchBrainStats,
+    enabled: !!healthError,
+  });
+
+  const {
+    data: reportsData,
+    isLoading: reportsLoading,
+    error: reportsError,
+  } = useQuery({
     queryKey: ['audit-reports'],
     queryFn: () => fetchAuditReports({ limit: 20 }),
     refetchInterval: 30000,
@@ -113,6 +129,39 @@ export default function MemoryHealthTab() {
     );
   }
 
+  // Without the health there is nothing to run an audit with either.
+  if (!health) {
+    return (
+      <div className="card">
+        <div className="card-header flex flex-row items-center gap-2 p-3 sm:p-4!">
+          <Heart className="w-4 h-4 text-muted-foreground" />
+          <h2 className="card-title text-sm sm:text-base!">Memory Health</h2>
+        </div>
+        <div className="card-content space-y-4 p-3 sm:p-4! pt-0 sm:pt-0!">
+          <p role="alert" className="text-sm text-destructive">
+            The health of the memory is not available: {healthError?.message ?? 'no answer'}
+          </p>
+          {totals && (
+            <div className="grid grid-cols-2 gap-3">
+              <StatCard
+                icon={<Heart className="w-4 h-4 text-primary" />}
+                label="Total Memories"
+                value={String(totals.memoriesTotal)}
+              />
+              <StatCard
+                icon={<Archive className="w-4 h-4 text-blue-500" />}
+                label="Total Knowledge"
+                value={String(totals.knowledgeTotal)}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const actionError = runAuditMutation.error ?? approveMutation.error;
+
   return (
     <div className="space-y-4 sm:space-y-6 min-w-0 overflow-hidden">
       {/* Health Overview */}
@@ -122,35 +171,35 @@ export default function MemoryHealthTab() {
           <h2 className="card-title text-sm sm:text-base!">Memory Health</h2>
         </div>
         <div className="card-content space-y-4 p-3 sm:p-4! pt-0 sm:pt-0!">
-          {health && <HealthGauge score={health.healthScore} />}
+          <HealthGauge score={health.healthScore} />
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <StatCard
               icon={<Heart className="w-4 h-4 text-primary" />}
               label="Total Memories"
-              value={String(health?.totalMemories ?? 0)}
+              value={String(health.totalMemories)}
             />
             <StatCard
               icon={<TrendingDown className="w-4 h-4 text-warning" />}
               label="Avg Importance"
-              value={(health?.avgImportance ?? 0).toFixed(3)}
+              value={health.avgImportance.toFixed(3)}
             />
             <StatCard
               icon={<Clock className="w-4 h-4 text-orange-500" />}
               label="Expiring (7d)"
-              value={String(health?.expiringWithin7Days ?? 0)}
+              value={String(health.expiringWithin7Days)}
             />
             <StatCard
               icon={<Archive className="w-4 h-4 text-blue-500" />}
               label="Compressed"
-              value={String(health?.compressionSavings ?? 0)}
+              value={String(health.compressionSavings)}
             />
           </div>
 
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <span>Last audit:</span>
             <span>
-              {health?.lastAuditAt
+              {health.lastAuditAt
                 ? `${new Date(health.lastAuditAt).toLocaleString()} (${health.lastAuditScope})`
                 : 'Never'}
             </span>
@@ -191,6 +240,11 @@ export default function MemoryHealthTab() {
             </button>
           </div>
         </div>
+        {actionError && (
+          <p role="alert" className="px-3 pb-3 sm:px-4 text-sm text-destructive">
+            {actionError.message}
+          </p>
+        )}
       </div>
 
       {/* Pending Approvals */}
@@ -241,6 +295,10 @@ export default function MemoryHealthTab() {
             <div className="flex items-center justify-center py-8">
               <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
             </div>
+          ) : reportsError ? (
+            <p role="alert" className="py-8 text-center text-sm text-destructive">
+              The audits could not be loaded: {reportsError.message}
+            </p>
           ) : reports.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground text-sm">No audits run yet</div>
           ) : (

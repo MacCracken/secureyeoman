@@ -55,6 +55,19 @@ describe('NoopSandbox', () => {
       expect(result.error?.message).toBe('string error');
     });
 
+    it('says in every result that it stands in for a missing sandbox', async () => {
+      const sandbox = new NoopSandbox('No sandbox is available');
+      const done = await sandbox.run(async () => 1);
+      const failed = await sandbox.run(async () => {
+        throw new Error('test error');
+      });
+      for (const { violations } of [done, failed]) {
+        expect(violations).toMatchObject([
+          { type: 'isolation', description: expect.stringContaining('No sandbox is available') },
+        ]);
+      }
+    });
+
     it('logs warning only once on first use', async () => {
       const sandbox = new NoopSandbox();
       // Run twice - warning should only fire once (tested via warned flag behavior)

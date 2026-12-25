@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::brain::vector::EntryKind;
+
 /// Memory row from brain.memories table.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
@@ -84,15 +86,6 @@ impl DocumentRow {
     }
 }
 
-/// Cognitive stats across brain subsystems.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CognitiveStats {
-    pub memory_count: i64,
-    pub knowledge_count: i64,
-    pub avg_relevance: f64,
-}
-
 /// Insert a new memory.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_memory(
@@ -138,103 +131,49 @@ pub async fn get_memory(
         .await
 }
 
-/// List memories with optional type and personality filter.
+/// Newest-first memories. `types` narrows to those types, `personality_id` to
+/// that personality's memories and the global ones.
 pub async fn list_memories(
     pool: &PgPool,
     tenant_id: &str,
-    memory_type: Option<&str>,
+    types: Option<&[&str]>,
     personality_id: Option<&str>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<MemoryRow>, sqlx::Error> {
-    let mut query = String::from("SELECT * FROM brain.memories WHERE tenant_id = $1");
-    let mut param_idx = 2;
-
-    if memory_type.is_some() {
-        query.push_str(&format!(" AND type = ${param_idx}"));
-        param_idx += 1;
-    }
-    if personality_id.is_some() {
-        query.push_str(&format!(
-            " AND (personality_id = ${param_idx} OR personality_id IS NULL)"
-        ));
-        param_idx += 1;
-    }
-    let _ = param_idx; // suppress unused warning
-
-    query.push_str(" ORDER BY created_at DESC LIMIT $");
-    let limit_idx = if memory_type.is_some() && personality_id.is_some() {
-        4
-    } else if memory_type.is_some() || personality_id.is_some() {
-        3
-    } else {
-        2
-    };
-    query.push_str(&format!("{limit_idx} OFFSET ${}", limit_idx + 1));
-
-    // Build the query dynamically. For simplicity, use the simpler pattern
-    // when no filters are applied.
-    if memory_type.is_none() && personality_id.is_none() {
-        return sqlx::query_as::<_, MemoryRow>(
-            "SELECT * FROM brain.memories WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-        )
-        .bind(tenant_id)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await;
-    }
-
-    if let Some(mt) = memory_type {
-        if let Some(pid) = personality_id {
-            return sqlx::query_as::<_, MemoryRow>(
-                "SELECT * FROM brain.memories WHERE tenant_id = $1 AND type = $2 AND (personality_id = $3 OR personality_id IS NULL) ORDER BY created_at DESC LIMIT $4 OFFSET $5",
-            )
-            .bind(tenant_id)
-            .bind(mt)
-            .bind(pid)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(pool)
-            .await;
-        }
-        return sqlx::query_as::<_, MemoryRow>(
-            "SELECT * FROM brain.memories WHERE tenant_id = $1 AND type = $2 ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-        )
-        .bind(tenant_id)
-        .bind(mt)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await;
-    }
-
-    if let Some(pid) = personality_id {
-        return sqlx::query_as::<_, MemoryRow>(
-            "SELECT * FROM brain.memories WHERE tenant_id = $1 AND (personality_id = $2 OR personality_id IS NULL) ORDER BY created_at DESC LIMIT $3 OFFSET $4",
-        )
-        .bind(tenant_id)
-        .bind(pid)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await;
-    }
-
-    unreachable!()
+    sqlx::query_as::<_, MemoryRow>(
+        "SELECT * FROM brain.memories
+         WHERE tenant_id = $1
+           AND ($2::text[] IS NULL OR type = ANY($2))
+           AND ($3::text IS NULL OR personality_id = $3 OR personality_id IS NULL)
+         ORDER BY created_at DESC LIMIT $4 OFFSET $5",
+    )
+    .bind(tenant_id)
+    .bind(types)
+    .bind(personality_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
 }
 
-/// Update a memory by ID.
+/// Change a memory; `None` leaves a field as it is. New content drops the
+/// embedding of the old one.
 pub async fn update_memory(
     pool: &PgPool,
     id: &str,
-    content: &str,
-    importance: f64,
-    context: &serde_json::Value,
+    content: Option<&str>,
+    importance: Option<f64>,
+    context: Option<&serde_json::Value>,
     tenant_id: &str,
 ) -> Result<Option<MemoryRow>, sqlx::Error> {
     sqlx::query_as::<_, MemoryRow>(
-        "UPDATE brain.memories SET content = $1, importance = $2, context = $3, updated_at = $4
+        "UPDATE brain.memories
+         SET content = COALESCE($1, content),
+             importance = COALESCE($2, importance),
+             context = COALESCE($3, context),
+             embedding = CASE WHEN COALESCE($1, content) = content THEN embedding END,
+             updated_at = $4
          WHERE id = $5 AND tenant_id = $6
          RETURNING *",
     )
@@ -248,19 +187,78 @@ pub async fn update_memory(
     .await
 }
 
-/// Search memories by content substring.
+/// Words that say nothing about what a message is about.
+#[rustfmt::skip]
+const STOP_WORDS: &[&str] = &[
+    "about", "all", "also", "and", "any", "are", "been", "but", "can", "could", "did", "does",
+    "for", "from", "get", "had", "has", "have", "her", "here", "him", "his", "how", "into", "its",
+    "just", "let", "like", "may", "might", "more", "not", "now", "our", "out", "please", "she",
+    "should", "some", "such", "tell", "than", "that", "the", "their", "them", "then", "there",
+    "these", "they", "this", "those", "was", "were", "what", "when", "where", "which", "who",
+    "why", "will", "with", "would", "you", "your",
+];
+
+/// Most words of a query that are looked for.
+const MAX_KEYWORDS: usize = 20;
+
+/// `ILIKE` patterns for the words of a query; for the query as a whole when
+/// none of its words is worth looking for (an empty one matches everything).
+fn like_patterns(query: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for word in query.split(|c: char| !c.is_alphanumeric()) {
+        let word = word.to_lowercase();
+        // Short words are noise in languages written with the Latin alphabet
+        // and ordinary words in, say, Chinese.
+        let shortest = if word.is_ascii() { 3 } else { 2 };
+        if word.chars().count() >= shortest
+            && !STOP_WORDS.contains(&word.as_str())
+            && !words.contains(&word)
+        {
+            words.push(word);
+            if words.len() == MAX_KEYWORDS {
+                break;
+            }
+        }
+    }
+    if words.is_empty() {
+        words.push(query.trim().to_string());
+    }
+    words
+        .iter()
+        .map(|word| {
+            let escaped = word
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        })
+        .collect()
+}
+
+/// Memories with any word of the query, those with the most of them first.
+/// `types` and `personality_id` narrow as in [`list_memories`].
 pub async fn search_memories(
     pool: &PgPool,
     tenant_id: &str,
     query: &str,
+    types: Option<&[&str]>,
+    personality_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<MemoryRow>, sqlx::Error> {
-    let pattern = format!("%{query}%");
     sqlx::query_as::<_, MemoryRow>(
-        "SELECT * FROM brain.memories WHERE tenant_id = $1 AND content ILIKE $2 ORDER BY importance DESC, created_at DESC LIMIT $3",
+        "SELECT * FROM brain.memories m
+         WHERE tenant_id = $1
+           AND content ILIKE ANY($2::text[])
+           AND ($3::text[] IS NULL OR type = ANY($3))
+           AND ($4::text IS NULL OR personality_id = $4 OR personality_id IS NULL)
+         ORDER BY (SELECT COUNT(*) FROM unnest($2::text[]) AS word WHERE m.content ILIKE word) DESC,
+                  importance DESC, updated_at DESC
+         LIMIT $5",
     )
     .bind(tenant_id)
-    .bind(&pattern)
+    .bind(like_patterns(query))
+    .bind(types)
+    .bind(personality_id)
     .bind(limit)
     .fetch_all(pool)
     .await
@@ -306,7 +304,8 @@ pub async fn insert_knowledge(
     .await
 }
 
-/// Query knowledge entries by topic substring.
+/// Knowledge with any word of the query in its topic or content, the entries
+/// with the most of them first.
 pub async fn query_knowledge(
     pool: &PgPool,
     tenant_id: &str,
@@ -314,27 +313,64 @@ pub async fn query_knowledge(
     personality_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<KnowledgeRow>, sqlx::Error> {
-    let pattern = format!("%{query}%");
-    if let Some(pid) = personality_id {
-        sqlx::query_as::<_, KnowledgeRow>(
-            "SELECT * FROM brain.knowledge WHERE tenant_id = $1 AND (topic ILIKE $2 OR content ILIKE $2) AND (personality_id = $3 OR personality_id IS NULL) ORDER BY confidence DESC LIMIT $4",
-        )
-        .bind(tenant_id)
-        .bind(&pattern)
-        .bind(pid)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-    } else {
-        sqlx::query_as::<_, KnowledgeRow>(
-            "SELECT * FROM brain.knowledge WHERE tenant_id = $1 AND (topic ILIKE $2 OR content ILIKE $2) ORDER BY confidence DESC LIMIT $3",
-        )
-        .bind(tenant_id)
-        .bind(&pattern)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-    }
+    sqlx::query_as::<_, KnowledgeRow>(
+        "SELECT * FROM brain.knowledge k
+         WHERE tenant_id = $1
+           AND (topic ILIKE ANY($2::text[]) OR content ILIKE ANY($2::text[]))
+           AND ($3::text IS NULL OR personality_id = $3 OR personality_id IS NULL)
+         ORDER BY (SELECT COUNT(*) FROM unnest($2::text[]) AS word
+                   WHERE k.topic ILIKE word OR k.content ILIKE word) DESC,
+                  confidence DESC, updated_at DESC
+         LIMIT $4",
+    )
+    .bind(tenant_id)
+    .bind(like_patterns(query))
+    .bind(personality_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Get a knowledge entry by ID.
+pub async fn get_knowledge(
+    pool: &PgPool,
+    id: &str,
+    tenant_id: &str,
+) -> Result<Option<KnowledgeRow>, sqlx::Error> {
+    sqlx::query_as::<_, KnowledgeRow>(
+        "SELECT * FROM brain.knowledge WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Change a knowledge entry; `None` leaves a field as it is. New content
+/// drops the embedding of the old one.
+pub async fn update_knowledge(
+    pool: &PgPool,
+    id: &str,
+    content: Option<&str>,
+    confidence: Option<f64>,
+    tenant_id: &str,
+) -> Result<Option<KnowledgeRow>, sqlx::Error> {
+    sqlx::query_as::<_, KnowledgeRow>(
+        "UPDATE brain.knowledge
+         SET content = COALESCE($1, content),
+             confidence = COALESCE($2, confidence),
+             embedding = CASE WHEN COALESCE($1, content) = content THEN embedding END,
+             updated_at = $3
+         WHERE id = $4 AND tenant_id = $5
+         RETURNING *",
+    )
+    .bind(content)
+    .bind(confidence)
+    .bind(now_ms())
+    .bind(id)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Delete a knowledge entry by ID.
@@ -473,58 +509,183 @@ pub async fn delete_document(pool: &PgPool, id: &str) -> Result<bool, sqlx::Erro
     Ok(deleted)
 }
 
-/// Get cognitive stats (memory count, knowledge count, average relevance).
+/// Memories and knowledge entries without an embedding.
+pub async fn count_unindexed(pool: &PgPool, tenant_id: &str) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM brain.memories WHERE tenant_id = $1 AND embedding IS NULL),
+                (SELECT COUNT(*) FROM brain.knowledge WHERE tenant_id = $1 AND embedding IS NULL)",
+    )
+    .bind(tenant_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// An entry to embed.
+#[derive(Debug, sqlx::FromRow)]
+pub struct UnindexedRow {
+    pub id: String,
+    pub content: String,
+    pub personality_id: Option<String>,
+}
+
+/// The next entries of a kind without an embedding, those after the id `after`.
+pub async fn list_unindexed(
+    pool: &PgPool,
+    tenant_id: &str,
+    kind: EntryKind,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<UnindexedRow>, sqlx::Error> {
+    let query = match kind {
+        EntryKind::Memory => sqlx::query_as::<_, UnindexedRow>(
+            "SELECT id, content, personality_id FROM brain.memories
+             WHERE tenant_id = $1 AND embedding IS NULL AND id > $2 ORDER BY id LIMIT $3",
+        ),
+        EntryKind::Knowledge => sqlx::query_as::<_, UnindexedRow>(
+            "SELECT id, content, personality_id FROM brain.knowledge
+             WHERE tenant_id = $1 AND embedding IS NULL AND id > $2 ORDER BY id LIMIT $3",
+        ),
+    };
+    query
+        .bind(tenant_id)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+}
+
+/// Delete the memories whose time is over, of every tenant; how many there were.
+pub async fn delete_expired_memories(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(
+        "DELETE FROM brain.memories
+         WHERE expires_at < (EXTRACT(epoch FROM now()) * 1000)::bigint",
+    )
+    .execute(pool)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
+/// What a hit of the search by meaning shows of an entry.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EntryText {
+    pub id: String,
+    pub content: String,
+    /// The type of a memory, the topic of a knowledge entry.
+    pub label: String,
+    pub source: String,
+}
+
+/// The entries `ids` of a kind, in no order. A memory that has expired, or an
+/// entry deleted since the search, is left out.
+pub async fn entry_texts(
+    pool: &PgPool,
+    tenant_id: &str,
+    kind: EntryKind,
+    ids: &[String],
+) -> Result<Vec<EntryText>, sqlx::Error> {
+    let query = match kind {
+        EntryKind::Memory => sqlx::query_as::<_, EntryText>(
+            "SELECT id, content, type AS label, source FROM brain.memories
+             WHERE tenant_id = $1 AND id = ANY($2)
+               AND (expires_at IS NULL OR expires_at > (EXTRACT(epoch FROM now()) * 1000)::bigint)",
+        ),
+        EntryKind::Knowledge => sqlx::query_as::<_, EntryText>(
+            "SELECT id, content, topic AS label, source FROM brain.knowledge
+             WHERE tenant_id = $1 AND id = ANY($2)",
+        ),
+    };
+    query.bind(tenant_id).bind(ids).fetch_all(pool).await
+}
+
+/// How much the brain holds, in the TS `BrainStats` shape. `personality_id`
+/// narrows to that personality's entries and the global ones.
+pub async fn get_stats(
+    pool: &PgPool,
+    tenant_id: &str,
+    personality_id: Option<&str>,
+) -> Result<serde_json::Value, sqlx::Error> {
+    let by_type: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT type, COUNT(*) FROM brain.memories
+         WHERE tenant_id = $1 AND ($2::text IS NULL OR personality_id = $2 OR personality_id IS NULL)
+         GROUP BY type",
+    )
+    .bind(tenant_id)
+    .bind(personality_id)
+    .fetch_all(pool)
+    .await?;
+    let (knowledge, skills): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM brain.knowledge
+                 WHERE tenant_id = $1
+                   AND ($2::text IS NULL OR personality_id = $2 OR personality_id IS NULL)),
+                (SELECT COUNT(*) FROM brain.skills)",
+    )
+    .bind(tenant_id)
+    .bind(personality_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(serde_json::json!({
+        "memories": {
+            "total": by_type.iter().map(|(_, count)| count).sum::<i64>(),
+            "byType": by_type.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
+        },
+        "knowledge": { "total": knowledge },
+        "skills": { "total": skills },
+    }))
+}
+
+/// How much the memories are used, in the TS `CognitiveStats` shape: the five
+/// most active by ACT-R activation, and the memories last recalled on each day
+/// of the past week. The schema keeps no accesses of documents and no links
+/// between memories, so there are none to report.
 pub async fn get_cognitive_stats(
     pool: &PgPool,
     tenant_id: &str,
-) -> Result<CognitiveStats, sqlx::Error> {
-    let memory_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM brain.memories WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-    let knowledge_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM brain.knowledge WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-    let avg_relevance: (Option<f64>,) =
-        sqlx::query_as("SELECT AVG(importance) FROM brain.memories WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-
-    Ok(CognitiveStats {
-        memory_count: memory_count.0,
-        knowledge_count: knowledge_count.0,
-        avg_relevance: avg_relevance.0.unwrap_or(0.0),
-    })
-}
-
-/// Get brain stats (memory and knowledge counts).
-pub async fn get_stats(pool: &PgPool, tenant_id: &str) -> Result<BrainStats, sqlx::Error> {
-    let memory_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM brain.memories WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-    let knowledge_count: (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM brain.knowledge WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-
-    Ok(BrainStats {
-        memories_total: memory_count.0,
-        knowledge_total: knowledge_count.0,
-    })
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrainStats {
-    pub memories_total: i64,
-    pub knowledge_total: i64,
+    personality_id: Option<&str>,
+) -> Result<serde_json::Value, sqlx::Error> {
+    const DAY_MS: i64 = 86_400_000;
+    let now = now_ms();
+    let top: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT id, ln(access_count + 1.0::float8)
+                    - 0.5 * ln(GREATEST(($3::bigint - last_accessed_at) / 86400000.0::float8, 0.1)
+                               / (access_count + 1)) AS activation
+         FROM brain.memories
+         WHERE tenant_id = $1 AND last_accessed_at IS NOT NULL
+           AND ($2::text IS NULL OR personality_id = $2 OR personality_id IS NULL)
+         ORDER BY activation DESC, id LIMIT 5",
+    )
+    .bind(tenant_id)
+    .bind(personality_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    let trend: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT to_char(to_timestamp(last_accessed_at / 1000) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+                COUNT(*)
+         FROM brain.memories
+         WHERE tenant_id = $1 AND last_accessed_at > $3
+           AND ($2::text IS NULL OR personality_id = $2 OR personality_id IS NULL)
+         GROUP BY day ORDER BY day",
+    )
+    .bind(tenant_id)
+    .bind(personality_id)
+    .bind(now - 7 * DAY_MS)
+    .fetch_all(pool)
+    .await?;
+    let top: Vec<_> = top
+        .into_iter()
+        .map(|(id, activation)| serde_json::json!({ "id": id, "activation": activation }))
+        .collect();
+    let trend: Vec<_> = trend
+        .into_iter()
+        .map(|(day, count)| serde_json::json!({ "day": day, "count": count }))
+        .collect();
+    Ok(serde_json::json!({
+        "topMemories": top,
+        "topDocuments": [],
+        "associationCount": 0,
+        "avgAssociationWeight": 0,
+        "accessTrend": trend,
+    }))
 }
 
 /// Touch a memory — increment access count and update last_accessed_at.
@@ -545,4 +706,30 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_question_is_looked_for_by_its_words() {
+        assert_eq!(
+            like_patterns("What is the name of my dog, Dog?"),
+            ["%name%", "%dog%"]
+        );
+        assert_eq!(
+            like_patterns("Где моя собака"),
+            ["%где%", "%моя%", "%собака%"]
+        );
+        assert_eq!(like_patterns("東京 が 好き"), ["%東京%", "%好き%"]);
+        let long: String = (0..100).map(|i| format!("word{i} ")).collect();
+        assert_eq!(like_patterns(&long).len(), MAX_KEYWORDS);
+    }
+
+    #[test]
+    fn a_query_without_words_is_looked_for_as_a_whole() {
+        assert_eq!(like_patterns(" 5% _\\ "), ["%5\\% \\_\\\\%"]);
+        assert_eq!(like_patterns(""), ["%%"]);
+    }
 }

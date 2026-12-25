@@ -1,33 +1,43 @@
-/**
- * E2E: Dashboard Navigation
- *
- * Tests sidebar navigation, page loading, and basic route accessibility.
- */
+/** Getting around: links, addresses, reload, back and forward. */
 
-import { test, expect } from '@playwright/test';
-import { loginViaUI, waitForDashboard } from './helpers';
+import { test, expect, title } from './helpers';
 
-test.describe('Dashboard navigation', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginViaUI(page);
-    await waitForDashboard(page);
-  });
+test('a page can be reloaded, and left and entered with back and forward', async ({
+  dashboard,
+}) => {
+  await dashboard.goto('/skills?tab=marketplace');
+  await expect(title(dashboard)).toHaveText('Catalog');
+  await dashboard.reload();
+  await expect(dashboard).toHaveURL(/\/skills\?tab=marketplace$/);
+  await expect(dashboard.getByText('YEOMAN Skills')).toBeVisible();
 
-  test('dashboard loads after login', async ({ page }) => {
-    // Main content area should exist
-    await expect(page.locator('main, [role="main"], .dashboard-content').first()).toBeVisible();
-  });
+  await dashboard.getByRole('link', { name: 'Connections', exact: true }).click();
+  await expect(title(dashboard)).toHaveText('Connections');
+  await dashboard.goBack();
+  await expect(title(dashboard)).toHaveText('Catalog');
+  await expect(dashboard).toHaveURL(/\/skills\?tab=marketplace$/);
+  await dashboard.goForward();
+  await expect(title(dashboard)).toHaveText('Connections');
+});
 
-  test('sidebar is visible', async ({ page }) => {
-    await expect(
-      page.locator('[data-testid="sidebar"], nav, [role="navigation"]').first()
-    ).toBeVisible();
-  });
+test('the tab that is open is in the address', async ({ dashboard }) => {
+  await dashboard.goto('/settings');
+  await dashboard.getByRole('button', { name: 'Roles', exact: true }).click();
+  await expect(dashboard).toHaveURL(/\/settings\?tab=roles$/);
+  await dashboard.reload();
+  await expect(dashboard.getByRole('button', { name: 'Add Custom Role' })).toBeVisible();
+});
 
-  test('navigating to a non-existent route stays in app', async ({ page }) => {
-    await page.goto('/this-does-not-exist');
-    // Should either redirect to login or show a not-found within the app shell
-    const url = page.url();
-    expect(url).toMatch(/\/(login|this-does-not-exist)?/);
-  });
+test('former addresses lead to where things are now', async ({ dashboard }) => {
+  for (const [former, now] of [
+    ['/', '/mission-control'],
+    ['/roles', '/settings?tab=roles'],
+    ['/marketplace', '/skills?tab=marketplace'],
+    ['/this-does-not-exist', '/mission-control'],
+  ]) {
+    await dashboard.goto(former);
+    await expect
+      .poll(() => new URL(dashboard.url()).pathname + new URL(dashboard.url()).search)
+      .toBe(now);
+  }
 });

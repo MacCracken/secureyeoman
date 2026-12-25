@@ -8,7 +8,7 @@
  * animation speed and palette.
  *
  * Usage:
- *   secureyeoman world [--url URL] [--fps N] [--size compact|normal|large] [--speed slow|normal|fast]
+ *   secureyeoman world [--url URL] [--token TOKEN] [--fps N] [--size compact|normal|large] [--speed slow|normal|fast]
  *
  * Key bindings:
  *   q / Ctrl+C   Quit
@@ -17,8 +17,15 @@
  */
 
 import * as readline from 'node:readline';
+import type { AuditEntry as AuditRecord, Task } from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractFlag, extractCommonFlags, apiCall } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+} from '../utils.js';
 
 // ── ANSI helpers ───────────────────────────────────────────────────────────────
 
@@ -812,11 +819,15 @@ class WorldRenderer {
           : `${A.red}●${A.reset}`;
 
     const n = this.agents.length;
-    const agentStr = `${A.dim}${n} agent${n !== 1 ? 's' : ''}${A.reset}`;
-    const divider = `${A.dim}${'─'.repeat(Math.max(0, w - 18))}${A.reset}`;
+    const agentStr = `${n} agent${n !== 1 ? 's' : ''}`;
+    const text = truncate(
+      this.serverStatus === 'ok' ? agentStr : `${agentStr}  ${this.serverStatus}`,
+      Math.max(1, w - 9)
+    );
+    const divider = '─'.repeat(Math.max(0, w - text.length - 9));
 
     this.write(moveTo(2, 1) + A.clearLine);
-    this.write(`  ${dot}  ${agentStr}  ${divider}`);
+    this.write(`  ${dot}  ${A.dim}${text}  ${divider}${A.reset}`);
   }
 
   private renderWorld(): void {
@@ -966,7 +977,7 @@ export const worldCommand: Command = {
   aliases: ['w'],
   description: 'ASCII animated agent world — watch your personalities come alive',
   usage:
-    'secureyeoman world [--url URL] [--fps N] [--size compact|normal|large] [--speed slow|normal|fast]',
+    'secureyeoman world [--url URL] [--token TOKEN] [--fps N] [--size compact|normal|large] [--speed slow|normal|fast]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -1007,23 +1018,25 @@ Key bindings:
   ↑ / ↓        Scroll activity log
 
 Options:
-      --url <url>               Server URL (default: http://127.0.0.1:3000)
-      --fps <n>                 Animation frames per second 1–16 (default: 4)
+      --url <url>                  Server URL (default: http://127.0.0.1:18789)
+      --token <token>              Auth token (default: SECUREYEOMAN_TOKEN)
+      --fps <n>                    Animation frames per second 1–16 (default: by mood)
       --size compact|normal|large  World size (default: normal)
-      --speed slow|normal|fast     Animation speed preset (overrides mood speed)
-  -h, --help                   Show this help
+      --speed slow|normal|fast     Animation speed preset (2, 4 or 8 frames per second)
+  -h, --help                       Show this help
 
 `);
       return 0;
     }
     argv = helpResult.rest;
 
-    if (!process.stdout.isTTY) {
+    // Without a keyboard nothing could end it.
+    if (!process.stdout.isTTY || !process.stdin.isTTY) {
       ctx.stderr.write('Error: world requires an interactive terminal (TTY).\n');
       return 1;
     }
 
-    const { baseUrl, rest: argv2 } = extractCommonFlags(argv);
+    const { baseUrl, token, rest: argv2 } = extractCommonFlags(argv);
     argv = argv2;
 
     const { value: fpsStr, rest: argv3 } = extractFlag(argv, 'fps');
@@ -1038,12 +1051,9 @@ Options:
       ? (sizeStr as WorldSize)
       : 'normal';
 
-    // Parsed but not applied yet: the render interval is fixed by --fps.
-    const _speedOverride: number | null =
-      speedStr === 'slow' ? 2 : speedStr === 'fast' ? 8 : speedStr === 'normal' ? 4 : null;
-
-    const fps = Math.min(16, Math.max(1, parseInt(fpsStr ?? '4', 10) || 4));
-    const frameMs = Math.floor(1000 / fps);
+    const speedFps = { slow: 2, normal: 4, fast: 8 }[speedStr ?? ''];
+    /** Frames per second that the user asked for; otherwise the mood sets them. */
+    const fixedFps = fpsStr ? Math.min(16, Math.max(1, parseInt(fpsStr, 10) || 4)) : speedFps;
 
     const out = process.stdout as NodeJS.WriteStream;
     const renderer = new WorldRenderer(out);
@@ -1051,7 +1061,7 @@ Options:
     // ── Alt screen + raw mode ───────────────────────────────────────────────
     out.write(A.altScreenOn + A.clear + A.home);
     readline.emitKeypressEvents(process.stdin);
-    if (process.stdin.isTTY) process.stdin.setRawMode(true);
+    process.stdin.setRawMode(true);
 
     let running = true;
 
@@ -1144,14 +1154,14 @@ Options:
 
     const fetchPersonalities = async (): Promise<void> => {
       try {
-        const res = await apiCall(baseUrl, '/api/v1/soul/personalities');
+        const res = await apiCall(baseUrl, '/api/v1/soul/personalities?limit=100', { token });
         if (res.ok) {
           const data = res.data as { personalities?: Personality[] };
           personalities = data.personalities ?? [];
           renderer.setServerStatus('ok');
           spawnAgents();
         } else {
-          renderer.setServerStatus('error');
+          renderer.setServerStatus(apiErrorMessage(res));
         }
       } catch {
         renderer.setServerStatus('unreachable');
@@ -1160,10 +1170,13 @@ Options:
 
     const fetchTasks = async (): Promise<void> => {
       try {
-        const res = await apiCall(baseUrl, '/api/v1/tasks?status=running&limit=20');
+        const res = await apiCall(baseUrl, '/api/v1/tasks?status=running&limit=100', { token });
         if (res.ok) {
-          const data = res.data as { tasks?: RunningTask[] };
-          tasks = data.tasks ?? [];
+          const data = res.data as { tasks: Task[] };
+          tasks = data.tasks.map((t) => ({
+            ...t,
+            personalityId: t.securityContext.personalityId,
+          }));
         }
       } catch {
         /* keep last known tasks */
@@ -1172,10 +1185,18 @@ Options:
 
     const fetchAudit = async (): Promise<void> => {
       try {
-        const res = await apiCall(baseUrl, '/api/v1/audit/entries?limit=10');
+        const res = await apiCall(baseUrl, '/api/v1/audit?limit=50', { token });
         if (!res.ok) return;
-        const data = res.data as { entries?: AuditEntry[] };
-        const entries = data.entries ?? [];
+        const data = res.data as { entries: AuditRecord[] };
+        const entries = data.entries.map((e): AuditEntry => {
+          const personalityId = e.metadata?.personalityId;
+          return {
+            id: e.id,
+            type: e.event,
+            actorId: typeof personalityId === 'string' ? personalityId : e.userId,
+            timestamp: e.timestamp,
+          };
+        });
         recentAuditEntries = entries;
         const now = Date.now();
 
@@ -1191,14 +1212,12 @@ Options:
             if (expiry > current) talkingUntil.set(e.actorId, expiry);
           }
 
-          // Trigger celebration on task completion
-          const action = (e.type ?? e.action ?? '').toLowerCase();
-          if (action.includes('task_completed') || action.includes('task_complete')) {
-            celebrationUntil = now + 3_000;
-          }
-
           if (seenAuditIds.has(e.id)) continue;
           seenAuditIds.add(e.id);
+
+          // Trigger celebration on task completion, once
+          const action = (e.type ?? e.action ?? '').toLowerCase();
+          if (age < 60_000 && action.includes('task_complete')) celebrationUntil = now + 3_000;
 
           const timeStr = fmtTime(ts);
           const actorName = personalities.find((p) => p.id === e.actorId)?.name;
@@ -1260,8 +1279,10 @@ Options:
     }, 10_000);
 
     // ── Animation loop ──────────────────────────────────────────────────────
-    const animLoop = setInterval(() => {
+    let animLoop: NodeJS.Timeout;
+    const animate = () => {
       if (!running) return;
+      let fps = fixedFps ?? 4;
       renderer.advanceTick();
       const cards = buildCards();
       renderer.setAgents(cards);
@@ -1273,14 +1294,8 @@ Options:
 
         // Mood drives animation speed unless user set --speed
         currentMood = computeMood(tasks, recentAuditEntries, celebrationUntil, now);
-        const _moodFps =
-          currentMood === 'celebration'
-            ? 8
-            : currentMood === 'busy'
-              ? 6
-              : currentMood === 'productive'
-                ? 4
-                : 2;
+        fps =
+          fixedFps ?? { celebration: 8, busy: 6, productive: 4, alert: 2, calm: 2 }[currentMood];
 
         const activeTask = tasks.find((t) => t.status === 'running');
         const activeTaskName = activeTask?.title ?? activeTask?.name ?? '';
@@ -1297,7 +1312,9 @@ Options:
       } else {
         renderer.render();
       }
-    }, frameMs);
+      animLoop = setTimeout(animate, 1000 / fps);
+    };
+    animate();
 
     // ── Resize handler ──────────────────────────────────────────────────────
     const onResize = () => {
@@ -1333,6 +1350,7 @@ Options:
       if (key.name === 'r') {
         Promise.all([fetchPersonalities(), fetchTasks(), fetchAudit()])
           .then(() => {
+            if (!running) return;
             const cards = buildCards();
             renderer.setAgents(cards);
             if (currentPlan) {
@@ -1405,13 +1423,13 @@ Options:
     });
 
     // ── Cleanup ─────────────────────────────────────────────────────────────
-    clearInterval(animLoop);
+    clearTimeout(animLoop!);
     clearInterval(taskPoll);
     clearInterval(auditPoll);
     clearInterval(personalityPoll);
     process.stdout.removeListener('resize', onResize);
     process.stdin.removeListener('keypress', onKeypress);
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.stdin.setRawMode(false);
     out.write(A.altScreenOff);
     process.stdin.pause();
 

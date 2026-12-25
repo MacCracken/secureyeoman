@@ -174,7 +174,7 @@ export class TwitterIntegration implements Integration {
           timestamp: tweet.created_at ? new Date(tweet.created_at).getTime() : Date.now(),
         };
 
-        void this.deps!.onMessage(unified);
+        await this.deps!.onMessage(unified);
       }
 
       if (tweets.length > 0) {

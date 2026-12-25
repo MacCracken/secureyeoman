@@ -10,6 +10,8 @@ import type { SecureLogger } from '../logging/logger.js';
 import type { AuthService } from './auth.js';
 import type { SsoStorage, IdentityProvider } from './sso-storage.js';
 import type { LoginResult } from './auth.js';
+import type { Role } from '@secureyeoman/shared';
+import type { ClientAuth, Configuration } from 'openid-client';
 import { SamlAdapter } from './saml-adapter.js';
 
 // openid-client is a lazy import so it doesn't break startup without the dep
@@ -19,6 +21,41 @@ async function getOidcClient(): Promise<typeof import('openid-client')> {
     oidcClient = await import('openid-client');
   }
   return oidcClient;
+}
+
+/** Basic authentication, the default of the standard, unless the provider takes only the other. */
+async function clientAuth(secret: string | null): Promise<ClientAuth> {
+  const oidc = await getOidcClient();
+  if (!secret) return oidc.None();
+  const basic = oidc.ClientSecretBasic(secret);
+  const post = oidc.ClientSecretPost(secret);
+  return (as, client, body, headers) => {
+    const methods = as.token_endpoint_auth_methods_supported;
+    const usePost =
+      methods?.includes('client_secret_post') && !methods.includes('client_secret_basic');
+    (usePost ? post : basic)(as, client, body, headers);
+  };
+}
+
+/**
+ * The roles a provider may give to everyone who signs in through it. Never `admin`: one setting
+ * must not hand the server to all users of an identity provider.
+ */
+export const SSO_DEFAULT_ROLES: readonly Role[] = ['viewer', 'operator', 'auditor', 'service'];
+
+/** How long the discovery document of a provider is used without asking again. */
+const DISCOVERY_TTL_MS = 60 * 60 * 1000;
+
+/** A sign-in that cannot start, for a reason the user may know. */
+export class SsoUnavailableError extends Error {}
+
+/** What the identity provider says about the user. */
+interface SsoIdentity {
+  subject: string;
+  email: string;
+  /** Whether the provider vouches that the address is the user's. */
+  emailVerified: boolean;
+  displayName: string;
 }
 
 export interface SsoManagerDeps {
@@ -32,6 +69,10 @@ export class SsoManager {
   private readonly authService: AuthService;
   private readonly logger: SecureLogger;
   private _samlAdapters = new Map<string, SamlAdapter>();
+  private readonly discovered = new Map<
+    string,
+    { config: Configuration; updatedAt: number; expiresAt: number }
+  >();
 
   constructor(deps: SsoManagerDeps) {
     this.storage = deps.storage;
@@ -51,8 +92,9 @@ export class SsoManager {
     workspaceId?: string
   ): Promise<string> {
     const provider = await this.storage.getIdentityProvider(providerId);
-    if (!provider) throw new Error(`Identity provider not found: ${providerId}`);
-    if (!provider.enabled) throw new Error(`Identity provider is disabled: ${providerId}`);
+    if (!provider) throw new SsoUnavailableError(`Identity provider not found: ${providerId}`);
+    if (!provider.enabled)
+      throw new SsoUnavailableError(`Identity provider is disabled: ${providerId}`);
 
     if (provider.type === 'saml') {
       const state = randomBytes(32).toString('hex');
@@ -61,6 +103,7 @@ export class SsoManager {
         providerId,
         redirectUri,
         codeVerifier: null,
+        nonce: null,
         workspaceId: workspaceId ?? null,
         expiresAt: Date.now() + 10 * 60 * 1000,
       });
@@ -70,9 +113,10 @@ export class SsoManager {
 
     // OIDC flow
     const oidc = await getOidcClient();
-    const issuer = await oidc.discovery(new URL(provider.issuerUrl!), provider.clientId!);
+    const issuer = await this.discover(provider);
 
     const state = randomBytes(32).toString('hex');
+    const nonce = oidc.randomNonce();
     const codeVerifier = oidc.randomPKCECodeVerifier();
     const codeChallenge = await oidc.calculatePKCECodeChallenge(codeVerifier);
 
@@ -81,6 +125,7 @@ export class SsoManager {
       providerId,
       redirectUri,
       codeVerifier,
+      nonce,
       workspaceId: workspaceId ?? null,
       expiresAt: Date.now() + 10 * 60 * 1000, // 10 minutes
     });
@@ -91,6 +136,7 @@ export class SsoManager {
       scope: provider.scopes,
       response_type: 'code',
       state,
+      nonce,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
     });
@@ -99,12 +145,10 @@ export class SsoManager {
   }
 
   /**
-   * Handle the OIDC callback: exchange code, fetch userinfo, provision user, issue tokens.
+   * Handle the OIDC callback: exchange the code, check the ID token (signature, issuer,
+   * audience, expiry and nonce), find or make the user, issue tokens.
    */
-  async handleCallback(
-    providerId: string,
-    callbackUrl: URL
-  ): Promise<{ result: LoginResult; redirectUri: string }> {
+  async handleCallback(providerId: string, callbackUrl: URL): Promise<LoginResult> {
     const state = callbackUrl.searchParams.get('state');
     if (!state) throw new Error('Missing state parameter in callback');
 
@@ -120,29 +164,40 @@ export class SsoManager {
 
     const provider = await this.storage.getIdentityProvider(providerId);
     if (!provider) throw new Error(`Identity provider not found: ${providerId}`);
+    if (!provider.enabled) throw new Error(`Identity provider is disabled: ${providerId}`);
 
     const oidc = await getOidcClient();
-    const issuer = await oidc.discovery(new URL(provider.issuerUrl!), provider.clientId!);
+    const issuer = await this.discover(provider);
 
-    const tokens = await oidc.authorizationCodeGrant(issuer, callbackUrl, {
+    // The address the provider was given at the start, not the one the request seems to have
+    // behind a proxy: the provider compares the two.
+    const currentUrl = new URL(storedState.redirectUri);
+    currentUrl.search = callbackUrl.search;
+
+    const tokens = await oidc.authorizationCodeGrant(issuer, currentUrl, {
       pkceCodeVerifier: storedState.codeVerifier ?? undefined,
       expectedState: state,
-      client_id: provider.clientId!,
-      client_secret: provider.clientSecret ?? undefined,
-    } as any);
+      expectedNonce: storedState.nonce ?? undefined,
+      idTokenExpected: true,
+    });
 
     const claims = tokens.claims();
     if (!claims) throw new Error('No claims in ID token');
 
     const externalSubject = claims.sub;
-    const email = String(claims.email ?? '');
-    const displayName = String(claims.name ?? claims.email ?? externalSubject);
-
-    const localUser = await this.provisionUser(provider, externalSubject, email, displayName);
+    const email = typeof claims.email === 'string' ? claims.email : '';
+    const localUser = await this.provisionUser(provider, {
+      subject: externalSubject,
+      email,
+      // Some providers send it as a string.
+      emailVerified: claims.email_verified === true || claims.email_verified === 'true',
+      displayName: typeof claims.name === 'string' ? claims.name : email || externalSubject,
+    });
 
     const result = await this.authService.createUserSession(
       localUser.userId,
-      localUser.role as import('@secureyeoman/shared').Role
+      localUser.role,
+      'oidc'
     );
 
     this.logger.info(
@@ -154,46 +209,99 @@ export class SsoManager {
       'SSO login successful'
     );
 
-    return { result, redirectUri: storedState.redirectUri };
+    return result;
   }
 
   // ── Private helpers ──────────────────────────────────────────────
 
-  private async provisionUser(
-    provider: IdentityProvider,
-    externalSubject: string,
-    email: string,
-    displayName: string
-  ): Promise<{ userId: string; role: string }> {
-    // Check for existing mapping
-    const existing = await this.storage.getMappingByExternalSubject(provider.id, externalSubject);
-    if (existing) {
-      await this.storage.updateMappingLastLogin(existing.id);
-      return { userId: existing.localUserId, role: provider.defaultRole };
+  /** The provider's endpoints and keys, with how this server authenticates to it. */
+  private async discover(provider: IdentityProvider): Promise<Configuration> {
+    const known = this.discovered.get(provider.id);
+    if (known?.updatedAt === provider.updatedAt && known.expiresAt > Date.now()) {
+      return known.config;
     }
 
-    // Check for existing user by email
-    let user = await this.authService.getUserByEmail(email);
+    const oidc = await getOidcClient();
+    const server = new URL(provider.issuerUrl!);
+    // Without this the library trusts the ID token because of the TLS connection it came over.
+    const execute = [oidc.enableNonRepudiationChecks];
+    if (server.protocol === 'http:') {
+      this.logger.warn(
+        { providerId: provider.id },
+        'The identity provider is reached without TLS: use an https issuer URL'
+      );
+      execute.push(oidc.allowInsecureRequests);
+    }
+    const config = await oidc.discovery(
+      server,
+      provider.clientId!,
+      undefined,
+      await clientAuth(provider.clientSecret),
+      { execute }
+    );
+    this.discovered.set(provider.id, {
+      config,
+      updatedAt: provider.updatedAt,
+      expiresAt: Date.now() + DISCOVERY_TTL_MS,
+    });
+    return config;
+  }
+
+  private async provisionUser(
+    provider: IdentityProvider,
+    identity: SsoIdentity
+  ): Promise<{ userId: string; role: Role }> {
+    const { subject, email, emailVerified, displayName } = identity;
+    let role = provider.defaultRole as Role;
+    if (!SSO_DEFAULT_ROLES.includes(role)) {
+      this.logger.warn(
+        { providerId: provider.id, defaultRole: role },
+        'The default role of the identity provider is not allowed: using viewer'
+      );
+      role = 'viewer';
+    }
+
+    // Check for existing mapping, unless its user has been deleted
+    const existing = await this.storage.getMappingByExternalSubject(provider.id, subject);
+    if (existing && (await this.authService.getUserById(existing.localUserId))) {
+      await this.storage.updateMappingLastLogin(existing.id);
+      return { userId: existing.localUserId, role };
+    }
+
+    // Check for existing user by email. Only an address that the provider vouches for: with
+    // any other one, whoever can type it into their profile there would get the account.
+    const address = emailVerified && email ? email : null;
+    let user = address ? await this.authService.getUserByEmail(address) : null;
+    if (user?.id === 'admin') {
+      throw new Error('The administrator signs in with the password');
+    }
 
     if (!user) {
       if (!provider.autoProvision) {
         throw new Error('User not found and auto-provisioning is disabled');
       }
-      user = await this.authService.createUser({ email, displayName, isAdmin: false });
+      user = await this.authService.createUser({
+        email: address ?? `${randomBytes(12).toString('hex')}@sso.invalid`,
+        displayName,
+        isAdmin: false,
+      });
     }
 
     // Create the IDP mapping
     await this.storage.createIdentityMapping({
       idpId: provider.id,
       localUserId: user.id,
-      externalSubject,
+      externalSubject: subject,
       attributes: { email, displayName },
     });
 
-    return { userId: user.id, role: provider.defaultRole };
+    return { userId: user.id, role };
   }
 
   // ── SAML helpers ─────────────────────────────────────────────────
+  //
+  // Not reachable: the routes answer 501, because the package that checks the signature of an
+  // assertion (node-saml) is not a dependency.
 
   async handleSamlCallback(
     providerId: string,
@@ -214,16 +322,18 @@ export class SsoManager {
     const adapter = this.getSamlAdapter(provider);
     const callback = await adapter.validateCallback(body);
 
-    const localUser = await this.provisionUser(
-      provider,
-      callback.nameId,
-      callback.attributes.email?.[0] ?? callback.nameId,
-      callback.attributes.displayName?.[0] ?? callback.nameId
-    );
+    const localUser = await this.provisionUser(provider, {
+      subject: callback.nameId,
+      email: callback.attributes.email?.[0] ?? callback.nameId,
+      emailVerified: false,
+      displayName: callback.attributes.displayName?.[0] ?? callback.nameId,
+    });
 
-    const roleToUse = (callback.role ??
-      provider.defaultRole) as import('@secureyeoman/shared').Role;
-    const result = await this.authService.createUserSession(localUser.userId, roleToUse);
+    const result = await this.authService.createUserSession(
+      localUser.userId,
+      (callback.role as Role | undefined) ?? localUser.role,
+      'saml'
+    );
 
     this.logger.info(
       {

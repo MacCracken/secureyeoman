@@ -1,0 +1,60 @@
+# Dockerfile.mcp — MCP service (packages/mcp) on Node
+#
+#   docker build -f docker/Dockerfile.mcp -t secureyeoman-mcp .
+#
+# The service signs in to the core at MCP_CORE_URL with MCP_CORE_API_KEY, which has to be
+# set to the same value on sy-core. docker-compose.yml shares a generated key instead.
+
+ARG NODE_IMAGE=node:26-alpine
+
+# ---- builder ----
+FROM ${NODE_IMAGE} AS builder
+
+WORKDIR /app
+
+# Copy workspace manifests for layer caching
+COPY .npmrc package.json package-lock.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/mcp/package.json packages/mcp/
+
+RUN npm ci --ignore-scripts --workspace=@secureyeoman/shared --workspace=@secureyeoman/mcp
+
+COPY tsconfig.json ./
+COPY packages/shared/ packages/shared/
+COPY packages/mcp/ packages/mcp/
+
+RUN npm run build --workspace=@secureyeoman/shared && \
+    npm run build --workspace=@secureyeoman/mcp
+
+# Leave only what the service needs at runtime
+RUN npm ci --ignore-scripts --omit=dev --workspace=@secureyeoman/shared --workspace=@secureyeoman/mcp
+
+# ---- runtime ----
+FROM ${NODE_IMAGE}
+
+LABEL org.opencontainers.image.source="https://github.com/MacCracken/secureyeoman"
+LABEL org.opencontainers.image.description="SecureYeoman MCP service"
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
+
+# git and ssh are used by the git and GitHub tools
+RUN apk add --no-cache tini git openssh-client
+
+WORKDIR /app
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages ./packages
+COPY --chmod=755 docker/entrypoint-mcp.sh /usr/local/bin/entrypoint-mcp.sh
+
+ENV NODE_ENV=production \
+    MCP_HOST=0.0.0.0 \
+    MCP_PORT=3001
+
+EXPOSE 3001
+
+USER node
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:3001/health | grep -q secureyeoman-mcp
+
+ENTRYPOINT ["tini", "--", "/usr/local/bin/entrypoint-mcp.sh"]
+CMD ["node", "packages/mcp/dist/cli.js"]

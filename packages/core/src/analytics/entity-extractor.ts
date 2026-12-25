@@ -30,6 +30,20 @@ interface ExtractResult {
   keyPhrases: { phrase: string; frequency: number }[];
 }
 
+/** The entries that have the given texts; one that a model left half empty is dropped. */
+function listOf<K extends string>(
+  list: unknown,
+  ...texts: K[]
+): (Record<K, string> & Record<string, unknown>)[] {
+  if (!Array.isArray(list)) return [];
+  return list.filter((entry) => texts.every((t) => entry && typeof entry[t] === 'string'));
+}
+
+/** A count as the tables keep it: a model may leave it out or answer with a text. */
+function atLeastOnce(count: unknown): number {
+  return Math.max(1, Math.round(Number(count)) || 1);
+}
+
 export class EntityExtractor {
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
 
@@ -48,9 +62,11 @@ export class EntityExtractor {
     for (const conv of unextracted) {
       try {
         const messages = await this.getConversationMessages(conv.id);
-        if (messages.length === 0) continue;
-
-        const result = await this.extractFromMessages(messages);
+        const result = messages.length > 0 ? await this.extractFromMessages(messages) : null;
+        // Before anything is written: the answer is paid for, and one that cannot be
+        // stored would be asked for again on every run.
+        await this.storage.markExtracted(conv);
+        if (!result) continue;
         const now = new Date().toISOString();
 
         await this.storage.upsertEntityBatch(
@@ -114,10 +130,17 @@ export class EntityExtractor {
     }
 
     try {
-      const parsed = JSON.parse(jsonMatch[0]) as ExtractResult;
+      const { entities, keyPhrases } = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
       return {
-        entities: Array.isArray(parsed.entities) ? parsed.entities : [],
-        keyPhrases: Array.isArray(parsed.keyPhrases) ? parsed.keyPhrases : [],
+        entities: listOf(entities, 'type', 'value').map((e) => ({
+          type: e.type,
+          value: e.value,
+          mentionCount: atLeastOnce(e.mentionCount),
+        })),
+        keyPhrases: listOf(keyPhrases, 'phrase').map((kp) => ({
+          phrase: kp.phrase,
+          frequency: atLeastOnce(kp.frequency),
+        })),
       };
     } catch {
       return { entities: [], keyPhrases: [] };

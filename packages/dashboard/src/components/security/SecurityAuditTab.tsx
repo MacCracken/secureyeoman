@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
   CheckCircle,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { fetchAuditEntries, exportAuditLog } from '../../api/client';
 import type { AuditEntry } from '../../types';
+import { ErrorNote } from '../common/ErrorNote';
 
 const LEVEL_ICONS = {
   info: { unreviewed: <Info className="w-4 h-4 text-info" />, border: 'border-l-info' },
@@ -55,6 +56,14 @@ function savePresets(presets: AuditFilterPreset[]) {
   localStorage.setItem(AUDIT_FILTER_PRESETS_KEY, JSON.stringify(presets));
 }
 
+/** The chosen days as Unix ms, both in local time. A bare date string would be read as UTC. */
+function dayRange({ from, to }: { from: string; to: string }): { from?: number; to?: number } {
+  return {
+    from: from ? new Date(`${from}T00:00:00`).getTime() : undefined,
+    to: to ? new Date(`${to}T23:59:59.999`).getTime() : undefined,
+  };
+}
+
 export function AuditLogTab({
   reviewed,
   onMarkReviewed,
@@ -62,7 +71,7 @@ export function AuditLogTab({
 }: {
   reviewed: Set<string>;
   onMarkReviewed: (ids: string[]) => void;
-  onMarkAllReviewed: () => void;
+  onMarkAllReviewed: () => Promise<void> | void;
 }) {
   const [filters, setFilters] = useState({ level: '', event: '', offset: 0, from: '', to: '' });
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -71,19 +80,19 @@ export function AuditLogTab({
   const [showSavePreset, setShowSavePreset] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<Error | null>(null);
   const limit = 20;
+  const markAllMutation = useMutation({ mutationFn: async () => onMarkAllReviewed() });
 
   const handleExport = useCallback(
     async (format: 'jsonl' | 'csv' | 'syslog') => {
       setExportOpen(false);
       setExporting(true);
+      setExportError(null);
       try {
-        const fromTs = filters.from ? new Date(filters.from).getTime() : undefined;
-        const toTs = filters.to ? new Date(filters.to + 'T23:59:59').getTime() : undefined;
         const blob = await exportAuditLog({
           format,
-          from: fromTs,
-          to: toTs,
+          ...dayRange(filters),
           level: filters.level ? [filters.level] : undefined,
           event: filters.event ? [filters.event] : undefined,
         });
@@ -96,8 +105,8 @@ export function AuditLogTab({
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-      } catch {
-        // silently ignore — user can retry
+      } catch (err) {
+        setExportError(err as Error);
       } finally {
         setExporting(false);
       }
@@ -105,17 +114,13 @@ export function AuditLogTab({
     [filters]
   );
 
-  const fromTs = filters.from ? new Date(filters.from).getTime() : undefined;
-  const toTs = filters.to ? new Date(filters.to + 'T23:59:59').getTime() : undefined;
-
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['audit-entries', filters],
     queryFn: () =>
       fetchAuditEntries({
         level: filters.level || undefined,
         event: filters.event || undefined,
-        from: fromTs,
-        to: toTs,
+        ...dayRange(filters),
         limit,
         offset: filters.offset,
       }),
@@ -163,8 +168,12 @@ export function AuditLogTab({
             </button>
           )}
           <button
-            onClick={onMarkAllReviewed}
-            className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
+            onClick={() => {
+              markAllMutation.mutate();
+            }}
+            disabled={markAllMutation.isPending}
+            title="Marks the 1000 newest entries"
+            className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 disabled:opacity-50"
           >
             <CheckCircle className="w-3 h-3" />
             Mark all reviewed
@@ -210,9 +219,13 @@ export function AuditLogTab({
         </div>
       </div>
 
+      <ErrorNote prefix="The audit log was not exported" error={exportError} />
+      <ErrorNote prefix="The entries were not marked" error={markAllMutation.error} />
+
       {/* Filters Row */}
       <div className="flex flex-wrap items-end gap-2">
         <select
+          aria-label="Level"
           value={filters.level}
           onChange={(e) => {
             setFilters({ ...filters, level: e.target.value, offset: 0 });
@@ -226,6 +239,7 @@ export function AuditLogTab({
           <option value="security">Security</option>
         </select>
         <select
+          aria-label="Event"
           value={filters.event}
           onChange={(e) => {
             setFilters({ ...filters, event: e.target.value, offset: 0 });
@@ -242,6 +256,9 @@ export function AuditLogTab({
           <option value="sandbox_violation">Sandbox Violation</option>
           <option value="config_change">Config Change</option>
           <option value="secret_access">Secret Access</option>
+          <option value="break_glass_activated">Emergency Access</option>
+          <option value="break_glass_activation_failed">Emergency Access Refused</option>
+          <option value="autonomy_emergency_stop">Emergency Stop</option>
           <option value="task_start">Task Start</option>
           <option value="task_complete">Task Complete</option>
           <option value="task_fail">Task Fail</option>
@@ -256,6 +273,7 @@ export function AuditLogTab({
             onChange={(e) => {
               setFilters({ ...filters, from: e.target.value, offset: 0 });
             }}
+            aria-label="From"
             className="bg-card border border-border rounded-lg px-2 py-2 text-sm"
           />
         </div>
@@ -267,6 +285,7 @@ export function AuditLogTab({
             onChange={(e) => {
               setFilters({ ...filters, to: e.target.value, offset: 0 });
             }}
+            aria-label="To"
             className="bg-card border border-border rounded-lg px-2 py-2 text-sm"
           />
         </div>
@@ -390,7 +409,9 @@ export function AuditLogTab({
         )}
       </div>
 
-      {isLoading ? (
+      {!data && error ? (
+        <ErrorNote prefix="The audit log could not be loaded" error={error} />
+      ) : isLoading ? (
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
@@ -563,6 +584,7 @@ export function AuditLogTab({
               setFilters({ ...filters, offset: Math.max(0, filters.offset - limit) });
             }}
             disabled={filters.offset <= 0}
+            aria-label="Previous page"
             className="btn btn-ghost"
           >
             <ChevronLeft className="w-4 h-4" />
@@ -575,6 +597,7 @@ export function AuditLogTab({
               setFilters({ ...filters, offset: filters.offset + limit });
             }}
             disabled={filters.offset + limit >= total}
+            aria-label="Next page"
             className="btn btn-ghost"
           >
             <ChevronRight className="w-4 h-4" />

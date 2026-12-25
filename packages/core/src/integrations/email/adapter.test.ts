@@ -315,6 +315,17 @@ describe('EmailIntegration – adapter.ts', () => {
       );
     });
 
+    it('sends an answer to the person, marked as automatic', async () => {
+      await adapter.init(makeConfig(), makeDeps());
+      await adapter.sendMessage('thread_abc', 'Hello', { to: 'ann@external.com', automated: true });
+      expect(mocks.mockSendMail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: 'ann@external.com',
+          headers: { 'Auto-Submitted': 'auto-replied' },
+        })
+      );
+    });
+
     it('throws when enableSend=false', async () => {
       await adapter.init(makeConfig({ enableSend: false }), makeDeps());
       await adapter.start();
@@ -530,6 +541,35 @@ describe('EmailIntegration – adapter.ts', () => {
           platform: 'email',
         })
       );
+    });
+
+    it('keeps a conversation in one chat, and recognises automatic mail', async () => {
+      const onMessage = vi.fn().mockResolvedValue(undefined);
+      const mail = (uid: number, messageId: string, inReplyTo: string, headers: string) => ({
+        uid,
+        envelope: { from: [{ address: 'ann@external.com' }], subject: 'Hi', messageId, inReplyTo },
+        source: Buffer.from(`${headers}\r\n\r\nHello`),
+      });
+      mocks.mockFetch.mockReturnValueOnce(
+        makeAsyncIterator([
+          mail(101, '<first@x>', '', 'Subject: Hi'),
+          // Her answer to our answer; the long header is folded
+          mail(102, '<third@x>', '<ours@y>', 'References: <first@x>\r\n <ours@y>'),
+          mail(103, '<away@x>', '<ours@y>', 'Auto-Submitted: auto-replied'),
+        ])
+      );
+      mocks.mockGetMailboxLock.mockResolvedValueOnce({ release: mocks.mockRelease });
+      await adapter.init(makeConfig(), makeDeps(onMessage));
+      await adapter.start();
+      mocks.mockOn.mock.calls.find(([evt]) => evt === 'exists')![1]({ count: 1 });
+      await vi.waitFor(() => {
+        expect(onMessage).toHaveBeenCalledTimes(3);
+      });
+
+      const [first, third, away] = onMessage.mock.calls.map(([m]) => m);
+      expect(third.chatId).toBe(first.chatId);
+      expect(third.metadata).toMatchObject({ references: '<first@x> <ours@y>', automated: false });
+      expect(away.metadata.automated).toBe(true);
     });
 
     it('skips messages with no envelope', async () => {

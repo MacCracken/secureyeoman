@@ -2,17 +2,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { createMetricsSnapshot } from '../test/mocks';
 
 // ── Mock lazy-loaded route components ────────────────────────────────
 
+// Shows the path it was reached at
+function Address({ page }: { page: string }) {
+  const { pathname, search } = useLocation();
+  return <div data-testid={page}>{pathname + search}</div>;
+}
+
 vi.mock('./MetricsPage', () => ({
-  MetricsPage: () => <div data-testid="metrics-page">MetricsPage</div>,
+  MetricsPage: () => <Address page="metrics-page" />,
 }));
 
 vi.mock('./SecurityPage', () => ({
-  SecurityPage: () => <div>SecurityPage</div>,
+  SecurityPage: () => <Address page="page" />,
 }));
 
 vi.mock('./TaskHistory', () => ({
@@ -32,19 +38,19 @@ vi.mock('./ChatPage', () => ({
 }));
 
 vi.mock('./SettingsPage', () => ({
-  SettingsPage: () => <div>SettingsPage</div>,
+  SettingsPage: () => <Address page="page" />,
 }));
 
 vi.mock('./SkillsPage', () => ({
-  SkillsPage: () => <div>SkillsPage</div>,
+  SkillsPage: () => <Address page="page" />,
 }));
 
 vi.mock('./ConnectionsPage', () => ({
-  ConnectionsPage: () => <div>ConnectionsPage</div>,
+  ConnectionsPage: () => <Address page="page" />,
 }));
 
 vi.mock('./AgentsPage', () => ({
-  AgentsPage: () => <div>AgentsPage</div>,
+  AgentsPage: () => <Address page="page" />,
 }));
 
 vi.mock('./ExperimentsPage', () => ({
@@ -163,23 +169,54 @@ describe('DashboardLayout routing', () => {
     });
   });
 
-  it('renders MetricsPage at /metrics', async () => {
-    renderAt('/metrics');
-    expect(await screen.findByTestId('metrics-page')).toBeInTheDocument();
+  it('renders MetricsPage at /mission-control', async () => {
+    renderAt('/mission-control');
+    expect(await screen.findByTestId('metrics-page')).toHaveTextContent('/mission-control');
   });
 
-  it('redirects / to /metrics', async () => {
+  it('redirects / to /mission-control', async () => {
     renderAt('/');
-    expect(await screen.findByTestId('metrics-page')).toBeInTheDocument();
+    expect(await screen.findByTestId('metrics-page')).toHaveTextContent('/mission-control');
   });
 
-  it('redirects unknown paths to /metrics', async () => {
+  it('redirects unknown paths to /mission-control', async () => {
     renderAt('/nonexistent-route');
-    expect(await screen.findByTestId('metrics-page')).toBeInTheDocument();
+    expect(await screen.findByTestId('metrics-page')).toHaveTextContent('/mission-control');
+  });
+
+  it('redirects the former path /metrics and keeps the tab', async () => {
+    renderAt('/metrics?tab=costs');
+    expect(await screen.findByTestId('metrics-page')).toHaveTextContent(
+      '/mission-control?tab=costs'
+    );
+  });
+
+  it('opens the cost tab at /costs', async () => {
+    renderAt('/costs');
+    expect(await screen.findByTestId('metrics-page')).toHaveTextContent(
+      '/mission-control?tab=costs'
+    );
+  });
+
+  // At the page's own address its entry in the sidebar is marked, and a reload finds the tab again.
+  it.each([
+    ['/reports', '/security?tab=reports-logs'],
+    ['/marketplace', '/skills?tab=marketplace'],
+    ['/mcp', '/connections?tab=mcp'],
+    ['/routing-rules', '/connections?tab=routing'],
+    ['/security-settings', '/settings?tab=security'],
+    ['/api-keys', '/settings?tab=keys'],
+    ['/roles', '/settings?tab=roles'],
+    ['/souls', '/settings?tab=souls'],
+    ['/a2a', '/agents?tab=a2a'],
+    ['/multimodal', '/agents?tab=multimodal'],
+  ])('leads from %s to %s', async (path, address) => {
+    renderAt(path);
+    expect(await screen.findByTestId('page')).toHaveTextContent(address);
   });
 
   it('renders the sidebar', async () => {
-    renderAt('/metrics');
+    renderAt('/mission-control');
     expect(await screen.findByTestId('sidebar')).toBeInTheDocument();
   });
 

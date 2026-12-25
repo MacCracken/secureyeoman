@@ -6,10 +6,18 @@
  * Supports Block Kit button actions, modal dialogs, and Workflow Builder steps.
  */
 
-import { App, WorkflowStep } from '@slack/bolt';
+import { App } from '@slack/bolt';
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { Integration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
+import { errorToString } from '../../utils/errors.js';
+import { senderStanding } from '../inbound-policy.js';
+
+/**
+ * The chat of workflow steps that name no channel. The colon keeps it apart from
+ * every channel name, which Slack accepts in place of an ID.
+ */
+const CHAT_WITHOUT_CHANNEL = 'workflow:friday_process';
 
 export class SlackIntegration implements Integration {
   readonly platform: Platform = 'slack';
@@ -73,13 +81,16 @@ export class SlackIntegration implements Integration {
         metadata: {
           threadTs: msg.thread_ts,
           channelType: msg.channel_type,
+          // Other apps write in channels too
+          isBot: Boolean(msg.bot_id),
         },
         timestamp: parseFloat(msg.ts) * 1000,
       };
 
-      // Vision processing for image attachments
+      // Vision processing for image attachments. It costs money, so only for the senders in
+      // the settings.
       const mmManager = this.deps?.multimodalManager;
-      if (mmManager) {
+      if (mmManager && senderStanding(config, unified).trusted) {
         for (const att of unified.attachments ?? []) {
           if (att.mimeType?.startsWith('image/') && att.url) {
             try {
@@ -100,7 +111,7 @@ export class SlackIntegration implements Integration {
         }
       }
 
-      void this.deps!.onMessage(unified);
+      this.receive(unified);
     });
 
     // Listen for app_mention events (when bot is @mentioned)
@@ -120,11 +131,12 @@ export class SlackIntegration implements Integration {
         metadata: {
           isMention: true,
           threadTs: event.thread_ts,
+          isBot: Boolean((event as { bot_id?: string }).bot_id),
         },
         timestamp: parseFloat(event.ts) * 1000,
       };
 
-      void this.deps!.onMessage(unified);
+      this.receive(unified);
     });
 
     // Block Kit action handler (matches all action IDs via regex)
@@ -154,7 +166,7 @@ export class SlackIntegration implements Integration {
         timestamp: Date.now(),
       };
 
-      void this.deps!.onMessage(unified);
+      this.receive(unified);
     });
 
     // Slash command: /friday
@@ -179,7 +191,7 @@ export class SlackIntegration implements Integration {
         timestamp: Date.now(),
       };
 
-      void this.deps!.onMessage(unified);
+      this.receive(unified);
     });
 
     // Slash command: /friday-status
@@ -233,7 +245,8 @@ export class SlackIntegration implements Integration {
         direction: 'inbound',
         senderId: String(user?.id ?? ''),
         senderName: String(user?.name ?? 'Unknown'),
-        chatId: String((body as any).view?.root_view_id ?? ''),
+        // A dialog belongs to no channel; to a user id Slack delivers a direct message
+        chatId: String(user?.id ?? ''),
         text: taskText,
         attachments: [],
         platformMessageId: view.id,
@@ -244,66 +257,49 @@ export class SlackIntegration implements Integration {
         timestamp: Date.now(),
       };
 
-      void this.deps!.onMessage(unified);
+      this.receive(unified);
     });
 
-    // Workflow step: friday_process
-    const ws = new WorkflowStep('friday_process', {
-      edit: async ({ ack, step: _step, configure }) => {
-        await ack();
-        await configure({
-          blocks: [
-            {
-              type: 'input',
-              block_id: 'task_block',
-              element: {
-                type: 'plain_text_input',
-                action_id: 'task_input',
-                placeholder: { type: 'plain_text', text: 'Task to process...' },
-              },
-              label: { type: 'plain_text', text: 'Task' },
-            },
-          ],
-        });
-      },
-      save: async ({ ack, step: _step, view, update }) => {
-        await ack();
-        const taskText = (view.state.values as any)?.task_block?.task_input?.value ?? '';
-        await update({ inputs: { task: { value: taskText } }, outputs: [] });
-      },
-      execute: async ({ step, complete, fail }) => {
-        const taskText = String((step.inputs as any)?.task?.value ?? '');
+    // Workflow Builder step: friday_process. Its inputs are declared by the function
+    // of the same name in the Slack app's manifest: `task`, and `channel` (of type
+    // slack#/types/channel_id) if the answer is wanted there.
+    this.app.function('friday_process', async ({ inputs, complete, fail }) => {
+      const taskText = String(inputs.task ?? '');
 
-        const unified: UnifiedMessage = {
-          id: `sl_wf_${Date.now()}`,
-          integrationId: config.id,
-          platform: 'slack',
-          direction: 'inbound',
-          senderId: 'workflow',
-          senderName: 'Workflow',
-          chatId: 'workflow',
-          text: taskText,
-          attachments: [],
-          platformMessageId: `wf_${Date.now()}`,
-          metadata: {
-            isWorkflowStep: true,
-            workflowStepId: 'friday_process',
-          },
-          timestamp: Date.now(),
-        };
+      const unified: UnifiedMessage = {
+        id: `sl_wf_${Date.now()}`,
+        integrationId: config.id,
+        platform: 'slack',
+        direction: 'inbound',
+        senderId: 'workflow',
+        senderName: 'Workflow',
+        chatId: inputs.channel ? String(inputs.channel) : CHAT_WITHOUT_CHANNEL,
+        text: taskText,
+        attachments: [],
+        platformMessageId: `wf_${Date.now()}`,
+        metadata: {
+          isWorkflowStep: true,
+          workflowStepId: 'friday_process',
+        },
+        timestamp: Date.now(),
+      };
 
-        try {
-          await this.deps!.onMessage(unified);
-          await complete({ outputs: {} });
-        } catch (err) {
-          await fail({ error: { message: err instanceof Error ? err.message : String(err) } });
-        }
-      },
+      try {
+        await this.deps!.onMessage(unified);
+        await complete({ outputs: {} });
+      } catch (err) {
+        await fail({ error: err instanceof Error ? err.message : String(err) });
+      }
     });
-
-    this.app.step(ws);
 
     this.logger?.info('Slack integration initialized');
+  }
+
+  /** Slack waits for no answer. Unhandled, a failure here would end the process. */
+  private receive(message: UnifiedMessage): void {
+    this.deps!.onMessage(message).catch((err: unknown) => {
+      this.logger?.error({ error: errorToString(err) }, 'onMessage handler failed');
+    });
   }
 
   async start(): Promise<void> {
@@ -328,6 +324,8 @@ export class SlackIntegration implements Integration {
     metadata?: Record<string, unknown>
   ): Promise<string> {
     if (!this.app) throw new Error('Integration not initialized');
+    // Nowhere to post it; the manager keeps it with the messages of this chat.
+    if (chatId === CHAT_WITHOUT_CHANNEL) return '';
 
     const threadTs = metadata?.threadTs as string | undefined;
     const blocks = metadata?.blocks as any[] | undefined;

@@ -1,0 +1,490 @@
+# The sy-core `crypto` surface (src/crypto.cyr) against known answers, then the sealing of the
+# server's key files (src/tee.cyr and crypto_key_* / crypto_server_key).
+#
+# Vectors: the Rust module's own tests (crates/sy-core/src/crypto/mod.rs), RFC 1321 (MD5),
+# RFC 4231 (HMAC), RFC 5869 (HKDF), RFC 7748 §6.1 (X25519, as in x25519-dalek's tests), RFC
+# 8032 §7.1 (Ed25519) and NIST GCM cases 13-15. Values not printed in those documents were
+# computed with Python hashlib / OpenSSL, never with the code under test.
+#
+# The key files are written under build/. SY_SEAL_KEY is read once per process, so its cases run this
+# program again with an environment of their own.
+
+include "src/httpd.cyr"
+include "src/tee.cyr"
+include "src/crypto.cyr"
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+fn unhex(h): Str { var n = strlen(h) / 2; var b = alloc(n + 1); hex_decode_into(h, n * 2, b); return str_new(b, n); }
+fn rep(byte, n): Str { var b = alloc(n + 1); memset(b, byte, n); return str_new(b, n); }
+# n bytes counting up from `from`, step `step`, mod 256.
+fn ramp(from, step, n): Str {
+    var b = alloc(n + 1);
+    var i = 0;
+    while (i < n) { store8(b + i, (from + i * step) & 255); i = i + 1; }
+    return str_new(b, n);
+}
+fn same(a: Str, b: Str): i64 { return str_eq(a, b); }
+fn is_text(got: Str, want, name): i64 { return assert(str_eq_cstr(got, want), name); }
+fn is_bytes(got: Str, want_hex, name): i64 {
+    return assert_streq(hex_encode(str_data(got), str_len(got)), want_hex, name);
+}
+fn flip(s: Str, at): Str {
+    var c = str_clone(s);
+    store8(str_data(c) + at, load8(str_data(c) + at) ^ 0xFF);
+    return c;
+}
+# `s` and one zero byte more.
+fn longer(s: Str): Str { return str_cat(s, rep(0, 1)); }
+# Is this Result an Err with the text `want`?
+fn is_refused(t, v, want, name): i64 {
+    if (is_ok(t) == 1) { return assert(false, name); }
+    return is_text(v, want, name);
+}
+
+fn test_hashes(): i64 {
+    test_group("sha256");
+    is_text(crypto_sha256(S("")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "empty");
+    is_text(crypto_sha256(S("hello")), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "hello");
+    is_text(crypto_sha256(ramp(0, 1, 256)), "40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
+      "every byte value, NUL included");
+    is_text(crypto_sha256(rep(0xAB, 1000000)), "89b23e99c97486cdcff191fd81b9162fe856549bae1048f4887de1e4f0fa8d96",
+      "1,000,000 bytes");
+
+    test_group("md5");
+    is_text(crypto_md5(S("")), "d41d8cd98f00b204e9800998ecf8427e", "empty");
+    is_text(crypto_md5(S("a")), "0cc175b9c0f1b6a831c399e269772661", "RFC 1321: a");
+    is_text(crypto_md5(S("abc")), "900150983cd24fb0d6963f7d28e17f72", "RFC 1321: abc");
+    is_text(crypto_md5(S("message digest")), "f96b697d7cb7938d525a2f31aaf161d0", "RFC 1321: message digest");
+    is_text(crypto_md5(S("abcdefghijklmnopqrstuvwxyz")), "c3fcd3d76192e4007dfb496cca67e13b", "RFC 1321: alphabet");
+    is_text(crypto_md5(S("12345678901234567890123456789012345678901234567890123456789012345678901234567890")),
+      "57edf4a22be3c955ac49da2e2107b67a", "RFC 1321: 80 digits");
+    is_text(crypto_md5(S("hello")), "5d41402abc4b2a76b9719d911017c592", "hello");
+    # Padding boundaries: the length field fits the last block up to 55 bytes, not from 56.
+    is_text(crypto_md5(ramp(3, 7, 55)), "52c0e574e1198de5fe3f8f11440dcb1b", "55 bytes");
+    is_text(crypto_md5(ramp(3, 7, 56)), "46c9907fc908ee68b1e7b8e71286a518", "56 bytes");
+    is_text(crypto_md5(ramp(3, 7, 63)), "a62f6d59e837867693f042f5b8f5a236", "63 bytes");
+    is_text(crypto_md5(ramp(3, 7, 64)), "7160b8fb5e9e4023d549c3971fbaeead", "64 bytes");
+    is_text(crypto_md5(ramp(3, 7, 65)), "70bd662e7aefbda85a0f7244167b7897", "65 bytes");
+    is_text(crypto_md5(ramp(3, 7, 119)), "e84905d4214f4d1ca56c2cdcc152b143", "119 bytes");
+    is_text(crypto_md5(ramp(3, 7, 120)), "e3eb5a6c8669ea01a8c185b8abc8a5dc", "120 bytes");
+    is_text(crypto_md5(ramp(3, 7, 1000)), "10046f077f2082ac19676b8079f1cb1a", "1000 bytes");
+    return 0;
+}
+
+fn test_hmac_and_compare(): i64 {
+    test_group("hmac_sha256");
+    is_text(crypto_hmac_sha256(S("hello"), S("secret")),
+      "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b", "hello / secret");
+    is_text(crypto_hmac_sha256(S("data"), S("")), "e528c4d99e6177f5841f712a143b90843299a4aa181a06501422d9ca862bd2a5",
+      "empty key");
+    is_text(crypto_hmac_sha256(S(""), S("key")), "5d5d139563c95b5967b9bd9a8c9b233a9dedb45072794cd232dc1b74832607d0",
+      "empty data");
+    is_text(crypto_hmac_sha256(S("Test Using Larger Than Block-Size Key - Hash Key First"), rep(0xAA, 131)),
+      "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", "RFC 4231 case 6: key over a block");
+
+    test_group("secure_compare");
+    assert_eq(crypto_secure_compare(S("hello"), S("hello")), 1, "equal");
+    assert_eq(crypto_secure_compare(S("hello"), S("world")), 0, "different");
+    assert_eq(crypto_secure_compare(S("hello"), S("hell")), 0, "a prefix");
+    assert_eq(crypto_secure_compare(S("hell"), S("hello")), 0, "a prefix, given first");
+    assert_eq(crypto_secure_compare(S(""), S("a")), 0, "empty against a byte");
+    assert_eq(crypto_secure_compare(S("aaaa"), S("aaab")), 0, "last byte differs");
+    assert_eq(crypto_secure_compare(S(""), S("")), 1, "both empty");
+    assert_eq(crypto_secure_compare(rep(0, 1), rep(1, 1)), 0, "0x00 against 0x01");
+    assert_eq(crypto_secure_compare(unhex("610062"), unhex("610063")), 0, "differs after a NUL");
+    return 0;
+}
+
+fn test_aes(): i64 {
+    test_group("aes_256_gcm");
+    var zk = rep(0, 32);
+    var ziv = rep(0, 12);
+    var t, v = crypto_aes_256_gcm_encrypt(S(""), zk, ziv);
+    assert_eq(is_ok(t), 1, "case 13 encrypts");
+    is_bytes(v, "530f8afbc74536b9a963b4f1c4cb738b", "NIST case 13: no plaintext, tag only");
+    t, v = crypto_aes_256_gcm_encrypt(rep(0, 16), zk, ziv);
+    is_bytes(v, "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919", "NIST case 14: one zero block");
+
+    var k = unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308");
+    var iv = unhex("cafebabefacedbaddecaf888");
+    var pt = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255");
+    t, v = crypto_aes_256_gcm_encrypt(pt, k, iv);
+    is_bytes(v,
+      "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015adb094dac5d93471bdec1a502270e3cc6c", "NIST case 15: four blocks");
+    var ct15 = v;
+    t, v = crypto_aes_256_gcm_decrypt(ct15, k, iv);
+    assert_eq(is_ok(t), 1, "case 15 decrypts");
+    assert(same(v, pt), "case 15 plaintext");
+
+    t, v = crypto_aes_256_gcm_encrypt(S("sensitive data for SecureYeoman"), k, iv);
+    var ct = v;
+    is_bytes(ct, "f8799da608a6129434065a07f11044818def05dccfb242613e8df7efc20535db4f5ab160cb025eea0aabaf08da1d75",
+      "OpenSSL agrees on a 31-byte message");
+    t, v = crypto_aes_256_gcm_decrypt(ct, k, iv);
+    is_text(v, "sensitive data for SecureYeoman", "and it round-trips");
+    t, v = crypto_aes_256_gcm_encrypt(S(""), k, iv);
+    var empty_ct = v;
+    t, v = crypto_aes_256_gcm_decrypt(empty_ct, k, iv);
+    assert_eq(is_ok(t), 1, "empty plaintext round-trips");
+    assert_eq(str_len(v), 0, "to zero bytes");
+
+    t, v = crypto_aes_256_gcm_decrypt(flip(ct, 0), k, iv);
+    assert_eq(is_err_result(t), 1, "tampered ciphertext refused");
+    is_text(v, "AES-256-GCM decryption failed: aead::Error", "with Rust's message");
+    t, v = crypto_aes_256_gcm_decrypt(flip(ct, str_len(ct) - 1), k, iv);
+    assert_eq(is_err_result(t), 1, "tampered tag refused");
+    t, v = crypto_aes_256_gcm_decrypt(ct, flip(k, 31), iv);
+    assert_eq(is_err_result(t), 1, "wrong key refused");
+    t, v = crypto_aes_256_gcm_decrypt(ct, k, flip(iv, 0));
+    assert_eq(is_err_result(t), 1, "wrong IV refused");
+    t, v = crypto_aes_256_gcm_decrypt(rep(0, 15), k, iv);
+    assert_eq(is_err_result(t), 1, "shorter than a tag refused");
+
+    t, v = crypto_aes_256_gcm_encrypt(S("data"), rep(0, 16), ziv);
+    is_text(v, "AES-256-GCM key must be 32 bytes, got 16", "16-byte key: encrypt");
+    t, v = crypto_aes_256_gcm_encrypt(S("data"), zk, rep(0, 8));
+    is_text(v, "AES-256-GCM IV must be 12 bytes, got 8", "8-byte IV: encrypt");
+    t, v = crypto_aes_256_gcm_encrypt(S("data"), longer(zk), ziv);
+    is_refused(t, v, "AES-256-GCM key must be 32 bytes, got 33", "33-byte key: encrypt");
+    t, v = crypto_aes_256_gcm_encrypt(S("data"), zk, longer(ziv));
+    is_refused(t, v, "AES-256-GCM IV must be 12 bytes, got 13", "13-byte IV: encrypt");
+    t, v = crypto_aes_256_gcm_decrypt(ct, longer(k), iv);
+    is_refused(t, v, "AES-256-GCM key must be 32 bytes, got 33", "33-byte key: decrypt");
+    t, v = crypto_aes_256_gcm_decrypt(rep(0, 32), rep(0, 31), ziv);
+    is_text(v, "AES-256-GCM key must be 32 bytes, got 31", "31-byte key: decrypt");
+    t, v = crypto_aes_256_gcm_decrypt(rep(0, 32), zk, S(""));
+    is_text(v, "AES-256-GCM IV must be 12 bytes, got 0", "no IV: decrypt");
+    t, v = crypto_aes_256_gcm_decrypt(rep(0, 32), zk, rep(0, 11));
+    is_text(v, "AES-256-GCM IV must be 12 bytes, got 11", "11-byte IV: decrypt");
+    t, v = crypto_aes_256_gcm_decrypt(rep(0, 32), zk, rep(0, 13));
+    is_text(v, "AES-256-GCM IV must be 12 bytes, got 13", "13-byte IV: decrypt");
+    return 0;
+}
+
+fn test_x25519(): i64 {
+    test_group("x25519");
+    var a = unhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    var apub = unhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+    var b = unhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+    var bpub = unhex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    var t, v = crypto_x25519_diffie_hellman(a, bpub);
+    assert_eq(is_ok(t), 1, "alice derives");
+    is_bytes(v, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "RFC 7748 §6.1: alice's secret");
+    t, v = crypto_x25519_diffie_hellman(b, apub);
+    is_bytes(v, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "RFC 7748 §6.1: bob's secret");
+
+    var sk1, pk1 = crypto_x25519_keypair();
+    var sk2, pk2 = crypto_x25519_keypair();
+    assert_eq(str_len(sk1), 32, "private key length");
+    assert_eq(str_len(pk1), 32, "public key length");
+    assert_eq(same(sk1, sk2), 0, "two private keys differ");
+    assert_eq(same(pk1, pk2), 0, "two public keys differ");
+    var t1, s1 = crypto_x25519_diffie_hellman(sk1, pk2);
+    var t2, s2 = crypto_x25519_diffie_hellman(sk2, pk1);
+    assert(same(s1, s2), "generated keys agree on a secret");
+    # The public half belongs to the private half: base point times the private key.
+    var t3, s3 = crypto_x25519_diffie_hellman(sk1,
+      unhex("0900000000000000000000000000000000000000000000000000000000000000"));
+    assert(same(s3, pk1), "public key is the private key times 9");
+
+    t, v = crypto_x25519_diffie_hellman(rep(0, 16), rep(0, 32));
+    is_text(v, "X25519 private key must be 32 bytes, got 16", "16-byte private key");
+    t, v = crypto_x25519_diffie_hellman(rep(0, 32), rep(0, 16));
+    is_text(v, "X25519 public key must be 32 bytes, got 16", "16-byte public key");
+    t, v = crypto_x25519_diffie_hellman(longer(a), bpub);
+    is_refused(t, v, "X25519 private key must be 32 bytes, got 33", "33-byte private key");
+    t, v = crypto_x25519_diffie_hellman(a, longer(bpub));
+    is_refused(t, v, "X25519 public key must be 32 bytes, got 33", "33-byte public key");
+    t, v = crypto_x25519_diffie_hellman(a, rep(0, 32));
+    assert_eq(is_err_result(t), 1, "small-order public key refused");
+    return 0;
+}
+
+fn test_ed25519(): i64 {
+    test_group("ed25519");
+    # RFC 8032 §7.1 TEST 2.
+    var sk = unhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    var pk = unhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+    var t, v = crypto_ed25519_sign(unhex("72"), sk);
+    is_bytes(v,
+      "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", "RFC 8032 test 2 signature");
+    t, v = crypto_ed25519_verify(unhex("72"), v, pk);
+    assert_eq(is_ok(t), 1, "test 2 verifies without error");
+    assert_eq(v, 1, "test 2 is valid");
+    t, v = crypto_ed25519_sign(S("sign me please"), sk);
+    var sig = v;
+    is_bytes(sig,
+      "b93fc613d03fc1a23344f111c16b8c3119ae917ecf6bef03601960ec481e6b0a19e6a007f4ab1e3df0805694b5bba62f8a5a5ce48a95e850a7eea0b6810ff10d", "OpenSSL agrees on another message");
+    t, v = crypto_ed25519_sign(S(""), sk);
+    is_bytes(v,
+      "30cfcc460a3e51b55ac3e7daf88dbbde2f66c76b1b8e6fe424568f222d25940563360b9c527840b6b7d784a5a13fa383661a0db2734ab5e66eacedd150af6603", "and on the empty one");
+    t, v = crypto_ed25519_verify(S("wrong message"), sig, pk);
+    assert_eq(is_ok(t), 1, "a wrong message is an answer, not an error");
+    assert_eq(v, 0, "wrong message is invalid");
+    t, v = crypto_ed25519_verify(S("sign me please"), flip(sig, 40), pk);
+    assert_eq(v, 0, "tampered signature is invalid");
+
+    var gsk, gpk = crypto_ed25519_keypair();
+    assert_eq(str_len(gsk), 32, "private key length");
+    assert_eq(str_len(gpk), 32, "public key length");
+    var ts, gs = crypto_ed25519_sign(S("test"), gsk);
+    assert_eq(str_len(gs), 64, "signature length");
+    t, v = crypto_ed25519_verify(S("test"), gs, gpk);
+    assert_eq(v, 1, "a generated pair signs and verifies");
+    t, v = crypto_ed25519_verify(S("test"), gs, pk);
+    assert_eq(v, 0, "another key's signature is invalid");
+
+    t, v = crypto_ed25519_sign(S("test"), rep(0, 16));
+    is_text(v, "Ed25519 private key must be 32 bytes, got 16", "16-byte private key");
+    t, v = crypto_ed25519_verify(S("test"), rep(0, 32), pk);
+    is_text(v, "Ed25519 signature must be 64 bytes, got 32", "32-byte signature");
+    t, v = crypto_ed25519_verify(S("test"), sig, rep(0, 16));
+    is_text(v, "Ed25519 public key must be 32 bytes, got 16", "16-byte public key");
+    t, v = crypto_ed25519_sign(S("test"), longer(sk));
+    is_refused(t, v, "Ed25519 private key must be 32 bytes, got 33", "33-byte private key");
+    t, v = crypto_ed25519_verify(S("sign me please"), longer(sig), pk);
+    is_refused(t, v, "Ed25519 signature must be 64 bytes, got 65", "65-byte signature");
+    t, v = crypto_ed25519_verify(S("sign me please"), sig, longer(pk));
+    is_refused(t, v, "Ed25519 public key must be 32 bytes, got 33", "33-byte public key");
+    # y = 2 is on no curve point.
+    t, v = crypto_ed25519_verify(S("test"), sig,
+      unhex("0200000000000000000000000000000000000000000000000000000000000000"));
+    assert_eq(is_err_result(t), 1, "a public key off the curve is an error");
+    # The identity point as the key: R = the base point and S = 1 then satisfy S*B = R + h*A for every
+    # message. The Rust answers "valid".
+    t, v = crypto_ed25519_verify(S("forged0"),
+      unhex("58666666666666666666666666666666666666666666666666666666666666660100000000000000000000000000000000000000000000000000000000000000"),
+      unhex("0100000000000000000000000000000000000000000000000000000000000000"));
+    assert_eq(is_ok(t), 1, "a small-order public key is an answer, not an error");
+    assert_eq(v, 0, "a signature anyone can write under it is invalid");
+    return 0;
+}
+
+fn test_hkdf_and_random(): i64 {
+    test_group("hkdf_sha256");
+    var ikm = rep(0x0b, 22);
+    var t, v = crypto_hkdf_sha256(ikm, unhex("000102030405060708090a0b0c"), unhex("f0f1f2f3f4f5f6f7f8f9"), 42);
+    is_bytes(v, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+      "RFC 5869 case 1");
+    t, v = crypto_hkdf_sha256(ramp(0, 1, 80), ramp(0x60, 1, 80), ramp(0xb0, 1, 80), 82);
+    is_bytes(v,
+      "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87", "RFC 5869 case 2: long inputs");
+    t, v = crypto_hkdf_sha256(ikm, S(""), S(""), 42);
+    is_bytes(v, "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+      "RFC 5869 case 3: no salt, no info");
+    t, v = crypto_hkdf_sha256(ikm, S("salt"), S("info"), 8160);
+    assert_eq(is_ok(t), 1, "8160 bytes is allowed");
+    is_text(crypto_sha256(v), "9c6e937f58cce71b34ec33765c5e886fbc2c0da7f8d5b05edc01f2a8a7da396c",
+      "and right to the last block");
+    t, v = crypto_hkdf_sha256(ikm, S("salt"), S("info"), 8161);
+    assert_eq(is_err_result(t), 1, "8161 bytes is refused");
+    is_text(v, "HKDF expand failed: invalid number of blocks, too large output", "with Rust's message");
+    var used = alloc_used();
+    t, v = crypto_hkdf_sha256(ikm, S("salt"), S("info"), 8161);
+    var t2, v2 = crypto_hkdf_sha256(ikm, S("salt"), S("info"), 3000000000);
+    assert_lt(alloc_used() - used, 1024, "a refused length takes no buffer");
+    is_refused(t2, v2, "HKDF expand failed: invalid number of blocks, too large output", "3,000,000,000 bytes");
+    t, v = crypto_hkdf_sha256(ikm, S("salt"), S("info"), 0);
+    assert_eq(is_ok(t), 1, "zero bytes is allowed");
+    assert_eq(str_len(v), 0, "and empty");
+    t, v = crypto_hkdf_sha256(ikm, S("salt"), S("info"), 0 - 1);
+    assert_eq(is_err_result(t), 1, "a negative length is refused");
+
+    test_group("random_bytes");
+    assert_eq(str_len(crypto_random_bytes(16)), 16, "16 bytes");
+    assert_eq(str_len(crypto_random_bytes(0)), 0, "none");
+    var r1 = crypto_random_bytes(32);
+    var r2 = crypto_random_bytes(32);
+    assert_eq(same(r1, r2), 0, "two draws differ");
+    assert_eq(same(r1, rep(0, 32)), 0, "not all zero");
+    return 0;
+}
+
+# ── sealing and the key files ──
+
+fn seal_under(key: Str): i64 { g_tee_kek = str_data(key); return 0; }
+# tee_unseal's plaintext, or 0.
+fn opened(blob: Str): Str {
+    var pt = tee_unseal(str_data(blob), str_len(blob));
+    if (pt == 0) { return 0; }
+    return str_new(pt, str_len(blob) - 28);
+}
+fn opens_to(blob: Str, want: Str): i64 {
+    var pt = opened(blob);
+    if (pt == 0) { return 0; }
+    return same(pt, want);
+}
+fn sealed(pt: Str): Str { return str_new(tee_seal(str_data(pt), str_len(pt)), str_len(pt) + 28); }
+
+fn test_sealing(): i64 {
+    test_group("tee_seal");
+    aes_gcm_global_init();
+    seal_under(rep(0, 32));
+    # NIST case 14, laid out as IV | ciphertext | tag.
+    var known = unhex("000000000000000000000000cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919");
+    assert(opens_to(known, rep(0, 16)), "opens a blob sealed elsewhere");
+
+    var pt = ramp(0, 3, 32);
+    var a = sealed(pt);
+    var b = sealed(pt);
+    assert(opens_to(a, pt), "opens again");
+    assert(opens_to(b, pt), "a second time too");
+    assert_eq(same(str_sub(a, 0, 12), str_sub(b, 0, 12)), 0, "two seals take two IVs");
+    assert_eq(same(str_sub(a, 12, 32), str_sub(b, 12, 32)), 0, "and give two ciphertexts");
+    assert_eq(opened(flip(a, 0)), 0, "tampered IV refused");
+    assert_eq(opened(flip(a, 12)), 0, "tampered ciphertext refused");
+    assert_eq(opened(flip(a, 59)), 0, "tampered tag refused");
+    assert_eq(opened(str_sub(a, 0, 27)), 0, "shorter than an IV and a tag refused");
+    seal_under(rep(1, 32));
+    assert_eq(opened(a), 0, "another key does not open it");
+    return 0;
+}
+
+var KEY_FILE = "build/crypto-test.key";
+var KEY_DIR = "build/crypto-test-dir.key";
+
+fn put_file(data: Str): i64 {
+    sys_unlink(KEY_FILE);
+    return file_write_all(KEY_FILE, str_data(data), str_len(data));
+}
+fn file_bytes(): Str {
+    var n = 0;
+    var p = file_read_whole(KEY_FILE, &n);
+    if (p == 0) { return S("no file"); }
+    return str_new(p, n);
+}
+fn file_mode(): i64 {
+    var st[STAT_BUFSZ];
+    if (sys_stat(KEY_FILE, &st) < 0) { return 0 - 1; }
+    return load32(&st + STAT_MODE) & 511;
+}
+# Loads a 32-byte key from a file that holds `data`: crypto_key_load's answer, or 99 when it is refused
+# but the destination was written.
+fn loads(data: Str): i64 {
+    put_file(data);
+    var dst = rep(0xEE, 32);
+    var rc = crypto_key_load(KEY_FILE, str_data(dst), 32);
+    if ((rc != 1) && (same(dst, rep(0xEE, 32)) == 0)) { return 99; }
+    return rc;
+}
+
+fn test_key_files(): i64 {
+    test_group("crypto_key_save and crypto_key_load");
+    sys_mkdir("build", 493);
+    sys_mkdir(KEY_DIR, 493);
+    sys_unlink(KEY_FILE);
+    seal_under(rep(1, 32));
+    var key = ramp(5, 11, 32);
+    var dst = rep(0, 32);
+    assert_eq(crypto_key_load(KEY_FILE, str_data(dst), 32), 0, "no file");
+    assert_eq(crypto_key_save(KEY_FILE, str_data(key), 32), 1, "saved");
+    assert_eq(file_mode(), 384, "readable by its owner only (0600)");
+    var blob = file_bytes();
+    assert_eq(str_len(blob), 60, "IV, key and tag");
+    assert(opens_to(blob, key), "the file is the sealed key");
+    assert_eq(crypto_key_load(KEY_FILE, str_data(dst), 32), 1, "loads");
+    assert(same(dst, key), "the same key");
+    assert_eq(crypto_key_save(KEY_FILE, str_data(rep(7, 32)), 32), 0, "an existing file is not replaced");
+    assert(same(file_bytes(), blob), "and keeps its bytes");
+    assert_eq(crypto_key_save("build/no-such-dir/x.key", str_data(key), 32), 0, "nowhere to write");
+
+    assert_eq(loads(blob), 1, "a copy of the file loads");
+    assert_eq(loads(str_sub(blob, 0, 59)), 0 - 1, "59 bytes");
+    assert_eq(loads(longer(blob)), 0 - 1, "61 bytes");
+    assert_eq(loads(S("")), 0 - 1, "an empty file");
+    assert_eq(loads(key), 0 - 1, "a key that is not sealed");
+    assert_eq(loads(flip(blob, 20)), 0 - 1, "a tampered file");
+    # Correctly sealed, but not 32 bytes.
+    assert_eq(loads(sealed(ramp(0, 1, 16))), 0 - 1, "a sealed 16-byte key");
+    assert_eq(loads(sealed(ramp(0, 1, 33))), 0 - 1, "a sealed 33-byte key");
+    assert_eq(crypto_key_load(KEY_DIR, str_data(dst), 32), 0 - 2, "a directory: cannot be read");
+    seal_under(rep(2, 32));
+    assert_eq(loads(blob), 0 - 1, "sealed under another key");
+
+    test_group("crypto_server_key");
+    sys_unlink(KEY_FILE);
+    var made = rep(0, 32);
+    assert_eq(crypto_server_key(KEY_FILE, str_data(made), 32), 1, "makes a key when there is none");
+    assert_eq(file_mode(), 384, "in a private file");
+    assert_eq(same(made, rep(0, 32)), 0, "not all zero");
+    assert_eq(sys_chmod(KEY_FILE, 420), 0, "chmod 0644");
+    blob = file_bytes();
+    assert_eq(crypto_server_key(KEY_FILE, str_data(dst), 32), 1, "uses the key that is there");
+    assert(same(dst, made), "the same key");
+    assert(same(file_bytes(), blob), "from the same file");
+    assert_eq(file_mode(), 384, "which is private again");
+    sys_unlink(KEY_FILE);
+    crypto_server_key(KEY_FILE, str_data(dst), 32);
+    assert_eq(same(dst, made), 0, "another file, another key");
+
+    seal_under(rep(1, 32));
+    blob = file_bytes();
+    assert_eq(crypto_server_key(KEY_FILE, str_data(dst), 32), 0, "sealed under another key: refused");
+    assert(same(file_bytes(), blob), "and left as it was");
+    put_file(str_sub(blob, 0, 59));
+    assert_eq(crypto_server_key(KEY_FILE, str_data(dst), 32), 0, "cut short: refused");
+    assert(same(file_bytes(), str_sub(blob, 0, 59)), "and left as it was");
+    put_file(S(""));
+    assert_eq(crypto_server_key(KEY_FILE, str_data(dst), 32), 0, "empty: refused");
+    assert_eq(str_len(file_bytes()), 0, "and left empty");
+    assert_eq(crypto_server_key(KEY_DIR, str_data(dst), 32), 0, "a directory: refused");
+    assert_eq(crypto_server_key("build/no-such-dir/x.key", str_data(dst), 32), 0, "cannot be stored: refused");
+    sys_unlink(KEY_FILE);
+    sys_rmdir(KEY_DIR);
+    return 0;
+}
+
+enum SealKey { SEAL_REFUSED = 10; SEAL_ENV = 11; SEAL_DEV = 12; SEAL_OTHER = 13; }
+
+# tee_init in this process: what it made of SY_SEAL_KEY, given the key it should derive.
+fn seal_key_answer(want_hex): i64 {
+    if (tee_init() == 0) { return SEAL_REFUSED; }
+    if (streq(hex_encode(g_tee_kek, 32), want_hex) == 0) { return SEAL_OTHER; }
+    if (g_tee_dev == 1) { return SEAL_DEV; }
+    return SEAL_ENV;
+}
+# The same in a new process whose whole environment is `env`.
+fn seal_key(env, want_hex, want, name): i64 {
+    var args = vec_new();
+    vec_push(args, "/proc/self/exe");
+    vec_push(args, "seal-key");
+    vec_push(args, want_hex);
+    var vars = vec_new();
+    vec_push(vars, env);
+    return assert_eq(exec_env(args, vars), want, name);
+}
+
+fn test_seal_key(): i64 {
+    test_group("SY_SEAL_KEY");
+    # HKDF-SHA256 of the value, as Python computes it.
+    seal_key("SY_SEAL_KEY=0123456789abcdef0123456789abcdef",
+      "33429775bbda57eb5751104070ac82fb7da4b9bc880be27ed9e380333c6050f6", SEAL_ENV, "32 bytes");
+    seal_key("SY_SEAL_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "c36df438d5cc71efd4bc44c1445cf43edb5806851c3e57dd9a480a0a076350c7", SEAL_ENV, "64 hex digits");
+    seal_key("SY_SEAL_KEY=0123456789abcdef0123456789abcde", "", SEAL_REFUSED, "31 bytes: refused");
+    seal_key("SY_SEAL_KEY=z", "", SEAL_REFUSED, "one byte: refused");
+    var dev = "c22a5d2fa031ae0144a9d2dd47c25d884eba96481c68fc48eff8559b0b103784";
+    seal_key("SY_SEAL_KEY=", dev, SEAL_DEV, "empty: the dev key");
+    seal_key("OTHER=1", dev, SEAL_DEV, "unset: the dev key");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    args_init();
+    if (argc() == 3) { return seal_key_answer(argv(2)); }
+    test_hashes();
+    test_hmac_and_compare();
+    test_aes();
+    test_x25519();
+    test_ed25519();
+    test_hkdf_and_random();
+    test_sealing();
+    test_key_files();
+    test_seal_key();
+    return assert_summary();
+}
+
+var failed = main();
+if (failed > 255) { failed = 255; }
+sys_exit_group(failed);

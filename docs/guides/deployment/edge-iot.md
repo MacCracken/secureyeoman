@@ -9,7 +9,7 @@ Deploy SecureYeoman to edge and IoT devices with `secureyeoman-edge` — a stati
 ### Install script (recommended)
 
 ```bash
-curl -fsSL https://get.secureyeoman.dev | bash -s -- --edge
+curl -fsSL https://secureyeoman.ai/install | bash -s -- --edge
 ```
 
 This downloads the correct binary for your architecture (currently linux-x64) and places it in `/usr/local/bin/`.
@@ -29,38 +29,40 @@ Cross-compilation for arm64/armv7/riscv64 will return in a follow-up; the native
 
 ## Configuration
 
-Configuration is handled through environment variables and CLI flags. CLI flags take precedence.
+Configuration is handled through environment variables and CLI flags. Port, host and log level are read from the environment only when the binary runs without a subcommand; `secureyeoman-edge start` takes them from its flags.
 
 | Env Var | CLI Flag | Default | Description |
 |---------|----------|---------|-------------|
 | `SECUREYEOMAN_EDGE_PORT` | `--port` | `18891` | Listen port |
 | `SECUREYEOMAN_EDGE_HOST` | `--host` | `0.0.0.0` | Bind address |
 | `SECUREYEOMAN_EDGE_LOG_LEVEL` | `--log-level` | `info` | Log level (debug/info/warn/error) |
-| `SECUREYEOMAN_EDGE_PARENT_URL` | `--parent-url` | — | Parent instance URL |
+| `SECUREYEOMAN_PARENT_URL` | `--parent` | — | Parent instance URL |
 | `SECUREYEOMAN_EDGE_API_TOKEN` | — | — | Bearer token for auth (required) |
-| `SECUREYEOMAN_EDGE_REGISTRATION_TOKEN` | `--registration-token` | — | Token for A2A registration |
+| `SECUREYEOMAN_EDGE_TOKEN` | `--token` (`register` only) | — | API key (`sck_…`) or login token of the parent, for registration and heartbeats |
+| `SECUREYEOMAN_EDGE_URL` | — | — | Address at which the parent reaches the node, when that is not where it listens (container, NAT, TLS proxy) |
 
-LLM and messaging providers auto-configure from standard env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_HOST`, `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, etc.).
+LLM and messaging providers auto-configure from standard env vars (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_URL`, `SLACK_WEBHOOK_URL`, `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, etc.).
 
 ---
 
 ## Quick Start
 
 ```bash
-export SECUREYEOMAN_EDGE_API_TOKEN="your-secret-token"
+# Keep this token: every call to the node's API needs it
+export SECUREYEOMAN_EDGE_API_TOKEN="$(openssl rand -hex 32)"
 
 # Start the edge node
-secureyeoman-edge start --port 18891 --parent-url https://hub.example.com
+secureyeoman-edge start --port 18891 --parent https://hub.example.com
 
 # In another terminal, verify it's running
-curl -H "Authorization: Bearer your-secret-token" http://localhost:18891/health
+curl http://localhost:18891/health
 ```
 
 ---
 
 ## A2A Registration
 
-Edge nodes participate in SecureYeoman's Agent-to-Agent network as peers with heartbeat and trust levels.
+An edge node registers with a parent instance as a peer of its Agent-to-Agent network.
 
 ### Register with a parent instance
 
@@ -70,13 +72,16 @@ secureyeoman-edge register \
   --token "token-from-parent"
 ```
 
-> **0.5.5:** the Rust server does not serve the registration endpoint yet (`POST /api/v1/a2a/peers/local`), so registration with a Rust parent fails and is logged as such; the node keeps running standalone.
+The token is an API key of the parent with the role `operator` or higher, or any role with the permission `agents:write`. A node that was started with a parent registers by itself, and tries again every minute until the parent answers. It keeps running without its parent. What the parent does depends on the server:
 
-On first connection, the edge node pins the parent's TLS certificate using TOFU (Trust On First Use). The SHA-256 hash is stored in `parent-cert-pin.hex` and enforced on all subsequent requests.
+- **`sy-core`** (newer than 0.5.5) adds the node to its fleet. A node that listens on all interfaces is registered under the address it called from. The node then sends a heartbeat every minute with the same key, and `lastHeartbeat` in the fleet shows when it was last heard from. A node that falls silent is not marked as offline.
+- **The TypeScript gateway** takes only nodes on its own machine, and no heartbeats. Start the node with `--host 127.0.0.1`, or set `SECUREYEOMAN_EDGE_URL=http://127.0.0.1:18891`.
+
+Set `SECUREYEOMAN_EDGE_URL` too if the parent cannot reach the node at the address it called from, or if the node listens on a loopback address and the parent runs on another machine: without it, such a node does not register.
 
 ### Trust levels
 
-Peers progress through trust levels: `unknown` -> `discovered` -> `registered` -> `verified`. Only `registered` and `verified` peers can delegate tasks.
+A peer is `untrusted`, `verified` or `trusted`. A node that registers at `sy-core` stays `untrusted` until an administrator changes that (`PUT /api/v1/a2a/peers/<id>/trust`). The level is a mark for the administrator: peers do not carry out tasks for each other yet.
 
 ### mDNS discovery
 
@@ -142,13 +147,13 @@ The node auto-detects CPU, GPU (NVIDIA/AMD/Intel), memory, architecture, and OS.
 
 ## Fleet Management
 
-The dashboard provides a fleet overview panel at **Infrastructure -> Fleet**.
+`sy-core` lists the nodes that registered, with their hardware, version and tags. The dashboard has no page for them yet.
 
-- **Overview cards:** total nodes, online, offline, GPU-equipped
-- **Sortable table:** status, hostname, architecture, memory, GPU, tags, last seen
-- **Auto-refresh:** every 30 seconds via TanStack Query
+```bash
+curl https://hub.example.com/api/v1/edge/nodes -H "Authorization: Bearer $ADMIN_TOKEN"
+```
 
-The parent instance aggregates metrics and capabilities from all registered edge nodes.
+A TypeScript gateway knows its nodes as peers (`GET /api/v1/a2a/peers`). Its fleet has only the nodes that were entered with `POST /api/v1/edge/nodes/register`.
 
 ---
 
@@ -162,7 +167,7 @@ Not implemented yet. With a parent configured, the node asks it hourly whether a
 
 - **Auth is mandatory.** Set `SECUREYEOMAN_EDGE_API_TOKEN` before starting; without it every endpoint but `/health` and the Prometheus metrics answers 503, unless `SY_EDGE_DEV_MODE=true` explicitly allows unauthenticated access on a trusted network. Tokens are compared in constant time.
 - **Rate limiting:** 100 requests/second per peer address with bursts up to 200, applied before authentication. At most 10,000 addresses are tracked; past that, idle entries are dropped and new addresses wait.
-- **TOFU certificate pinning** prevents MITM after first connection to the parent. Delete `parent-cert-pin.hex` to re-pin if you rotate certificates.
+- **The parent's certificate is not pinned.** The node writes a `parent-cert-pin.hex` and logs a pin, but it is made from the parent's URL and never checked. An `https://` parent is verified like any other site, so give it a certificate that the node's system trusts; over `http://` the token can be read on the way.
 - **Command execution:** see [Sandboxed Command Execution](#sandboxed-command-execution) — an allowlist of read-only tools, argument policies for the ones that could change the system, no inherited environment, and a non-dumpable node process.
 - **Secret redaction:** Messaging target URLs and tokens are never returned in API responses or errors.
 - **Error sanitization:** Internal error details are stripped from HTTP responses to prevent information leakage.
@@ -172,3 +177,5 @@ Not implemented yet. With a parent configured, the node asks it hourly whether a
 ## Legacy TypeScript Edge Runtime
 
 A TypeScript `EdgeRuntime` still lives at `packages/core/src/edge/` from the Node-based era, but it is **not** the shipping edge for 0.5.0+ — the Rust `sy-edge` binary (this page's subject) replaces it. The TS runtime is retained only for the few TS packages that still import it during the migration and will be removed once the last caller is ported.
+
+`secureyeoman edge start` runs it. It answers `/health`, its capabilities and heartbeats, needs no database, and refuses tasks with `501`. It registers with `SECUREYEOMAN_PARENT_URL` using `SECUREYEOMAN_EDGE_TOKEN`; a TypeScript gateway on another machine needs `SECUREYEOMAN_EDGE_URL`, an address with a host name at which it reaches the node.

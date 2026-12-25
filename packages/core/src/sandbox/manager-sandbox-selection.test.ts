@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SandboxManager } from './manager.js';
 import type { SandboxManagerConfig } from './manager.js';
+import { WasmSandbox } from './wasm-sandbox.js';
 
 function makeConfig(overrides: Partial<SandboxManagerConfig> = {}): SandboxManagerConfig {
   return {
@@ -65,12 +66,11 @@ describe('SandboxManager — selection & configuration', () => {
       expect(result.length).toBeGreaterThan(0);
     });
 
-    it('includes wasm as always available', () => {
+    it('names what is missing for every technology that is not available', () => {
       const mgr = new SandboxManager(makeConfig(), { logger: noopLogger });
-      const result = mgr.probeCapabilities();
-      const wasm = result.find((t) => t.technology === 'wasm');
-      expect(wasm).toBeTruthy();
-      expect(wasm!.available).toBe(true);
+      for (const status of mgr.probeCapabilities()) {
+        expect(status.available).toBe(status.missingPrerequisites.length === 0);
+      }
     });
 
     it('sorts by strength descending', () => {
@@ -109,10 +109,10 @@ describe('SandboxManager — selection & configuration', () => {
       expect(health.lastChecked).toBeDefined();
     });
 
-    it('returns healthy for WasmSandbox', async () => {
+    it('returns healthy for WasmSandbox where its module is installed', async () => {
       const mgr = new SandboxManager(makeConfig({ technology: 'wasm' }), { logger: noopLogger });
       const health = await mgr.healthCheck();
-      expect(health.healthy).toBe(true);
+      expect(health.healthy).toBe(new WasmSandbox().isAvailable());
       expect(health.technology).toBe('WasmSandbox');
     });
 
@@ -151,7 +151,7 @@ describe('SandboxManager — selection & configuration', () => {
     it('includes strength score', () => {
       const mgr = new SandboxManager(makeConfig({ technology: 'wasm' }), { logger: noopLogger });
       const status = mgr.getStatus();
-      expect(status.strength).toBeGreaterThan(0);
+      expect(status.strength).toBe(new WasmSandbox().isAvailable() ? 40 : 0);
     });
 
     it('returns 0 strength for noop', () => {

@@ -2,8 +2,38 @@
  * Web Tools — unit tests for URL validation, SSRF blocking, output truncation, and rate limiting.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import * as http from 'node:http';
+import * as net from 'node:net';
+import type { AddressInfo } from 'node:net';
+
+/** Names that DNS sends somewhere else than their look suggests. */
+const dnsRecords = vi.hoisted(() => new Map<string, string>());
+vi.mock('node:dns', async (importOriginal) => {
+  const dns = await importOriginal<typeof import('node:dns')>();
+  const lookup = (name: string, options: { all?: boolean }, done: (...a: unknown[]) => void) => {
+    const address = dnsRecords.get(name);
+    if (!address) return done(Object.assign(new Error(`ENOTFOUND ${name}`), { code: 'ENOTFOUND' }));
+    const family = address.includes(':') ? 6 : 4;
+    return options.all ? done(null, [{ address, family }]) : done(null, address, family);
+  };
+  return { ...dns, lookup };
+});
+// Pages are loaded with undici's fetch: a stub of the global one stands in for it.
+vi.mock('undici', async (importOriginal) => {
+  const undici = await importOriginal<typeof import('undici')>();
+  return {
+    ...undici,
+    fetch: (...args: Parameters<typeof undici.fetch>) =>
+      vi.isMockFunction(globalThis.fetch)
+        ? (globalThis.fetch as unknown as typeof undici.fetch)(...args)
+        : undici.fetch(...args),
+  };
+});
+
 import {
+  isBlockedAddress,
+  publicLookup,
   validateUrl,
   WebRateLimiter,
   truncateOutput,
@@ -78,6 +108,8 @@ describe('validateUrl', () => {
   // SSRF blocking
   it('blocks localhost', () => {
     expect(() => validateUrl('http://localhost/admin', config)).toThrow('Hostname blocked');
+    expect(() => validateUrl('http://localhost./admin', config)).toThrow('Hostname blocked');
+    expect(() => validateUrl('http://app.localhost/admin', config)).toThrow('Hostname blocked');
   });
 
   it('blocks 127.0.0.1', () => {
@@ -128,6 +160,32 @@ describe('validateUrl', () => {
     expect(validateUrl('http://100.128.0.1/', config).hostname).toBe('100.128.0.1');
     // Public names that merely start with the same letters are untouched.
     expect(validateUrl('https://fdic.gov/', config).hostname).toBe('fdic.gov');
+  });
+
+  it('judges an address by its value in every form, and a name only as a name', () => {
+    for (const address of [
+      '::ffff:127.0.0.1',
+      '::ffff:a9fe:a9fe',
+      '64:ff9b::a9fe:a9fe', // 169.254.169.254 behind a NAT64 gateway
+      '64:ff9b::7f00:1',
+      'fe80::1%eth0',
+      'fec0::1',
+      'ff02::1',
+      '192.0.0.192',
+      '224.0.0.1',
+      '255.255.255.255',
+      '2130706433',
+      '0x7f000001',
+    ]) {
+      expect(isBlockedAddress(address), address).toBe(true);
+    }
+    for (const address of ['8.8.8.8', '223.255.255.254', '64:ff9b::808:808', '2606:4700::1111']) {
+      expect(isBlockedAddress(address), address).toBe(false);
+    }
+    expect(() => validateUrl('http://[64:ff9b::a9fe:a9fe]/', config)).toThrow('IP address blocked');
+    for (const name of ['10.example.com', '127.example.com', '247.example']) {
+      expect(validateUrl(`https://${name}/`, config).hostname).toBe(name);
+    }
   });
 
   it('blocks metadata.google.internal', () => {
@@ -358,6 +416,127 @@ describe('safeFetch Content-Signal handling', () => {
   });
 });
 
+describe('names that resolve to private addresses', () => {
+  let hits = 0;
+  const internal = http.createServer((req, res) => {
+    hits++;
+    res.end('INTERNAL SECRET');
+  });
+
+  beforeAll(async () => {
+    await new Promise<void>((resolve) => internal.listen(0, '127.0.0.1', resolve));
+  });
+  afterAll(() => {
+    internal.close();
+  });
+  afterEach(() => {
+    dnsRecords.clear();
+  });
+
+  it('are refused when the connection is made, with the reason', async () => {
+    const { port } = internal.address() as AddressInfo;
+    for (const address of ['127.0.0.1', '::ffff:127.0.0.1', '10.0.0.5', '169.254.169.254']) {
+      dnsRecords.set('looks-public.example', address);
+      await expect(
+        safeFetch(`http://looks-public.example:${port}/`, makeConfig(), new WebRateLimiter(10))
+      ).rejects.toThrow(`resolves to the private address ${address}`);
+    }
+    expect(hits).toBe(0);
+  });
+
+  it('leave other names alone', async () => {
+    dnsRecords.set('public.example', '93.184.216.34');
+    const resolved = await new Promise((resolve, reject) => {
+      publicLookup('public.example', { all: true }, (err, address) =>
+        err ? reject(err) : resolve(address)
+      );
+    });
+    expect(resolved).toEqual([{ address: '93.184.216.34', family: 4 }]);
+    await expect(
+      safeFetch('http://missing.example/', makeConfig(), new WebRateLimiter(10))
+    ).rejects.toThrow('ENOTFOUND missing.example');
+  });
+});
+
+describe('web tool switches', () => {
+  type Handler = (args: Record<string, unknown>) => Promise<{
+    content: { text: string }[];
+    isError?: boolean;
+  }>;
+  const args = {
+    url: 'https://example.com/',
+    urls: ['https://example.com/'],
+    fields: [{ name: 'title', description: 'the title' }],
+    query: 'cats',
+    queries: ['cats'],
+    maxResults: 5,
+    maxResultsPerQuery: 5,
+    maxResultsPerProvider: 5,
+  };
+  const scraping = [
+    'web_scrape_markdown',
+    'web_scrape_html',
+    'web_scrape_batch',
+    'web_extract_structured',
+    'web_fetch_markdown',
+  ];
+  const searching = ['web_search', 'web_search_batch', 'web_search_multi'];
+
+  function register(overrides: Partial<McpServiceConfig>): Map<string, Handler> {
+    const tools = new Map<string, Handler>();
+    registerWebTools(
+      { registerTool: (name: string, _: unknown, h: Handler) => tools.set(name, h) } as never,
+      makeConfig({ webRateLimitPerMinute: 100, ...overrides }),
+      {
+        rateLimiter: { check: () => ({ allowed: true }) },
+        inputValidator: { validate: () => ({ blocked: false }) },
+        auditLogger: { wrap: (_n: string, _a: unknown, fn: () => unknown) => fn() },
+        secretRedactor: { redact: (v: unknown) => v },
+      } as never
+    );
+    return tools;
+  }
+
+  beforeEach(() => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('<h1>Title</h1><ul><li>one</li></ul>'))
+    );
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    [{ exposeWeb: false }, [...scraping, ...searching], 'MCP_EXPOSE_WEB=true'],
+    [{ exposeWebScraping: false }, scraping, 'MCP_EXPOSE_WEB_SCRAPING=true'],
+    [{ exposeWebSearch: false }, searching, 'MCP_EXPOSE_WEB_SEARCH=true'],
+  ])('%o refuses its tools without a request', async (overrides, off, flag) => {
+    const tools = register(overrides);
+    expect([...tools.keys()].sort()).toEqual([...scraping, ...searching].sort());
+    for (const [name, handler] of tools) {
+      vi.mocked(fetch).mockClear();
+      const result = await handler(args);
+      if (off.includes(name)) {
+        expect(result.isError, name).toBe(true);
+        expect(result.content[0]!.text, name).toContain(flag);
+        expect(fetch, name).not.toHaveBeenCalled();
+      } else {
+        expect(result.isError, name).toBeUndefined();
+      }
+    }
+  });
+
+  it('returns markdown with the structure of the page', async () => {
+    const tools = register({});
+    for (const name of ['web_scrape_markdown', 'web_scrape_batch', 'web_fetch_markdown']) {
+      const { content } = await tools.get(name)!(args);
+      expect(content[0]!.text, name).toContain('# Title');
+      expect(content[0]!.text, name).toContain('* one');
+    }
+  });
+});
+
 describe('web_fetch_markdown registration', () => {
   it('registers web_fetch_markdown tool without error', () => {
     const server = new McpServer({ name: 'test', version: '1.0.0' });
@@ -389,17 +568,104 @@ describe('safeFetch proxy integration', () => {
     expect(() => validateUrl('http://10.0.0.1/internal', config)).toThrow('IP address blocked');
   });
 
-  it('country option passes through to proxy buildFetchOptions', () => {
-    const config = makeConfig({
-      proxyEnabled: true,
-      proxyProviders: ['scrapingbee'],
-      proxyScrapingbeeKey: 'test-key',
-      proxyStrategy: 'round-robin',
-    } as Partial<McpServiceConfig>);
-    const pm = new ProxyManager(config);
-    const result = pm.buildFetchOptions('https://example.com', { country: 'US' });
-    expect(result).not.toBeNull();
-    expect(result!.url).toContain('country_code=US');
+  describe('through an http proxy', () => {
+    const siteRequests: { url: string; headers: http.IncomingHttpHeaders }[] = [];
+    const site = http.createServer((req, res) => {
+      siteRequests.push({ url: req.url ?? '', headers: req.headers });
+      if (req.url === '/moved') {
+        res.writeHead(302, { location: 'http://169.254.169.254/latest/' }).end();
+        return;
+      }
+      res.setHeader('content-type', 'text/html');
+      res.end('<p>scraped page</p>');
+    });
+    const proxyAuth: (string | undefined)[] = [];
+    // Accepts both ways a client may use a proxy: CONNECT, and an absolute URL.
+    const proxy = http.createServer((req, res) => {
+      proxyAuth.push(req.headers['proxy-authorization']);
+      const { port } = site.address() as AddressInfo;
+      const path = new URL(req.url ?? '').pathname;
+      http.get({ host: '127.0.0.1', port, path, headers: { host: 'site.example' } }, (reply) => {
+        res.writeHead(reply.statusCode ?? 502, reply.headers);
+        reply.pipe(res);
+      });
+    });
+    proxy.on('connect', (req, client) => {
+      proxyAuth.push(req.headers['proxy-authorization']);
+      const remote = net.connect((site.address() as AddressInfo).port, '127.0.0.1', () => {
+        client.write('HTTP/1.1 200 OK\r\n\r\n');
+        remote.pipe(client).pipe(remote);
+      });
+      client.on('error', () => remote.destroy());
+      remote.on('error', () => client.destroy());
+    });
+    const fetchThrough = (url: string, country?: string) => {
+      const config = makeConfig({
+        proxyEnabled: true,
+        proxyProviders: ['brightdata'],
+        proxyBrightdataUrl: `http://acct-user:s3cret-pass@127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+        proxyStrategy: 'round-robin',
+        proxyMaxRetries: 0,
+      });
+      return safeFetch(url, config, new WebRateLimiter(10), new ProxyManager(config), { country });
+    };
+
+    beforeAll(async () => {
+      for (const server of [site, proxy]) {
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      }
+    });
+    afterAll(() => {
+      site.close();
+      proxy.close();
+    });
+    beforeEach(() => {
+      siteRequests.length = 0;
+      proxyAuth.length = 0;
+    });
+
+    it('uses the proxy and never shows its credentials to the site', async () => {
+      const result = await fetchThrough('http://site.example/page', 'DE');
+      expect(result.body).toContain('scraped page');
+      expect(proxyAuth).toEqual([
+        `Basic ${Buffer.from('acct-user-country-de:s3cret-pass').toString('base64')}`,
+      ]);
+      expect(siteRequests).toHaveLength(1);
+      const seen = JSON.stringify(siteRequests);
+      expect(seen).not.toContain('s3cret-pass');
+      expect(seen).not.toContain('acct-user');
+      expect(siteRequests[0]!.headers).not.toHaveProperty('x-proxy-server');
+      expect(siteRequests[0]!.headers).not.toHaveProperty('proxy-authorization');
+    });
+
+    it('still checks each redirect hop', async () => {
+      await expect(fetchThrough('http://site.example/moved')).rejects.toThrow('blocked');
+      expect(siteRequests.map((r) => r.url)).toEqual(['/moved']);
+    });
+  });
+
+  it('asks an API provider for the page, country included', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('<p>ok</p>'));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const config = makeConfig({
+        proxyEnabled: true,
+        proxyProviders: ['scrapingbee'],
+        proxyScrapingbeeKey: 'test-key',
+        proxyStrategy: 'round-robin',
+        proxyMaxRetries: 0,
+      });
+      const pm = new ProxyManager(config);
+      await safeFetch('https://example.com/', config, new WebRateLimiter(10), pm, {
+        country: 'US',
+      });
+      const requested = new URL(fetchMock.mock.calls[0]![0] as string);
+      expect(requested.hostname).toBe('app.scrapingbee.com');
+      expect(requested.searchParams.get('url')).toBe('https://example.com/');
+      expect(requested.searchParams.get('country_code')).toBe('US');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -662,30 +928,54 @@ describe('searchSearxng', () => {
 });
 
 describe('searchViaMcpServer', () => {
+  const servers = [
+    { id: 'srv-brave', name: 'Brave Search', enabled: true },
+    { id: 'srv-exa', name: 'Exa', enabled: true },
+  ];
+  /** Core as it answers: the servers it knows, and what a tool returned under `result`. */
+  const coreWith = (content: { type: string; text: string }[], known = servers) => ({
+    get: vi.fn().mockResolvedValue({ servers: known }),
+    post: vi.fn().mockResolvedValue({ result: { content } }),
+  });
+
+  it('names the server by its id, as core wants it', async () => {
+    const client = coreWith([{ type: 'text', text: '[]' }]);
+    await searchViaMcpServer(client, 'Exa', 'search', 'test', 5);
+    expect(client.post).toHaveBeenCalledWith('/api/v1/mcp/tools/call', {
+      serverId: 'srv-exa',
+      toolName: 'search',
+      args: { query: 'test', count: 5, max_results: 5 },
+    });
+  });
+
+  it('calls nothing when the server is missing or switched off', async () => {
+    const client = coreWith([], [{ id: 'srv-exa', name: 'Exa', enabled: false }]);
+    expect(await searchViaMcpServer(client, 'Exa', 'search', 'test', 5)).toEqual([]);
+    expect(await searchViaMcpServer(client, 'Brave Search', 'search', 'test', 5)).toEqual([]);
+    expect(client.post).not.toHaveBeenCalled();
+  });
+
   it('returns empty array when client is null', async () => {
     const results = await searchViaMcpServer(null, 'Brave Search', 'brave_web_search', 'test', 5);
     expect(results).toEqual([]);
   });
 
   it('returns empty array when MCP call fails', async () => {
-    const client = { post: vi.fn().mockRejectedValue(new Error('Server unavailable')) };
+    const client = coreWith([]);
+    client.post.mockRejectedValue(new Error('Server unavailable'));
     const results = await searchViaMcpServer(client, 'Brave Search', 'brave_web_search', 'test', 5);
     expect(results).toEqual([]);
   });
 
   it('parses JSON array response from MCP server', async () => {
-    const client = {
-      post: vi.fn().mockResolvedValue({
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify([
-              { title: 'MCP Brave', url: 'https://example.com', snippet: 'via MCP' },
-            ]),
-          },
-        ],
-      }),
-    };
+    const client = coreWith([
+      {
+        type: 'text',
+        text: JSON.stringify([
+          { title: 'MCP Brave', url: 'https://example.com', snippet: 'via MCP' },
+        ]),
+      },
+    ]);
 
     const results = await searchViaMcpServer(client, 'Brave Search', 'brave_web_search', 'test', 5);
     expect(results).toHaveLength(1);
@@ -693,18 +983,14 @@ describe('searchViaMcpServer', () => {
   });
 
   it('parses nested { results: [] } response from MCP server', async () => {
-    const client = {
-      post: vi.fn().mockResolvedValue({
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify({
-              results: [{ title: 'Nested', url: 'https://nested.com', snippet: 'Nested result' }],
-            }),
-          },
-        ],
-      }),
-    };
+    const client = coreWith([
+      {
+        type: 'text',
+        text: JSON.stringify({
+          results: [{ title: 'Nested', url: 'https://nested.com', snippet: 'Nested result' }],
+        }),
+      },
+    ]);
 
     const results = await searchViaMcpServer(client, 'Exa', 'search', 'test', 5);
     expect(results).toHaveLength(1);
@@ -712,11 +998,7 @@ describe('searchViaMcpServer', () => {
   });
 
   it('falls back to raw text snippet when response is not JSON', async () => {
-    const client = {
-      post: vi.fn().mockResolvedValue({
-        content: [{ type: 'text', text: 'Plain text result from MCP' }],
-      }),
-    };
+    const client = coreWith([{ type: 'text', text: 'Plain text result from MCP' }]);
 
     const results = await searchViaMcpServer(client, 'Exa', 'search', 'test', 5);
     expect(results).toHaveLength(1);

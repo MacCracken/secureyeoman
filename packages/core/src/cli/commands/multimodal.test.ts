@@ -1,534 +1,198 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify from 'fastify';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MultimodalManager } from '../../multimodal/manager.js';
+import { registerMultimodalRoutes } from '../../multimodal/multimodal-routes.js';
+import { runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { multimodalCommand } from './multimodal.js';
 
-function createStreams() {
-  let stdoutBuf = '';
-  let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  return { stdout, stderr, getStdout: () => stdoutBuf, getStderr: () => stderrBuf };
+const job = {
+  id: 'job-1',
+  type: 'tts',
+  status: 'failed',
+  input: {},
+  output: null,
+  error: 'no key',
+  durationMs: null,
+  createdAt: new Date(Date.UTC(2026, 1, 3)),
+};
+const listJobs = vi.fn(async () => ({ jobs: [job], total: 40 }));
+const manager = {
+  getStorage: () => ({ listJobs }),
+  getConfig: () => ({ enabled: true }),
+  detectAvailableProviders: async () => ({ vision: { active: 'claude' } }),
+  analyzeImage: vi.fn(async () => ({ description: 'A cat', labels: ['cat'], durationMs: 5 })),
+  transcribeAudio: vi.fn(async () => ({ text: 'hello there', durationMs: 5 })),
+  synthesizeSpeech: vi.fn(async () => ({
+    audioBase64: Buffer.from('sound').toString('base64'),
+    format: 'mp3',
+    durationMs: 5,
+  })),
+  generateImage: vi.fn(async () => ({
+    imageUrl: 'https://img.test/1.png',
+    revisedPrompt: 'a red cat',
+    durationMs: 5,
+  })),
+};
+
+let server: Answer;
+let dir: string;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  dir = mkdtempSync(join(tmpdir(), 'cli-multimodal-'));
+  const app = Fastify();
+  registerMultimodalRoutes(app, { multimodalManager: manager as unknown as MultimodalManager });
+  await app.ready();
+  server = servedBy(app);
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function file(name: string, content: Buffer | string): string {
+  const path = join(dir, name);
+  writeFileSync(path, content);
+  return path;
 }
 
-describe('multimodal command', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
+const multimodal = (...argv: string[]) => runCommand(multimodalCommand, argv, server);
 
-  it('should print help with --help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['--help'], stdout, stderr });
+describe('multimodal', () => {
+  it.each(['--help', '-h'])('shows help with %s', async (flag) => {
+    const { code, out } = await multimodal(flag);
     expect(code).toBe(0);
-    expect(getStdout()).toContain('config');
-    expect(getStdout()).toContain('jobs');
+    expect(out).toContain('vision-analyze <file|url>');
   });
 
-  it('should show config', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({
-          vision: { enabled: true },
-          tts: { enabled: true, provider: 'openai' },
-          stt: { enabled: true, provider: 'openai' },
-          imageGen: { enabled: true, provider: 'openai' },
-        }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['config'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('vision');
+  it('shows the config', async () => {
+    expect((await multimodal()).out).toContain('claude');
+    expect(JSON.parse((await multimodal('config', '--json')).out)).toMatchObject({ enabled: true });
   });
 
-  it('should list jobs', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => [
-          { id: 'job-1', type: 'tts', status: 'completed', created_at: '2026-02-18T10:00:00Z' },
-          { id: 'job-2', type: 'vision', status: 'pending', created_at: '2026-02-18T09:00:00Z' },
-        ],
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['jobs'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('job-1');
+  it('lists jobs', async () => {
+    const { out } = await multimodal('jobs', '--limit', '1');
+    expect(listJobs).toHaveBeenCalledWith(expect.objectContaining({ limit: 1 }));
+    expect(out).toContain('Multimodal Jobs: 1 of 40');
+    expect(out).toMatch(/job-1\s+tts\s+failed\s+2026-02-03 00:00:00\s+no key/);
+    listJobs.mockResolvedValueOnce({ jobs: [], total: 0 });
+    expect((await multimodal('jobs')).out).toContain('No multimodal jobs found');
   });
 
-  it('should analyze vision', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ description: 'A cat sitting on a table' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['vision-analyze', 'https://example.com/cat.jpg'],
-      stdout,
-      stderr,
+  it('sends the bytes of an image file', async () => {
+    const { code, out } = await multimodal('vision-analyze', file('cat.JPG', 'pixels'));
+    expect(manager.analyzeImage).toHaveBeenCalledWith({
+      imageBase64: Buffer.from('pixels').toString('base64'),
+      mimeType: 'image/jpeg',
     });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('cat');
+    expect(out).toBe('A cat\nLabels: cat\n');
   });
 
-  it('should generate speech', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ jobId: 'job-123', status: 'processing' }),
-      })
+  it('downloads an image and takes its type from the answer', async () => {
+    const { code } = await runCommand(
+      multimodalCommand,
+      ['vision-analyze', 'https://img.test/cat'],
+      (request) =>
+        request.path === '/cat'
+          ? new Response('pixels', { headers: { 'content-type': 'image/png; x=y' } })
+          : server(request)
     );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['speak', 'Hello world'], stdout, stderr });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('job-123');
+    expect(manager.analyzeImage).toHaveBeenCalledWith({
+      imageBase64: Buffer.from('pixels').toString('base64'),
+      mimeType: 'image/png',
+    });
   });
 
-  it('should return 1 on error', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
+  it('says why it cannot download an image', async () => {
+    const { code, err } = await runCommand(
+      multimodalCommand,
+      ['vision-analyze', 'https://img.test/cat'],
+      () => {
+        throw new TypeError('fetch failed', { cause: new Error('getaddrinfo ENOTFOUND img.test') });
+      }
     );
-
-    const { stdout, stderr } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['config'], stdout, stderr });
     expect(code).toBe(1);
+    expect(err).toBe('Cannot reach https://img.test/cat: getaddrinfo ENOTFOUND img.test\n');
   });
 
-  it('should output JSON with --json for config', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ vision: { enabled: true } }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['config', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { vision: { enabled: boolean } };
-    expect(parsed.vision.enabled).toBe(true);
-  });
-
-  it('should output JSON with --json for jobs', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => [
-          { id: 'job-1', type: 'tts', status: 'completed', created_at: '2026-02-18T10:00:00Z' },
-        ],
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['jobs', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Array<{ id: string }>;
-    expect(parsed[0]?.id).toBe('job-1');
-  });
-
-  it('should show spinner on speak (non-TTY)', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ jobId: 'job-123' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['speak', 'Hello'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('✓');
-  });
-
-  it('should show spinner on vision-analyze (non-TTY)', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ description: 'a cat' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['vision-analyze', 'https://example.com/img.jpg'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('✓');
-  });
-
-  it('should include --json in help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    await multimodalCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(getStdout()).toContain('--json');
-  });
-
-  // ── transcribe subcommand ──────────────────────────────────────────────────
-
-  it('should transcribe audio', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ text: 'Hello world transcription' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['transcribe', 'https://example.com/audio.mp3'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Transcription Result');
-    expect(getStdout()).toContain('Hello world transcription');
-  });
-
-  it('should output JSON with --json for transcribe', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ text: 'Transcribed text' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['transcribe', 'https://example.com/audio.mp3', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('"text"');
-    expect(getStdout()).toContain('Transcribed text');
-  });
-
-  it('should return 1 when transcribe API fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
-    );
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['transcribe', 'https://example.com/audio.mp3'],
-      stdout,
-      stderr,
-    });
+  it('refuses a file that the server cannot take', async () => {
+    const { code, err, requests } = await multimodal('vision-analyze', file('a.txt', 'x'));
     expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 500');
+    expect(err).toContain('Unsupported file type');
+    expect(requests).toEqual([]);
+    expect((await multimodal('transcribe', join(dir, 'none.mp3'))).err).toContain('ENOENT');
   });
 
-  // ── generate subcommand ────────────────────────────────────────────────────
-
-  it('should generate an image', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ jobId: 'img-456', status: 'processing' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['generate', 'A sunset over mountains'],
-      stdout,
-      stderr,
+  it('sends a recording with its format', async () => {
+    const recording = Buffer.alloc(2000, 1);
+    const { code, out } = await multimodal('transcribe', file('memo.mp3', recording));
+    expect(manager.transcribeAudio).toHaveBeenCalledWith({
+      audioBase64: recording.toString('base64'),
+      format: 'mp3',
     });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('img-456');
+    expect(out).toBe('hello there\n');
   });
 
-  it('should output JSON with --json for generate', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ jobId: 'img-789', url: 'https://cdn.example.com/img.png' }),
-      })
-    );
+  it('shows why a recording is refused', async () => {
+    const { code, err } = await multimodal('transcribe', file('memo.ogg', 'short'));
+    expect(code).toBe(1);
+    expect(err).toContain('audio_too_short: audio data too small to be valid (HTTP 422)');
+  });
 
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['generate', 'A cat', '--json'],
-      stdout,
-      stderr,
-    });
+  it('writes speech to a file', async () => {
+    const path = join(dir, 'out.mp3');
+    const { code, out } = await multimodal('speak', 'good', 'morning', '--output', path);
+    expect(manager.synthesizeSpeech).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'good morning' })
+    );
     expect(code).toBe(0);
-    expect(getStdout()).toContain('"jobId"');
-    expect(getStdout()).toContain('img-789');
+    expect(readFileSync(path, 'utf-8')).toBe('sound');
+    expect(out).toContain(`Written to ${path}`);
   });
 
-  it('should return 1 when generate API fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 503,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
-    );
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['generate', 'A landscape'],
-      stdout,
-      stderr,
-    });
+  it('does not pay for speech that has nowhere to go', async () => {
+    const { code, err, requests } = await multimodal('speak', 'good morning');
     expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 503');
+    expect(err).toContain('--output');
+    expect(requests).toEqual([]);
   });
 
-  // ── vision-analyze error branch ────────────────────────────────────────────
-
-  it('should return 1 when vision-analyze API fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 422,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
+  it('prints the address of a generated image', async () => {
+    const { code, out } = await multimodal('generate', 'a', 'cat');
+    expect(manager.generateImage).toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: 'a cat' })
     );
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['vision-analyze', 'https://example.com/img.jpg'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 422');
-  });
-
-  // ── speak error branch ─────────────────────────────────────────────────────
-
-  it('should return 1 when speak API fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
-    );
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['speak', 'Hello world'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 500');
-  });
-
-  // ── --json for vision-analyze ──────────────────────────────────────────────
-
-  it('should output JSON with --json for vision-analyze', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ description: 'A dog' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['vision-analyze', 'https://example.com/dog.jpg', '--json'],
-      stdout,
-      stderr,
-    });
     expect(code).toBe(0);
-    expect(getStdout()).toContain('"description"');
-    expect(getStdout()).toContain('A dog');
+    expect(out).toContain('https://img.test/1.png');
+    expect(out).toContain('a red cat');
   });
 
-  // ── --json for speak ───────────────────────────────────────────────────────
-
-  it('should output JSON with --json for speak', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ jobId: 'tts-1', status: 'queued' }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({
-      argv: ['speak', 'Hello', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('"jobId"');
-    expect(getStdout()).toContain('tts-1');
+  it('prints nothing but JSON with --json, and sends the token', async () => {
+    const image = file('cat.png', 'pixels');
+    const recording = file('memo.mp3', Buffer.alloc(2000, 1));
+    for (const argv of [
+      ['jobs'],
+      ['vision-analyze', image],
+      ['transcribe', recording],
+      ['speak', 'hi'],
+      ['generate', 'a cat'],
+    ]) {
+      const { code, out, requests } = await multimodal(...argv, '--json', '--token', 'jwt');
+      expect(code, argv[0]).toBe(0);
+      expect(() => JSON.parse(out), argv[0]).not.toThrow();
+      expect(requests[0]!.headers.Authorization, argv[0]).toBe('Bearer jwt');
+    }
   });
 
-  // ── jobs empty list ────────────────────────────────────────────────────────
-
-  it('should show "No multimodal jobs found" when job list is empty', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => [],
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['jobs'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No multimodal jobs found');
-  });
-
-  // ── jobs API error ─────────────────────────────────────────────────────────
-
-  it('should return 1 when jobs API fails', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 503,
-        headers: { get: () => 'application/json' },
-        json: async () => ({}),
-      })
-    );
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['jobs'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('HTTP 503');
-  });
-
-  // ── unknown subcommand ─────────────────────────────────────────────────────
-
-  it('should return 1 for unknown subcommand', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['foobar'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Unknown subcommand: foobar');
-  });
-
-  // ── no subcommand defaults to config ───────────────────────────────────────
-
-  it('should default to config when no subcommand is given', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => ({ vision: { enabled: false } }),
-      })
-    );
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: [], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Multimodal Configuration');
-  });
-
-  // ── catch branch — network error ──────────────────────────────────────────
-
-  it('should catch network errors and return 1', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Network error')));
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['config'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Network error');
-  });
-
-  it('should catch non-Error throws and return 1', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue('string error'));
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['config'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('string error');
-  });
-
-  // ── help flag -h ───────────────────────────────────────────────────────────
-
-  it('should print help with -h flag', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await multimodalCommand.run({ argv: ['-h'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('vision-analyze');
+  it('refuses an unknown subcommand and a missing argument', async () => {
+    for (const argv of [['nope'], ['generate'], ['vision-analyze']]) {
+      const { code, err } = await multimodal(...argv);
+      expect(code).toBe(1);
+      expect(err).toContain('Unknown subcommand or missing argument');
+    }
   });
 });

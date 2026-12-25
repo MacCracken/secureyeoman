@@ -6,11 +6,12 @@
  * HMAC-SHA256 signature, and normalizes the payload to UnifiedMessage.
  */
 
-import { createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { WebhookIntegration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
 import { assertPublicUrl } from '../../utils/ssrf-guard.js';
+import { secureCompare } from '../../utils/crypto.js';
 
 interface WebhookConfig {
   webhookUrl?: string;
@@ -105,13 +106,7 @@ export class GenericWebhookIntegration implements WebhookIntegration {
   }
 
   verifyWebhook(payload: string, signature: string): boolean {
-    if (!this.secret) return true; // no secret = skip verification
-    const expected = this.sign(payload);
-    try {
-      return timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-    } catch {
-      return false;
-    }
+    return !!this.secret && secureCompare(this.sign(payload), signature);
   }
 
   /**

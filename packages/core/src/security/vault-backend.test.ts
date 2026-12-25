@@ -16,12 +16,7 @@ function makeFetch(responses: Array<{ status: number; body: unknown }>) {
   let call = 0;
   return vi.fn(async () => {
     const { status, body } = responses[call++ % responses.length];
-    return {
-      status,
-      ok: status >= 200 && status < 300,
-      json: async () => body,
-      text: async () => JSON.stringify(body),
-    } as Response;
+    return status === 204 ? new Response(null, { status }) : Response.json(body, { status });
   });
 }
 
@@ -47,6 +42,30 @@ describe('VaultBackend — static token', () => {
     vi.stubGlobal('fetch', makeFetch([{ status: 404, body: {} }]));
     const b = new VaultBackend(cfg);
     expect(await b.get('MISSING')).toBeUndefined();
+  });
+
+  it.each([{ password: 'x' }, { value: '' }, { value: 5 }, null])(
+    'get() does not call a secret missing that it cannot use: %j',
+    async (data) => {
+      vi.stubGlobal('fetch', makeFetch([{ status: 200, body: { data: { data } } }]));
+      await expect(new VaultBackend(cfg).get('MY_KEY')).rejects.toThrow('MY_KEY exists');
+    }
+  );
+
+  it('create() asks Vault to refuse it when there is a version already', async () => {
+    const fetchMock = makeFetch([
+      { status: 200, body: {} },
+      { status: 400, body: { errors: ['check-and-set parameter did not match'] } },
+    ]);
+    vi.stubGlobal('fetch', fetchMock);
+    const b = new VaultBackend(cfg);
+    await b.create('MY_KEY', 'hello');
+    const [, opts] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(opts.body as string)).toEqual({
+      options: { cas: 0 },
+      data: { value: 'hello' },
+    });
+    await expect(b.create('MY_KEY', 'other')).rejects.toThrow('check-and-set');
   });
 
   it('set() POSTs to data path', async () => {

@@ -969,6 +969,26 @@ describe('SoulManager', () => {
       expect(tools).toHaveLength(1);
     });
 
+    it('gives no creation tool to a personality because a skill or a dynamic tool has its name', async () => {
+      const personality = { ...PERSONALITY, body: { ...PERSONALITY.body, enabled: true } };
+      const { manager } = makeManager({
+        getActivePersonality: vi.fn().mockResolvedValue(personality),
+        getEnabledSkills: vi
+          .fn()
+          .mockResolvedValue([
+            { ...SKILL, tools: [{ name: 'delete_personality', parameters: {} }] },
+          ]),
+      });
+      manager.setDynamicToolManager({
+        getSchemas: () => [
+          { name: 'create_task', parameters: {} },
+          { name: 'add_up', parameters: {} },
+        ],
+      } as any);
+      const names = (await manager.getActiveTools()).map(({ name }) => name);
+      expect(names).toEqual(['add_up']);
+    });
+
     // ── Creation tool injection ───────────────────────────────────────
 
     it('does not inject creation tools when body.enabled is false', async () => {
@@ -1757,6 +1777,20 @@ describe('SoulManager', () => {
       expect(prompt).toContain('Nickname: Bob');
       expect(prompt).toContain('Notes: Prefers concise answers');
       expect(prompt).toContain('theme: dark');
+    });
+
+    it('tells a stranger nothing about the owner and their accounts', async () => {
+      const { manager } = makeManager({
+        getOwner: vi.fn().mockResolvedValue({ ...USER, isOwner: true, notes: 'Moves in May' }),
+      });
+      manager.setIntegrationManager({
+        getOAuthTokens: async () => [{ id: 't', provider: 'google', email: 'alice@example.com' }],
+      } as any);
+      expect(await manager.composeSoulPrompt('Hi')).toMatch(/Moves in May[^]*alice@example\.com/);
+
+      const prompt = await manager.composeSoulPrompt('Hi', undefined, { stranger: true });
+      expect(prompt).toContain('FRIDAY');
+      expect(prompt).not.toMatch(/Moves in May|alice/i);
     });
 
     it('includes empathyResonance in body prompt when enabled', async () => {

@@ -13,6 +13,7 @@ vi.mock('../../utils/errors.js', () => ({
 }));
 
 import { registerAuditRoutes, rateLimitWindows } from './audit-routes.js';
+import { AuditRunningError } from './scheduler.js';
 import { sendError } from '../../utils/errors.js';
 
 // ── Mock Fastify app and route capture ────────────────────────
@@ -245,6 +246,16 @@ describe('registerAuditRoutes', () => {
         body: { scope: 'daily' },
       });
       expect(sendError).toHaveBeenCalledWith(expect.anything(), 500, 'Engine failure');
+    });
+
+    it('returns 409 while another audit runs', async () => {
+      mockScheduler.runManualAudit.mockRejectedValue(new AuditRunningError());
+      await callRoute('POST', '/api/v1/brain/audit/run');
+      expect(sendError).toHaveBeenCalledWith(
+        expect.anything(),
+        409,
+        'Another memory audit is running'
+      );
     });
 
     it('returns 500 with non-Error thrown value', async () => {

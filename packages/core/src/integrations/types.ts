@@ -109,6 +109,14 @@ export const DEFAULT_RATE_LIMITS: Record<string, PlatformRateLimit> = {
   youtube: { maxPerSecond: 5 },
 };
 
+/** The longest text that a platform takes in one message; platforms without an entry have no limit here. */
+export const MAX_TEXT_LENGTH: Record<string, number> = {
+  telegram: 4096,
+  discord: 4096,
+  slack: 4000,
+  line: 5000,
+};
+
 // ─── Dependencies ────────────────────────────────────────────
 
 export interface IntegrationDeps {

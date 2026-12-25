@@ -15,11 +15,7 @@ vi.mock('../../api/client', () => ({
   removeFederationPeer: vi.fn(),
   checkFederationPeerHealth: vi.fn(),
   updateFederationPeerFeatures: vi.fn(),
-  fetchPeerMarketplace: vi.fn(),
-  installSkillFromPeer: vi.fn(),
-  exportPersonalityBundle: vi.fn(),
   importPersonalityBundle: vi.fn(),
-  fetchPersonalities: vi.fn(),
 }));
 
 import * as apiClient from '../../api/client';
@@ -28,8 +24,6 @@ const mockFetchFederationPeers = vi.mocked(apiClient.fetchFederationPeers);
 const mockAddFederationPeer = vi.mocked(apiClient.addFederationPeer);
 const mockRemoveFederationPeer = vi.mocked(apiClient.removeFederationPeer);
 const mockCheckFederationPeerHealth = vi.mocked(apiClient.checkFederationPeerHealth);
-const mockFetchPersonalities = vi.mocked(apiClient.fetchPersonalities);
-const mockFetchPeerMarketplace = vi.mocked(apiClient.fetchPeerMarketplace);
 
 const mockPeers = [
   {
@@ -61,7 +55,6 @@ describe('FederationTab', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockFetchFederationPeers.mockResolvedValue({ peers: mockPeers });
-    mockFetchPersonalities.mockResolvedValue({ personalities: [] });
   });
 
   it('should render the Peers sub-tab by default', async () => {
@@ -195,7 +188,6 @@ describe('FederationTab', () => {
     const bundlesTab = screen.getByRole('button', { name: /personality bundles/i });
     fireEvent.click(bundlesTab);
 
-    expect(screen.getByText('Export Personality Bundle')).toBeInTheDocument();
     expect(screen.getByText('Import Personality Bundle')).toBeInTheDocument();
   });
 
@@ -216,33 +208,6 @@ describe('FederationTab', () => {
     expect(screen.getByText('Knowledge Base')).toBeInTheDocument();
     expect(screen.getByText('Marketplace')).toBeInTheDocument();
     expect(screen.getByText('Personalities')).toBeInTheDocument();
-  });
-
-  it('should show Browse peer marketplace button when marketplace feature is enabled and row is expanded', async () => {
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-
-    expect(screen.getByText('Browse peer marketplace')).toBeInTheDocument();
-  });
-
-  it('should show peer marketplace panel when browse button is clicked', async () => {
-    mockFetchPeerMarketplace.mockResolvedValueOnce({ skills: [] } as any);
-
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-
-    const browseBtn = screen.getByText('Browse peer marketplace');
-    fireEvent.click(browseBtn);
-
-    await waitFor(() => {
-      expect(screen.getByText('Remote Instance — Marketplace')).toBeInTheDocument();
-    });
   });
 
   it('should show "offline" status for offline peers', async () => {
@@ -283,7 +248,7 @@ describe('FederationTab', () => {
     mockFetchFederationPeers.mockRejectedValue(new Error('Network error'));
     renderTab();
     await waitFor(() => {
-      expect(screen.getByText('Failed to load peers')).toBeInTheDocument();
+      expect(screen.getByText('Failed to load peers: Network error')).toBeInTheDocument();
     });
   });
 
@@ -302,119 +267,7 @@ describe('FederationTab', () => {
     expect(screen.queryByText('Feature Sharing')).not.toBeInTheDocument();
   });
 
-  // ── Marketplace features ────────────────────────────────────────
-
-  it('should not show Browse marketplace button when marketplace feature is disabled', async () => {
-    mockFetchFederationPeers.mockResolvedValue({
-      peers: [
-        {
-          ...mockPeers[0],
-          features: { knowledge: true, marketplace: false, personalities: false },
-        },
-      ],
-    });
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-
-    expect(screen.queryByText('Browse peer marketplace')).not.toBeInTheDocument();
-  });
-
-  it('should show "No skills found" when peer marketplace has no skills', async () => {
-    mockFetchPeerMarketplace.mockResolvedValue({ skills: [] } as any);
-
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-    fireEvent.click(screen.getByText('Browse peer marketplace'));
-
-    await waitFor(() => {
-      expect(screen.getByText('No skills found.')).toBeInTheDocument();
-    });
-  });
-
-  it('should show skills in peer marketplace panel', async () => {
-    mockFetchPeerMarketplace.mockResolvedValue({
-      skills: [
-        { id: 'sk-1', name: 'Web Search', description: 'Search the web' },
-        { id: 'sk-2', name: 'Calculator', description: 'Do math' },
-      ],
-    } as any);
-
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-    fireEvent.click(screen.getByText('Browse peer marketplace'));
-
-    await waitFor(() => {
-      expect(screen.getByText('Web Search')).toBeInTheDocument();
-      expect(screen.getByText('Calculator')).toBeInTheDocument();
-      expect(screen.getByText('Search the web')).toBeInTheDocument();
-    });
-  });
-
-  it('should close peer marketplace panel when Close is clicked', async () => {
-    mockFetchPeerMarketplace.mockResolvedValue({ skills: [] } as any);
-
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-    fireEvent.click(screen.getByText('Browse peer marketplace'));
-
-    await waitFor(() => {
-      expect(screen.getByText('Remote Instance — Marketplace')).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByText('Close'));
-    expect(screen.queryByText('Remote Instance — Marketplace')).not.toBeInTheDocument();
-  });
-
   // ── Bundles tab ─────────────────────────────────────────────────
-
-  it('should show personality dropdown in export section', async () => {
-    mockFetchPersonalities.mockResolvedValue({
-      personalities: [{ id: 'pers-1', name: 'Friday' }],
-    } as any);
-
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    fireEvent.click(screen.getByRole('button', { name: /personality bundles/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Select personality\u2026')).toBeInTheDocument();
-      expect(screen.getByText('Friday')).toBeInTheDocument();
-    });
-  });
-
-  it('should show export and import sections in bundles tab', async () => {
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    fireEvent.click(screen.getByRole('button', { name: /personality bundles/i }));
-
-    expect(screen.getByText('Export Personality Bundle')).toBeInTheDocument();
-    expect(screen.getByText('Import Personality Bundle')).toBeInTheDocument();
-    expect(screen.getByText(/Creates an encrypted/)).toBeInTheDocument();
-    expect(screen.getByText(/Decrypt and install/)).toBeInTheDocument();
-  });
-
-  it('should show Encryption Passphrase field in export section', async () => {
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    fireEvent.click(screen.getByRole('button', { name: /personality bundles/i }));
-
-    expect(screen.getByPlaceholderText('Strong passphrase')).toBeInTheDocument();
-  });
 
   it('should show Passphrase and Name Override fields in import section', async () => {
     renderTab();
@@ -477,7 +330,7 @@ describe('FederationTab', () => {
     await waitFor(() => screen.getByText('Remote Instance'));
 
     fireEvent.click(screen.getByRole('button', { name: /personality bundles/i }));
-    expect(screen.getByText('Export Personality Bundle')).toBeInTheDocument();
+    expect(screen.getByText('Import Personality Bundle')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^peers$/i }));
     await waitFor(() => {
@@ -538,36 +391,5 @@ describe('FederationTab', () => {
     await waitFor(() => {
       expect(mockUpdateFeatures).toHaveBeenCalledWith('peer-1', { knowledge: false });
     });
-  });
-
-  it('should show Install button for skills in peer marketplace', async () => {
-    const mockInstallSkill = vi.mocked(apiClient.installSkillFromPeer);
-    mockInstallSkill.mockResolvedValue(undefined as any);
-    mockFetchPeerMarketplace.mockResolvedValue({
-      skills: [{ id: 'sk-1', name: 'Web Search', description: 'Search the web' }],
-    } as any);
-
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    const expandBtn = screen.getByRole('button', { name: 'Expand' });
-    fireEvent.click(expandBtn);
-    fireEvent.click(screen.getByText('Browse peer marketplace'));
-
-    await waitFor(() => {
-      expect(screen.getByText('Web Search')).toBeInTheDocument();
-    });
-
-    const installBtns = screen.getAllByText('Install');
-    expect(installBtns.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it('should show export button in bundles tab', async () => {
-    renderTab();
-    await waitFor(() => screen.getByText('Remote Instance'));
-
-    fireEvent.click(screen.getByRole('button', { name: /personality bundles/i }));
-
-    expect(screen.getByText('Export Bundle')).toBeInTheDocument();
   });
 });

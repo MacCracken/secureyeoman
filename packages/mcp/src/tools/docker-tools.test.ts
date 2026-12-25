@@ -454,4 +454,27 @@ describe('docker-tools', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('docker not found');
   });
+
+  it.each([
+    ['docker_exec', { container: 'c', command: ['false'] }, 'docker exec'],
+    ['docker_ps', { all: false }, 'docker ps'],
+    ['docker_compose_up', { workdir: '/w', services: [] }, 'docker compose'],
+  ])('%s fails when docker exits with an error', async (tool, args, command) => {
+    const server = new McpServer({ name: 'test', version: '1.0.0' });
+    registerDockerTools(server, baseConfig(), noopMiddleware());
+    // The error node makes when the program ends with this exit code.
+    mockExecFile.mockImplementation((_cmd, _args, _opts, cb) => {
+      const error = Object.assign(new Error('Command failed'), { code: 3, killed: false });
+      (cb as (...args: unknown[]) => void)(error, 'partial output', 'the reason');
+      return undefined as unknown as ReturnType<typeof execFile>;
+    });
+
+    const { globalToolRegistry } = await import('./tool-utils.js');
+    const result = await globalToolRegistry.get(tool)!(args);
+    expect(result.isError).toBe(true);
+    const { text } = result.content[0] as { text: string };
+    expect(text).toContain(`${command} exited with code 3`);
+    expect(text).toContain('partial output');
+    expect(text).toContain('the reason');
+  });
 });

@@ -267,3 +267,36 @@ describe('GET /api/v1/workflows/:id/runs', () => {
     expect(mgr.listRuns).toHaveBeenCalledWith('wf-1', { limit: 5, offset: 10 });
   });
 });
+
+// ── Whose rights a schedule has ───────────────────────────────────────────────
+
+describe('saving a workflow', () => {
+  it.each([
+    ['POST', '/api/v1/workflows', 'createDefinition'],
+    ['PUT', '/api/v1/workflows/wf-1', 'updateDefinition'],
+  ] as const)('%s %s says who did it', async (method, url, save) => {
+    const mgr = makeMockManager();
+    const app = Fastify({ logger: false });
+    app.addHook('onRequest', async (request) => {
+      request.authUser = { userId: 'ada', role: 'operator' } as never;
+    });
+    registerWorkflowRoutes(app, { workflowManager: mgr });
+    const payload = { name: 'Mine', steps: [{ id: 'a' }] };
+    const res = await app.inject({ method, url, payload });
+    expect(res.statusCode).toBeLessThan(300);
+    expect(vi.mocked(mgr[save]).mock.lastCall?.at(-1)).toEqual({
+      userId: 'ada',
+      role: 'operator',
+      personalityId: undefined,
+    });
+  });
+
+  it('answers 400 for a schedule that is none', async () => {
+    const error = Object.assign(new Error('Invalid cron of a schedule trigger'), {
+      statusCode: 400,
+    });
+    const app = buildApp({ updateDefinition: vi.fn().mockRejectedValue(error) });
+    const res = await app.inject({ method: 'PUT', url: '/api/v1/workflows/wf-1', payload: {} });
+    expect(res.statusCode).toBe(400);
+  });
+});

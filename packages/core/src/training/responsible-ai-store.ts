@@ -2,7 +2,7 @@
  * Responsible AI Storage — Phase 130
  *
  * PgBaseStorage for cohort analyses, fairness reports, SHAP explanations,
- * data provenance entries, and model cards.
+ * and model cards. sy-core reads and writes the same model cards.
  */
 
 import { PgBaseStorage } from '../storage/pg-base.js';
@@ -11,9 +11,6 @@ import type {
   CohortAnalysis,
   FairnessReport,
   ShapExplanation,
-  ProvenanceEntry,
-  ProvenanceQuery,
-  ProvenanceSummary,
   ModelCard,
 } from '@secureyeoman/shared';
 
@@ -56,19 +53,6 @@ interface ShapRow {
   created_at: string;
 }
 
-interface ProvenanceRow {
-  id: string;
-  dataset_id: string;
-  conversation_id: string | null;
-  user_id: string | null;
-  personality_id: string | null;
-  status: string;
-  filter_reason: string | null;
-  source_type: string;
-  content_hash: string | null;
-  recorded_at: string;
-}
-
 interface ModelCardRow {
   id: string;
   personality_id: string;
@@ -77,10 +61,10 @@ interface ModelCardRow {
   intended_use: string;
   limitations: string;
   ethical_considerations: string | null;
-  training_data_summary: string;
+  training_data_summary: string | null;
   evaluation_results: string | null;
   fairness_assessment: string | null;
-  deployed_at: string | null;
+  deployed_at: Date | null;
   risk_classification: string | null;
   generated_by: string;
   created_at: string;
@@ -133,21 +117,6 @@ function toShapExplanation(r: ShapRow): ShapExplanation {
   };
 }
 
-function toProvenanceEntry(r: ProvenanceRow): ProvenanceEntry {
-  return {
-    id: r.id,
-    datasetId: r.dataset_id,
-    conversationId: r.conversation_id,
-    userId: r.user_id,
-    personalityId: r.personality_id,
-    status: r.status as ProvenanceEntry['status'],
-    filterReason: r.filter_reason,
-    sourceType: r.source_type,
-    contentHash: r.content_hash,
-    recordedAt: Number(r.recorded_at),
-  };
-}
-
 function toModelCard(r: ModelCardRow): ModelCard {
   const evaluationResults =
     r.evaluation_results != null
@@ -169,13 +138,13 @@ function toModelCard(r: ModelCardRow): ModelCard {
     intendedUse: r.intended_use,
     limitations: r.limitations,
     ethicalConsiderations: r.ethical_considerations ?? undefined,
-    trainingDataSummary:
-      typeof r.training_data_summary === 'string'
-        ? safeJsonParse(r.training_data_summary, { sampleCount: 0 })
-        : r.training_data_summary,
+    trainingDataSummary: safeJsonParse<ModelCard['trainingDataSummary']>(
+      r.training_data_summary,
+      undefined
+    ),
     evaluationResults,
     fairnessAssessment,
-    deployedAt: r.deployed_at ?? undefined,
+    deployedAt: r.deployed_at?.toISOString(),
     riskClassification: (r.risk_classification as ModelCard['riskClassification']) ?? undefined,
     generatedBy: r.generated_by as ModelCard['generatedBy'],
     createdAt: Number(r.created_at),
@@ -321,154 +290,6 @@ export class ResponsibleAiStorage extends PgBaseStorage {
     return rows.map(toShapExplanation);
   }
 
-  // ── Data Provenance ────────────────────────────────────────────
-
-  async insertProvenanceEntry(e: ProvenanceEntry): Promise<void> {
-    await this.execute(
-      `INSERT INTO responsible_ai.provenance_entries
-         (id, dataset_id, conversation_id, user_id, personality_id, status, filter_reason, source_type, content_hash, recorded_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       ON CONFLICT (id) DO NOTHING`,
-      [
-        e.id,
-        e.datasetId,
-        e.conversationId ?? null,
-        e.userId ?? null,
-        e.personalityId ?? null,
-        e.status,
-        e.filterReason ?? null,
-        e.sourceType,
-        e.contentHash ?? null,
-        e.recordedAt,
-      ]
-    );
-  }
-
-  async insertProvenanceBatch(entries: ProvenanceEntry[]): Promise<void> {
-    if (entries.length === 0) return;
-    const BATCH_SIZE = 100;
-    for (let i = 0; i < entries.length; i += BATCH_SIZE) {
-      const batch = entries.slice(i, i + BATCH_SIZE);
-      const vals: unknown[] = [];
-      const rows: string[] = [];
-      let idx = 1;
-      for (const e of batch) {
-        rows.push(
-          `($${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++}, $${idx++})`
-        );
-        vals.push(
-          e.id,
-          e.datasetId,
-          e.conversationId ?? null,
-          e.userId ?? null,
-          e.personalityId ?? null,
-          e.status,
-          e.filterReason ?? null,
-          e.sourceType,
-          e.contentHash ?? null,
-          e.recordedAt
-        );
-      }
-      await this.execute(
-        `INSERT INTO responsible_ai.provenance_entries
-           (id, dataset_id, conversation_id, user_id, personality_id, status, filter_reason, source_type, content_hash, recorded_at)
-         VALUES ${rows.join(', ')}
-         ON CONFLICT (id) DO NOTHING`,
-        vals
-      );
-    }
-  }
-
-  async queryProvenance(q: ProvenanceQuery): Promise<ProvenanceEntry[]> {
-    const conds: string[] = [];
-    const vals: unknown[] = [];
-    let idx = 1;
-    if (q.datasetId) {
-      conds.push(`dataset_id = $${idx++}`);
-      vals.push(q.datasetId);
-    }
-    if (q.conversationId) {
-      conds.push(`conversation_id = $${idx++}`);
-      vals.push(q.conversationId);
-    }
-    if (q.userId) {
-      conds.push(`user_id = $${idx++}`);
-      vals.push(q.userId);
-    }
-    if (q.status) {
-      conds.push(`status = $${idx++}`);
-      vals.push(q.status);
-    }
-    const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
-    const limit = Math.min(q.limit ?? 100, 1000);
-    const offset = q.offset ?? 0;
-    vals.push(limit, offset);
-    const rows = await this.queryMany<ProvenanceRow>(
-      `SELECT * FROM responsible_ai.provenance_entries ${where} ORDER BY recorded_at DESC LIMIT $${idx++} OFFSET $${idx}`,
-      vals
-    );
-    return rows.map(toProvenanceEntry);
-  }
-
-  async getProvenanceSummary(datasetId: string): Promise<ProvenanceSummary> {
-    const rows = await this.queryMany<{ status: string; cnt: string }>(
-      `SELECT status, COUNT(*)::TEXT AS cnt FROM responsible_ai.provenance_entries WHERE dataset_id = $1 GROUP BY status`,
-      [datasetId]
-    );
-    const counts: Record<string, number> = {};
-    let total = 0;
-    for (const r of rows) {
-      counts[r.status] = Number(r.cnt);
-      total += Number(r.cnt);
-    }
-
-    const uniqueRows = await this.queryOne<{ users: string; convs: string }>(
-      `SELECT COUNT(DISTINCT user_id)::TEXT AS users, COUNT(DISTINCT conversation_id)::TEXT AS convs
-       FROM responsible_ai.provenance_entries WHERE dataset_id = $1`,
-      [datasetId]
-    );
-
-    const reasonRows = await this.queryMany<{ filter_reason: string; cnt: string }>(
-      `SELECT filter_reason, COUNT(*)::TEXT AS cnt FROM responsible_ai.provenance_entries
-       WHERE dataset_id = $1 AND status = 'filtered' AND filter_reason IS NOT NULL GROUP BY filter_reason`,
-      [datasetId]
-    );
-    const filterReasons: Record<string, number> = {};
-    for (const r of reasonRows) {
-      filterReasons[r.filter_reason] = Number(r.cnt);
-    }
-
-    return {
-      datasetId,
-      totalEntries: total,
-      included: counts.included ?? 0,
-      filtered: counts.filtered ?? 0,
-      synthetic: counts.synthetic ?? 0,
-      redacted: counts.redacted ?? 0,
-      uniqueUsers: Number(uniqueRows?.users ?? 0),
-      uniqueConversations: Number(uniqueRows?.convs ?? 0),
-      filterReasons,
-    };
-  }
-
-  /** Check if a specific user's data was used in any training dataset. */
-  async findUserProvenance(userId: string): Promise<ProvenanceEntry[]> {
-    const rows = await this.queryMany<ProvenanceRow>(
-      `SELECT * FROM responsible_ai.provenance_entries WHERE user_id = $1 ORDER BY recorded_at DESC LIMIT 1000`,
-      [userId]
-    );
-    return rows.map(toProvenanceEntry);
-  }
-
-  /** Delete all provenance entries for a user (GDPR right-to-erasure). */
-  async redactUserData(userId: string): Promise<number> {
-    return this.execute(
-      `UPDATE responsible_ai.provenance_entries SET status = 'redacted', filter_reason = 'gdpr_erasure'
-       WHERE user_id = $1 AND status != 'redacted'`,
-      [userId]
-    );
-  }
-
   // ── Model Cards ────────────────────────────────────────────────
 
   async insertModelCard(card: ModelCard): Promise<void> {
@@ -496,7 +317,7 @@ export class ResponsibleAiStorage extends PgBaseStorage {
         card.intendedUse,
         card.limitations,
         card.ethicalConsiderations ?? null,
-        JSON.stringify(card.trainingDataSummary),
+        card.trainingDataSummary ? JSON.stringify(card.trainingDataSummary) : null,
         card.evaluationResults ? JSON.stringify(card.evaluationResults) : null,
         card.fairnessAssessment ? JSON.stringify(card.fairnessAssessment) : null,
         card.deployedAt ?? null,
@@ -518,7 +339,7 @@ export class ResponsibleAiStorage extends PgBaseStorage {
 
   async getModelCardByPersonality(personalityId: string): Promise<ModelCard | null> {
     const row = await this.queryOne<ModelCardRow>(
-      'SELECT * FROM responsible_ai.model_cards WHERE personality_id = $1 ORDER BY updated_at DESC LIMIT 1',
+      'SELECT * FROM responsible_ai.model_cards WHERE personality_id = $1 ORDER BY updated_at DESC, id DESC LIMIT 1',
       [personalityId]
     );
     return row ? toModelCard(row) : null;
@@ -536,7 +357,7 @@ export class ResponsibleAiStorage extends PgBaseStorage {
     const limit = Math.min(opts?.limit ?? 50, 200);
     vals.push(limit);
     const rows = await this.queryMany<ModelCardRow>(
-      `SELECT * FROM responsible_ai.model_cards ${where} ORDER BY updated_at DESC LIMIT $${idx}`,
+      `SELECT * FROM responsible_ai.model_cards ${where} ORDER BY updated_at DESC, id DESC LIMIT $${idx}`,
       vals
     );
     return rows.map(toModelCard);

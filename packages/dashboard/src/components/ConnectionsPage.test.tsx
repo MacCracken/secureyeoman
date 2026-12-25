@@ -24,7 +24,7 @@ vi.mock('../api/client', async (importOriginal) => {
     fetchIntegrations: vi.fn(),
     fetchAvailablePlatforms: vi.fn(),
     createIntegration: vi.fn(),
-    claimGmailOAuth: vi.fn(),
+
     startIntegration: vi.fn(),
     stopIntegration: vi.fn(),
     deleteIntegration: vi.fn(),
@@ -750,54 +750,6 @@ describe('ConnectionsPage', () => {
     expect(screen.getByText('YouTube')).toBeInTheDocument();
   });
 
-  // ── Twingate gating ────────────────────────────────────────────────
-
-  it('shows Twingate gate hint when allowTwingate is false', async () => {
-    mockFetchMcpServers.mockResolvedValue({
-      servers: [LOCAL_SERVER_STDIO],
-      total: 1,
-    });
-    mockFetchSecurityPolicy.mockResolvedValue({
-      allowTwingate: false,
-      allowNetBoxWrite: false,
-      allowNetworkTools: false,
-      allowOrgIntent: false,
-      allowIntentEditor: false,
-      allowCodeEditor: true,
-      allowAdvancedEditor: false,
-      allowTrainingExport: false,
-    } as never);
-
-    renderComponent();
-    await expandYeomanCard();
-    expect(
-      await screen.findByText('Enable Twingate in Security settings first')
-    ).toBeInTheDocument();
-  });
-
-  it('shows Twingate description when allowTwingate is true', async () => {
-    mockFetchMcpServers.mockResolvedValue({
-      servers: [LOCAL_SERVER_STDIO],
-      total: 1,
-    });
-    mockFetchSecurityPolicy.mockResolvedValue({
-      allowTwingate: true,
-      allowNetBoxWrite: false,
-      allowNetworkTools: false,
-      allowOrgIntent: false,
-      allowIntentEditor: false,
-      allowCodeEditor: true,
-      allowAdvancedEditor: false,
-      allowTrainingExport: false,
-    } as never);
-
-    renderComponent();
-    await expandYeomanCard();
-    expect(
-      await screen.findByText('Agents can reach private MCP servers and resources via Twingate')
-    ).toBeInTheDocument();
-  });
-
   // ── Connection Setup section ────────────────────────────────────────
 
   it('shows Connect your MCP client section for LocalServerCard', async () => {
@@ -1081,23 +1033,21 @@ describe('ConnectionsPage', () => {
     expect(screen.getByText('GitHub')).toBeInTheDocument();
   });
 
-  it('shows Infrastructure Tools section with Docker and Terminal', async () => {
+  it('shows Infrastructure Tools section with Docker', async () => {
     mockFetchMcpServers.mockResolvedValue({ servers: [LOCAL_SERVER], total: 1 });
     renderComponent();
     await expandYeomanCard();
     expect(await screen.findByText('Infrastructure Tools')).toBeInTheDocument();
     expect(screen.getByText('Docker')).toBeInTheDocument();
-    expect(screen.getByText('Terminal')).toBeInTheDocument();
   });
 
-  it('shows Knowledge & Intent section', async () => {
+  it('shows Knowledge section', async () => {
     mockFetchMcpServers.mockResolvedValue({ servers: [LOCAL_SERVER], total: 1 });
     renderComponent();
     await expandYeomanCard();
     const headings = await screen.findAllByText(/Knowledge/);
     expect(headings.length).toBeGreaterThan(0);
     expect(screen.getByText('Knowledge Base Access')).toBeInTheDocument();
-    expect(screen.getByText('Organizational Intent Access')).toBeInTheDocument();
   });
 
   it('shows Content Negotiation section with Respect Content-Signal', async () => {
@@ -1106,19 +1056,6 @@ describe('ConnectionsPage', () => {
     await expandYeomanCard();
     expect(await screen.findByText('Content Negotiation')).toBeInTheDocument();
     expect(screen.getByText('Respect Content-Signal')).toBeInTheDocument();
-  });
-
-  it('shows Remote Desktop Control gated by security policy', async () => {
-    mockFetchMcpServers.mockResolvedValue({ servers: [LOCAL_SERVER], total: 1 });
-    mockFetchSecurityPolicy.mockResolvedValue({
-      ...DEFAULT_SECURITY_POLICY,
-      allowDesktopControl: false,
-    } as never);
-    renderComponent();
-    await expandYeomanCard();
-    expect(await screen.findByText('Remote Desktop Control')).toBeInTheDocument();
-    const hints = screen.getAllByText('Enable in Security Settings first');
-    expect(hints.length).toBeGreaterThanOrEqual(1);
   });
 
   it('shows Network Tools gated by security policy', async () => {
@@ -1130,9 +1067,7 @@ describe('ConnectionsPage', () => {
     renderComponent();
     await expandYeomanCard();
     expect(await screen.findByText('Network Tools')).toBeInTheDocument();
-    // "Enable in Security Settings first" appears for both desktop and network
-    const hints = screen.getAllByText('Enable in Security Settings first');
-    expect(hints.length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Enable in Security Settings first')).toBeInTheDocument();
   });
 
   // ── Integration sub-tabs ────────────────────────────────────────────
@@ -1176,7 +1111,7 @@ describe('ConnectionsPage', () => {
     await user.click(emailTab);
 
     expect(screen.getByText('Add Email Account')).toBeInTheDocument();
-    expect(screen.getByText('Connect with Google')).toBeInTheDocument();
+    expect(screen.getByText('Gmail')).toBeInTheDocument();
   });
 
   it('shows IMAP/SMTP card on Email tab', async () => {
@@ -1561,6 +1496,14 @@ describe('ConnectionsPage', () => {
     expect(screen.getByText('Email')).toBeInTheDocument();
   });
 
+  it('opens the routing rules and the federation at their addresses', async () => {
+    const { unmount } = renderComponent(['/connections?tab=routing']);
+    expect(await screen.findByRole('heading', { name: 'Routing Rules' })).toBeInTheDocument();
+    unmount();
+    renderComponent(['/connections?tab=federation']);
+    expect(await screen.findByRole('button', { name: 'Federation' })).toHaveClass('text-primary');
+  });
+
   it('opens email sub-tab when URL contains /email', async () => {
     renderComponent(['/connections/email']);
     expect(
@@ -1767,16 +1710,6 @@ describe('ConnectionsPage', () => {
     expect(toolCountEls.length).toBeGreaterThan(0);
   });
 
-  // ── Twingate Remote Access section ─────────────────────────────────
-
-  it('shows Twingate Remote Access heading', async () => {
-    mockFetchMcpServers.mockResolvedValue({ servers: [LOCAL_SERVER], total: 1 });
-    renderComponent();
-    await expandYeomanCard();
-    expect(await screen.findByText('Twingate Remote Access')).toBeInTheDocument();
-    expect(screen.getByText('Twingate Zero-Trust Tunnel')).toBeInTheDocument();
-  });
-
   // ── Feature toggle note ────────────────────────────────────────────
 
   it('shows feature toggle info note', async () => {
@@ -1980,14 +1913,15 @@ describe('ConnectionsPage', () => {
 
   it('shows Coming Soon for IMAP/SMTP when not available', async () => {
     const user = userEvent.setup();
-    mockFetchAvailablePlatforms.mockResolvedValue({ platforms: [] });
+    mockFetchAvailablePlatforms.mockResolvedValue({ platforms: ['gmail'] });
     renderComponent();
     const intTab = await screen.findByText('Integrations');
     await user.click(intTab);
     const emailTab = screen.getByText('Email');
     await user.click(emailTab);
 
-    expect(await screen.findByText('Coming Soon')).toBeInTheDocument();
+    expect(await screen.findByText('Available')).toBeInTheDocument();
+    expect(screen.getByText('Coming Soon')).toBeInTheDocument();
   });
 
   // ── Twitter / X platform ───────────────────────────────────────────
@@ -2157,8 +2091,9 @@ describe('ConnectionsPage', () => {
   it('renders ecosystem services section with fetched data', async () => {
     vi.mocked(api.fetchEcosystemServices).mockResolvedValue([
       {
-        name: 'ifran',
-        label: 'Ifran',
+        id: 'ifran',
+        displayName: 'Ifran LLM Controller',
+        description: 'Local models',
         enabled: true,
         status: 'connected',
         url: 'http://localhost:8420',
@@ -2168,6 +2103,7 @@ describe('ConnectionsPage', () => {
     // Ecosystem Services heading should appear
     const heading = await screen.findByText('Ecosystem Services');
     expect(heading).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: 'Ifran LLM Controller' })).toBeChecked();
   });
 
   it('handles ecosystem service fetch failure gracefully', async () => {

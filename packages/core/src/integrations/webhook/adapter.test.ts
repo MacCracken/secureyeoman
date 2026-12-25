@@ -178,12 +178,12 @@ describe('GenericWebhookIntegration', () => {
       expect(adapter.verifyWebhook('payload', 'sha256=invalidsig')).toBe(false);
     });
 
-    it('should accept any payload when no secret is configured', async () => {
+    it('should accept no payload when no secret is configured', async () => {
       await adapter.init(
         makeConfig({ config: { webhookUrl: 'https://example.com/hook' } }),
         makeDeps()
       );
-      expect(adapter.verifyWebhook('anything', '')).toBe(true);
+      expect(adapter.verifyWebhook('anything', '')).toBe(false);
     });
   });
 

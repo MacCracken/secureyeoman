@@ -1,0 +1,463 @@
+# Tokens (src/jwt.cyr), revocation (src/revocation.cyr) and who may do what (auth_decide, src/auth.cyr).
+#
+# The cases of the Rust tests (crates/sy-core/src/auth/jwt.rs) and the rules of the jsonwebtoken
+# crate it calls (11.1.0; refusing `crit` is version 12's). Tokens written out here were made with
+# Python's hmac and base64, not with this code. The headers and claim types below were put to jwt.rs
+# itself, compiled with that crate: it accepts and refuses the same ones.
+
+include "src/httpd.cyr"
+include "src/tee.cyr"
+include "src/crypto.cyr"
+include "src/permissions.cyr"
+include "src/db.cyr"
+include "src/jwt.cyr"
+include "src/revocation.cyr"
+include "src/auth.cyr"
+include "src/audit_chain.cyr"
+include "src/audit.cyr"
+
+var KEY = "test-secret-key-at-least-32-chars-long!";
+var OTHER = "completely-different-secret-key-here!!";
+var PAYLOAD = "{\"sub\":\"user-1\",\"role\":\"operator\",\"permissions\":[\"brain:read\"],\"jti\":\"j-1\"," +
+    "\"type\":\"access\",\"iat\":1700000000,\"exp\":4102444800,\"iss\":\"secureyeoman\",\"aud\":\"secureyeoman-api\"}";
+var BODY = "eyJzdWIiOiJ1c2VyLTEiLCJyb2xlIjoib3BlcmF0b3IiLCJwZXJtaXNzaW9ucyI6WyJicmFpbjpyZWFkIl0sImp0aS" +
+    "I6ImotMSIsInR5cGUiOiJhY2Nlc3MiLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6NDEwMjQ0NDgwMCwiaXNzIjoic2Vj" +
+    "dXJleWVvbWFuIiwiYXVkIjoic2VjdXJleWVvbWFuLWFwaSJ9";
+var GOOD_SIG = "6NU6VeuceGg0CNTnhMW27L7cIApJnVk5WbLjvDF6OiQ";
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+fn cfg_of(key): *JwtConfig { return jwt_config_new(S(key)); }
+fn token(header, body, sig): Str {
+    return str_cat(str_cat(str_cat(S(header), S(".")), str_cat(S(body), S("."))), S(sig));
+}
+fn good(): Str { return token("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9", BODY, GOOD_SIG); }
+fn valid(t: Str): i64 { return jwt_validate(cfg_of(KEY), t) != 0; }
+# JSON written with ' for ".
+fn json(c): Str {
+    var s = str_clone(S(c));
+    var i = 0;
+    while (i < str_len(s)) {
+        if (load8(str_data(s) + i) == 39) { store8(str_data(s) + i, '"'); }
+        i = i + 1;
+    }
+    return s;
+}
+# Is a token with this payload, correctly signed, accepted?
+fn accepts(payload, want, name): i64 { return assert_eq(valid(jwt_sign(S(KEY), json(payload))), want, name); }
+# Is a token with this header, correctly signed, accepted?
+fn header_accepted(header, want, name): i64 {
+    var h = json(header);
+    var signed = str_cat(str_cat(str_from(bayan_base64url_encode(str_data(h), str_len(h))), S(".")), S(BODY));
+    var mac = _jwt_mac(S(KEY), str_data(signed), str_len(signed));
+    return assert_eq(valid(str_cat(str_cat(signed, S(".")), mac)), want, name);
+}
+
+# A token with an `exp` of now + `dt`.
+fn expiring(dt): Str {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "{\"sub\":\"u\",\"role\":\"viewer\",\"jti\":\"j\",\"type\":\"access\",\"iat\":1,\"exp\":");
+    str_builder_add_int(sb, clock_epoch_secs() + dt);
+    str_builder_add_cstr(sb, "}");
+    return jwt_sign(S(KEY), str_builder_build(sb));
+}
+
+fn test_known_token(): i64 {
+    test_group("a token made elsewhere");
+    assert_streq(str_cstr(jwt_sign(S(KEY), S(PAYLOAD))), str_cstr(good()), "signs to the same bytes");
+    assert_streq(str_cstr(jwt_sign(S("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk" +
+            "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"), S("{}"))),
+      "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.e30.b7thmtJETiCH3dsJUamvGCdAovXAerSxJ7ziMGZWmSI",
+      "a key longer than a block");
+    var c: *TokenClaims = jwt_validate(cfg_of(KEY), good());
+    if (assert(c != 0, "accepted") != 0) { return 0; }
+    if (c == 0) { return 0; }
+    assert_streq(str_cstr(c.sub), "user-1", "sub");
+    assert_streq(str_cstr(c.role), "operator", "role");
+    assert_streq(str_cstr(c.jti), "j-1", "jti");
+    assert_streq(str_cstr(c.token_type), "access", "type");
+    assert_streq(str_cstr(c.iss), "secureyeoman", "iss");
+    assert_streq(str_cstr(c.aud), "secureyeoman-api", "aud");
+    assert_eq(c.iat, 1700000000, "iat");
+    assert_eq(c.exp, 4102444800, "exp");
+    assert_eq(vec_len(c.permissions), 1, "one permission");
+    assert_streq(str_cstr(vec_get(c.permissions, 0)), "brain:read", "permission");
+    return 0;
+}
+
+fn test_refused(): i64 {
+    test_group("refused tokens");
+    assert_eq(valid(S("not.a.jwt")), 0, "not.a.jwt");
+    assert_eq(valid(S("")), 0, "empty");
+    assert_eq(valid(S("..")), 0, "only dots");
+    assert_eq(valid(S("abc")), 0, "no dots");
+    assert_eq(jwt_validate(cfg_of(OTHER), good()) != 0, 0, "another secret");
+    assert_eq(valid(str_cat(good(), S("="))), 0, "padded signature");
+    assert_eq(valid(str_cat(good(), S(".x"))), 0, "a fourth part");
+    assert_eq(valid(str_sub(good(), 0, str_len(good()) - 1)), 0, "signature cut short");
+    # Q -> R changes only the unused low bits of the last character.
+    assert_eq(valid(str_cat(str_sub(good(), 0, str_len(good()) - 1), S("R"))), 0, "a second spelling of the signature");
+    var t = str_clone(good());
+    store8(str_data(t) + 60, load8(str_data(t) + 60) ^ 1);
+    assert_eq(valid(t), 0, "payload changed");
+    assert_eq(valid(token("eyJhbGciOiJub25lIn0", BODY, "ApJOW7P4z7qxubrdsXrbDz5hjZqsmv1rsFB8PfIeA4Q")), 0,
+      "alg none, signed");
+    assert_eq(valid(token("eyJhbGciOiJub25lIn0", BODY, "")), 0, "alg none, unsigned");
+    assert_eq(valid(token("eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9", BODY,
+          "odyHkHZdEb3D7nw3TVvPYCYBmYnVdpMVaezrKA7dnbw")), 0, "alg HS512");
+    assert_eq(valid(token("eyJhbGciOiJIUzI1NiIsImNyaXQiOlsieCJdfQ", BODY,
+          "f-BNpJ-jtLtXxDjyqSTWCUy6TvwzyBuWjCp5lE2PFj8")), 0, "unknown crit");
+    # Each padded segment beside the same one without its padding, both correctly signed.
+    assert_eq(valid(token("eyJhbGciOiJIUzI1NiIgfQ", BODY, "uNjL0zySQICE3_TSqjgXxRXiwUyQovMHxcKSKnmdV4M")), 1,
+      "a header that needs padding");
+    assert_eq(valid(token("eyJhbGciOiJIUzI1NiIgfQ==", BODY, "yetQl46cSpf-az_5xvxL8rROYLkQ0cE-kp4ChbPZvgI")), 0,
+      "  with it");
+    var spaced = str_cstr(str_cat(S(BODY), S("IA")));
+    assert_eq(valid(token("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9", spaced,
+          "jxDrYM6p4PRCn6X0OW4NQGmfs5F3cVVZ03JW_Jqjg38")), 1, "a payload that needs padding");
+    assert_eq(valid(token("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9", str_cstr(str_cat(S(spaced), S("=="))),
+          "1fTsRg0S-lNVq0pO_oBUoNloEUOg5l_NTk-cEJBVnc0")), 0, "  with it");
+
+    test_group("claims");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800}", 1,
+      "permissions, iss and aud are optional");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'iss':null}", 1, "null iss");
+    accepts("{'role':'r','jti':'j','type':'access','iat':1,'exp':4102444800}", 0, "no sub");
+    accepts("{'sub':'u','jti':'j','type':'access','iat':1,'exp':4102444800}", 0, "no role");
+    accepts("{'sub':'u','role':'r','type':'access','iat':1,'exp':4102444800}", 0, "no jti");
+    accepts("{'sub':'u','role':'r','jti':'j','iat':1,'exp':4102444800}", 0, "no type");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','exp':4102444800}", 0, "no iat");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1}", 0, "no exp");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':'4102444800'}", 0,
+      "exp as text");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':-1,'exp':4102444800}", 0,
+      "negative iat");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800.0}", 0,
+      "exp as a float");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1.0,'exp':4102444800}", 0,
+      "iat as a float");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':18446744073709551616}", 0,
+      "exp of 2^64");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':9223372036854775807}", 1,
+      "exp at the largest i64");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'iss':['other']}", 0,
+      "iss as a list");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'aud':1}", 0,
+      "aud as a number");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'nbf':[1]}", 0,
+      "nbf as a list");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'nbf':{'a':1}}", 0,
+      "nbf as an object");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'nbf':[]}", 1,
+      "nbf as an empty list");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'nbf':{}}", 1,
+      "  or an empty object");
+    accepts("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'nbf':4102444800}", 1,
+      "nbf is not checked");
+    accepts("{'sub':1,'role':'r','jti':'j','type':'access','iat':1,'exp':4102444800}", 0,
+      "sub as a number");
+    accepts("{'sub':'u','sub':'admin','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800}", 0, "sub twice");
+    accepts("{'sub':'u','role':'r','permissions':'*:*','jti':'j','type':'access','iat':1,'exp':4102444800}", 0,
+      "permissions as text");
+    accepts("{'sub':'u','role':'r','permissions':[1],'jti':'j','type':'access','iat':1,'exp':4102444800}", 0,
+      "a permission that is no text");
+    accepts("[]", 0, "an array");
+    accepts("nonsense", 0, "not JSON");
+
+    test_group("expiry, with 60 s of leeway");
+    assert_eq(valid(expiring(30)), 1, "in 30 s");
+    assert_eq(valid(expiring(0 - 50)), 1, "50 s ago");
+    assert_eq(valid(expiring(0 - 70)), 0, "70 s ago");
+    return 0;
+}
+
+fn test_header_types(): i64 {
+    test_group("the types of the header's fields");
+    header_accepted("{'alg':'HS256','typ':'at+jwt','cty':'a','jku':'a','jwk':{},'kid':'a','x5u':'a','x5c':['a','b']," +
+      "'x5t':'a','x5t#S256':'a','enc':'a','zip':'a','url':'a','nonce':'a'}", 1, "every field, rightly typed");
+    header_accepted("{'alg':'HS256','typ':null,'cty':null,'jku':null,'jwk':null,'kid':null,'x5u':null,'x5c':null," +
+      "'x5t':null,'x5t#S256':null,'enc':null,'zip':null,'url':null,'nonce':null}", 1, "every field null");
+    header_accepted("{'alg':'HS256'}", 1, "none of them");
+    header_accepted("{'alg':'HS256','x5c':[]}", 1, "an empty x5c");
+    header_accepted("{'alg':'HS256','custom':1,'list':[1,{'a':null}],'b64':false}", 1, "unknown fields of any type");
+    header_accepted("{'alg':'HS256','typ':1}", 0, "typ");
+    header_accepted("{'alg':'HS256','cty':7}", 0, "cty");
+    header_accepted("{'alg':'HS256','jku':true}", 0, "jku");
+    header_accepted("{'alg':'HS256','kid':5}", 0, "kid");
+    header_accepted("{'alg':'HS256','x5u':1}", 0, "x5u");
+    header_accepted("{'alg':'HS256','x5t':1}", 0, "x5t");
+    header_accepted("{'alg':'HS256','x5t#S256':1}", 0, "x5t#S256");
+    header_accepted("{'alg':'HS256','enc':1}", 0, "enc");
+    header_accepted("{'alg':'HS256','zip':1}", 0, "zip");
+    header_accepted("{'alg':'HS256','url':1}", 0, "url");
+    header_accepted("{'alg':'HS256','nonce':{}}", 0, "nonce");
+    header_accepted("{'alg':'HS256','jwk':'x'}", 0, "jwk as text");
+    header_accepted("{'alg':'HS256','jwk':[]}", 0, "jwk as a list");
+    header_accepted("{'alg':'HS256','x5c':'x'}", 0, "x5c as text");
+    header_accepted("{'alg':'HS256','x5c':{}}", 0, "x5c as an object");
+    header_accepted("{'alg':'HS256','x5c':['a',1]}", 0, "x5c holding a number");
+    header_accepted("{'alg':'HS256','x5c':[null]}", 0, "x5c holding a null");
+    header_accepted("{'alg':'HS256','kid':'a','kid':'b'}", 0, "kid twice");
+    header_accepted("{'alg':1}", 0, "alg");
+
+    # What serde makes of an Option<String>.
+    test_group("json_opt_str");
+    var o = json_v_parse(json(
+        "{'text':'a','empty':'','nothing':null,'int':1,'float':1.5,'no':false,'list':['a'],'object':{}}"));
+    assert_eq(json_opt_str(o, "text"), 1, "text");
+    assert_eq(json_opt_str(o, "empty"), 1, "empty text");
+    assert_eq(json_opt_str(o, "nothing"), 1, "null");
+    assert_eq(json_opt_str(o, "absent"), 1, "absent");
+    assert_eq(json_opt_str(o, "int"), 0, "a number");
+    assert_eq(json_opt_str(o, "float"), 0, "a float");
+    assert_eq(json_opt_str(o, "no"), 0, "false");
+    assert_eq(json_opt_str(o, "list"), 0, "a list of text");
+    assert_eq(json_opt_str(o, "object"), 0, "an object");
+    return 0;
+}
+
+fn test_rotation(): i64 {
+    test_group("the previous secret");
+    var rotated: *JwtConfig = cfg_of("new-rotated-secret-key-at-least-32-chars!");
+    rotated.previous_key = S(KEY);
+    assert_eq(jwt_validate(rotated, good()) != 0, 1, "still validates");
+    var no_names = jwt_sign(S(KEY),
+      json("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800}"));
+    assert_eq(jwt_validate(rotated, no_names) != 0, 1, "without issuer or audience");
+    var iss = jwt_sign(S(KEY),
+      json("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'iss':'other'}"));
+    var aud = jwt_sign(S(KEY),
+      json("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'aud':'other'}"));
+    assert_eq(jwt_validate(rotated, iss) != 0, 0, "another issuer");
+    assert_eq(jwt_validate(rotated, aud) != 0, 0, "another audience");
+    # Neither may pass as "no issuer" or "no audience".
+    var iss_list = jwt_sign(S(KEY),
+      json("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'iss':['other']}"));
+    var aud_number = jwt_sign(S(KEY),
+      json("{'sub':'u','role':'r','jti':'j','type':'access','iat':1,'exp':4102444800,'aud':1}"));
+    assert_eq(jwt_validate(rotated, iss_list) != 0, 0, "an issuer that is no text");
+    assert_eq(jwt_validate(rotated, aud_number) != 0, 0, "an audience that is no text");
+    assert_eq(valid(iss), 1, "the current secret takes another issuer");
+    assert_eq(valid(aud), 1, "the current secret takes another audience");
+
+    var server: *JwtConfig = cfg_of("current-strong-secret-at-least-32-chars!");
+    server.previous_key = S("");
+    assert_eq(jwt_validate(server, jwt_issue_access(cfg_of(""), S("admin"), S("admin"), vec_new())) != 0, 0,
+      "empty is never trusted");
+    server.previous_key = S("short");
+    assert_eq(jwt_validate(server, jwt_issue_access(cfg_of("short"), S("admin"), S("admin"), vec_new())) != 0, 0,
+      "short is never trusted");
+    server.previous_key = S("dev-jwt-secret-change-in-production!!");
+    assert_eq(jwt_validate(server,
+        jwt_issue_access(cfg_of("dev-jwt-secret-change-in-production!!"), S("admin"), S("admin"), vec_new())) != 0, 0,
+      "the dev placeholder is never trusted");
+
+    assert_eq(jwt_secret_is_strong(S("0123456789012345678901234567890")), 0, "31 bytes is weak");
+    assert_eq(jwt_secret_is_strong(S("01234567890123456789012345678901")), 1, "32 bytes is strong");
+    return 0;
+}
+
+fn test_issue(): i64 {
+    test_group("issued tokens");
+    var cfg = cfg_of(KEY);
+    var perms = vec_new();
+    vec_push(perms, S("brain:read,write"));
+    var now = clock_epoch_secs();
+    var a: *TokenClaims = jwt_validate(cfg, jwt_issue_access(cfg, S("user-1"), S("admin"), perms));
+    var r: *TokenClaims = jwt_validate(cfg, jwt_issue_refresh(cfg, S("user-1"), S("operator")));
+    if ((a == 0) || (r == 0)) { return assert(false, "both validate"); }
+    assert_streq(str_cstr(a.sub), "user-1", "sub");
+    assert_streq(str_cstr(a.role), "admin", "role");
+    assert_streq(str_cstr(a.token_type), "access", "access type");
+    assert_streq(str_cstr(vec_get(a.permissions, 0)), "brain:read,write", "permissions");
+    assert_streq(str_cstr(a.iss), "secureyeoman", "iss");
+    assert_streq(str_cstr(a.aud), "secureyeoman-api", "aud");
+    assert_eq(a.exp - a.iat, 900, "access lives 15 minutes");
+    assert((a.iat >= now) && (a.iat <= now + 5), "issued now");
+    assert_streq(str_cstr(r.token_type), "refresh", "refresh type");
+    assert_eq(r.exp - r.iat, 604800, "refresh lives 7 days");
+    assert_eq(vec_len(r.permissions), 0, "refresh carries no permissions");
+    assert_eq(str_eq(a.jti, r.jti), 0, "jti is unique");
+    # xxxxxxxx-xxxx-7xxx-[89ab]xxx-xxxxxxxxxxxx
+    assert_eq(str_len(a.jti), 36, "jti is a uuid");
+    assert_eq(load8(str_data(a.jti) + 14), '7', "version 7");
+    var variant = load8(str_data(a.jti) + 19);
+    assert((variant == '8') || (variant == '9') || (variant == 'a') || (variant == 'b'), "RFC variant");
+    var hi = str_sub(a.jti, 0, 8);
+    var want = clock_epoch_ns() / 1000000 / 65536;
+    assert(hex_decode_int(hi) >= want - 1, "starts with the time");
+    assert(hex_decode_int(hi) <= want, "and not a later one");
+    return 0;
+}
+
+fn hex_decode_int(s: Str): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < str_len(s)) {
+        var c = load8(str_data(s) + i);
+        var d = c - 48;
+        if (c >= 'a') { d = c - 87; }
+        n = n * 16 + d;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn rows(): i64 {
+    var rs = patra_query(db(), "SELECT jti FROM revoked_tokens");
+    var n = patra_result_count(rs);
+    patra_result_free(rs);
+    return n;
+}
+
+fn test_revocation(): i64 {
+    test_group("revocation");
+    g_dbpath = "yeo-test-auth.patra";
+    sys_unlink(g_dbpath);
+    assert_eq(db_init(), 1, "schema");
+    revocation_init();
+    var far = clock_epoch_secs() + 1000;
+    assert_eq(token_is_revoked(db(), S("a")), 0, "a new token is live");
+    assert_eq(token_revoke(db(), S("a"), S("u"), far), 1, "revoked");
+    assert_eq(token_is_revoked(db(), S("a")), 1, "and stays so");
+    assert_eq(token_is_revoked(db(), S("A")), 0, "another jti does not");
+    assert_eq(token_revoke(db(), S("a"), S("u"), far), 1, "revoking again is no error");
+    assert_eq(rows(), 1, "nor a second row");
+
+    assert_eq(token_consume(db(), S("r"), S("u"), far), 1, "the first use of a refresh token");
+    assert_eq(token_consume(db(), S("r"), S("u"), far), 0, "the second");
+    assert_eq(token_consume(db(), S("a"), S("u"), far), 0, "one ended by logout");
+    assert_eq(token_is_revoked(db(), S("x' OR 'a'='a")), 0, "a quote in a jti is data");
+
+    # A token validates until exp + 60 s, so its revocation must last as long.
+    token_consume(db(), S("just-expired"), S("u"), clock_epoch_secs() - 30);
+    token_consume(db(), S("long-expired"), S("u"), clock_epoch_secs() - 100);
+    assert_eq(rows(), 4, "four rows");
+    token_revoke(db(), S("b"), S("u"), far);
+    assert_eq(token_is_revoked(db(), S("just-expired")), 1, "kept through the leeway");
+    assert_eq(token_is_revoked(db(), S("long-expired")), 0, "then dropped");
+
+    assert_eq(token_is_revoked(0, S("a")), 0 - 1, "no database: cannot say");
+    assert_eq(token_revoke(0, S("z"), S("u"), far), 0, "no database: not saved");
+    assert_eq(token_consume(0, S("z"), S("u"), far), 0, "no database: not redeemed");
+    assert_eq(token_consume(db(), S("z"), S("u"), far), 1, "and not spent either");
+
+    test_group("revocation of a token that never expires");
+    never_expires(9223372036854775, 9223372036854775000);
+    never_expires(9223372036854776, 0x7FFFFFFFFFFFFFFF);
+    never_expires(4611686018427387904, 0x7FFFFFFFFFFFFFFF);
+    never_expires(0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF);
+
+    test_group("revocation of long ids");
+    var b = alloc(5000);
+    memset(b, 'u', 5000);
+    var long_id = str_new(b, 5000);
+    assert_eq(token_revoke(db(), S("long-user"), long_id, far), 1, "a user id of 5000 bytes");
+    assert_eq(token_is_revoked(db(), S("long-user")), 1, "revoked");
+    var rs = patra_query(db(), "SELECT user_id FROM revoked_tokens WHERE jti = 'long-user'");
+    assert_eq(patra_result_get_text_len(rs, 0, 0), 5000, "stored whole");
+    patra_result_free(rs);
+    var jti = str_sub(long_id, 0, 255);
+    assert_eq(token_is_revoked(db(), jti), 0, "a jti of 255 bytes is live");
+    assert_eq(token_consume(db(), jti, S("u"), far), 1, "and can be redeemed");
+    assert_eq(token_is_revoked(db(), jti), 1, "once");
+    jti = str_sub(long_id, 0, 256);
+    assert_eq(token_is_revoked(db(), jti), 0 - 1, "a jti of 256 bytes: cannot say");
+    assert_eq(token_consume(db(), jti, S("u"), far), 0, "  not redeemed");
+    assert_eq(token_revoke(db(), jti, S("u"), far), 0, "  not saved");
+    sys_unlink(g_dbpath);
+
+    test_group("a database that cannot answer");
+    var path = "yeo-test-empty.patra";
+    sys_unlink(path);
+    var d = patra_open(path);
+    assert(d != 0, "opens, without the table");
+    assert_eq(token_is_revoked(d, S("a")), 0 - 1, "cannot say");
+    assert_eq(token_consume(d, S("a"), S("u"), far), 0, "not redeemed");
+    assert_eq(token_revoke(d, S("a"), S("u"), far), 0, "not saved");
+    patra_close(d);
+    sys_unlink(path);
+    return 0;
+}
+
+# Revokes a token with this `exp`, then another one, whose pruning must leave the first. `until` is
+# Rust's `(exp as i64).saturating_mul(1000)`.
+fn never_expires(exp, until): i64 {
+    var jti = str_from_int(exp);
+    assert_eq(token_revoke(db(), jti, S("u"), exp), 1, str_cstr(str_cat(S("exp "), jti)));
+    token_revoke(db(), str_cat(jti, S("-next")), S("u"), clock_epoch_secs() + 1000);
+    assert_eq(token_is_revoked(db(), jti), 1, "  still revoked after another logout");
+    var sql = str_cat(str_cat(S("SELECT expires_at FROM revoked_tokens WHERE jti = '"), jti), S("'"));
+    var rs = patra_query(db(), str_cstr(sql));
+    assert_eq(patra_result_get_int(rs, 0, 0), until, "  until then, in ms");
+    patra_result_free(rs);
+    return 0;
+}
+
+fn principal(role, grants): *AuthContext {
+    var c: AuthContext = alloc(sizeof(AuthContext));
+    c.user_id = S("u");
+    c.role = S(role);
+    c.permissions = vec_new();
+    if (strlen(grants) > 0) { c.permissions = str_split(S(grants), '|'); }
+    c.jti = S("j");
+    c.exp = 0;
+    return c;
+}
+
+fn decides(role, grants, method, route, want): i64 {
+    var verdict, res, act = auth_decide(principal(role, grants), S(method), S(route));
+    var name = str_cstr(str_cat(str_cat(str_cat(S(role), S(" [")), str_cat(S(grants), S("] "))),
+        str_cat(str_cat(S(method), S(" ")), S(route))));
+    return assert_eq(verdict, want, name);
+}
+
+fn test_gate(): i64 {
+    test_group("auth_decide");
+    decides("admin", "", "GET", "/api/v1/brain/memories", RBAC_ALLOW);
+    decides("viewer", "", "GET", "/api/v1/brain/memories", RBAC_ALLOW);
+    decides("viewer", "", "POST", "/api/v1/brain/memories", RBAC_ROLE);
+    decides("operator", "", "POST", "/api/v1/voice/profiles/{id}/preview", RBAC_ROLE);
+    decides("operator", "", "POST", "/api/v1/voice/profiles", RBAC_ALLOW);
+    decides("operator", "", "GET", "/api/v1/users", RBAC_ROLE);
+    decides("viewer", "", "GET", "/api/v1/users/me/notification-prefs", RBAC_ALLOW);
+    decides("operator", "", "DELETE", "/api/v1/users/me/notification-prefs/{id}", RBAC_ALLOW);
+    decides("nobody", "", "GET", "/api/v1/auth/me", RBAC_ALLOW);
+    decides("nobody", "brain:read", "POST", "/api/v1/auth/logout", RBAC_ALLOW);
+    decides("service", "", "POST", "/api/v1/auth/verify", RBAC_ALLOW);
+    decides("service", "", "GET", "/api/v1/auth/users", RBAC_ROLE);
+    decides("nobody", "*:*", "GET", "/api/v1/brain/memories", RBAC_ROLE);
+    decides("admin", "brain:read", "GET", "/api/v1/brain/memories", RBAC_ALLOW);
+    decides("admin", "brain:read", "POST", "/api/v1/brain/memories", RBAC_SCOPE);
+    decides("operator", "", "GET", "/api/v1/trading/history", RBAC_UNMAPPED);
+    decides("operator", "*:*", "GET", "/api/v1/trading/history", RBAC_UNMAPPED);
+    decides("admin", "", "GET", "/api/v1/trading/history", RBAC_ALLOW);
+    decides("admin", "*:*", "GET", "/api/v1/trading/history", RBAC_ALLOW);
+    decides("admin", "brain:read", "GET", "/api/v1/trading/history", RBAC_UNMAPPED);
+    decides("admin", "*:read", "GET", "/api/v1/trading/history", RBAC_UNMAPPED);
+
+    test_group("auth_bearer");
+    assert_streq(str_cstr(auth_bearer_a(default_alloc(), "Bearer abc.def")), "abc.def", "the token");
+    assert_streq(str_cstr(auth_bearer_a(default_alloc(), "Bearer  abc \t")), "abc", "trimmed");
+    assert_eq(auth_bearer_a(default_alloc(), "Bearer "), 0, "no token");
+    assert_eq(auth_bearer_a(default_alloc(), "Bearer    "), 0, "only spaces");
+    assert_eq(auth_bearer_a(default_alloc(), "bearer abc"), 0, "the scheme is matched as Rust does");
+    assert_eq(auth_bearer_a(default_alloc(), "Basic abc"), 0, "another scheme");
+    assert_eq(auth_bearer_a(default_alloc(), 0), 0, "no header");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    test_known_token();
+    test_refused();
+    test_header_types();
+    test_rotation();
+    test_issue();
+    test_revocation();
+    test_gate();
+    return assert_summary();
+}
+
+var failed = main();
+if (failed > 255) { failed = 255; }
+sys_exit_group(failed);

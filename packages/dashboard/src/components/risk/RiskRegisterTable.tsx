@@ -101,10 +101,11 @@ function formatLabel(s: string): string {
   return s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+/** A due date is a calendar day, kept as midnight UTC: local time would show the day before. */
 function formatDate(d: string | null | undefined): string {
   if (!d) return '--';
   try {
-    return new Date(d).toLocaleDateString();
+    return new Date(d).toLocaleDateString(undefined, { timeZone: 'UTC' });
   } catch {
     return d;
   }
@@ -550,7 +551,9 @@ export function RiskRegisterTable({
             {sorted.length === 0 && (
               <tr>
                 <td colSpan={11} className="py-8 text-center text-muted-foreground text-sm">
-                  No risk entries match the current filters.
+                  {entries.length === 0
+                    ? 'No risk entries yet.'
+                    : 'No risk entries match the current filters.'}
                 </td>
               </tr>
             )}

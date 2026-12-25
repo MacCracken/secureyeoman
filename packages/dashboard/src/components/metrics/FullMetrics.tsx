@@ -25,9 +25,18 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import type { MetricsSnapshot } from '../../types';
+import { above, figure } from '../../utils/figure';
 import type { useNavigate } from 'react-router-dom';
 import { C, TOOLTIP_STYLE, MAX_HISTORY, fmtMs, safePct, EmptyChart } from './shared';
 import type { HistoryPoint } from './shared';
+
+const megabytes = (v: number) => `${v.toFixed(0)} MB`;
+const thousands = (v: number) => `${(v / 1000).toFixed(1)}k`;
+
+/** What part of the whole, in percent; null when either is not measured or the whole is 0. */
+function share(part: number | null | undefined, whole: number | null | undefined): number | null {
+  return part != null && whole ? safePct(part, whole) : null;
+}
 
 // ── FullMetricsTab ────────────────────────────────────────────────────
 
@@ -67,52 +76,50 @@ function KpiTile({
 }
 
 export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
+  // Figures are null where the server does not measure them, and undefined without an answer
+  const { tasks, resources, security } = metrics ?? {};
+
   // ── Task data ──────────────────────────────────────────────────────
   const TASK_STATUS_COLORS = [C.success, C.destructive, C.primary, C.warning, C.muted, C.purple];
 
-  const taskStatusData = Object.entries(metrics?.tasks?.byStatus ?? {})
+  const taskStatusData = Object.entries(tasks?.byStatus ?? {})
     .filter(([, v]) => v > 0)
     .map(([name, value]) => ({ name, value }));
   const taskStatusTotal = taskStatusData.reduce((s, d) => s + d.value, 0);
 
-  const taskTypeData = Object.entries(metrics?.tasks?.byType ?? {})
+  const taskTypeData = Object.entries(tasks?.byType ?? {})
     .filter(([, v]) => v > 0)
     .slice(0, 8)
     .map(([name, value]) => ({ name, value }));
 
   const durationData = [
-    { label: 'Min', value: metrics?.tasks?.minDurationMs ?? 0 },
-    { label: 'Avg', value: metrics?.tasks?.avgDurationMs ?? 0 },
-    { label: 'p50', value: metrics?.tasks?.p50DurationMs ?? 0 },
-    { label: 'p95', value: metrics?.tasks?.p95DurationMs ?? 0 },
-    { label: 'p99', value: metrics?.tasks?.p99DurationMs ?? 0 },
-    { label: 'Max', value: metrics?.tasks?.maxDurationMs ?? 0 },
-  ];
-  const durationColors = [C.success, C.primary, C.primary, C.warning, C.orange, C.destructive];
-  const taskSlaOk = (metrics?.tasks?.successRate ?? 0) > 0.9;
+    { label: 'Min', value: tasks?.minDurationMs, color: C.success },
+    { label: 'Avg', value: tasks?.avgDurationMs, color: C.primary },
+    { label: 'p50', value: tasks?.p50DurationMs, color: C.primary },
+    { label: 'p95', value: tasks?.p95DurationMs, color: C.warning },
+    { label: 'p99', value: tasks?.p99DurationMs, color: C.orange },
+    { label: 'Max', value: tasks?.maxDurationMs, color: C.destructive },
+  ].filter((d) => d.value != null);
+  // Null until a task has finished
+  const successRate = tasks?.successRate;
 
   // ── Resource data ──────────────────────────────────────────────────
-  const inputTokensToday = metrics?.resources?.inputTokensToday ?? 0;
-  const outputTokensToday = metrics?.resources?.outputTokensToday ?? 0;
-  const cachedToday = metrics?.resources?.tokensCachedToday ?? 0;
-  const tokensUsedToday = metrics?.resources?.tokensUsedToday ?? 0;
-  const tokensLimitDaily = metrics?.resources?.tokensLimitDaily;
-  const tokensUsedPct = tokensLimitDaily ? safePct(tokensUsedToday, tokensLimitDaily) : null;
+  const tokensUsedToday = resources?.tokensUsedToday;
+  const tokensLimitDaily = resources?.tokensLimitDaily;
+  const tokensUsedPct = share(tokensUsedToday, tokensLimitDaily);
 
-  const diskPercent = metrics?.resources?.diskLimitMb
-    ? Math.min(((metrics.resources.diskUsedMb ?? 0) / metrics.resources.diskLimitMb) * 100, 100)
-    : 0;
+  const { diskUsedMb, diskLimitMb } = resources ?? {};
+  const diskPercent =
+    diskUsedMb != null && diskLimitMb ? Math.min((diskUsedMb / diskLimitMb) * 100, 100) : null;
 
-  const apiCallsTotal = metrics?.resources?.apiCallsTotal ?? 0;
-  const apiErrorsTotal = metrics?.resources?.apiErrorsTotal ?? 0;
-  const apiLatencyAvgMs = metrics?.resources?.apiLatencyAvgMs ?? 0;
-  const apiErrorRate = safePct(apiErrorsTotal, apiCallsTotal || 1);
+  const { apiCallsTotal, apiErrorsTotal, apiLatencyAvgMs } = resources ?? {};
+  const apiErrorRate = share(apiErrorsTotal, apiCallsTotal);
+
+  const chainValid = security?.auditChainValid;
 
   // ── Security data ──────────────────────────────────────────────────
-  const authAttemptsTotal = metrics?.security?.authAttemptsTotal ?? 0;
-  const authSuccessTotal = metrics?.security?.authSuccessTotal ?? 0;
-  const authFailuresTotal = metrics?.security?.authFailuresTotal ?? 0;
-  const authSuccessRate = safePct(authSuccessTotal, authAttemptsTotal || 1);
+  const { authAttemptsTotal, authSuccessTotal, authFailuresTotal } = security ?? {};
+  const authSuccessRate = share(authSuccessTotal, authAttemptsTotal);
   const authData = [
     { name: 'Success', value: authSuccessTotal },
     { name: 'Failures', value: authFailuresTotal },
@@ -125,21 +132,18 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
     critical: C.destructive,
   };
 
-  const severityData = Object.entries(metrics?.security?.eventsBySeverity ?? {})
+  const severityData = Object.entries(security?.eventsBySeverity ?? {})
     .filter(([, v]) => v > 0)
     .map(([name, value]) => ({ name, value, fill: SEV_COLORS[name] ?? C.muted }));
   const severityTotal = severityData.reduce((s, d) => s + d.value, 0);
 
-  const eventTypeData = Object.entries(metrics?.security?.eventsByType ?? {})
+  const eventTypeData = Object.entries(security?.eventsByType ?? {})
     .filter(([, v]) => v > 0)
     .slice(0, 6)
     .map(([name, value]) => ({ name: name.replace(/_/g, ' '), value }));
 
-  const permDenialRate = safePct(
-    metrics?.security?.permissionDenialsTotal ?? 0,
-    metrics?.security?.permissionChecksTotal ?? 1
-  );
-  const hasThreats = (metrics?.security?.injectionAttemptsTotal ?? 0) > 0;
+  const permDenialRate = share(security?.permissionDenialsTotal, security?.permissionChecksTotal);
+  const injections = security?.injectionAttemptsTotal;
 
   return (
     <div className="space-y-8">
@@ -151,7 +155,7 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
             <h2 className="font-semibold text-sm">Task Performance</h2>
           </div>
           <div className="flex-1 h-px bg-border" />
-          {taskSlaOk ? (
+          {successRate == null ? null : successRate > 0.9 ? (
             <span className="text-xs text-success flex items-center gap-1 shrink-0">
               <CheckCircle className="w-3 h-3" /> SLA Met
             </span>
@@ -163,24 +167,26 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
-          <KpiTile label="Total Tasks" value={(metrics?.tasks?.total ?? 0).toLocaleString()} />
+          <KpiTile label="Total Tasks" value={figure(tasks?.total)} />
           <KpiTile
             label="In Progress"
-            value={metrics?.tasks?.inProgress ?? 0}
-            highlight={(metrics?.tasks?.inProgress ?? 0) > 0 ? 'primary' : undefined}
+            value={figure(tasks?.inProgress)}
+            highlight={above(tasks?.inProgress, 0) ? 'primary' : undefined}
           />
           <KpiTile
             label="Success Rate"
-            value={`${((metrics?.tasks?.successRate ?? 0) * 100).toFixed(1)}%`}
+            value={figure(successRate, (v) => `${(v * 100).toFixed(1)}%`)}
             highlight={
-              (metrics?.tasks?.successRate ?? 0) > 0.95
-                ? 'success'
-                : (metrics?.tasks?.successRate ?? 0) > 0.8
-                  ? 'warning'
-                  : 'destructive'
+              successRate == null
+                ? undefined
+                : successRate > 0.95
+                  ? 'success'
+                  : successRate > 0.8
+                    ? 'warning'
+                    : 'destructive'
             }
           />
-          <KpiTile label="Avg Duration" value={fmtMs(metrics?.tasks?.avgDurationMs ?? 0)} />
+          <KpiTile label="Avg Duration" value={figure(tasks?.avgDurationMs, fmtMs)} />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -235,60 +241,64 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
               <p className="card-description text-xs">Execution time distribution</p>
             </div>
             <div className="card-content">
-              <div className="h-[180px]">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={durationData} barSize={30}>
-                    <CartesianGrid
-                      strokeDasharray="3 3"
-                      stroke="#333"
-                      opacity={0.1}
-                      vertical={false}
-                    />
-                    <XAxis
-                      dataKey="label"
-                      tick={{ fontSize: 11 }}
-                      tickLine={false}
-                      axisLine={false}
-                    />
-                    <YAxis
-                      tick={{ fontSize: 10 }}
-                      tickLine={false}
-                      axisLine={false}
-                      tickFormatter={(v) => fmtMs(v)}
-                    />
-                    <Tooltip
-                      contentStyle={TOOLTIP_STYLE}
-                      formatter={(v: number) => [fmtMs(v), 'Duration']}
-                    />
-                    <Bar dataKey="value" radius={[4, 4, 0, 0]}>
-                      {durationData.map((_, i) => (
-                        <Cell key={i} fill={durationColors[i % durationColors.length]} />
-                      ))}
-                    </Bar>
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
+              {durationData.length > 0 ? (
+                <div className="h-[180px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={durationData} barSize={30}>
+                      <CartesianGrid
+                        strokeDasharray="3 3"
+                        stroke="#333"
+                        opacity={0.1}
+                        vertical={false}
+                      />
+                      <XAxis
+                        dataKey="label"
+                        tick={{ fontSize: 11 }}
+                        tickLine={false}
+                        axisLine={false}
+                      />
+                      <YAxis
+                        tick={{ fontSize: 10 }}
+                        tickLine={false}
+                        axisLine={false}
+                        tickFormatter={(v) => fmtMs(v)}
+                      />
+                      <Tooltip
+                        contentStyle={TOOLTIP_STYLE}
+                        formatter={(v) => [fmtMs(Number(v)), 'Duration']}
+                      />
+                      <Bar dataKey="value" radius={[4, 4, 0, 0]}>
+                        {durationData.map((d) => (
+                          <Cell key={d.label} fill={d.color} />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <EmptyChart message="No finished tasks yet" />
+              )}
               <div className="grid grid-cols-3 gap-2 mt-3 pt-2 border-t">
                 <div className="text-center">
                   <p className="text-xs text-muted-foreground">p50</p>
                   <p className="text-sm font-mono font-semibold">
-                    {fmtMs(metrics?.tasks?.p50DurationMs ?? 0)}
+                    {figure(tasks?.p50DurationMs, fmtMs)}
                   </p>
                 </div>
                 <div className="text-center">
                   <p className="text-xs text-muted-foreground">p95</p>
                   <p
-                    className={`text-sm font-mono font-semibold ${(metrics?.tasks?.p95DurationMs ?? 0) > 5000 ? 'text-warning' : ''}`}
+                    className={`text-sm font-mono font-semibold ${above(tasks?.p95DurationMs, 5000) ? 'text-warning' : ''}`}
                   >
-                    {fmtMs(metrics?.tasks?.p95DurationMs ?? 0)}
+                    {figure(tasks?.p95DurationMs, fmtMs)}
                   </p>
                 </div>
                 <div className="text-center">
                   <p className="text-xs text-muted-foreground">p99</p>
                   <p
-                    className={`text-sm font-mono font-semibold ${(metrics?.tasks?.p99DurationMs ?? 0) > 10000 ? 'text-destructive' : ''}`}
+                    className={`text-sm font-mono font-semibold ${above(tasks?.p99DurationMs, 10_000) ? 'text-destructive' : ''}`}
                   >
-                    {fmtMs(metrics?.tasks?.p99DurationMs ?? 0)}
+                    {figure(tasks?.p99DurationMs, fmtMs)}
                   </p>
                 </div>
               </div>
@@ -350,29 +360,39 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
           <KpiTile
             label="CPU"
-            value={`${(metrics?.resources?.cpuPercent ?? 0).toFixed(1)}%`}
+            value={figure(resources?.cpuPercent, (v) => `${v.toFixed(1)}%`)}
             highlight={
-              (metrics?.resources?.cpuPercent ?? 0) > 80
+              above(resources?.cpuPercent, 80)
                 ? 'destructive'
-                : (metrics?.resources?.cpuPercent ?? 0) > 60
+                : above(resources?.cpuPercent, 60)
                   ? 'warning'
                   : undefined
             }
           />
           <KpiTile
             label="Memory"
-            value={`${(metrics?.resources?.memoryUsedMb ?? 0).toFixed(0)} MB`}
-            sub={`${(metrics?.resources?.memoryPercent ?? 0).toFixed(0)}% used`}
+            value={figure(resources?.memoryUsedMb, megabytes)}
+            sub={
+              resources?.memoryPercent == null
+                ? undefined
+                : `${resources.memoryPercent.toFixed(0)}% used`
+            }
           />
           <KpiTile
             label="API Latency"
-            value={`${apiLatencyAvgMs.toFixed(0)} ms`}
-            highlight={apiLatencyAvgMs > 500 ? 'warning' : undefined}
+            value={figure(apiLatencyAvgMs, (v) => `${v.toFixed(0)} ms`)}
+            highlight={above(apiLatencyAvgMs, 500) ? 'warning' : undefined}
           />
           <KpiTile
             label="Disk Used"
-            value={`${(metrics?.resources?.diskUsedMb ?? 0).toFixed(0)} MB`}
-            highlight={diskPercent > 90 ? 'destructive' : diskPercent > 70 ? 'warning' : undefined}
+            value={figure(diskUsedMb, megabytes)}
+            highlight={
+              above(diskPercent, 90)
+                ? 'destructive'
+                : above(diskPercent, 70)
+                  ? 'warning'
+                  : undefined
+            }
           />
         </div>
 
@@ -408,6 +428,14 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                       interval="preserveStartEnd"
                     />
                     <YAxis tick={{ fontSize: 10 }} tickLine={false} axisLine={false} />
+                    {/* Percent next to megabytes would be a flat line at the bottom */}
+                    <YAxis
+                      yAxisId="memory"
+                      orientation="right"
+                      tick={{ fontSize: 10 }}
+                      tickLine={false}
+                      axisLine={false}
+                    />
                     <Tooltip contentStyle={TOOLTIP_STYLE} />
                     <Legend wrapperStyle={{ fontSize: 11 }} />
                     <Area
@@ -421,6 +449,7 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                     />
                     <Area
                       type="monotone"
+                      yAxisId="memory"
                       dataKey="memory"
                       name="Memory MB"
                       stroke={C.success}
@@ -449,16 +478,20 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
               <div className="grid grid-cols-3 gap-3">
                 <div className="p-3 rounded-md bg-muted/30 text-center">
                   <p className="text-xs text-muted-foreground mb-1">Input</p>
-                  <p className="text-lg font-bold">{(inputTokensToday / 1000).toFixed(1)}k</p>
+                  <p className="text-lg font-bold">
+                    {figure(resources?.inputTokensToday, thousands)}
+                  </p>
                 </div>
                 <div className="p-3 rounded-md bg-muted/30 text-center">
                   <p className="text-xs text-muted-foreground mb-1">Output</p>
-                  <p className="text-lg font-bold">{(outputTokensToday / 1000).toFixed(1)}k</p>
+                  <p className="text-lg font-bold">
+                    {figure(resources?.outputTokensToday, thousands)}
+                  </p>
                 </div>
                 <div className="p-3 rounded-md bg-muted/30 text-center">
                   <p className="text-xs text-muted-foreground mb-1">Cached</p>
                   <p className="text-lg font-bold text-success">
-                    {(cachedToday / 1000).toFixed(1)}k
+                    {figure(resources?.tokensCachedToday, thousands)}
                   </p>
                 </div>
               </div>
@@ -479,14 +512,13 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                     />
                   </div>
                   <p className="text-xs text-muted-foreground mt-1">
-                    {tokensUsedToday.toLocaleString()} of {tokensLimitDaily!.toLocaleString()}{' '}
-                    tokens
+                    {figure(tokensUsedToday)} of {figure(tokensLimitDaily)} tokens
                   </p>
                 </div>
               )}
               <div className="flex items-center justify-between pt-2 border-t text-sm">
                 <span className="text-xs text-muted-foreground">Total today</span>
-                <span className="font-bold font-mono">{tokensUsedToday.toLocaleString()}</span>
+                <span className="font-bold font-mono">{figure(tokensUsedToday)}</span>
               </div>
             </div>
           </div>
@@ -501,14 +533,14 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <p className="text-xs text-muted-foreground">Total Calls</p>
-                  <p className="text-2xl font-bold">{apiCallsTotal.toLocaleString()}</p>
+                  <p className="text-2xl font-bold">{figure(apiCallsTotal)}</p>
                 </div>
                 <div>
                   <p className="text-xs text-muted-foreground">Avg Latency</p>
                   <p
-                    className={`text-2xl font-bold ${apiLatencyAvgMs > 500 ? 'text-warning' : ''}`}
+                    className={`text-2xl font-bold ${above(apiLatencyAvgMs, 500) ? 'text-warning' : ''}`}
                   >
-                    {apiLatencyAvgMs.toFixed(0)} ms
+                    {figure(apiLatencyAvgMs, (v) => `${v.toFixed(0)} ms`)}
                   </p>
                 </div>
               </div>
@@ -516,22 +548,24 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                 <div className="flex items-center justify-between text-xs mb-1.5">
                   <span className="text-muted-foreground">Error rate</span>
                   <span
-                    className={`font-mono ${apiErrorRate > 5 ? 'text-destructive' : apiErrorRate > 1 ? 'text-warning' : 'text-muted-foreground'}`}
+                    className={`font-mono ${above(apiErrorRate, 5) ? 'text-destructive' : above(apiErrorRate, 1) ? 'text-warning' : 'text-muted-foreground'}`}
                   >
-                    {apiErrorRate.toFixed(2)}%
+                    {figure(apiErrorRate, (v) => `${v.toFixed(2)}%`)}
                   </span>
                 </div>
                 <div className="h-2 bg-muted rounded-full overflow-hidden">
                   <div
                     className="h-full bg-destructive rounded-full transition-all"
-                    style={{ width: `${Math.min(apiErrorRate, 100)}%` }}
+                    style={{ width: `${apiErrorRate ?? 0}%` }}
                   />
                 </div>
-                <p className="text-xs text-muted-foreground mt-1">
-                  {apiErrorsTotal.toLocaleString()} errors of {apiCallsTotal.toLocaleString()} calls
-                </p>
+                {apiCallsTotal != null && apiErrorsTotal != null && (
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {figure(apiErrorsTotal)} errors of {figure(apiCallsTotal)} calls
+                  </p>
+                )}
               </div>
-              {metrics?.resources?.diskLimitMb && (
+              {diskPercent !== null && (
                 <div className="pt-2 border-t">
                   <div className="flex items-center justify-between text-xs mb-1.5">
                     <span className="text-muted-foreground flex items-center gap-1">
@@ -550,8 +584,7 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                     />
                   </div>
                   <p className="text-xs text-muted-foreground mt-1">
-                    {(metrics.resources.diskUsedMb ?? 0).toFixed(0)} MB of{' '}
-                    {metrics.resources.diskLimitMb.toFixed(0)} MB
+                    {figure(diskUsedMb, megabytes)} of {figure(diskLimitMb, megabytes)}
                   </p>
                 </div>
               )}
@@ -568,7 +601,9 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
             <h2 className="font-semibold text-sm">Security</h2>
           </div>
           <div className="flex-1 h-px bg-border" />
-          {hasThreats ? (
+          {injections == null ? (
+            <span className="text-xs text-muted-foreground shrink-0">Threats not measured</span>
+          ) : injections > 0 ? (
             <span className="text-xs text-destructive flex items-center gap-1 shrink-0">
               <AlertTriangle className="w-3 h-3" /> Threats Detected
             </span>
@@ -582,25 +617,20 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
           <KpiTile
             label="Blocked Requests"
-            value={(metrics?.security?.blockedRequestsTotal ?? 0).toLocaleString()}
-            highlight={(metrics?.security?.blockedRequestsTotal ?? 0) > 0 ? 'warning' : undefined}
+            value={figure(security?.blockedRequestsTotal)}
+            highlight={above(security?.blockedRequestsTotal, 0) ? 'warning' : undefined}
           />
           <KpiTile
             label="Rate Limit Hits"
-            value={(metrics?.security?.rateLimitHitsTotal ?? 0).toLocaleString()}
-            highlight={(metrics?.security?.rateLimitHitsTotal ?? 0) > 0 ? 'warning' : undefined}
+            value={figure(security?.rateLimitHitsTotal)}
+            highlight={above(security?.rateLimitHitsTotal, 0) ? 'warning' : undefined}
           />
           <KpiTile
             label="Injection Attempts"
-            value={(metrics?.security?.injectionAttemptsTotal ?? 0).toLocaleString()}
-            highlight={
-              (metrics?.security?.injectionAttemptsTotal ?? 0) > 0 ? 'destructive' : undefined
-            }
+            value={figure(injections)}
+            highlight={above(injections, 0) ? 'destructive' : undefined}
           />
-          <KpiTile
-            label="Active Sessions"
-            value={(metrics?.security?.activeSessions ?? 0).toLocaleString()}
-          />
+          <KpiTile label="Active Sessions" value={figure(security?.activeSessions)} />
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -614,20 +644,18 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
               <div className="grid grid-cols-3 gap-3">
                 <div>
                   <p className="text-xs text-muted-foreground">Total</p>
-                  <p className="text-2xl font-bold">{authAttemptsTotal.toLocaleString()}</p>
+                  <p className="text-2xl font-bold">{figure(authAttemptsTotal)}</p>
                 </div>
                 <div>
                   <p className="text-xs text-muted-foreground">Success</p>
-                  <p className="text-2xl font-bold text-success">
-                    {authSuccessTotal.toLocaleString()}
-                  </p>
+                  <p className="text-2xl font-bold text-success">{figure(authSuccessTotal)}</p>
                 </div>
                 <div>
                   <p className="text-xs text-muted-foreground">Failed</p>
                   <p
-                    className={`text-2xl font-bold ${authFailuresTotal > 0 ? 'text-destructive' : ''}`}
+                    className={`text-2xl font-bold ${above(authFailuresTotal, 0) ? 'text-destructive' : ''}`}
                   >
-                    {authFailuresTotal.toLocaleString()}
+                    {figure(authFailuresTotal)}
                   </p>
                 </div>
               </div>
@@ -635,15 +663,15 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                 <div className="flex items-center justify-between text-xs mb-1.5">
                   <span className="text-muted-foreground">Success rate</span>
                   <span
-                    className={`font-mono ${authSuccessRate < 90 ? 'text-warning' : 'text-success'}`}
+                    className={`font-mono ${authSuccessRate === null ? 'text-muted-foreground' : authSuccessRate < 90 ? 'text-warning' : 'text-success'}`}
                   >
-                    {authSuccessRate}%
+                    {figure(authSuccessRate, (v) => `${v}%`)}
                   </span>
                 </div>
                 <div className="h-2 bg-muted rounded-full overflow-hidden">
                   <div
                     className="h-full bg-success rounded-full transition-all"
-                    style={{ width: `${authSuccessRate}%` }}
+                    style={{ width: `${authSuccessRate ?? 0}%` }}
                   />
                 </div>
               </div>
@@ -740,14 +768,12 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <p className="text-xs text-muted-foreground">Total Checks</p>
-                  <p className="text-2xl font-bold">
-                    {(metrics?.security?.permissionChecksTotal ?? 0).toLocaleString()}
-                  </p>
+                  <p className="text-2xl font-bold">{figure(security?.permissionChecksTotal)}</p>
                 </div>
                 <div>
                   <p className="text-xs text-muted-foreground">Denials</p>
                   <p className="text-2xl font-bold text-warning">
-                    {(metrics?.security?.permissionDenialsTotal ?? 0).toLocaleString()}
+                    {figure(security?.permissionDenialsTotal)}
                   </p>
                 </div>
               </div>
@@ -755,13 +781,13 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-xs text-muted-foreground">Denial rate</span>
                   <span className="text-xs font-mono font-medium">
-                    {permDenialRate.toFixed(1)}%
+                    {figure(permDenialRate, (v) => `${v.toFixed(1)}%`)}
                   </span>
                 </div>
                 <div className="h-2 bg-muted rounded-full overflow-hidden">
                   <div
                     className="h-full bg-warning rounded-full transition-all"
-                    style={{ width: `${permDenialRate}%` }}
+                    style={{ width: `${permDenialRate ?? 0}%` }}
                   />
                 </div>
               </div>
@@ -791,9 +817,11 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
             <div className="card-content space-y-4">
               <div className="flex items-center gap-3">
                 <div
-                  className={`p-3 rounded-full ${metrics?.security?.auditChainValid ? 'bg-success/10' : 'bg-destructive/10'}`}
+                  className={`p-3 rounded-full ${chainValid == null ? 'bg-muted' : chainValid ? 'bg-success/10' : 'bg-destructive/10'}`}
                 >
-                  {metrics?.security?.auditChainValid ? (
+                  {chainValid == null ? (
+                    <Shield className="w-6 h-6 text-muted-foreground" />
+                  ) : chainValid ? (
                     <CheckCircle className="w-6 h-6 text-success" />
                   ) : (
                     <XCircle className="w-6 h-6 text-destructive" />
@@ -801,16 +829,17 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
                 </div>
                 <div>
                   <p
-                    className={`text-sm font-semibold ${metrics?.security?.auditChainValid ? 'text-success' : 'text-destructive'}`}
+                    className={`text-sm font-semibold ${chainValid == null ? 'text-muted-foreground' : chainValid ? 'text-success' : 'text-destructive'}`}
                   >
-                    {metrics?.security?.auditChainValid
-                      ? 'Chain Integrity Verified'
-                      : 'Chain Integrity Compromised'}
+                    {chainValid == null
+                      ? 'Chain Integrity Unknown'
+                      : chainValid
+                        ? 'Chain Integrity Verified'
+                        : 'Chain Integrity Compromised'}
                   </p>
-                  {metrics?.security?.lastAuditVerification && (
+                  {security?.lastAuditVerification && (
                     <p className="text-xs text-muted-foreground">
-                      Last verified:{' '}
-                      {new Date(metrics.security.lastAuditVerification).toLocaleString()}
+                      Last verified: {new Date(security.lastAuditVerification).toLocaleString()}
                     </p>
                   )}
                 </div>
@@ -818,24 +847,22 @@ export function FullMetricsTab({ metrics, history }: FullMetricsTabProps) {
               <div className="border-t pt-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-sm text-muted-foreground">Total Entries</span>
-                  <span className="text-sm font-bold">
-                    {(metrics?.security?.auditEntriesTotal ?? 0).toLocaleString()}
-                  </span>
+                  <span className="text-sm font-bold">{figure(security?.auditEntriesTotal)}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-sm text-muted-foreground">Blocked Requests</span>
                   <span
-                    className={`text-sm font-bold ${(metrics?.security?.blockedRequestsTotal ?? 0) > 0 ? 'text-warning' : ''}`}
+                    className={`text-sm font-bold ${above(security?.blockedRequestsTotal, 0) ? 'text-warning' : ''}`}
                   >
-                    {(metrics?.security?.blockedRequestsTotal ?? 0).toLocaleString()}
+                    {figure(security?.blockedRequestsTotal)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-sm text-muted-foreground">Injection Attempts</span>
                   <span
-                    className={`text-sm font-bold ${(metrics?.security?.injectionAttemptsTotal ?? 0) > 0 ? 'text-destructive' : ''}`}
+                    className={`text-sm font-bold ${above(injections, 0) ? 'text-destructive' : ''}`}
                   >
-                    {(metrics?.security?.injectionAttemptsTotal ?? 0).toLocaleString()}
+                    {figure(injections)}
                   </span>
                 </div>
               </div>

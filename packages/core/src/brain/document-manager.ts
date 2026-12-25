@@ -20,6 +20,7 @@ import type {
 import { PROVENANCE_WEIGHTS } from '@secureyeoman/shared';
 import type { SecureLogger } from '../logging/logger.js';
 import { chunk } from './chunker.js';
+import { extractPdfText } from './pdf-text.js';
 import { errorToString } from '../utils/errors.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -512,8 +513,7 @@ export class DocumentManager {
       }
 
       case 'pdf': {
-        const pdfParse = await import('pdf-parse');
-        const parsed = await pdfParse.default(buf);
+        const parsed = await extractPdfText(buf);
         return parsed.text;
       }
 

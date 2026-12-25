@@ -13,6 +13,7 @@
 
 import type { Command, CommandContext } from '../router.js';
 import { extractFlag, extractBoolFlag, colorContext } from '../utils.js';
+import { loadConfig } from '../../config/loader.js';
 import { VERSION } from '../../version.js';
 
 function printHelp(stream: NodeJS.WritableStream): void {
@@ -23,11 +24,12 @@ Run SecureYeoman in minimal edge/IoT mode — headless A2A agent.
 
 Subcommands:
   start              Start the edge runtime
-  register           Register with a parent SecureYeoman instance
+  register           Register a running edge node with a parent SecureYeoman instance
   status             Show edge node capabilities and info
 
 Start options:
-  -p, --port <n>              Port for health/A2A endpoints (default: 18789)
+  -p, --port <n>              Port for health/A2A endpoints (default: gateway.port of the config,
+                              else 18789)
   -H, --host <addr>           Bind address (default: 0.0.0.0)
   -c, --config <path>         Config file path
   -l, --log-level <level>     Log level: trace|debug|info|warn|error
@@ -35,12 +37,23 @@ Start options:
 Register options:
   --parent <url>              Parent SY instance URL (required)
   --token <token>             Registration token for auth with parent
+  -p, --port, -H, --host, -c, --config   As given to "start" of the node
 
 Environment Variables:
   SECUREYEOMAN_EDGE_TAGS      Comma-separated capability tags (e.g. "gpu,inference")
   SECUREYEOMAN_PARENT_URL     Default parent URL for registration
   SECUREYEOMAN_EDGE_TOKEN     Default registration token
+  SECUREYEOMAN_EDGE_URL       Where a parent on another machine reaches this node
 \n`);
+}
+
+/**
+ * Why it failed: fetch hides the reason in the cause of "fetch failed", and a refused connection
+ * to "localhost" has no message, only a code.
+ */
+function reasonOf(err: unknown): string {
+  const { message, code } = ((err as Error).cause ?? err) as Partial<NodeJS.ErrnoException>;
+  return message || code || String(err);
 }
 
 function printBanner(stream: NodeJS.WritableStream, host: string, port: number): void {
@@ -56,21 +69,25 @@ function printBanner(stream: NodeJS.WritableStream, host: string, port: number):
 \n`);
 }
 
+/** Where the node listens, or undefined after a message about a --port that is none. */
+function extractNodeFlags({ argv, stderr }: CommandContext) {
+  const { value: portValue, rest: r1 } = extractFlag(argv, 'port', 'p');
+  const { value: host, rest: r2 } = extractFlag(r1, 'host', 'H');
+  const { value: configPath, rest } = extractFlag(r2, 'config', 'c');
+
+  const port = portValue === undefined ? undefined : Number(portValue);
+  if (port !== undefined && !(Number.isInteger(port) && port > 0 && port < 65536)) {
+    stderr.write(`--port needs a number from 1 to 65535, got: ${String(portValue)}\n`);
+    return undefined;
+  }
+  return { port, host, configPath, rest };
+}
+
 async function runStart(ctx: CommandContext): Promise<number> {
-  let argv = ctx.argv;
-
-  const portResult = extractFlag(argv, 'port', 'p');
-  argv = portResult.rest;
-  const hostResult = extractFlag(argv, 'host', 'H');
-  argv = hostResult.rest;
-  const configResult = extractFlag(argv, 'config', 'c');
-  argv = configResult.rest;
-  const logLevelResult = extractFlag(argv, 'log-level', 'l');
-
-  const port = portResult.value ? Number(portResult.value) : undefined;
-  const host = hostResult.value ?? '0.0.0.0';
-  const configPath = configResult.value;
-  const logLevel = logLevelResult.value;
+  const flags = extractNodeFlags(ctx);
+  if (!flags) return 1;
+  const { port, host = '0.0.0.0', configPath, rest } = flags;
+  const logLevel = extractFlag(rest, 'log-level', 'l').value;
 
   // Build config overrides for edge mode
   const overrides: Record<string, unknown> = {
@@ -84,22 +101,13 @@ async function runStart(ctx: CommandContext): Promise<number> {
     a2a: { enabled: true },
   };
 
-  const { createEdgeRuntime } = await import('../../edge/edge-runtime.js');
-
-  let runtime: Awaited<ReturnType<typeof createEdgeRuntime>> | null = null;
+  const { EdgeRuntime } = await import('../../edge/edge-runtime.js');
+  const config = { configPath, overrides };
+  const runtime = new EdgeRuntime({ config, port, host });
 
   try {
-    runtime = await createEdgeRuntime({
-      config: {
-        configPath: configPath ?? undefined,
-        overrides,
-      },
-      port,
-      host,
-    });
-
-    const actualPort = port ?? 18789;
-    printBanner(ctx.stdout, host, actualPort);
+    await runtime.initialize();
+    printBanner(ctx.stdout, host, port ?? loadConfig(config).gateway.port);
 
     // Auto-register with parent if configured
     const parentUrl = process.env.SECUREYEOMAN_PARENT_URL;
@@ -111,14 +119,14 @@ async function runStart(ctx: CommandContext): Promise<number> {
         ctx.stdout.write(`  Registered with parent: ${parentUrl} (peer: ${peerId})\n\n`);
       } catch (err) {
         ctx.stderr.write(
-          `  Warning: Failed to register with parent ${parentUrl}: ${err instanceof Error ? err.message : String(err)}\n\n`
+          `  Warning: Failed to register with parent ${parentUrl}: ${reasonOf(err)}\n\n`
         );
       }
     }
   } catch (error) {
-    ctx.stderr.write(
-      `Failed to start edge runtime: ${error instanceof Error ? error.message : String(error)}\n`
-    );
+    ctx.stderr.write(`Failed to start edge runtime: ${reasonOf(error)}\n`);
+    // What had started already would keep the process alive.
+    await runtime.shutdown();
     return 1;
   }
 
@@ -127,7 +135,7 @@ async function runStart(ctx: CommandContext): Promise<number> {
     const shutdown = async (signal: string) => {
       ctx.stdout.write(`\nReceived ${signal}, shutting down...\n`);
       try {
-        await runtime?.shutdown();
+        await runtime.shutdown();
         ctx.stdout.write('Edge shutdown complete.\n');
         resolve(0);
       } catch (err) {
@@ -142,11 +150,11 @@ async function runStart(ctx: CommandContext): Promise<number> {
 }
 
 async function runRegister(ctx: CommandContext): Promise<number> {
-  let argv = ctx.argv;
-
-  const parentResult = extractFlag(argv, 'parent');
-  argv = parentResult.rest;
-  const tokenResult = extractFlag(argv, 'token');
+  const flags = extractNodeFlags(ctx);
+  if (!flags) return 1;
+  const { port, host, configPath, rest } = flags;
+  const parentResult = extractFlag(rest, 'parent');
+  const tokenResult = extractFlag(parentResult.rest, 'token');
 
   const parentUrl = parentResult.value ?? process.env.SECUREYEOMAN_PARENT_URL;
   const token = tokenResult.value ?? process.env.SECUREYEOMAN_EDGE_TOKEN;
@@ -156,8 +164,9 @@ async function runRegister(ctx: CommandContext): Promise<number> {
     return 1;
   }
 
-  const { createEdgeRuntime } = await import('../../edge/edge-runtime.js');
-  const runtime = await createEdgeRuntime();
+  const { EdgeRuntime } = await import('../../edge/edge-runtime.js');
+  // Not initialized: the port belongs to the running node.
+  const runtime = new EdgeRuntime({ config: { configPath }, port, host });
 
   try {
     const { peerId } = await runtime.registerWithParent(parentUrl, token);
@@ -165,12 +174,9 @@ async function runRegister(ctx: CommandContext): Promise<number> {
     ctx.stdout.write(`${c.green('✓')} Registered with ${parentUrl}\n`);
     ctx.stdout.write(`  Peer ID: ${peerId}\n`);
   } catch (err) {
-    ctx.stderr.write(`Registration failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    await runtime.shutdown();
+    ctx.stderr.write(`Registration failed: ${reasonOf(err)}\n`);
     return 1;
   }
-
-  await runtime.shutdown();
   return 0;
 }
 

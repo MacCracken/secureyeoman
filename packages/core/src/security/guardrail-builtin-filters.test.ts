@@ -66,9 +66,11 @@ describe('ResponseGuardFilter', () => {
     guardMock = {
       scan: vi.fn().mockReturnValue({ passed: true, findings: [] }),
       checkBrainConsistency: vi.fn().mockReturnValue([]),
-      checkSystemPromptLeak: vi
-        .fn()
-        .mockReturnValue({ hasLeak: false, overlapRatio: 0, redacted: '' }),
+      checkSystemPromptLeak: vi.fn().mockImplementation((text: string) => ({
+        hasLeak: false,
+        overlapRatio: 0,
+        redacted: text,
+      })),
     };
     filter = new ResponseGuardFilter(guardMock);
   });
@@ -115,6 +117,7 @@ describe('ResponseGuardFilter', () => {
     const result = await filter.onOutput!('response', outputCtx);
     expect(result.findings).toHaveLength(1);
     expect(result.findings[0]!.type).toBe('system_prompt_leak');
+    expect(result.text).toBe('redacted text');
   });
 
   it('skips system prompt leak check when not strict', async () => {

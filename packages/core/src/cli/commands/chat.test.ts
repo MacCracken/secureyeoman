@@ -1,404 +1,220 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { execSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gatewayError, runCommand, type Answer } from '../__tests__/run-command.js';
 import { chatCommand } from './chat.js';
-import type { CommandContext } from '../router.js';
 
-// ── Mock fetch ──────────────────────────────────────────────────────
-const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
+vi.mock('node:child_process', () => ({ execSync: vi.fn() }));
 
-// ── Mock fs ─────────────────────────────────────────────────────────
-vi.mock('node:fs', () => ({
-  writeFileSync: vi.fn(),
-  readFileSync: vi.fn(),
-  existsSync: vi.fn().mockReturnValue(false),
-  mkdirSync: vi.fn(),
-}));
+/** As both servers answer. */
+const reply = {
+  role: 'assistant',
+  content: '**Hello**',
+  model: 'claude-sonnet-4-6',
+  provider: 'anthropic',
+  tokensUsed: 30,
+  brainContext: { memoriesUsed: 0, knowledgeUsed: 0, contextSnippets: [] },
+};
+const strategy = { id: 's-1', slug: 'cot', name: 'Chain of Thought', promptPrefix: 'Go slowly.' };
 
-// ── Mock child_process for clipboard ────────────────────────────────
-vi.mock('node:child_process', () => ({
-  execSync: vi.fn(),
-}));
+const server: Answer = ({ path, query }) => {
+  switch (path) {
+    case '/api/v1/soul/personalities':
+      return { personalities: [{ id: 'p-1', name: 'FRIDAY' }], total: 1 };
+    case '/api/v1/soul/strategies/slug/cot':
+      return strategy;
+    case '/api/v1/soul/prompt/preview':
+      return { prompt: `You are ${query.personalityId ?? 'active'}.`, estimatedTokens: 4 };
+    case '/api/v1/chat':
+      return reply;
+    default:
+      return undefined;
+  }
+};
+const chat = (...argv: string[]) => runCommand(chatCommand, argv, server);
+const answering = (content: string): Answer => {
+  return (request) => (request.path === '/api/v1/chat' ? { ...reply, content } : server(request));
+};
 
-// ── Helpers ─────────────────────────────────────────────────────────
-
-function makeCtx(argv: string[] = []): CommandContext & { outLines: string[]; errLines: string[] } {
-  const outLines: string[] = [];
-  const errLines: string[] = [];
-  return {
-    argv,
-    stdout: {
-      write: (s: string) => {
-        outLines.push(s);
-        return true;
-      },
-      isTTY: false,
-    } as any,
-    stderr: {
-      write: (s: string) => {
-        errLines.push(s);
-        return true;
-      },
-    } as any,
-    outLines,
-    errLines,
-  };
+const realStdin = process.stdin;
+function stdin(input: string | undefined): void {
+  const stream = Object.assign(new PassThrough(), { isTTY: input === undefined });
+  if (input !== undefined) stream.end(input);
+  Object.defineProperty(process, 'stdin', { value: stream, configurable: true });
 }
 
-function makeHeaders(contentType = 'application/json') {
-  return { get: (key: string) => (key === 'content-type' ? contentType : null) };
-}
+beforeEach(() => {
+  vi.mocked(execSync).mockReset();
+  stdin(undefined);
+});
+afterEach(() => {
+  Object.defineProperty(process, 'stdin', { value: realStdin, configurable: true });
+});
 
-function apiOk(data: unknown) {
-  return Promise.resolve({
-    ok: true,
-    status: 200,
-    headers: makeHeaders(),
-    json: async () => data,
-    text: async () => JSON.stringify(data),
-  });
-}
-
-function apiErr(status: number, data: unknown) {
-  return Promise.resolve({
-    ok: false,
-    status,
-    headers: makeHeaders(),
-    json: async () => data,
-    text: async () => JSON.stringify(data),
-  });
-}
-
-// ── Tests ───────────────────────────────────────────────────────────
-
-describe('chatCommand', () => {
-  const origIsTTY = process.stdin.isTTY;
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    // Prevent readStdin() from blocking in tests
-    (process.stdin as any).isTTY = true;
-  });
-
-  afterEach(() => {
-    (process.stdin as any).isTTY = origIsTTY;
-  });
-
-  it('shows help with --help', async () => {
-    const ctx = makeCtx(['--help']);
-    const code = await chatCommand.run(ctx);
+describe('chat', () => {
+  it.each(['--help', '-h'])('shows help with %s', async (flag) => {
+    const { code, out } = await chat(flag);
     expect(code).toBe(0);
-    expect(ctx.outLines.join('')).toContain('Usage: secureyeoman chat');
+    expect(out).toContain('Usage: secureyeoman chat');
   });
 
-  it('shows help with -h', async () => {
-    const ctx = makeCtx(['-h']);
-    const code = await chatCommand.run(ctx);
+  it('refuses no message and an unknown format', async () => {
+    expect(await chat()).toMatchObject({
+      code: 1,
+      err: expect.stringContaining('No message provided'),
+    });
+    expect(await chat('--format', 'xml', 'Hi')).toMatchObject({
+      code: 1,
+      err: 'Invalid format: xml. Must be markdown, json, or plain\n',
+    });
+  });
+
+  it('prints the reply', async () => {
+    const { code, out, err, requests } = await chat('How', 'are you?', '--token', 'jwt');
+    expect(requests).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: '/api/v1/chat',
+        body: { message: 'How are you?' },
+      }),
+    ]);
+    expect(requests[0]!.headers.Authorization).toBe('Bearer jwt');
+    expect({ code, out, err }).toEqual({ code: 0, out: '**Hello**\n', err: '' });
+    expect((await chat('--format', 'plain', 'Hi')).out).toBe('Hello\n');
+    expect((await runCommand(chatCommand, ['Hi'], answering('line\n'))).out).toBe('line\n');
+  });
+
+  it('sends the IDs of the personality and the strategy', async () => {
+    const { code, requests } = await chat('-p', 'friday', '--strategy', 'cot', 'Hi');
     expect(code).toBe(0);
-    expect(ctx.outLines.join('')).toContain('Usage: secureyeoman chat');
+    // The server silently takes the active personality for an ID that it does not know.
+    expect(requests.at(-1)!.body).toEqual({
+      message: 'Hi',
+      personalityId: 'p-1',
+      strategyId: 's-1',
+    });
   });
 
-  it('returns error when no message provided', async () => {
-    const ctx = makeCtx([]);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('No message provided');
+  it('sends nothing to an unknown personality or with an unknown strategy', async () => {
+    const nobody = await chat('-p', 'nobody', 'Hi');
+    expect(nobody).toMatchObject({ code: 1, err: 'Error: Personality not found: nobody\n' });
+    const other = await chat('--strategy', 'a/b', 'Hi');
+    expect(other.code).toBe(1);
+    expect(other.err).toContain('Strategy "a/b": Not found (HTTP 404)');
+    for (const { requests } of [nobody, other]) {
+      expect(requests.map((r) => r.path)).not.toContain('/api/v1/chat');
+    }
   });
 
-  it('sends chat message and returns response', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'Hello, world!' }));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
+  it.each([['--json'], ['--format', 'json']])('prints JSON with %s', async (...flags) => {
+    const { code, out } = await chat(...flags, '-p', 'friday', 'Hi');
     expect(code).toBe(0);
-    expect(ctx.outLines.join('')).toContain('Hello, world!');
+    expect(JSON.parse(out)).toEqual({
+      response: '**Hello**',
+      conversationId: null,
+      model: 'claude-sonnet-4-6',
+      personality: 'friday',
+      strategy: null,
+      tokensUsed: 30,
+      elapsedMs: expect.any(Number),
+    });
   });
 
-  it('passes personality flag via -p', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'Response from FRIDAY' }));
-    const ctx = makeCtx(['-p', 'friday', 'Hello']);
-    const code = await chatCommand.run(ctx);
+  it('reads the message from a pipe', async () => {
+    stdin('Piped text\n');
+    expect((await chat()).requests[0]!.body).toEqual({ message: 'Piped text' });
+    stdin('Piped text\n');
+    expect((await chat('Summarize:', '-')).requests[0]!.body).toEqual({
+      message: 'Summarize: Piped text',
+    });
+    stdin('Piped text\n');
+    expect((await chat('-')).requests[0]!.body).toEqual({ message: 'Piped text' });
+  });
+
+  it('previews the system prompt with --dry-run', async () => {
+    const argv = ['--dry-run', '-p', 'friday', '--strategy', 'cot', 'Hi'];
+    const { code, out, requests } = await chat(...argv);
     expect(code).toBe(0);
-    const fetchBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(fetchBody.personalityId).toBe('friday');
-  });
-
-  it('passes strategy flag', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'CoT response' }));
-    const ctx = makeCtx(['--strategy', 'cot', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const fetchBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(fetchBody.strategyId).toBe('cot');
-  });
-
-  it('formats output as json with --format json', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'Hi', model: 'llama3' }));
-    const ctx = makeCtx(['--format', 'json', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = JSON.parse(ctx.outLines.join(''));
-    expect(output.response).toBe('Hi');
-    expect(output.model).toBe('llama3');
-    expect(output.elapsedMs).toBeGreaterThanOrEqual(0);
-  });
-
-  it('formats output as plain text with --format plain', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: '**Bold** and *italic*' }));
-    const ctx = makeCtx(['--format', 'plain', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = ctx.outLines.join('');
-    expect(output).toContain('Bold');
-    expect(output).not.toContain('**');
-  });
-
-  it('rejects invalid --format', async () => {
-    const ctx = makeCtx(['--format', 'xml', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('Invalid format: xml');
-  });
-
-  it('writes to file with --output', async () => {
-    const { writeFileSync } = await import('node:fs');
-    mockFetch.mockReturnValue(apiOk({ response: 'File content' }));
-    const ctx = makeCtx(['-o', '/tmp/test.md', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    expect(writeFileSync).toHaveBeenCalled();
-  });
-
-  it('handles 402 enterprise license error', async () => {
-    mockFetch.mockReturnValue(
-      apiErr(402, {
-        error: 'Payment Required',
-        message: 'Enterprise license required',
-        statusCode: 402,
-        feature: 'adaptive_learning',
-      })
+    expect(requests.map((r) => r.path)).not.toContain('/api/v1/chat');
+    expect(out).toBe(
+      '--- SYSTEM PROMPT ---\nYou are p-1.\n' +
+        '--- STRATEGY: Chain of Thought ---\nGo slowly.\n--- MESSAGE ---\nHi\n'
     );
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('Enterprise license');
-    expect(ctx.errLines.join('')).toContain('secureyeoman license status');
-  });
-
-  it('handles API error gracefully', async () => {
-    mockFetch.mockReturnValue(apiErr(500, { message: 'Internal error' }));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('Chat failed');
-  });
-
-  it('handles connection error gracefully', async () => {
-    mockFetch.mockRejectedValue(new Error('fetch failed: ECONNREFUSED'));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('Error:');
-  });
-
-  it('dry-run shows prompt metadata', async () => {
-    // Preview endpoint doesn't exist yet, so it falls back to showing metadata
-    mockFetch.mockReturnValue(apiErr(404, { message: 'Not found' }));
-    const ctx = makeCtx(['--dry-run', '-p', 'friday', 'Test message']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = ctx.outLines.join('');
-    expect(output).toContain('friday');
-    expect(output).toContain('Test message');
-  });
-
-  it('joins multiple positional args as message', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'OK' }));
-    const ctx = makeCtx(['Hello', 'world', 'how', 'are', 'you']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const fetchBody = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(fetchBody.message).toBe('Hello world how are you');
-  });
-
-  it('dry-run with successful preview endpoint', async () => {
-    mockFetch.mockReturnValue(apiOk({ prompt: 'Composed prompt here' }));
-    const ctx = makeCtx(['--dry-run', 'Test']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    expect(ctx.outLines.join('')).toContain('Composed prompt here');
-  });
-
-  it('dry-run fallback shows strategy when set', async () => {
-    mockFetch.mockReturnValue(apiErr(404, {}));
-    const ctx = makeCtx(['--dry-run', '--strategy', 'cot', 'Test']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    expect(ctx.outLines.join('')).toContain('cot');
-  });
-
-  it('handles 402 without feature field', async () => {
-    mockFetch.mockReturnValue(apiErr(402, { error: 'Payment Required' }));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('unknown');
-  });
-
-  it('handles error without message field', async () => {
-    mockFetch.mockReturnValue(apiErr(500, {}));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('Unknown error');
-  });
-
-  it('adds newline when output does not end with newline', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'No trailing newline' }));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = ctx.outLines.join('');
-    expect(output.endsWith('\n')).toBe(true);
-  });
-
-  it('does not double newline when output ends with newline', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'Has newline\n' }));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    // Should only have one write for the response itself
-    const writes = ctx.outLines.filter((l) => l.includes('Has newline'));
-    expect(writes).toHaveLength(1);
-  });
-
-  it('copies to clipboard with --copy', async () => {
-    const { execSync: _execSync } = await import('node:child_process');
-    mockFetch.mockReturnValue(apiOk({ response: 'Clip content' }));
-    const ctx = makeCtx(['--copy', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    // execSync should have been called for clipboard
-    // (non-TTY stdout, so no clipboard message displayed, but clipboard logic is invoked)
-  });
-
-  it('handles empty response gracefully', async () => {
-    mockFetch.mockReturnValue(apiOk({}));
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = ctx.outLines.join('');
-    expect(output).toContain('\n');
-  });
-
-  it('json format includes all metadata fields', async () => {
-    mockFetch.mockReturnValue(
-      apiOk({
-        response: 'Hi',
-        conversationId: 'conv-1',
-        model: 'claude-3',
-        tokensUsed: { input: 10, output: 20 },
-      })
+    expect(JSON.parse((await chat(...argv, '--json')).out)).toEqual({
+      prompt: 'You are p-1.',
+      estimatedTokens: 4,
+      strategy: 'Go slowly.',
+      message: 'Hi',
+    });
+    expect((await chat('--dry-run', 'Hi')).out).toContain('You are active.');
+    const refused = await runCommand(chatCommand, ['--dry-run', 'Hi'], () =>
+      gatewayError(403, 'Forbidden', 'No access')
     );
-    const ctx = makeCtx(['--format', 'json', '-p', 'friday', '--strategy', 'cot', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = JSON.parse(ctx.outLines.join(''));
-    expect(output.conversationId).toBe('conv-1');
-    expect(output.model).toBe('claude-3');
-    expect(output.personality).toBe('friday');
-    expect(output.strategy).toBe('cot');
-    expect(output.tokensUsed.input).toBe(10);
+    expect(refused).toMatchObject({
+      code: 1,
+      out: '',
+      err: 'Failed to preview the prompt: No access (HTTP 403)\n',
+    });
   });
 
-  it('strips various markdown elements in plain format', async () => {
-    const md = [
-      '# Heading',
-      '**bold** and *italic*',
-      '__alt bold__ and _alt italic_',
-      '```js\ncode()\n```',
-      '`inline`',
-      '- list item',
-      '1. ordered item',
-      '[link](http://example.com)',
-      '> blockquote',
-    ].join('\n');
-    mockFetch.mockReturnValue(apiOk({ response: md }));
-    const ctx = makeCtx(['--format', 'plain', 'Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = ctx.outLines.join('');
-    expect(output).not.toContain('**');
-    expect(output).not.toContain('__');
-    expect(output).not.toContain('```');
-    expect(output).not.toContain('[link]');
-    expect(output).not.toContain('>');
-    expect(output).toContain('bold');
-    expect(output).toContain('italic');
-    expect(output).toContain('link');
+  it('writes the reply to a file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sy-chat-'));
+    try {
+      const { code } = await chat('-o', join(dir, 'reply.md'), 'Hi');
+      expect(code).toBe(0);
+      expect(readFileSync(join(dir, 'reply.md'), 'utf8')).toBe('**Hello**\n');
+      const failed = await chat('-o', join(dir, 'none', 'reply.md'), 'Hi');
+      expect(failed.code).toBe(1);
+      expect(failed.err).toContain('ENOENT');
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 
-  it('shows TTY metadata when isTTY is true', async () => {
-    mockFetch.mockReturnValue(
-      apiOk({
-        response: 'Hello',
-        model: 'claude-3',
-        tokensUsed: { input: 10, output: 20 },
-      })
+  it('copies the reply', async () => {
+    expect((await chat('--copy', 'Hi')).code).toBe(0);
+    expect(execSync).toHaveBeenCalledWith(expect.any(String), {
+      input: '**Hello**\n',
+      // With an output pipe the command waits until xclip ends.
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    vi.mocked(execSync).mockImplementation(() => {
+      throw new Error('not found');
+    });
+    const { code, out, err } = await chat('--copy', 'Hi');
+    expect(code).toBe(1);
+    expect(out).toBe('**Hello**\n');
+    expect(err).toContain('Failed to copy to clipboard');
+  });
+
+  it('shows the model and the tokens on a terminal', async () => {
+    const { code, err } = await runCommand(chatCommand, ['Hi'], server, true);
+    expect(code).toBe(0);
+    expect(err).toContain('Done');
+    expect(err).toMatch(/\[model: claude-sonnet-4-6 \| tokens: 30 \| \d+ms\]/);
+  });
+
+  it('shows why the server refuses', async () => {
+    const { code, out, err } = await runCommand(chatCommand, ['Hi'], () =>
+      gatewayError(502, 'Bad Gateway', 'AI request failed: no key')
     );
-    const ctx = makeCtx(['Hello']);
-    // Make stdout appear as TTY
-    (ctx.stdout as any).isTTY = true;
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    // Metadata is written to stderr
-    const errText = ctx.errLines.join('');
-    expect(errText).toContain('claude-3');
-    expect(errText).toContain('in: 10');
-    expect(errText).toContain('out: 20');
-  });
-
-  it('shows spinner messages on TTY', async () => {
-    mockFetch.mockReturnValue(apiOk({ response: 'Hello' }));
-    const ctx = makeCtx(['Hello']);
-    (ctx.stdout as any).isTTY = true;
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-  });
-
-  it('dry-run shows DRY RUN markers on TTY', async () => {
-    mockFetch.mockReturnValue(apiErr(404, {}));
-    const ctx = makeCtx(['--dry-run', '-p', 'friday', 'Test']);
-    (ctx.stdout as any).isTTY = true;
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    const output = ctx.outLines.join('');
-    expect(output).toContain('DRY RUN');
-    expect(output).toContain('END DRY RUN');
-  });
-
-  it('handles non-Error thrown value in catch block', async () => {
-    mockFetch.mockRejectedValue('string error');
-    const ctx = makeCtx(['Hello']);
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
-    expect(ctx.errLines.join('')).toContain('string error');
-  });
-
-  it('writes to file and shows message on TTY', async () => {
-    const { writeFileSync } = await import('node:fs');
-    mockFetch.mockReturnValue(apiOk({ response: 'File content' }));
-    const ctx = makeCtx(['-o', '/tmp/out.md', 'Hello']);
-    (ctx.stdout as any).isTTY = true;
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(0);
-    expect(writeFileSync).toHaveBeenCalled();
-    expect(ctx.errLines.join('')).toContain('/tmp/out.md');
-  });
-
-  it('shows failed spinner on TTY error', async () => {
-    mockFetch.mockReturnValue(apiErr(500, { message: 'Bad' }));
-    const ctx = makeCtx(['Hello']);
-    (ctx.stdout as any).isTTY = true;
-    const code = await chatCommand.run(ctx);
-    expect(code).toBe(1);
+    expect({ code, out, err }).toEqual({
+      code: 1,
+      out: '',
+      err: 'Chat failed: AI request failed: no key (HTTP 502)\n',
+    });
+    const license = await runCommand(chatCommand, ['Hi'], () =>
+      Response.json({ error: 'x', feature: 'adaptive_learning' }, { status: 402 })
+    );
+    expect(license.code).toBe(1);
+    expect(license.err).toContain('Enterprise license (feature: adaptive_learning)');
+    const down = await runCommand(chatCommand, ['Hi'], () => {
+      throw new Error('ECONNREFUSED');
+    });
+    expect(down.code).toBe(1);
+    expect(down.err).toContain('is the server running?');
   });
 });

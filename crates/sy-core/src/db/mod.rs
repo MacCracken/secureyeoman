@@ -1,14 +1,18 @@
 //! Database layer — PostgreSQL via sqlx.
 
 pub mod a2a;
+pub mod access_review;
 pub mod agents;
 pub mod alerts;
 pub mod analytics;
+pub mod athi;
 pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod brain;
 pub mod chat;
+pub mod collab;
+pub mod dlp;
 pub mod edge;
 pub mod execution;
 pub mod experiments;
@@ -17,14 +21,18 @@ pub mod federation;
 pub mod integrations;
 pub mod marketplace;
 pub mod mcp;
+pub mod migrate;
 pub mod notifications;
 pub mod pool;
 pub mod proactive;
 pub mod risk;
+pub mod runs;
 pub mod sandbox;
 pub mod security;
 pub mod soul;
 pub mod spirit;
+pub mod sra;
+pub mod strategies;
 pub mod tasks;
 pub mod tenants;
 pub mod training;
@@ -33,18 +41,16 @@ pub mod workspace;
 
 pub mod chaos;
 pub mod dashboards;
-pub mod desktop;
 pub mod group_chat;
 pub mod intent;
-pub mod observability;
 pub mod outbound_webhooks;
 pub mod provider_accounts;
 pub mod responsible_ai;
+pub mod scim;
 pub mod simulation;
 pub mod webhook_transforms;
 
 pub mod browser;
-pub mod diagnostics;
 pub mod editor;
 pub mod events;
 pub mod personalities;
@@ -57,7 +63,6 @@ pub mod agent_replay;
 pub mod autonomy;
 pub mod batch;
 pub mod capture;
-pub mod compliance;
 pub mod eval;
 pub mod iac;
 pub mod models;
@@ -66,8 +71,6 @@ pub mod policy_as_code;
 pub mod reports;
 pub mod seed;
 pub mod skills;
-pub mod video_stream;
-pub mod webhook_timeline;
 
 /// For a partial-update body: `Some(None)` when the field is an explicit JSON
 /// `null` (clear it), `None` when it is absent (keep it). Use with

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { ResourceMonitor } from './ResourceMonitor';
 import { createMetricsSnapshot } from '../test/mocks';
 
@@ -63,7 +63,7 @@ describe('ResourceMonitor', () => {
     renderWithRouter(<ResourceMonitor metrics={createMetricsSnapshot()} />);
     expect(screen.getByText(/35,200 in/)).toBeInTheDocument();
     expect(screen.getByText(/13,300 out/)).toBeInTheDocument();
-    expect(screen.getByText('12300 cached')).toBeInTheDocument();
+    expect(screen.getByText('12,300 cached')).toBeInTheDocument();
   });
 
   it('renders Estimated Cost section', () => {
@@ -75,19 +75,58 @@ describe('ResourceMonitor', () => {
     expect(screen.getByText('This Month')).toBeInTheDocument();
   });
 
+  it('opens Mission Control from the cost', async () => {
+    render(
+      <MemoryRouter initialEntries={['/elsewhere']}>
+        <Routes>
+          <Route
+            path="/elsewhere"
+            element={<ResourceMonitor metrics={createMetricsSnapshot()} />}
+          />
+          <Route path="/mission-control" element={<p>Mission Control</p>} />
+        </Routes>
+      </MemoryRouter>
+    );
+    fireEvent.click(screen.getByTitle('View cost analytics'));
+    expect(await screen.findByText('Mission Control')).toBeInTheDocument();
+  });
+
   it('shows "Collecting memory data..." when no history points exist', () => {
     renderWithRouter(<ResourceMonitor metrics={createMetricsSnapshot()} />);
     expect(screen.getByText('Collecting memory data...')).toBeInTheDocument();
   });
 
-  it('handles undefined metrics gracefully', () => {
+  it('shows no figures when the metrics could not be loaded', () => {
     renderWithRouter(<ResourceMonitor metrics={undefined} />);
     expect(screen.getByText('CPU Usage')).toBeInTheDocument();
+    // CPU, memory, tokens, and the costs of today and this month
+    expect(screen.getAllByText('not available')).toHaveLength(5);
+  });
+
+  it('shows what the server does not measure as not available, not as 0', () => {
+    const metrics = createMetricsSnapshot();
+    renderWithRouter(
+      <ResourceMonitor
+        metrics={{
+          ...metrics,
+          resources: {
+            ...metrics.resources,
+            cpuPercent: 0,
+            tokensUsedToday: null,
+            inputTokensToday: null,
+            outputTokensToday: null,
+            tokensCachedToday: null,
+            costUsdToday: null,
+            costUsdMonth: null,
+          },
+        }}
+      />
+    );
+    expect(screen.getAllByText('not available')).toHaveLength(3);
+    expect(screen.queryByText('$0.00')).not.toBeInTheDocument();
+    expect(screen.queryByText(/cached/)).not.toBeInTheDocument();
+    // A measured 0 stays a 0
     expect(screen.getByText('0.0% / 100%')).toBeInTheDocument();
-    expect(screen.getByText('0.0MB / 1024MB')).toBeInTheDocument();
-    // Cost shows $0.00 for both today and month
-    const zeroCosts = screen.getAllByText('$0.00');
-    expect(zeroCosts.length).toBe(2);
   });
 
   it('applies warning styling when CPU is above 80%', () => {

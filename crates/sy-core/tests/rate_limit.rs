@@ -67,7 +67,7 @@ async fn rate_limit_returns_retry_after_header() {
 async fn general_endpoint_has_higher_limit() {
     let app = common::test_app();
     let token = common::test_token("admin");
-    // General tier: 120 req/min — send 10 and verify none are rate limited
+    // General tier: 600 req/min — send 10 and verify none are rate limited
     for i in 0..10 {
         let (status, _) = common::send(
             app.clone(),
@@ -87,7 +87,7 @@ async fn successful_response_includes_remaining_header() {
 
     let app = common::test_app();
     let resp = app
-        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .oneshot(Request::get("/api/v1/auth/me").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert!(resp.headers().get("x-ratelimit-remaining").is_some());
@@ -132,4 +132,58 @@ async fn behind_a_trusted_proxy_limits_apply_per_client() {
         status != 429 && status != 403,
         "an innocent client was locked out: {status}"
     );
+}
+
+/// A request from `peer`, without a proxy.
+fn from_peer(method: &str, path: &str, peer: &str) -> Request<Body> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"password":"wrong-password"}"#))
+        .unwrap();
+    let peer: std::net::SocketAddr = format!("{peer}:50000").parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    req
+}
+
+/// A few open dashboard tabs may run into the general limit. That slows them
+/// down; it does not lock everybody at that address out for an hour.
+#[tokio::test]
+async fn ordinary_traffic_past_the_limit_is_slowed_down_not_blocked() {
+    let app = common::test_app();
+    let me = || from_peer("GET", "/api/v1/auth/me", "203.0.113.20");
+    for i in 0..600 {
+        let (status, _) = common::send(app.clone(), me()).await;
+        assert_eq!(status, 401, "request {i}");
+    }
+    // Ten times what used to trip a block.
+    for _ in 0..100 {
+        let (status, _) = common::send(app.clone(), me()).await;
+        assert_eq!(status, 429);
+    }
+    let login = from_peer("POST", "/api/v1/auth/login", "203.0.113.20");
+    let (status, _) = common::send(app.clone(), login).await;
+    assert_ne!(status, 403, "the address was blocked");
+}
+
+#[tokio::test]
+async fn guessing_passwords_past_the_limit_still_gets_the_address_blocked() {
+    let app = common::test_app();
+    for _ in 0..30 {
+        let login = from_peer("POST", "/api/v1/auth/login", "203.0.113.21");
+        common::send(app.clone(), login).await;
+    }
+    let me = from_peer("GET", "/api/v1/auth/me", "203.0.113.21");
+    assert_eq!(common::send(app, me).await.0, 403);
+}
+
+#[tokio::test]
+async fn health_probes_are_not_limited() {
+    let app = common::test_app();
+    for _ in 0..700 {
+        let probe = from_peer("GET", "/health", "10.0.0.1");
+        assert_eq!(common::send(app.clone(), probe).await.0, 200);
+    }
 }

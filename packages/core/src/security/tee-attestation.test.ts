@@ -504,9 +504,6 @@ describe('TeeAttestationVerifier', () => {
   });
 
   describe('detectHardware()', () => {
-    const _mockExistsSync = vi.hoisted(() => vi.fn((_path: string) => false));
-
-    // We need a separate import with the mock applied — use dynamic reimport
     it('returns the expected shape with nothing available', async () => {
       // On a typical dev/CI machine none of the TEE devices exist,
       // so detectHardware should return all false.

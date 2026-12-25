@@ -4,8 +4,9 @@
  * All @slack/bolt imports are fully mocked so no real network calls are made.
  */
 
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { IntegrationConfig } from '@secureyeoman/shared';
+import type { IntegrationConfig, UnifiedMessage } from '@secureyeoman/shared';
 import type { IntegrationDeps } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
 
@@ -45,7 +46,12 @@ const mocks = vi.hoisted(() => {
     view: vi.fn().mockImplementation(function (name: string, handler: (...args: any[]) => any) {
       registeredHandlers[`view:${name}`] = handler;
     }),
-    step: vi.fn(),
+    function: vi.fn().mockImplementation(function (
+      callbackId: string,
+      handler: (...args: any[]) => any
+    ) {
+      registeredHandlers[`function:${callbackId}`] = handler;
+    }),
   };
 
   return {
@@ -64,11 +70,7 @@ vi.mock('@slack/bolt', () => {
     return mocks.mockAppInstance;
   });
 
-  const MockWorkflowStep = vi.fn().mockImplementation(function (name: string, handlers: unknown) {
-    return { name, handlers };
-  });
-
-  return { App: MockApp, WorkflowStep: MockWorkflowStep };
+  return { App: MockApp };
 });
 
 // ── Import adapter after mocks ────────────────────────────────────────────────
@@ -224,9 +226,13 @@ describe('SlackIntegration', () => {
       expect(mocks.mockAppInstance.view).toHaveBeenCalledWith('friday_modal', expect.any(Function));
     });
 
-    it('should register workflow step via app.step', async () => {
+    it('should register the workflow step via app.function', async () => {
       await integration.init(makeConfig(), makeDeps());
-      expect(mocks.mockAppInstance.step).toHaveBeenCalledOnce();
+      expect(mocks.mockAppInstance.function).toHaveBeenCalledOnce();
+      expect(mocks.mockAppInstance.function).toHaveBeenCalledWith(
+        'friday_process',
+        expect.any(Function)
+      );
     });
   });
 
@@ -509,7 +515,9 @@ describe('SlackIntegration', () => {
         })
       );
 
-      await integration.init(makeConfig(), deps);
+      const config = makeConfig();
+      config.config.allowedSenders = 'U123';
+      await integration.init(config, deps);
 
       const handler = mocks.registeredHandlers['message'];
       await handler({
@@ -830,72 +838,50 @@ describe('SlackIntegration', () => {
     });
   });
 
-  // ── WorkflowStep handlers ──────────────────────────────────────────────────
+  // ── App manifest in the integrations guide ─────────────────────────────────
 
-  describe('WorkflowStep handlers', () => {
-    it('edit handler configures the step', async () => {
-      await integration.init(makeConfig(), makeDeps());
+  it('is served by the app manifest that the guide gives to operators', async () => {
+    await integration.init(makeConfig(), makeDeps());
+    const guide = readFileSync(
+      new URL('../../../../../docs/guides/integrations/integrations.md', import.meta.url),
+      'utf8'
+    );
+    const manifest = JSON.parse(/\*\*App manifest\*\*.*?```json\n(.*?)```/s.exec(guide)![1]!);
 
-      // Extract WorkflowStep constructor calls
-      const { WorkflowStep: WS } = await import('@slack/bolt');
-      const mockWS = vi.mocked(WS);
-      expect(mockWS).toHaveBeenCalledWith('friday_process', expect.any(Object));
-
-      const handlers = mockWS.mock.calls[0][1] as Record<string, Function>;
-      const ack = vi.fn().mockResolvedValue(undefined);
-      const configure = vi.fn().mockResolvedValue(undefined);
-
-      await handlers.edit({ ack, step: {}, configure });
-
-      expect(ack).toHaveBeenCalled();
-      expect(configure).toHaveBeenCalledWith(
-        expect.objectContaining({
-          blocks: expect.arrayContaining([expect.objectContaining({ block_id: 'task_block' })]),
-        })
-      );
+    const listensTo = (kind: string) =>
+      Object.keys(mocks.registeredHandlers)
+        .filter((key) => key.startsWith(`${kind}:`))
+        .map((key) => key.slice(kind.length + 1))
+        .sort();
+    const commands = manifest.features.slash_commands.map((c: { command: string }) => c.command);
+    expect(commands.sort()).toEqual(listensTo('command'));
+    expect(Object.keys(manifest.functions)).toEqual(listensTo('function'));
+    const inputs = Object.keys(manifest.functions.friday_process.input_parameters);
+    expect(inputs).toContain('task');
+    expect(['task', 'channel']).toEqual(expect.arrayContaining(inputs));
+    expect(manifest.settings.event_subscriptions.bot_events).toEqual(
+      expect.arrayContaining([...listensTo('event'), 'function_executed', 'message.im'])
+    );
+    // Slack accepts functions only with these two
+    expect(manifest.settings).toMatchObject({
+      org_deploy_enabled: true,
+      function_runtime: 'remote',
     });
+  });
 
-    it('save handler acks and updates with task input', async () => {
-      await integration.init(makeConfig(), makeDeps());
+  // ── Workflow step (custom function) ────────────────────────────────────────
 
-      const { WorkflowStep: WS } = await import('@slack/bolt');
-      const mockWS = vi.mocked(WS);
-      const handlers = mockWS.mock.calls[0][1] as Record<string, Function>;
-      const ack = vi.fn().mockResolvedValue(undefined);
-      const update = vi.fn().mockResolvedValue(undefined);
-
-      await handlers.save({
-        ack,
-        step: {},
-        view: {
-          state: {
-            values: { task_block: { task_input: { value: 'My workflow task' } } },
-          },
-        },
-        update,
-      });
-
-      expect(ack).toHaveBeenCalled();
-      expect(update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          inputs: { task: { value: 'My workflow task' } },
-          outputs: [],
-        })
-      );
-    });
-
-    it('execute handler dispatches to onMessage and completes', async () => {
+  describe('workflow step function', () => {
+    it('dispatches to onMessage and completes', async () => {
       const onMessage = vi.fn().mockResolvedValue(undefined);
       await integration.init(makeConfig(), makeDeps(onMessage));
 
-      const { WorkflowStep: WS } = await import('@slack/bolt');
-      const mockWS = vi.mocked(WS);
-      const handlers = mockWS.mock.calls[0][1] as Record<string, Function>;
+      const handler = mocks.registeredHandlers['function:friday_process']!;
       const complete = vi.fn().mockResolvedValue(undefined);
       const fail = vi.fn().mockResolvedValue(undefined);
 
-      await handlers.execute({
-        step: { inputs: { task: { value: 'Execute this' } } },
+      await handler({
+        inputs: { task: 'Execute this' },
         complete,
         fail,
       });
@@ -913,18 +899,39 @@ describe('SlackIntegration', () => {
       expect(fail).not.toHaveBeenCalled();
     });
 
-    it('execute handler calls fail when onMessage throws', async () => {
-      const onMessage = vi.fn().mockRejectedValue(new Error('Workflow failed'));
+    it.each([
+      ['posts the answer in the channel of the step', { channel: 'C123' }, ['C123']],
+      ['posts it nowhere without a channel, not in one named "workflow"', {}, []],
+    ])('%s', async (_name, inputs, postedIn) => {
+      // As the message router does it
+      const onMessage = vi.fn(async (message: UnifiedMessage) => {
+        await integration.sendMessage(message.chatId, 'The answer');
+      });
       await integration.init(makeConfig(), makeDeps(onMessage));
-
-      const { WorkflowStep: WS } = await import('@slack/bolt');
-      const mockWS = vi.mocked(WS);
-      const handlers = mockWS.mock.calls[0][1] as Record<string, Function>;
       const complete = vi.fn().mockResolvedValue(undefined);
       const fail = vi.fn().mockResolvedValue(undefined);
 
-      await handlers.execute({
-        step: { inputs: { task: { value: 'Fail task' } } },
+      await mocks.registeredHandlers['function:friday_process']!({
+        inputs: { task: 'Execute this', ...inputs },
+        complete,
+        fail,
+      });
+
+      expect(mocks.chatPostMessage.mock.calls.map(([post]) => post.channel)).toEqual(postedIn);
+      expect(complete).toHaveBeenCalledOnce();
+      expect(fail).not.toHaveBeenCalled();
+    });
+
+    it('calls fail when onMessage throws', async () => {
+      const onMessage = vi.fn().mockRejectedValue(new Error('Workflow failed'));
+      await integration.init(makeConfig(), makeDeps(onMessage));
+
+      const handler = mocks.registeredHandlers['function:friday_process']!;
+      const complete = vi.fn().mockResolvedValue(undefined);
+      const fail = vi.fn().mockResolvedValue(undefined);
+
+      await handler({
+        inputs: { task: 'Fail task' },
         complete,
         fail,
       });
@@ -932,30 +939,28 @@ describe('SlackIntegration', () => {
       expect(complete).not.toHaveBeenCalled();
       expect(fail).toHaveBeenCalledWith(
         expect.objectContaining({
-          error: { message: 'Workflow failed' },
+          error: 'Workflow failed',
         })
       );
     });
 
-    it('execute handler calls fail with string error', async () => {
+    it('calls fail with string error', async () => {
       const onMessage = vi.fn().mockRejectedValue('string error');
       await integration.init(makeConfig(), makeDeps(onMessage));
 
-      const { WorkflowStep: WS } = await import('@slack/bolt');
-      const mockWS = vi.mocked(WS);
-      const handlers = mockWS.mock.calls[0][1] as Record<string, Function>;
+      const handler = mocks.registeredHandlers['function:friday_process']!;
       const complete = vi.fn().mockResolvedValue(undefined);
       const fail = vi.fn().mockResolvedValue(undefined);
 
-      await handlers.execute({
-        step: { inputs: {} },
+      await handler({
+        inputs: {},
         complete,
         fail,
       });
 
       expect(fail).toHaveBeenCalledWith(
         expect.objectContaining({
-          error: { message: 'string error' },
+          error: 'string error',
         })
       );
     });

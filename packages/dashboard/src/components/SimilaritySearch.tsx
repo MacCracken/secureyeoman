@@ -10,6 +10,7 @@ import { searchSimilar } from '../api/client';
 interface VectorResult {
   id: string;
   score: number;
+  content: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -120,7 +121,7 @@ export function SimilaritySearch() {
             <div key={result.id} className="bg-muted/20 rounded-lg p-3 border">
               <div className="flex items-center justify-between mb-1">
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  {result.id.startsWith('memory:') ? (
+                  {result.metadata?.type === 'memory' ? (
                     <Brain className="w-3 h-3" />
                   ) : (
                     <BookOpen className="w-3 h-3" />
@@ -139,7 +140,7 @@ export function SimilaritySearch() {
                 </div>
                 <ScoreIndicator score={result.score} />
               </div>
-              <p className="text-xs font-mono">{result.id}</p>
+              <p className="text-sm whitespace-pre-wrap break-words">{result.content}</p>
             </div>
           ))}
         </div>

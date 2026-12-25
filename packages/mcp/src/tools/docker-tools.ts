@@ -41,27 +41,40 @@ function buildDockerEnv(config: McpServiceConfig): NodeJS.ProcessEnv {
   return env;
 }
 
+interface DockerOutput {
+  stdout: string;
+  stderr: string;
+}
+
+/** Both streams: containers and docker itself also report on stderr. */
+function output({ stdout, stderr }: DockerOutput, ifNone = ''): string {
+  return [stdout, stderr].filter(Boolean).join('\n') || ifNone;
+}
+
+/** Run docker. Rejects when it fails, with its exit code and what it wrote. */
 function runDocker(
   config: McpServiceConfig,
   args: string[],
   timeoutMs: number = DEFAULT_TIMEOUT
-): Promise<{ stdout: string; stderr: string }> {
+): Promise<DockerOutput> {
   return new Promise((resolve, reject) => {
     execFile(
       'docker',
       args,
       { env: buildDockerEnv(config), maxBuffer: MAX_OUTPUT, timeout: timeoutMs },
-      (error: Error | null, stdout: string, stderr: string) => {
-        if (error && !stdout && !stderr) {
-          reject(error);
+      (error, stdout, stderr) => {
+        const result = { stdout, stderr };
+        if (!error) {
+          resolve(result);
           return;
         }
-        resolve({
-          stdout:
-            stdout.length > MAX_OUTPUT ? stdout.slice(0, MAX_OUTPUT) + '\n...[truncated]' : stdout,
-          stderr:
-            stderr.length > MAX_OUTPUT ? stderr.slice(0, MAX_OUTPUT) + '\n...[truncated]' : stderr,
-        });
+        let reason = error.message;
+        if (typeof error.code === 'number') {
+          reason = `docker ${args[0]} exited with code ${error.code}`;
+        } else if (error.killed && !error.code) {
+          reason = `docker ${args[0]} was stopped after ${timeoutMs / 1000} s`;
+        }
+        reject(new Error(`${reason}\n${output(result)}`.trimEnd(), { cause: error }));
       }
     );
   });
@@ -127,8 +140,8 @@ export function registerDockerTools(
       const args = ['logs', '--tail', String(tail)];
       if (timestamps) args.push('--timestamps');
       args.push(container);
-      const { stdout, stderr } = await runDocker(config, args);
-      return textResponse(stdout || stderr || '(no output)');
+      const result = await runDocker(config, args);
+      return textResponse(output(result, '(no output)'));
     })
   );
 
@@ -144,8 +157,8 @@ export function registerDockerTools(
       if (!config.exposeDockerTools) return disabled();
       const args =
         type === 'image' ? ['image', 'inspect', target] : ['container', 'inspect', target];
-      const { stdout, stderr } = await runDocker(config, args);
-      return textResponse(stdout || stderr || '(no output)');
+      const result = await runDocker(config, args);
+      return textResponse(output(result, '(no output)'));
     })
   );
 
@@ -215,8 +228,8 @@ export function registerDockerTools(
     },
     wrapToolHandler('docker_start', middleware, async ({ containers }) => {
       if (!config.exposeDockerTools) return disabled();
-      const { stdout, stderr } = await runDocker(config, ['start', ...containers]);
-      return textResponse(stdout || stderr || '(started)');
+      const result = await runDocker(config, ['start', ...containers]);
+      return textResponse(output(result, '(started)'));
     })
   );
 
@@ -236,13 +249,8 @@ export function registerDockerTools(
     },
     wrapToolHandler('docker_stop', middleware, async ({ containers, timeout }) => {
       if (!config.exposeDockerTools) return disabled();
-      const { stdout, stderr } = await runDocker(config, [
-        'stop',
-        '--time',
-        String(timeout),
-        ...containers,
-      ]);
-      return textResponse(stdout || stderr || '(stopped)');
+      const result = await runDocker(config, ['stop', '--time', String(timeout), ...containers]);
+      return textResponse(output(result, '(stopped)'));
     })
   );
 
@@ -262,13 +270,8 @@ export function registerDockerTools(
     },
     wrapToolHandler('docker_restart', middleware, async ({ containers, timeout }) => {
       if (!config.exposeDockerTools) return disabled();
-      const { stdout, stderr } = await runDocker(config, [
-        'restart',
-        '--time',
-        String(timeout),
-        ...containers,
-      ]);
-      return textResponse(stdout || stderr || '(restarted)');
+      const result = await runDocker(config, ['restart', '--time', String(timeout), ...containers]);
+      return textResponse(output(result, '(restarted)'));
     })
   );
 
@@ -291,8 +294,8 @@ export function registerDockerTools(
       if (workdir) args.push('--workdir', workdir);
       if (user) args.push('--user', user);
       args.push(container, ...command);
-      const { stdout, stderr } = await runDocker(config, args);
-      return textResponse(stdout || stderr || '(no output)');
+      const result = await runDocker(config, args);
+      return textResponse(output(result, '(no output)'));
     })
   );
 
@@ -308,8 +311,8 @@ export function registerDockerTools(
     },
     wrapToolHandler('docker_pull', middleware, async ({ image }) => {
       if (!config.exposeDockerTools) return disabled();
-      const { stdout, stderr } = await runDocker(config, ['pull', image], COMPOSE_TIMEOUT);
-      return textResponse(stdout || stderr || '(pulled)');
+      const result = await runDocker(config, ['pull', image], COMPOSE_TIMEOUT);
+      return textResponse(output(result, '(pulled)'));
     })
   );
 
@@ -362,8 +365,8 @@ export function registerDockerTools(
         ];
         if (timestamps) args.push('--timestamps');
         if (service) args.push(service);
-        const { stdout, stderr } = await runDocker(config, args);
-        return textResponse(stdout || stderr || '(no output)');
+        const result = await runDocker(config, args);
+        return textResponse(output(result, '(no output)'));
       }
     )
   );
@@ -389,8 +392,8 @@ export function registerDockerTools(
       const args = ['compose', '--project-directory', workdir, 'up', '--detach', '--pull', pull];
       if (build) args.push('--build');
       args.push(...services);
-      const { stdout, stderr } = await runDocker(config, args, COMPOSE_TIMEOUT);
-      return textResponse(stdout || stderr || '(started)');
+      const result = await runDocker(config, args, COMPOSE_TIMEOUT);
+      return textResponse(output(result, '(started)'));
     })
   );
 
@@ -417,8 +420,8 @@ export function registerDockerTools(
         const args = ['compose', '--project-directory', workdir, 'down'];
         if (volumes) args.push('--volumes');
         if (removeOrphans) args.push('--remove-orphans');
-        const { stdout, stderr } = await runDocker(config, args, COMPOSE_TIMEOUT);
-        return textResponse(stdout || stderr || '(stopped)');
+        const result = await runDocker(config, args, COMPOSE_TIMEOUT);
+        return textResponse(output(result, '(stopped)'));
       }
     )
   );

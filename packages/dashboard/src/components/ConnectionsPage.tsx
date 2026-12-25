@@ -22,7 +22,6 @@ import {
   updateMcpConfig,
   fetchIntegrations,
   fetchAvailablePlatforms,
-  createIntegration,
   startIntegration,
   stopIntegration,
   deleteIntegration,
@@ -35,6 +34,7 @@ import {
 } from '../api/client';
 import type { EcosystemServiceInfo, AgnosSandboxProfile } from '../api/client';
 import { ConfirmDialog } from './common/ConfirmDialog';
+import { ErrorNote } from './common/ErrorNote';
 import { ForgePanel } from './ForgePanel';
 import type { McpServerConfig, McpToolDef, McpFeatureConfig, IntegrationInfo } from '../types';
 import { McpPrebuilts } from './McpPrebuilts';
@@ -42,6 +42,7 @@ import { RoutingRulesPage } from './RoutingRulesPage';
 import { FederationTab } from './federation/FederationTab';
 import {
   PLATFORM_META,
+  configOf,
   DEVOPS_PLATFORMS,
   EMAIL_PLATFORMS,
   PRODUCTIVITY_PLATFORMS,
@@ -51,46 +52,42 @@ import {
   type IntegrationSubTab,
 } from './connections/platformMetadata';
 import { MessagingTab } from './connections/MessagingTab';
+import { useConnectIntegration } from './connections/useConnectIntegration';
 import { EmailTab } from './connections/EmailTab';
 import { OAuthTab } from './connections/OAuthTab';
 import { McpTab } from './connections/McpTab';
 import AgnosticPanel from './connections/AgnosticPanel';
+import { useTabParam } from '../hooks/useTabParam';
+
+interface TestResult {
+  id: string;
+  ok: boolean;
+  message: string;
+}
+
+const INTEGRATION_SUB_TABS: readonly IntegrationSubTab[] = [
+  'messaging',
+  'email',
+  'productivity',
+  'devops',
+  'oauth',
+  'agnostic',
+];
 
 export function ConnectionsPage() {
   const queryClient = useQueryClient();
-  const location = useLocation();
 
-  const getInitialTab = (): { tab: TabType; subTab: IntegrationSubTab } => {
-    const path = location.pathname;
-    const params = new URLSearchParams(location.search);
-    const tabParam = params.get('tab');
-
-    if (path.includes('/mcp') || tabParam === 'mcp') {
-      return { tab: 'mcp', subTab: 'messaging' };
-    }
-
-    // Map legacy flat tab params to the new nested structure
-    const subTabMap: Record<string, IntegrationSubTab> = {
-      messaging: 'messaging',
-      email: 'email',
-      productivity: 'productivity',
-      devops: 'devops',
-      oauth: 'oauth',
-    };
-
-    if (tabParam && subTabMap[tabParam]) {
-      return { tab: 'integrations', subTab: subTabMap[tabParam] };
-    }
-
-    if (path.includes('/email')) return { tab: 'integrations', subTab: 'email' };
-    if (path.includes('/oauth')) return { tab: 'integrations', subTab: 'oauth' };
-
-    return { tab: 'mcp', subTab: 'messaging' };
-  };
-
-  const initialState = getInitialTab();
-  const [activeTab, setActiveTab] = useState<TabType>(initialState.tab);
-  const [activeSubTab, setActiveSubTab] = useState<IntegrationSubTab>(initialState.subTab);
+  const { pathname } = useLocation();
+  // An OAuth provider sends the browser back to /connections/oauth.
+  const partOfPath = (['email', 'oauth'] as const).find((tab) => pathname.endsWith(`/${tab}`));
+  const [openTab, setOpenTab] = useTabParam<TabType | IntegrationSubTab>(
+    ['mcp', 'integrations', 'routing', 'federation', ...INTEGRATION_SUB_TABS],
+    partOfPath ?? 'mcp'
+  );
+  // The address names a part of "Integrations" by itself.
+  const subTab = INTEGRATION_SUB_TABS.find((tab) => tab === openTab);
+  const activeSubTab = subTab ?? 'messaging';
+  const activeTab = subTab ? 'integrations' : openTab;
   const [showAddMcpForm, setShowAddMcpForm] = useState(false);
   const [mcpForm, setMcpForm] = useState(EMPTY_FORM);
   const [connectingPlatform, setConnectingPlatform] = useState<string | null>(null);
@@ -127,37 +124,37 @@ export function ConnectionsPage() {
     });
   }, []);
 
-  const { data: featureConfig } = useQuery({
+  const { data: featureConfig, error: featureConfigError } = useQuery({
     queryKey: ['mcpConfig'],
     queryFn: fetchMcpConfig,
     refetchInterval: 30000,
   });
 
-  const { data: securityPolicy } = useQuery({
-    queryKey: ['securityPolicy'],
+  const { data: securityPolicy, error: policyError } = useQuery({
+    queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     refetchInterval: 60000,
   });
 
-  const { data: serversData } = useQuery({
+  const { data: serversData, error: serversError } = useQuery({
     queryKey: ['mcpServers'],
     queryFn: fetchMcpServers,
     refetchInterval: 10000,
   });
 
-  const { data: toolsData } = useQuery({
+  const { data: toolsData, error: toolsError } = useQuery({
     queryKey: ['mcpTools'],
     queryFn: fetchMcpTools,
     refetchInterval: 15000,
   });
 
-  const { data: integrationsData } = useQuery({
+  const { data: integrationsData, error: integrationsError } = useQuery({
     queryKey: ['integrations'],
     queryFn: fetchIntegrations,
     refetchInterval: 10000,
   });
 
-  const { data: platformsData } = useQuery({
+  const { data: platformsData, error: platformsError } = useQuery({
     queryKey: ['availablePlatforms'],
     queryFn: fetchAvailablePlatforms,
   });
@@ -227,7 +224,8 @@ export function ConnectionsPage() {
 
   const enableServiceMut = useMutation({
     mutationFn: enableEcosystemService,
-    onSuccess: () => {
+    // Also after a refusal: the server has probed the service then
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['ecosystemServices'] });
       void queryClient.invalidateQueries({ queryKey: ['mcpConfig'] });
       void queryClient.invalidateQueries({ queryKey: ['mcpTools'] });
@@ -236,12 +234,15 @@ export function ConnectionsPage() {
 
   const disableServiceMut = useMutation({
     mutationFn: disableEcosystemService,
-    onSuccess: () => {
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['ecosystemServices'] });
       void queryClient.invalidateQueries({ queryKey: ['mcpConfig'] });
       void queryClient.invalidateQueries({ queryKey: ['mcpTools'] });
     },
   });
+
+  const serviceName = (id?: string) =>
+    (ecosystemQuery.data ?? []).find((s) => s.id === id)?.displayName ?? id ?? 'the service';
 
   // AGNOS sandbox profiles — only fetch when AGNOS is connected
   const agnosService = (ecosystemQuery.data ?? []).find((s) => s.id === 'agnos');
@@ -297,68 +298,61 @@ export function ConnectionsPage() {
     },
   });
 
-  const createIntegrationMut = useMutation({
-    mutationFn: async () => {
-      const meta = PLATFORM_META[connectingPlatform!];
-      const configFields = meta.fields.filter((f) => f.key !== 'displayName');
-      const config: Record<string, unknown> = {};
-      for (const field of configFields) {
-        if (formData[field.key]) config[field.key] = formData[field.key];
-      }
-      const integration = await createIntegration({
-        platform: connectingPlatform!,
-        displayName: formData.displayName || connectingPlatform!,
-        enabled: true,
-        config,
-      });
-      await startIntegration(integration.id);
-      return integration;
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-      setConnectingPlatform(null);
-      setFormData({});
-    },
+  const connection = useConnectIntegration(() => {
+    setConnectingPlatform(null);
+    setFormData({});
   });
+
+  const openConnectForm = (platform: string | null) => {
+    setConnectingPlatform(platform);
+    setFormData({});
+    connection.reset();
+  };
+
+  const connectPlatform = () => {
+    if (!connectingPlatform) return;
+    connection.connect({
+      platform: connectingPlatform,
+      displayName: formData.displayName || connectingPlatform,
+      config: configOf(connectingPlatform, formData),
+    });
+  };
+
+  // A refused start is stored too, as the error of the integration: load it again either way.
+  const refreshIntegrations = () => queryClient.invalidateQueries({ queryKey: ['integrations'] });
 
   const startIntegrationMut = useMutation({
     mutationFn: (id: string) => startIntegration(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-    },
+    onSettled: refreshIntegrations,
   });
 
   const stopIntegrationMut = useMutation({
     mutationFn: (id: string) => stopIntegration(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-    },
+    onSettled: refreshIntegrations,
   });
 
   const deleteIntegrationMut = useMutation({
     mutationFn: (id: string) => deleteIntegration(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-    },
+    onSettled: refreshIntegrations,
   });
 
-  const [testResult, setTestResult] = useState<{ id: string; ok: boolean; message: string } | null>(
-    null
-  );
+  const [testResult, setTestResult] = useState<TestResult | null>(null);
+
+  const showTestResult = (result: TestResult) => {
+    setTestResult(result);
+    setTimeout(() => {
+      // Not the result of a later test
+      setTestResult((shown) => (shown === result ? null : shown));
+    }, 5000);
+  };
 
   const testIntegrationMut = useMutation({
     mutationFn: (id: string) => testIntegration(id),
     onSuccess: (data, id) => {
-      setTestResult({ id, ...data });
-      setTimeout(() => {
-        setTestResult(null);
-      }, 5000);
+      showTestResult({ id, ...data });
     },
     onError: (err: Error, id) => {
-      setTestResult({ id, ok: false, message: err.message || 'Test failed' });
-      setTimeout(() => {
-        setTestResult(null);
-      }, 5000);
+      showTestResult({ id, ok: false, message: err.message || 'Test failed' });
     },
   });
 
@@ -430,8 +424,9 @@ export function ConnectionsPage() {
           <button
             key={tab}
             onClick={() => {
-              setActiveTab(tab);
+              setOpenTab(tab);
             }}
+            aria-label={label}
             className={`flex items-center gap-1.5 px-2.5 sm:px-4 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab
                 ? 'border-primary text-primary'
@@ -470,7 +465,7 @@ export function ConnectionsPage() {
               <button
                 key={subTab}
                 onClick={() => {
-                  setActiveSubTab(subTab);
+                  setOpenTab(subTab);
                 }}
                 className={`flex items-center gap-1 px-2.5 sm:px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   activeSubTab === subTab
@@ -483,6 +478,12 @@ export function ConnectionsPage() {
               </button>
             ))}
           </div>
+
+          <ErrorNote error={integrationsError} prefix="Could not load the integrations" />
+          <ErrorNote error={platformsError} prefix="Could not load the available platforms" />
+          <ErrorNote error={startIntegrationMut.error} prefix="Could not start the integration" />
+          <ErrorNote error={stopIntegrationMut.error} prefix="Could not stop the integration" />
+          <ErrorNote error={deleteIntegrationMut.error} prefix="Could not delete the integration" />
 
           {activeSubTab === 'messaging' && (
             <MessagingTab
@@ -497,11 +498,11 @@ export function ConnectionsPage() {
               unregisteredPlatforms={unregisteredPlatforms}
               connectingPlatform={connectingPlatform}
               formData={formData}
-              onConnectPlatform={setConnectingPlatform}
+              onConnectPlatform={openConnectForm}
               onFormDataChange={setFormData}
-              onCreateIntegration={createIntegrationMut.mutate}
-              isCreating={createIntegrationMut.isPending}
-              createError={createIntegrationMut.error}
+              onCreateIntegration={connectPlatform}
+              isCreating={connection.isConnecting}
+              createError={connection.error}
               onStart={startIntegrationMut.mutate}
               onStop={stopIntegrationMut.mutate}
               onDelete={(id) => {
@@ -535,6 +536,9 @@ export function ConnectionsPage() {
               isStarting={startIntegrationMut.isPending}
               isStopping={stopIntegrationMut.isPending}
               isDeleting={deleteIntegrationMut.isPending}
+              onTest={testIntegrationMut.mutate}
+              isTesting={testIntegrationMut.isPending}
+              testResult={testResult}
               availablePlatforms={availablePlatforms}
             />
           )}
@@ -547,11 +551,11 @@ export function ConnectionsPage() {
               unregisteredPlatforms={unregisteredProductivityPlatforms}
               connectingPlatform={connectingPlatform}
               formData={formData}
-              onConnectPlatform={setConnectingPlatform}
+              onConnectPlatform={openConnectForm}
               onFormDataChange={setFormData}
-              onCreateIntegration={createIntegrationMut.mutate}
-              isCreating={createIntegrationMut.isPending}
-              createError={createIntegrationMut.error}
+              onCreateIntegration={connectPlatform}
+              isCreating={connection.isConnecting}
+              createError={connection.error}
               onStart={startIntegrationMut.mutate}
               onStop={stopIntegrationMut.mutate}
               onDelete={(id) => {
@@ -577,11 +581,11 @@ export function ConnectionsPage() {
               unregisteredPlatforms={unregisteredDevopsPlatforms}
               connectingPlatform={connectingPlatform}
               formData={formData}
-              onConnectPlatform={setConnectingPlatform}
+              onConnectPlatform={openConnectForm}
               onFormDataChange={setFormData}
-              onCreateIntegration={createIntegrationMut.mutate}
-              isCreating={createIntegrationMut.isPending}
-              createError={createIntegrationMut.error}
+              onCreateIntegration={connectPlatform}
+              isCreating={connection.isConnecting}
+              createError={connection.error}
               onStart={startIntegrationMut.mutate}
               onStop={stopIntegrationMut.mutate}
               onDelete={(id) => {
@@ -624,7 +628,49 @@ export function ConnectionsPage() {
         <>
           <McpPrebuilts />
 
+          <ErrorNote
+            error={serversError}
+            prefix="Could not load the MCP servers"
+            className="mb-4"
+          />
+          <ErrorNote
+            error={featureConfigError}
+            prefix="Could not load the feature toggles"
+            className="mb-4"
+          />
+          <ErrorNote
+            error={policyError}
+            prefix="Could not load the security policy"
+            className="mb-4"
+          />
+          <ErrorNote error={toolsError} prefix="Could not load the MCP tools" className="mb-4" />
+          <ErrorNote
+            error={toggleMcpMut.error}
+            prefix="Could not change the MCP server"
+            className="mb-4"
+          />
+          <ErrorNote
+            error={deleteMcpMut.error}
+            prefix="Could not remove the MCP server"
+            className="mb-4"
+          />
+
           {/* Ecosystem Services */}
+          <ErrorNote
+            error={ecosystemQuery.error}
+            prefix="Could not load the ecosystem services"
+            className="mb-4"
+          />
+          <ErrorNote
+            error={enableServiceMut.error}
+            prefix={`Could not enable ${serviceName(enableServiceMut.variables)}`}
+            className="mb-4"
+          />
+          <ErrorNote
+            error={disableServiceMut.error}
+            prefix={`Could not disable ${serviceName(disableServiceMut.variables)}`}
+            className="mb-4"
+          />
           {(ecosystemQuery.data ?? []).length > 0 && (
             <div className="mb-4">
               <h3 className="text-xs font-semibold text-muted-foreground mb-3 uppercase tracking-wide">
@@ -653,6 +699,7 @@ export function ConnectionsPage() {
                       <label className="relative inline-flex items-center cursor-pointer">
                         <input
                           type="checkbox"
+                          aria-label={svc.displayName}
                           checked={svc.enabled}
                           onChange={() => {
                             if (svc.enabled) {
@@ -754,7 +801,7 @@ export function ConnectionsPage() {
           </div>
 
           <McpTab
-            servers={servers}
+            servers={serversData?.servers}
             externalServers={externalServers}
             localServer={localServer}
             tools={tools}

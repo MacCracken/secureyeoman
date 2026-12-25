@@ -11,6 +11,7 @@ import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/
 import type { Integration, IntegrationDeps } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
 import { errorToString } from '../../utils/errors.js';
+import { senderStanding } from '../inbound-policy.js';
 
 export class TelegramIntegration implements Integration {
   readonly platform: Platform = 'telegram';
@@ -107,7 +108,7 @@ export class TelegramIntegration implements Integration {
 
       // If multimodal manager is available, analyze the image
       try {
-        const mmManager = this.deps?.multimodalManager;
+        const mmManager = this.mediaManagerFor(from.id);
         if (mmManager) {
           const file = await ctx.api.getFile(photo.file_id);
           const fileUrl = `https://api.telegram.org/file/bot${this.config!.config.botToken as string}/${file.file_path}`;
@@ -157,7 +158,7 @@ export class TelegramIntegration implements Integration {
 
       // If multimodal manager is available, transcribe the audio
       try {
-        const mmManager = this.deps?.multimodalManager;
+        const mmManager = this.mediaManagerFor(from.id);
         if (mmManager && msg.voice.file_id) {
           const file = await ctx.api.getFile(msg.voice.file_id);
           const fileUrl = `https://api.telegram.org/file/bot${this.config!.config.botToken as string}/${file.file_path}`;
@@ -279,11 +280,18 @@ export class TelegramIntegration implements Integration {
 
     this.running = true;
     // bot.start() blocks, so we don't await it — it runs until stop() is called
-    void this.bot.start({
-      onStart: () => {
-        this.logger?.info('Telegram bot polling started');
-      },
-    });
+    this.bot
+      .start({
+        onStart: () => {
+          this.logger?.info('Telegram bot polling started');
+        },
+      })
+      .catch((err: unknown) => {
+        // A token that was withdrawn, or another program that polls for this bot. Unhandled,
+        // it would end the process; the health check sees that the bot no longer runs.
+        this.running = false;
+        this.logger?.error({ error: errorToString(err) }, 'Telegram bot polling ended');
+      });
   }
 
   async stop(): Promise<void> {
@@ -323,11 +331,27 @@ export class TelegramIntegration implements Integration {
     }
 
     const replyMarkup = metadata?.replyMarkup;
-    const sent = await this.bot.api.sendMessage(Number(chatId), outText, {
-      parse_mode: metadata?.thinkingContent ? 'HTML' : 'Markdown',
-      ...(replyMarkup !== undefined ? { reply_markup: replyMarkup as any } : {}),
-    });
+    const options = replyMarkup !== undefined ? { reply_markup: replyMarkup as any } : {};
+    const { api } = this.bot;
+    const sent = await api
+      .sendMessage(Number(chatId), outText, {
+        parse_mode: metadata?.thinkingContent ? 'HTML' : 'Markdown',
+        ...options,
+      })
+      .catch((err: unknown) => {
+        // A single "_" or "*" makes Telegram refuse the markup; the reader still wants the text
+        if (!errorToString(err).includes("can't parse entities")) throw err;
+        return api.sendMessage(Number(chatId), text, options);
+      });
     return String(sent.message_id);
+  }
+
+  /** Looking at pictures and listening cost money, so only the senders in the settings get it. */
+  private mediaManagerFor(senderId: number): IntegrationDeps['multimodalManager'] {
+    if (!this.config || !senderStanding(this.config, { senderId: String(senderId) }).trusted) {
+      return null;
+    }
+    return this.deps?.multimodalManager;
   }
 
   isHealthy(): boolean {

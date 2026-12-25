@@ -6,6 +6,7 @@
  *   register          List, create, show, close, or delete register entries
  *   heatmap           Display cross-department risk heatmap
  *   summary           Executive risk summary
+ *   report            Generate a department, executive or register report
  */
 
 import type { Command, CommandContext } from '../router.js';
@@ -14,7 +15,9 @@ import {
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
 } from '../utils.js';
 import { errorToString } from '../../utils/errors.js';
 
@@ -26,28 +29,51 @@ Subcommands:
   departments show <id>      Show department details
   departments create         Create department (--name, --description, --mission)
   departments delete <id>    Delete department (--force to ignore open entries)
-  register [list]            List register entries (--department, --status, --category)
+  register [list]            List register entries (--department, --status, --category, --severity)
   register show <id>         Show register entry
   register create            Create entry (--department, --title, --category, --severity, --likelihood, --impact)
   register close <id>        Close a register entry
   register delete <id>       Delete a register entry
   heatmap                    Display risk heatmap
   summary                    Executive risk summary
-  report <id|executive|register>  Generate reports (--format md|html|csv|json, --output <file>)
+  report <id|executive|register>  Generate reports (--format md|html|csv|json, --output <file>);
+                             executive has no csv, register only csv and json
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
   --local           Direct DB access (no running server needed, read-only commands)
-  --token <token>   Auth token
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
+
+const REPORT_FORMATS = ['md', 'html', 'csv', 'json'];
+
+/** The action and its arguments; without an action (`risk register --status open`) it is "list". */
+function splitAction(args: string[]): [string, string[]] {
+  const [first, ...rest] = args;
+  return first === undefined || first.startsWith('-') ? ['list', args] : [first, rest];
+}
+
+/** The filters of `risk register list`, named as the server names them. */
+function registerFilters(args: string[]) {
+  const department = extractFlag(args, 'department', 'd');
+  const status = extractFlag(department.rest, 'status', 's');
+  const category = extractFlag(status.rest, 'category', 'c');
+  const severity = extractFlag(category.rest, 'severity');
+  return {
+    departmentId: department.value,
+    status: status.value,
+    category: category.value,
+    severity: severity.value,
+  };
+}
 
 export const riskCommand: Command = {
   name: 'risk',
   aliases: ['rsk'],
   description: 'Departmental risk register management',
-  usage: 'secureyeoman risk <departments|register|heatmap|summary> [options]',
+  usage: 'secureyeoman risk <departments|register|heatmap|summary|report> [options]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -69,17 +95,18 @@ export const riskCommand: Command = {
     const sub = argv[0];
     const args = argv.slice(1);
 
-    // ── Local (cold-start) mode for read-only subcommands ──────
-    if (isLocal) {
-      const LOCAL_COMMANDS = ['summary', 'departments', 'register'];
-      if (!sub || !LOCAL_COMMANDS.includes(sub)) {
-        ctx.stderr.write(`--local mode only supports: ${LOCAL_COMMANDS.join(', ')}\n`);
-        return 1;
-      }
-      return await runLocalRisk(ctx, sub, jsonOutput, args);
-    }
-
     try {
+      // ── Local (cold-start) mode for read-only subcommands ──────
+      if (isLocal) {
+        const LOCAL_COMMANDS = ['summary', 'departments', 'register'];
+        const name = sub === 'dept' ? 'departments' : sub === 'reg' ? 'register' : sub;
+        if (!name || !LOCAL_COMMANDS.includes(name)) {
+          ctx.stderr.write(`--local mode only supports: ${LOCAL_COMMANDS.join(', ')}\n`);
+          return 1;
+        }
+        return await runLocalRisk(ctx, name, jsonOutput, args);
+      }
+
       switch (sub) {
         case 'departments':
         case 'dept':
@@ -94,7 +121,7 @@ export const riskCommand: Command = {
         case 'report':
           return await runReport(ctx, baseUrl, token, args);
         default:
-          ctx.stderr.write(`Unknown subcommand: ${sub}\n${USAGE}\n`);
+          ctx.stderr.write(`Unknown subcommand: ${sub ?? '(none)'}\n${USAGE}\n`);
           return 1;
       }
     } catch (err) {
@@ -113,12 +140,12 @@ async function runDepartments(
   jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
-  const action = args[0] ?? 'list';
+  const [action, actionArgs] = splitAction(args);
 
   if (action === 'list') {
-    const res = await apiCall(baseUrl, '/api/v1/risk/departments', { token });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to fetch departments\n');
+    const res = await apiCall(baseUrl, '/api/v1/risk/departments?limit=100', { token });
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to fetch departments: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -127,15 +154,15 @@ async function runDepartments(
     }
 
     const c = colorContext(ctx.stdout);
-    const items = (res.data as any)?.items ?? [];
+    const { items = [], total } = res.data as any;
     if (items.length === 0) {
       ctx.stdout.write('  No departments found.\n');
       return 0;
     }
-    ctx.stdout.write(`\n  ${c.bold('Departments')} (${items.length})\n\n`);
+    ctx.stdout.write(`\n  ${c.bold('Departments')} (${formatCount(items.length, total)})\n\n`);
     for (const d of items) {
       ctx.stdout.write(
-        `  ${c.cyan(d.id.slice(0, 8))}  ${d.name}${d.parentId ? c.dim(` (child of ${d.parentId.slice(0, 8)})`) : ''}\n`
+        `  ${c.cyan(d.id)}  ${d.name}${d.parentId ? c.dim(` (child of ${d.parentId})`) : ''}\n`
       );
     }
     ctx.stdout.write('\n');
@@ -143,7 +170,7 @@ async function runDepartments(
   }
 
   if (action === 'show') {
-    const id = args[1];
+    const id = actionArgs[0];
     if (!id) {
       ctx.stderr.write('Usage: secureyeoman risk departments show <id>\n');
       return 1;
@@ -153,8 +180,8 @@ async function runDepartments(
       `/api/v1/risk/departments/${encodeURIComponent(id)}/scorecard`,
       { token }
     );
-    if (!res?.ok) {
-      ctx.stderr.write('Department not found\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to fetch department: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -181,7 +208,7 @@ async function runDepartments(
   }
 
   if (action === 'create') {
-    let rest = args.slice(1);
+    let rest = actionArgs;
     const nameFlag = extractFlag(rest, 'name', 'n');
     rest = nameFlag.rest;
     const descFlag = extractFlag(rest, 'description', 'd');
@@ -202,8 +229,8 @@ async function runDepartments(
         mission: missionFlag.value,
       },
     });
-    if (!res?.ok) {
-      ctx.stderr.write(`Failed to create department: ${JSON.stringify((res as any)?.data)}\n`);
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to create department: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -211,28 +238,29 @@ async function runDepartments(
       return 0;
     }
     const dept = (res.data as any)?.department;
-    ctx.stdout.write(`  Created department ${dept.id.slice(0, 8)} — ${dept.name}\n`);
+    ctx.stdout.write(`  Created department ${dept.id} — ${dept.name}\n`);
     return 0;
   }
 
   if (action === 'delete') {
-    const id = args[1];
+    const forceFlag = extractBoolFlag(actionArgs, 'force', 'f');
+    const id = forceFlag.rest[0];
     if (!id) {
-      ctx.stderr.write('Usage: secureyeoman risk departments delete <id>\n');
+      ctx.stderr.write('Usage: secureyeoman risk departments delete <id> [--force]\n');
       return 1;
     }
-    const rest = args.slice(2);
-    const forceFlag = extractBoolFlag(rest, 'force', 'f');
     const qs = forceFlag.value ? '?force=true' : '';
     const res = await apiCall(baseUrl, `/api/v1/risk/departments/${encodeURIComponent(id)}${qs}`, {
       method: 'DELETE',
       token,
     });
-    if (!res?.ok) {
-      ctx.stderr.write(`Failed to delete department: ${JSON.stringify((res as any)?.data)}\n`);
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to delete department: ${apiErrorMessage(res)}\n`);
       return 1;
     }
-    ctx.stdout.write(`  Deleted department ${id.slice(0, 8)}\n`);
+    ctx.stdout.write(
+      jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Deleted department ${id}\n`
+    );
     return 0;
   }
 
@@ -249,25 +277,17 @@ async function runRegister(
   jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
-  const action = args[0] ?? 'list';
+  const [action, actionArgs] = splitAction(args);
 
   if (action === 'list') {
-    let rest = args.slice(1);
-    const deptFlag = extractFlag(rest, 'department', 'd');
-    rest = deptFlag.rest;
-    const statusFlag = extractFlag(rest, 'status', 's');
-    rest = statusFlag.rest;
-    const catFlag = extractFlag(rest, 'category', 'c');
+    const params = new URLSearchParams({ limit: '100' });
+    for (const [name, value] of Object.entries(registerFilters(actionArgs))) {
+      if (value) params.set(name, value);
+    }
 
-    const params = new URLSearchParams();
-    if (deptFlag.value) params.set('departmentId', deptFlag.value);
-    if (statusFlag.value) params.set('status', statusFlag.value);
-    if (catFlag.value) params.set('category', catFlag.value);
-    const qs = params.toString();
-
-    const res = await apiCall(baseUrl, `/api/v1/risk/register${qs ? `?${qs}` : ''}`, { token });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to fetch register entries\n');
+    const res = await apiCall(baseUrl, `/api/v1/risk/register?${params.toString()}`, { token });
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to fetch register entries: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -276,18 +296,18 @@ async function runRegister(
     }
 
     const c = colorContext(ctx.stdout);
-    const items = (res.data as any)?.items ?? [];
+    const { items = [], total } = res.data as any;
     if (items.length === 0) {
       ctx.stdout.write('  No register entries found.\n');
       return 0;
     }
 
-    ctx.stdout.write(`\n  ${c.bold('Risk Register')} (${items.length})\n\n`);
+    ctx.stdout.write(`\n  ${c.bold('Risk Register')} (${formatCount(items.length, total)})\n\n`);
     for (const e of items) {
       const severityColor =
         e.severity === 'critical' ? c.red : e.severity === 'high' ? c.yellow : c.dim;
       ctx.stdout.write(
-        `  ${c.cyan(e.id.slice(0, 8))}  ${severityColor(`[${e.severity}]`)}  ${e.title}  ${c.dim(`(${e.status}, score=${e.riskScore})`)}\n`
+        `  ${c.cyan(e.id)}  ${severityColor(`[${e.severity}]`)}  ${e.title}  ${c.dim(`(${e.status}, score=${e.riskScore})`)}\n`
       );
     }
     ctx.stdout.write('\n');
@@ -295,7 +315,7 @@ async function runRegister(
   }
 
   if (action === 'show') {
-    const id = args[1];
+    const id = actionArgs[0];
     if (!id) {
       ctx.stderr.write('Usage: secureyeoman risk register show <id>\n');
       return 1;
@@ -303,8 +323,8 @@ async function runRegister(
     const res = await apiCall(baseUrl, `/api/v1/risk/register/${encodeURIComponent(id)}`, {
       token,
     });
-    if (!res?.ok) {
-      ctx.stderr.write('Register entry not found\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to fetch register entry: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -328,7 +348,7 @@ async function runRegister(
   }
 
   if (action === 'create') {
-    let rest = args.slice(1);
+    let rest = actionArgs;
     const deptFlag = extractFlag(rest, 'department', 'd');
     rest = deptFlag.rest;
     const titleFlag = extractFlag(rest, 'title', 't');
@@ -367,8 +387,8 @@ async function runRegister(
         impact: Number(impFlag.value),
       },
     });
-    if (!res?.ok) {
-      ctx.stderr.write(`Failed to create entry: ${JSON.stringify((res as any)?.data)}\n`);
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to create entry: ${apiErrorMessage(res)}\n`);
       return 1;
     }
     if (jsonOutput) {
@@ -376,14 +396,12 @@ async function runRegister(
       return 0;
     }
     const entry = (res.data as any)?.entry;
-    ctx.stdout.write(
-      `  Created entry ${entry.id.slice(0, 8)} — ${entry.title} (score=${entry.riskScore})\n`
-    );
+    ctx.stdout.write(`  Created entry ${entry.id} — ${entry.title} (score=${entry.riskScore})\n`);
     return 0;
   }
 
   if (action === 'close') {
-    const id = args[1];
+    const id = actionArgs[0];
     if (!id) {
       ctx.stderr.write('Usage: secureyeoman risk register close <id>\n');
       return 1;
@@ -392,16 +410,18 @@ async function runRegister(
       method: 'PATCH',
       token,
     });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to close entry\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to close entry: ${apiErrorMessage(res)}\n`);
       return 1;
     }
-    ctx.stdout.write(`  Closed entry ${id.slice(0, 8)}\n`);
+    ctx.stdout.write(
+      jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Closed entry ${id}\n`
+    );
     return 0;
   }
 
   if (action === 'delete') {
-    const id = args[1];
+    const id = actionArgs[0];
     if (!id) {
       ctx.stderr.write('Usage: secureyeoman risk register delete <id>\n');
       return 1;
@@ -410,11 +430,13 @@ async function runRegister(
       method: 'DELETE',
       token,
     });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to delete entry\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to delete entry: ${apiErrorMessage(res)}\n`);
       return 1;
     }
-    ctx.stdout.write(`  Deleted entry ${id.slice(0, 8)}\n`);
+    ctx.stdout.write(
+      jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Deleted entry ${id}\n`
+    );
     return 0;
   }
 
@@ -431,8 +453,8 @@ async function runHeatmap(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/risk/heatmap', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch heatmap\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch heatmap: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -467,8 +489,8 @@ async function runSummary(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/risk/summary', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch summary\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch summary: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -516,7 +538,8 @@ async function runReport(
   const outputFile = outputResult.value;
 
   const target = args[0];
-  if (!target) {
+  // The server takes an unknown format for json.
+  if (!target || !REPORT_FORMATS.includes(format)) {
     ctx.stderr.write(
       'Usage: risk report <dept-id|executive|register> [--format md|html|csv|json] [--output file]\n'
     );
@@ -533,8 +556,8 @@ async function runReport(
   }
 
   const res = await apiCall(baseUrl, url, { token });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to generate report\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to generate report: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -588,11 +611,11 @@ async function runLocalRisk(
     }
 
     if (sub === 'departments') {
-      const action = args[0] ?? 'list';
+      const [action] = splitAction(args);
       if (action === 'list') {
-        const { items } = await storage.listDepartments();
+        const { items, total } = await storage.listDepartments();
         if (jsonOutput) {
-          ctx.stdout.write(JSON.stringify({ items }, null, 2) + '\n');
+          ctx.stdout.write(JSON.stringify({ items, total }, null, 2) + '\n');
           return 0;
         }
         const c = colorContext(ctx.stdout);
@@ -600,9 +623,10 @@ async function runLocalRisk(
           ctx.stdout.write('  No departments found.\n');
           return 0;
         }
-        ctx.stdout.write(`\n  ${c.bold('Departments (local)')} (${items.length})\n\n`);
+        const count = formatCount(items.length, total);
+        ctx.stdout.write(`\n  ${c.bold('Departments (local)')} (${count})\n\n`);
         for (const d of items) {
-          ctx.stdout.write(`  ${c.cyan(d.id.slice(0, 8))}  ${d.name}\n`);
+          ctx.stdout.write(`  ${c.cyan(d.id)}  ${d.name}\n`);
         }
         ctx.stdout.write('\n');
         return 0;
@@ -612,11 +636,11 @@ async function runLocalRisk(
     }
 
     if (sub === 'register') {
-      const action = args[0] ?? 'list';
+      const [action, actionArgs] = splitAction(args);
       if (action === 'list') {
-        const { items } = await storage.listRegisterEntries({});
+        const { items, total } = await storage.listRegisterEntries(registerFilters(actionArgs));
         if (jsonOutput) {
-          ctx.stdout.write(JSON.stringify({ items }, null, 2) + '\n');
+          ctx.stdout.write(JSON.stringify({ items, total }, null, 2) + '\n');
           return 0;
         }
         const c = colorContext(ctx.stdout);
@@ -624,12 +648,13 @@ async function runLocalRisk(
           ctx.stdout.write('  No register entries found.\n');
           return 0;
         }
-        ctx.stdout.write(`\n  ${c.bold('Risk Register (local)')} (${items.length})\n\n`);
+        const count = formatCount(items.length, total);
+        ctx.stdout.write(`\n  ${c.bold('Risk Register (local)')} (${count})\n\n`);
         for (const e of items) {
           const severityColor =
             e.severity === 'critical' ? c.red : e.severity === 'high' ? c.yellow : c.dim;
           ctx.stdout.write(
-            `  ${c.cyan(e.id.slice(0, 8))}  ${severityColor(`[${e.severity}]`)}  ${e.title}  ${c.dim(`(${e.status})`)}\n`
+            `  ${c.cyan(e.id)}  ${severityColor(`[${e.severity}]`)}  ${e.title}  ${c.dim(`(${e.status})`)}\n`
           );
         }
         ctx.stdout.write('\n');
@@ -642,7 +667,9 @@ async function runLocalRisk(
     ctx.stderr.write(`Unknown local subcommand: ${sub}\n`);
     return 1;
   } catch (err) {
-    ctx.stderr.write(`Local mode error: ${errorToString(err)}\n`);
+    // A refused connection to "localhost" has no message, only a code.
+    const reason = errorToString(err) || String((err as NodeJS.ErrnoException).code);
+    ctx.stderr.write(`Local mode error: ${reason}\n`);
     return 1;
   } finally {
     await liteCtx.cleanup();

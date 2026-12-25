@@ -9,13 +9,15 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures::stream::Stream;
 use serde::Deserialize;
 use std::convert::Infallible;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::auth::middleware::AuthContext;
+use crate::auth::principal::access_lost;
 use crate::state::{AppState, BridgeEvent};
 
 pub fn router() -> Router<AppState> {
@@ -33,9 +35,11 @@ struct StreamQuery {
 /// GET /api/v1/events/bridge/stream — long-lived SSE connection.
 ///
 /// Clients subscribe to the broadcast channel and receive events as SSE data frames.
-/// On connection, sends an initial `connected` event with a client ID.
+/// On connection, sends an initial `connected` event with a client ID. Ends
+/// when the caller loses the access it was opened with.
 async fn bridge_stream(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Query(q): Query<StreamQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let source = q.source.unwrap_or_else(|| "unknown".to_string());
@@ -69,6 +73,7 @@ async fn bridge_stream(
 
     let stream =
         futures::stream::once(async move { Ok::<_, Infallible>(connected) }).chain(broadcast);
+    let stream = futures::StreamExt::take_until(stream, Box::pin(access_lost(state, auth)));
 
     Sse::new(stream).keep_alive(
         KeepAlive::new()

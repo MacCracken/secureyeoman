@@ -195,7 +195,7 @@ export const ChaosExperimentResultSchema = z.object({
       meanRecoveryTimeMs: z.number().default(0),
       circuitBreakersTripped: z.number().default(0),
     })
-    .default({}),
+    .prefault({}),
 });
 export type ChaosExperimentResult = z.infer<typeof ChaosExperimentResultSchema>;
 
@@ -212,5 +212,5 @@ export const ChaosEngineeringConfigSchema = z
       .array(ChaosTargetTypeSchema)
       .default(['workflow_step', 'ai_provider', 'integration', 'circuit_breaker']),
   })
-  .default({});
+  .prefault({});
 export type ChaosEngineeringConfig = z.infer<typeof ChaosEngineeringConfigSchema>;

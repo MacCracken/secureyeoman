@@ -1,185 +1,103 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { localServer, parentAuth, type LocalServer } from './__tests__/local-server.js';
 import { ParentAuthDelegate } from './parent-auth-delegate.js';
 
-describe('ParentAuthDelegate', () => {
-  let delegate: ParentAuthDelegate;
-  const parentUrl = 'http://parent:18789';
+let parent: LocalServer;
+afterEach(async () => {
+  await parent.close();
+});
 
-  beforeEach(() => {
-    delegate = new ParentAuthDelegate({ parentUrl, registrationToken: 'reg-tok' });
-    vi.stubGlobal('fetch', vi.fn());
+describe.each(['gateway', 'sy-core'] as const)('ParentAuthDelegate with the %s', (kind) => {
+  const delegateTo = async (options = {}) => {
+    parent = await localServer(parentAuth(kind));
+    return new ParentAuthDelegate({
+      parentUrl: `${parent.url}/`,
+      registrationToken: 'sck_operator',
+      ...options,
+    });
+  };
+
+  it('knows whose API key or session token it is', async () => {
+    const delegate = await delegateTo();
+    expect(await delegate.validateToken('sck_viewer')).toEqual({
+      userId: 'v',
+      role: 'viewer',
+      permissions: ['chat:read', 'brain:read'],
+    });
+    expect(await delegate.validateToken('a.jwt')).toMatchObject({ userId: 'admin', role: 'admin' });
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it('refuses a token that the parent does not know', async () => {
+    const delegate = await delegateTo();
+    expect(await delegate.validateToken('sck_nope')).toBeNull();
+    await delegate.validateToken('a.jwt');
+    expect(await delegate.validateToken('nope')).toBeNull();
+    expect(delegate.cacheSize).toBe(1);
   });
 
-  it('creates instance with default config', () => {
-    const d = new ParentAuthDelegate({ parentUrl });
-    expect(d.cacheSize).toBe(0);
+  it('asks the parent once per token until the answer is old', async () => {
+    const delegate = await delegateTo();
+    await delegate.validateToken('a.jwt');
+    const asked = parent.requests.length;
+    await delegate.validateToken('a.jwt');
+    expect(parent.requests).toHaveLength(asked);
+    // The gateway takes 5 requests a minute for its auth routes: one per token is enough.
+    await delegate.validateToken('sck_operator');
+    expect(parent.requests).toHaveLength(asked + 1);
+    delegate.invalidate('a.jwt');
+    await delegate.validateToken('a.jwt');
+    expect(parent.requests).toHaveLength(asked + 2);
+
+    const forgetful = await delegateTo({ cacheTtlMs: 0 });
+    await forgetful.validateToken('a.jwt');
+    const once = parent.requests.length;
+    await forgetful.validateToken('a.jwt');
+    expect(parent.requests.length).toBeGreaterThan(once);
   });
 
-  it('strips trailing slash from parentUrl', () => {
-    const d = new ParentAuthDelegate({ parentUrl: 'http://parent:18789/' });
-    expect(d.cacheSize).toBe(0);
+  it('forgets the oldest token when the cache is full', async () => {
+    const delegate = await delegateTo({ maxCacheSize: 2 });
+    for (const token of ['a.jwt', 'sck_viewer', 'sck_operator'])
+      await delegate.validateToken(token);
+    expect(delegate.cacheSize).toBe(2);
+    delegate.clearCache();
+    expect(delegate.cacheSize).toBe(0);
+  });
+});
+
+it('follows a parent that is replaced by sy-core', async () => {
+  let kind: 'gateway' | 'sy-core' = 'gateway';
+  parent = await localServer((request) => parentAuth(kind)(request));
+  const delegate = new ParentAuthDelegate({
+    parentUrl: parent.url,
+    registrationToken: 'sck_operator',
+    cacheTtlMs: 0,
+  });
+  await delegate.validateToken('a.jwt');
+  kind = 'sy-core';
+  await expect(delegate.validateToken('a.jwt')).rejects.toThrow();
+  expect(await delegate.validateToken('a.jwt')).toMatchObject({ userId: 'admin' });
+});
+
+describe('a parent that gives no verdict', () => {
+  it.each(['me', 'verify'])('at /auth/%s is not taken for a refusal', async (busy) => {
+    parent = await localServer(({ route }) =>
+      Response.json({}, { status: route.endsWith(busy) ? 429 : 404 })
+    );
+    const delegate = new ParentAuthDelegate({ parentUrl: parent.url });
+    await expect(delegate.validateToken('a.jwt')).rejects.toThrow('the parent answered 429');
+    await parent.close();
+    await expect(delegate.validateToken('a.jwt')).rejects.toThrow();
   });
 
-  describe('validateToken', () => {
-    it('returns identity on valid response', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({
-          valid: true,
-          userId: 'user-1',
-          role: 'role_operator',
-          tenantId: 'tenant-1',
-          expiresAt: Date.now() + 60_000,
-        }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      const identity = await delegate.validateToken('test-token');
-
-      expect(identity).not.toBeNull();
-      expect(identity!.userId).toBe('user-1');
-      expect(identity!.role).toBe('role_operator');
-      expect(identity!.tenantId).toBe('tenant-1');
-
-      expect(mockFetch).toHaveBeenCalledWith(
-        `${parentUrl}/api/v1/auth/validate`,
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            Authorization: 'Bearer test-token',
-            'X-Agent-Token': 'reg-tok',
-          }),
-        })
-      );
+  it('says what the agent lacks', async () => {
+    parent = await localServer(parentAuth('gateway'));
+    const delegate = new ParentAuthDelegate({
+      parentUrl: parent.url,
+      registrationToken: 'sck_viewer',
     });
-
-    it('returns null on non-ok response', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401 }));
-
-      const identity = await delegate.validateToken('bad-token');
-      expect(identity).toBeNull();
-    });
-
-    it('returns null when valid is false', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: vi.fn().mockResolvedValue({ valid: false }),
-        })
-      );
-
-      const identity = await delegate.validateToken('expired-token');
-      expect(identity).toBeNull();
-    });
-
-    it('returns null on fetch error', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network error')));
-
-      const identity = await delegate.validateToken('test-token');
-      expect(identity).toBeNull();
-    });
-
-    it('defaults role to role_viewer when missing', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: vi.fn().mockResolvedValue({ valid: true, userId: 'user-2' }),
-        })
-      );
-
-      const identity = await delegate.validateToken('test-token');
-      expect(identity!.role).toBe('role_viewer');
-    });
-  });
-
-  describe('caching', () => {
-    it('returns cached identity on second call', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ valid: true, userId: 'user-1', role: 'role_admin' }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await delegate.validateToken('tok-1');
-      await delegate.validateToken('tok-1');
-
-      expect(mockFetch).toHaveBeenCalledTimes(1);
-      expect(delegate.cacheSize).toBe(1);
-    });
-
-    it('re-validates after cache expiry', async () => {
-      const shortTtl = new ParentAuthDelegate({
-        parentUrl,
-        cacheTtlMs: 1, // 1ms TTL
-      });
-
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ valid: true, userId: 'user-1' }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await shortTtl.validateToken('tok-1');
-
-      // Wait for cache to expire
-      await new Promise((r) => setTimeout(r, 10));
-
-      await shortTtl.validateToken('tok-1');
-      expect(mockFetch).toHaveBeenCalledTimes(2);
-    });
-
-    it('evicts oldest entry at max capacity', async () => {
-      const small = new ParentAuthDelegate({
-        parentUrl,
-        maxCacheSize: 2,
-      });
-
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ valid: true, userId: 'user-1' }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await small.validateToken('tok-1');
-      await small.validateToken('tok-2');
-      await small.validateToken('tok-3'); // Should evict tok-1
-
-      expect(small.cacheSize).toBe(2);
-    });
-
-    it('invalidate removes specific token', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ valid: true, userId: 'user-1' }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await delegate.validateToken('tok-1');
-      expect(delegate.cacheSize).toBe(1);
-
-      delegate.invalidate('tok-1');
-      expect(delegate.cacheSize).toBe(0);
-    });
-
-    it('clearCache removes all entries', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ valid: true, userId: 'user-1' }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await delegate.validateToken('tok-1');
-      await delegate.validateToken('tok-2');
-      expect(delegate.cacheSize).toBe(2);
-
-      delegate.clearCache();
-      expect(delegate.cacheSize).toBe(0);
-    });
+    await expect(delegate.validateToken('sck_operator')).rejects.toThrow(
+      'SECUREYEOMAN_AGENT_TOKEN'
+    );
   });
 });

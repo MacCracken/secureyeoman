@@ -1,14 +1,23 @@
 # Simulation Engine
 
-Run controlled agent simulations with configurable time, emotion models, spatial awareness, entity relationships, and automated experimentation.
+Give a personality a simulated clock, a mood, and entities with positions and relationships.
 
 ## Overview
 
-The Simulation Engine provides an enterprise-tier framework for testing agent behaviour under realistic conditions. It combines a tick-driven execution loop, an emotion and mood model based on Russell's circumplex, a 3D spatial and proximity engine, a persistent entity relationship graph, and an experiment runner that uses the autoresearch pattern to automatically discover optimal configurations.
+The Simulation Engine keeps, for each personality, a tick-driven clock, an emotion and mood model based on Russell's circumplex, entities with positions and zones, and a graph of the relationships between them.
 
-All simulation data is persisted in the `simulation` PostgreSQL schema across 10 tables (migrations 018, 019, and 020). The 43+ REST endpoints live under `/api/v1/simulation/` and require an enterprise license with the `simulation` feature enabled.
+The engine runs only on the TypeScript gateway. What each server does:
 
-A **dashboard panel** at `/simulation` provides real-time monitoring of all subsystems.
+| | Gateway | `sy-core` |
+|---|---|---|
+| Tick driver | Yes | A stored simulation can be read, paused and deleted. Starting, resuming and advancing answer `501` |
+| Mood: read, event, history, reset | Yes | Yes, but the mood does not decay and does not influence the answers |
+| Entities, zones, relationships, groups | Yes | List only |
+| Proximity rules and events, interactions, experiments | Yes | No |
+
+The data is stored in the `simulation` schema of the database. Only experiment sessions are kept in memory and are lost when the gateway restarts.
+
+In the examples, `agent-alpha` stands for the id of a personality and `$TOKEN` for an access token.
 
 ## Tick Driver
 
@@ -18,8 +27,8 @@ The tick driver controls simulation time. Each tick advances the simulation stat
 
 | Mode | Description |
 |------|-------------|
-| `realtime` | Ticks fire at wall-clock intervals (e.g. once per second) |
-| `accelerated` | Ticks fire at a configurable multiplier of real time |
+| `realtime` | Ticks fire every `tickIntervalMs` milliseconds (default 1000) |
+| `accelerated` | Ticks fire `timeScale` times as often, at most every 10 ms |
 | `turn_based` | Ticks advance only on explicit API calls |
 
 ### Per-Personality Configuration
@@ -27,7 +36,8 @@ The tick driver controls simulation time. Each tick advances the simulation stat
 Each personality can have its own tick config controlling tick interval, time scale, and mode:
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/simulation/tick/agent-alpha \
+curl -X POST http://localhost:18789/api/v1/simulation/tick/agent-alpha \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "mode": "accelerated",
@@ -36,12 +46,21 @@ curl -X POST http://localhost:3000/api/v1/simulation/tick/agent-alpha \
   }'
 ```
 
+`mode` is required. The request starts the simulation. After a restart of the gateway a running simulation stands still until you resume or start it again.
+
 ### Pause, Resume, Advance
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/simulation/tick/agent-alpha/pause
-curl -X POST http://localhost:3000/api/v1/simulation/tick/agent-alpha/resume
-curl -X POST http://localhost:3000/api/v1/simulation/tick/agent-alpha/advance
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/simulation/tick/agent-alpha/pause
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/simulation/tick/agent-alpha/resume
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/simulation/tick/agent-alpha/advance
+
+# Stop and delete the tick config
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/simulation/tick/agent-alpha
 ```
 
 ## Mood Engine
@@ -52,17 +71,16 @@ The mood engine models agent emotional state using Russell's circumplex model, m
 
 The engine classifies the valence/arousal pair into one of 10 discrete labels: `ecstatic`, `excited`, `happy`, `content`, `calm`, `neutral`, `melancholy`, `sad`, `angry`, `anxious`.
 
-### Personality Trait Modifiers
-
-12 personality traits influence baseline mood: `cheerful`, `serious`, `energetic`, `calm`, `empathetic`, `analytical`, `playful`, `reserved`, `passionate`, `stoic`, `anxious`, `confident`. Each trait shifts the baseline valence and arousal values.
-
 ### Mood Events and Decay
 
-External events shift the mood state. Between events, mood decays exponentially back toward the personality's baseline:
+The mood of a personality begins with its first event, at valence 0 and arousal 0. This is also its baseline; the traits of the personality do not change it. On the gateway, each tick moves the mood 5% back towards the baseline. Without a running simulation it stays as it is.
+
+On the gateway, the current mood is part of the system prompt, with a hint about the tone. The answers of the personality do not change the mood, only events do:
 
 ```bash
 # Push a mood event
-curl -X POST http://localhost:3000/api/v1/personalities/agent-alpha/mood/event \
+curl -X POST http://localhost:18789/api/v1/personalities/agent-alpha/mood/event \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "eventType": "positive_feedback",
@@ -72,20 +90,23 @@ curl -X POST http://localhost:3000/api/v1/personalities/agent-alpha/mood/event \
   }'
 
 # Read current mood state
-curl http://localhost:3000/api/v1/personalities/agent-alpha/mood
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/personalities/agent-alpha/mood
 
 # Reset to baseline
-curl -X POST http://localhost:3000/api/v1/personalities/agent-alpha/mood/reset
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/personalities/agent-alpha/mood/reset
 ```
 
 ## Spatial Engine
 
-The spatial engine tracks entity positions in 3D space, manages named zones with bounding boxes, and evaluates proximity rules to fire events when spatial conditions are met.
+The spatial engine keeps the positions of entities, named zones, and proximity rules that record an event when a spatial condition is met. Rules are checked at each tick.
 
 ### Entity Locations
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/simulation/spatial/agent-alpha/entities \
+curl -X POST http://localhost:18789/api/v1/simulation/spatial/agent-alpha/entities \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "entityId": "npc-bob",
@@ -98,10 +119,11 @@ curl -X POST http://localhost:3000/api/v1/simulation/spatial/agent-alpha/entitie
 
 ### Zones
 
-Named bounding-box regions:
+Named rectangles. An entity is inside when its `x` and `y` are, whatever its `z` and its `zoneId`:
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/simulation/spatial/agent-alpha/zones \
+curl -X POST http://localhost:18789/api/v1/simulation/spatial/agent-alpha/zones \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "zoneId": "war-room",
@@ -117,16 +139,30 @@ curl -X POST http://localhost:3000/api/v1/simulation/spatial/agent-alpha/zones \
 
 | Trigger | Fires when... |
 |---------|---------------|
-| `enter_radius` | An entity moves within a specified distance of a point or entity |
-| `leave_radius` | An entity moves beyond a specified distance |
+| `enter_radius` | The source comes within `radiusThreshold` of the target |
+| `leave_radius` | The source moves out of `radiusThreshold` |
 | `enter_zone` | An entity enters a named zone |
 | `leave_zone` | An entity exits a named zone |
-| `approach` | Two entities move closer than a threshold distance |
-| `depart` | Two entities move farther apart than a threshold distance |
+| `approach` | The two come closer to each other, within `radiusThreshold` |
+| `depart` | The two move apart, starting within `radiusThreshold` |
+
+```bash
+curl -X POST http://localhost:18789/api/v1/simulation/spatial/agent-alpha/rules \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "triggerType": "enter_zone",
+    "targetZoneId": "war-room",
+    "cooldownMs": 60000,
+    "moodEffect": { "valenceDelta": -0.1, "arousalDelta": 0.2 }
+  }'
+```
+
+The radius triggers need `sourceEntityId`; without `targetEntityId` they apply to all other entities. The zone triggers need `targetZoneId`; without `sourceEntityId` they apply to all entities. `cooldownMs` and `moodEffect` are optional.
 
 ## Entity Relationship Graph
 
-The relationship graph tracks persistent inter-entity relationships with affinity scores (-1 to 1), trust levels (0 to 1), and interaction counts. Relationships decay toward neutral over time via the tick handler.
+The relationship graph tracks persistent inter-entity relationships with affinity scores (-1 to 1), trust levels (0 to 1), and interaction counts. Relationships decay toward neutral at each tick.
 
 ### Relationship Types
 
@@ -136,7 +172,8 @@ The relationship graph tracks persistent inter-entity relationships with affinit
 
 ```bash
 # Create a relationship
-curl -X POST http://localhost:3000/api/v1/simulation/relationships/agent-alpha \
+curl -X POST http://localhost:18789/api/v1/simulation/relationships/agent-alpha \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "sourceEntityId": "npc-bob",
@@ -146,14 +183,17 @@ curl -X POST http://localhost:3000/api/v1/simulation/relationships/agent-alpha \
     "trust": 0.7
   }'
 
-# List relationships (optional filters: entityId, type, minAffinity)
-curl "http://localhost:3000/api/v1/simulation/relationships/agent-alpha?entityId=npc-bob"
+# List relationships (optional filters on the gateway: entityId, type, minAffinity, limit)
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:18789/api/v1/simulation/relationships/agent-alpha?entityId=npc-bob"
 
 # Get specific relationship
-curl http://localhost:3000/api/v1/simulation/relationships/agent-alpha/npc-bob/npc-alice
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/simulation/relationships/agent-alpha/npc-bob/npc-alice
 
 # Update relationship
-curl -X PUT http://localhost:3000/api/v1/simulation/relationships/agent-alpha/npc-bob/npc-alice \
+curl -X PUT http://localhost:18789/api/v1/simulation/relationships/agent-alpha/npc-bob/npc-alice \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{ "affinity": 0.8 }'
 ```
@@ -163,7 +203,8 @@ curl -X PUT http://localhost:3000/api/v1/simulation/relationships/agent-alpha/np
 Recording an interaction auto-adjusts affinity and trust. If the relationship doesn't exist, it's created automatically. Interactions can optionally trigger mood effects.
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/simulation/relationships/agent-alpha/interact \
+curl -X POST http://localhost:18789/api/v1/simulation/relationships/agent-alpha/interact \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "sourceEntityId": "npc-bob",
@@ -181,93 +222,114 @@ Manage named entity groups with membership:
 
 ```bash
 # Create group
-curl -X POST http://localhost:3000/api/v1/simulation/groups/agent-alpha \
+curl -X POST http://localhost:18789/api/v1/simulation/groups/agent-alpha \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{ "groupId": "faction-a", "name": "Faction Alpha", "members": ["npc-bob", "npc-alice"] }'
 
 # Add member
-curl -X POST http://localhost:3000/api/v1/simulation/groups/agent-alpha/faction-a/members \
+curl -X POST http://localhost:18789/api/v1/simulation/groups/agent-alpha/faction-a/members \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{ "entityId": "npc-charlie" }'
 
 # List members
-curl http://localhost:3000/api/v1/simulation/groups/agent-alpha/faction-a/members
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:18789/api/v1/simulation/groups/agent-alpha/faction-a/members
 ```
 
 ### Relationship Decay
 
-The tick handler decays relationships toward neutral each tick:
+Each tick moves relationships toward neutral:
+
 - Affinity decays toward 0
 - Trust decays toward 0.5
-- Configurable `decayRate` per relationship (default 0.01)
+- `decayRate` per relationship, set when it is created (default 0.01)
 
 ## Experiment Runner (Autoresearch)
 
-The experiment runner applies the autoresearch pattern to simulation parameters. Given a fixed compute budget, it runs a series of experiments that each modify a single variable, measure a target metric, and retain or discard the change based on whether it improved the metric.
-
-The winning configuration is promoted as the new baseline, and the cycle repeats until the budget is exhausted or the metric converges.
-
-### Training Executor
-
-The training executor bridges the experiment runner to the training infrastructure, enabling automatic LoRA/QLoRA fine-tuning runs driven by simulation results.
+An experiment session has a set of parameters (`baselineParams`) and a metric. You submit changes to the parameters; each submission is a run, and a run that improves the metric becomes the new baseline.
 
 ```bash
 # Create an experiment session
-curl -X POST http://localhost:3000/api/v1/simulation/experiments/agent-alpha/sessions \
+curl -X POST http://localhost:18789/api/v1/simulation/experiments/agent-alpha/sessions \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
-    "name": "mood-decay-optimization",
-    "objective": "Find optimal decay rate for mood stability",
-    "metricName": "mood_stability_score",
-    "baselineParams": { "decayRate": 0.05 }
+    "name": "lora-rank",
+    "objective": "Find the best LoRA rank",
+    "metricName": "char_similarity",
+    "lowerIsBetter": false,
+    "baselineParams": { "loraRank": 16, "datasetPath": "train.jsonl" },
+    "budget": { "maxDurationMs": 3600000 }
   }'
+
+# Submit a run
+curl -X POST http://localhost:18789/api/v1/simulation/experiments/sessions/<session-id>/submit \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{ "description": "Higher rank", "modifications": { "loraRank": 32 } }'
 ```
 
-### Domain Integrations
+A run trains an adapter with a [fine-tuning job](../ai-and-llm/training-ml.md#advanced-training), loads it into Ollama and has it answer the prompts of a dataset. The answer to the request comes when the run has ended. It needs Docker with a GPU, and the program `ollama` on the machine of the gateway with an Ollama server at `http://localhost:11434`, or at the address of the model settings if Ollama is the provider there.
 
-Three subsystems use the experiment runner for iterative optimization:
+- Parameters: `baseModel` (default `llama3.2:3b`), `datasetPath`, `loraRank`, `loraAlpha`, `batchSize`, `epochs`, `learningRate`, `warmupSteps`; and for the evaluation `evalDatasetPath` (default: the dataset of the training) and `maxEvalSamples` (default 200). `datasetPath` is required. Both datasets have to be in the [training directory](../ai-and-llm/training-ml.md#environment-variables), where a relative path starts, or in `/tmp/secureyeoman-datasets`.
+- `metricName` is one of `char_similarity`, `exact_match`, `tool_name_accuracy` and `tool_arg_match`. For these, set `lowerIsBetter` to `false`; the default is `true`.
+- `budget.maxDurationMs` is the time for the training, 5 minutes by default. When it is over, the training is stopped and the run fails.
+- A session makes one run at a time. A run that is submitted meanwhile is refused with `409`.
 
-| Domain | File | Purpose |
-|--------|------|---------|
-| Hyperparameter search | `training/hyperparam-autoresearch.ts` | HP space narrowing + convergence detection |
-| Chaos engineering | `chaos/chaos-autoresearch.ts` | Resilience improvement with fault escalation |
-| Circuit breaker tuning | `resilience/circuit-breaker-autotuner.ts` | Threshold/timeout optimization |
+### Runs that the Gateway Proposes
+
+When the simulation of the personality runs, the gateway can search by itself. Say in `constraints` what it may change:
+
+```json
+{
+  "constraints": {
+    "mutableKeys": ["loraRank", "learningRate"],
+    "bounds": { "loraRank": { "min": 4, "max": 64 }, "learningRate": { "min": 0.00001, "max": 0.001 } }
+  }
+}
+```
+
+At a tick, the model of the gateway proposes the next run from the results so far, and the gateway carries it out. This goes on, run after run, until you pause or complete the session, and each run costs computing time and tokens. When a run fails or the model proposes nothing usable, the session is paused. Without `mutableKeys` only submitted runs are made.
 
 ## Dashboard Panel
 
-The simulation dashboard (`/simulation` in the UI) provides real-time monitoring across all subsystems:
+The page `/simulation` of the dashboard shows the data of one personality, whose id you enter at the top:
 
-- **Tick Driver tab**: Current tick count, mode, time scale, paused state. Controls to play/pause/advance/stop.
+- **Tick Driver tab**: Current tick count, mode, time scale, paused state. Controls to start, pause, resume, advance and stop.
 - **Mood tab**: Valence and arousal progress bars, mood label badge, event submission form, reset control, event history.
-- **Spatial tab**: Entity table with positions, zone grid with bounding boxes.
-- **Relationships tab**: Relationship table with affinity/trust bars, interaction counts. Group grid with member lists.
+- **Spatial tab**: Entity table with positions, zones with their corners.
+- **Relationships tab**: Relationship table with affinity, trust and interaction counts, groups with their members.
 
-Enable the simulation sidebar item via `allowSimulation: true` in the security policy.
+The entry **Simulation** appears in the sidebar when `allowSimulation` is `true` in the security policy. There is no switch for it in the dashboard. Set it with `secureyeoman policy set allowSimulation true` or through the API:
+
+```bash
+curl -X PATCH http://localhost:18789/api/v1/security/policy \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{ "allowSimulation": true }'
+```
+
+The setting only decides about the entry. The address `/simulation` and the API work without it.
 
 ## REST API Overview
 
-All 43+ endpoints are under `/api/v1/simulation/` (and `/api/v1/personalities/`). Key groups:
+All endpoints are under `/api/v1/simulation/` and `/api/v1/personalities/`. For what `sy-core` has of them, see the [Overview](#overview). Key groups:
 
 | Prefix | Operations |
 |--------|------------|
-| `/simulation/tick/:personalityId` | CRUD + lifecycle (pause/resume/advance) |
+| `/simulation/tick/:personalityId` | Start, read, delete + pause/resume/advance |
 | `/personalities/:id/mood` | Mood state, events, history, reset |
-| `/simulation/spatial/:personalityId/entities` | Entity location CRUD |
-| `/simulation/spatial/:personalityId/zones` | Spatial zone CRUD |
-| `/simulation/spatial/:personalityId/rules` | Proximity rule CRUD |
+| `/simulation/spatial/:personalityId/entities` | Set, list and delete entity locations |
+| `/simulation/spatial/:personalityId/zones` | Create, list and delete zones |
+| `/simulation/spatial/:personalityId/rules` | Create, list and delete proximity rules |
 | `/simulation/spatial/:personalityId/proximity` | Proximity event history |
 | `/simulation/relationships/:personalityId` | Relationship CRUD + interactions + events |
-| `/simulation/groups/:personalityId` | Group CRUD + member management |
-| `/simulation/experiments/:personalityId/sessions` | Experiment session management |
-
-## Database Schema
-
-| Migration | Tables |
-|-----------|--------|
-| `018_simulation.sql` | `tick_configs`, `mood_states`, `mood_events` |
-| `019_spatial.sql` | `entity_locations`, `spatial_zones`, `proximity_rules`, `proximity_events` |
-| `020_relationships.sql` | `entity_relationships`, `relationship_events`, `entity_groups` |
+| `/simulation/groups/:personalityId` | Create, list and delete groups + member management |
+| `/simulation/experiments/:personalityId/sessions` | Create and list experiment sessions |
+| `/simulation/experiments/sessions/:sessionId` | Read a session, pause/resume/complete, submit, runs, best |
 
 ## License Requirement
 
-The simulation engine requires an **enterprise** license with the `simulation` feature. All routes return `403` if the license check fails. See the [Licensing guide](./licensing.md) for details on tier management.
+The simulation belongs to the features of the **enterprise** tier. By default nothing is restricted. When the gateway enforces licenses, the routes answer `402` without a license for `simulation`. See the [Licensing guide](../enterprise/licensing.md) for details on tier management.

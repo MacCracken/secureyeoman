@@ -74,7 +74,7 @@ secureyeoman/
 │   │       ├── task/           # Task execution + storage
 │   │       ├── integrations/   # Platform adapters (31 platforms)
 │   │       ├── extensions/     # Lifecycle hook system + extension manager
-│   │       ├── execution/      # Sandboxed code execution
+│   │       ├── execution/      # Code execution (not sandboxed)
 │   │       ├── a2a/            # Agent-to-Agent protocol
 │   │       ├── proactive/      # Proactive assistance + triggers
 │   │       ├── training/       # Distillation, fine-tuning, evaluation, ML pipeline
@@ -102,7 +102,7 @@ secureyeoman/
 ├── deploy/                     # Deployment configurations
 │   ├── grafana/                # Grafana dashboard JSON
 │   ├── prometheus/             # Prometheus alert rules
-│   └── logging/                # Loki, Promtail, docker-compose configs
+│   └── logging/                # Loki, Alloy, docker-compose configs
 ├── scripts/                    # Utility scripts (license key gen, icons, build)
 ├── docs/                       # Documentation
 │   ├── adr/                    # 151 Architecture Decision Records
@@ -136,7 +136,7 @@ secureyeoman/
 - `chat/compression/` - 3-tier progressive history compression (message → topic → bulk) with LLM summarization
 - `agents/` - Sub-agent delegation system with specialized profiles (researcher, coder, analyst, summarizer), recursive delegation, token budgets, and context isolation
 - `extensions/` - Lifecycle extension hooks with 24 hook points (observe, transform, veto semantics), filesystem-based plugin discovery, EventEmitter integration, and outbound webhook dispatch
-- `execution/` - Sandboxed code execution tool supporting Python, Node.js, and shell runtimes with persistent sessions, streaming output, approval policies, and secrets filtering
+- `execution/` - Code execution tool (a child process with the gateway's rights, not sandboxed) supporting Python, Node.js, and shell runtimes with persistent sessions, streaming output, approval policies, and secrets filtering
 - `a2a/` - Agent-to-Agent protocol for cross-instance delegation using E2E encrypted messaging, mDNS/DNS-SD discovery, capability negotiation, and trust progression (untrusted/verified/trusted)
 - `proactive/` - ProactiveManager orchestrating 5 trigger types (schedule, event, pattern, webhook, llm), a suggestion queue with approve/dismiss/expire lifecycle, and pattern learning via BrainManager analysis. Reuses HeartbeatManager for scheduling, ExtensionManager for hook emission, IntegrationManager for multi-platform delivery, and BrainManager for behavioral pattern queries. All proactive behavior is gated by the `allowProactive` security policy flag (default: false) and audited in the cryptographic chain. Backed by PostgreSQL storage (PgBaseStorage) with 3 dedicated tables: `proactive_triggers`, `proactive_suggestions`, and `proactive_patterns`.
 - `mcp/` - MCP client manager (external server connections, tool discovery), MCP health monitor (periodic checks, auto-disable), MCP credential manager (AES-256-GCM encrypted credential storage, injection into server environment)
@@ -259,7 +259,7 @@ When the active personality has `body.thinkingConfig.enabled = true` and the pro
 - `ChatPage` - Conversational AI interface with `ChatMarkdown` for rich assistant message rendering; uses `useChatStream()` hook to consume the SSE streaming endpoint and renders `ThinkingBlock` components and active-tool badges in real time
 - `ThinkingBlock` - Collapsible component displaying the model's extended thinking text; auto-opens while streaming is active, collapses to a summary line when the response completes
 - `useChatStream()` hook - React hook (`useChat.ts`) that opens a `POST /api/v1/chat/stream` SSE connection and accumulates `thinking_delta`, `content_delta`, `tool_start`/`tool_result`, and `done` events into reactive component state
-- `ChatMarkdown` - Markdown renderer for assistant messages: react-markdown + remark-gfm (GFM tables/task-lists/alerts), Prism syntax highlighting (react-syntax-highlighter, dark/light theme-aware), mermaid v11 diagram rendering with error fallback, KaTeX math via remark-math + rehype-katex, GitHub-style alert callouts, and styled tables with overflow handling
+- `ChatMarkdown` - Markdown renderer for assistant messages: react-markdown + remark-gfm (GFM tables/task-lists/alerts), Prism syntax highlighting (react-syntax-highlighter, dark/light theme-aware), mermaid v13 diagram rendering with error fallback, KaTeX math via remark-math + rehype-katex, GitHub-style alert callouts, and styled tables with overflow handling
 
 ### 5. Soul System
 
@@ -310,7 +310,7 @@ The default personality is the sole source of identity in the composed prompt fo
 - Sits between Soul (identity) and Brain (knowledge) in the hierarchy
 
 **Key Modules**:
-- `storage.ts` - SQLite persistence for passions, inspirations, pains
+- `storage.ts` - PostgreSQL persistence for passions, inspirations, pains
 - `manager.ts` - SpiritManager with `composeSpiritPrompt()`
 - `spirit-routes.ts` - REST API endpoints
 
@@ -325,7 +325,7 @@ The default personality is the sole source of identity in the composed prompt fo
 - Context injection into AI prompts (`## Brain` section) from relevant memories/knowledge
 
 **Key Modules**:
-- `storage.ts` - SQLite persistence for memories, knowledge, and skills
+- `storage.ts` - PostgreSQL persistence for memories, knowledge, and skills
 - `manager.ts` - BrainManager with memory decay, pruning, and context retrieval
 - `brain-routes.ts` - REST API endpoints including knowledge CRUD (PUT/DELETE), heartbeat task management, and external brain sync
 - `external-sync.ts` - ExternalBrainSync for exporting to Obsidian, Git Repo, or Filesystem
@@ -482,8 +482,8 @@ The default personality is the sole source of identity in the composed prompt fo
    ↓ (Sliding Window)
 6. Task Creation
    ↓ (Queue)
-7. Sandboxed Execution
-   ↓ (Resource Limits)
+7. Execution
+   ↓ (Handler of the task type; none is registered yet)
 8. AI Provider Call
    ↓ (Multi-provider)
 9. Response Processing
@@ -529,7 +529,7 @@ Entry Creation (UUID v7 + Hash)
    ↓
 Chain Verification (HMAC-SHA256)
    ↓
-SQLite Storage (WAL Mode)
+PostgreSQL (audit.entries)
    ↓
 Query API (REST Endpoint)
    ↓
@@ -544,9 +544,10 @@ Dashboard Display (WebSocket)
 
 | Component | Technology | Reason |
 |-----------|------------|--------|
-| Runtime | Node.js 20 LTS | TypeScript support, async performance |
+| Server | Rust 1.100, axum, sqlx | `sy-core` and `sy-edge` |
+| Runtime | Node.js 26 LTS | The TypeScript gateway (being retired) and the MCP service |
 | Framework | Fastify | High performance, built-in validation |
-| Database | SQLite | Zero-config, portable, ACID compliant |
+| Database | PostgreSQL 16 with pgvector | Relational data and vector search in one store |
 | Cryptography | Node.js crypto | Native implementation, FIPS compliant |
 | Testing | Vitest | Fast, Vite-native, modern |
 
@@ -554,16 +555,16 @@ Dashboard Display (WebSocket)
 
 | Component | Technology | Reason |
 |-----------|------------|--------|
-| Framework | React 18 | Component ecosystem, concurrent features |
+| Framework | React 19 | Component ecosystem, concurrent features |
 | Build Tool | Vite | Fast HMR, modern bundling |
 | State Management | TanStack Query | Cache management, real-time updates |
 | UI Components | Tailwind CSS | Utility-first, consistent |
-| Visualization | ReactFlow | Interactive node graphs |
+| Visualization | React Flow (`@xyflow/react`) | Interactive node graphs |
 | Markdown Rendering | react-markdown + remark-gfm | Full GFM rendering for chat messages |
 | Syntax Highlighting | react-syntax-highlighter (Prism) | Language-aware code block highlighting, theme-aware |
-| Diagram Rendering | mermaid v11 | Interactive SVG diagrams from fenced code blocks |
+| Diagram Rendering | mermaid v13 | Interactive SVG diagrams from fenced code blocks |
 | Math Rendering | remark-math + rehype-katex + KaTeX | LaTeX inline and block math typesetting |
-| TypeScript | TypeScript 5 | Type safety, developer experience |
+| TypeScript | TypeScript 7, with 6.0 for ESLint and Storybook | Type safety, developer experience |
 
 ### Development
 
@@ -590,12 +591,12 @@ Dashboard Display (WebSocket)
 
 ### 2. Database Choice
 
-**Decision**: SQLite with PostgreSQL abstraction
+**Decision**: PostgreSQL with pgvector
 
 **Rationale**:
-- SQLite: Zero-config, perfect for single-user local deployment
-- PostgreSQL: Scalable for multi-user enterprise deployments
-- Abstraction layer for flexibility
+- One store for one user as well as for many, with full-text and vector search
+- The container image brings one along, so a local installation needs no setup
+- Several servers can work on the same database
 
 ### 3. Authentication Strategy
 
@@ -631,7 +632,7 @@ Dashboard Display (WebSocket)
 **Rationale**:
 - Type-safe plugin development
 - Runtime flexibility for integrations
-- Sandboxed plugin execution
+- Plugins run in the gateway's process, with its rights
 
 ---
 
@@ -653,7 +654,6 @@ Dashboard Display (WebSocket)
 | API Response | In-memory | 5 minutes |
 | AI Calls | Token cache | 1 hour |
 | RBAC | Permission cache | 30 minutes |
-| Audit Queries | SQLite WAL | Real-time |
 
 ### Monitoring
 
@@ -675,24 +675,22 @@ SecureYeoman supports production deployment on Kubernetes via Helm charts locate
                     │   Ingress   │  (nginx / ALB / GCE)
                     │  TLS + WSS  │
                     └──────┬──────┘
-            ┌──────────────┼──────────────┐
-            ▼              ▼              ▼
-     ┌────────────┐ ┌────────────┐ ┌────────────┐
-     │  Dashboard  │ │    Core    │ │    MCP     │
-     │   (nginx)   │ │  (Fastify) │ │  (Fastify) │
-     │  :80 static │ │   :18789   │ │   :3001    │
-     └──────┬─────┘ └──────┬─────┘ └────────────┘
-            │              │
-            └──► proxy ►───┘──────► Managed PostgreSQL
-                                     (RDS / Cloud SQL)
+                           ▼
+                    ┌─────────────┐      ┌─────────────┐
+                    │    Core     │◄────►│     MCP     │
+                    │   :18789    │      │    :3001    │
+                    └──────┬──────┘      └─────────────┘
+                           ▼
+                   Managed PostgreSQL
+                   (RDS / Cloud SQL)
 ```
 
 ### Components
 
 | Deployment | Image | Port | Purpose |
 |-----------|-------|------|---------|
-| `secureyeoman` | `ghcr.io/maccracken/secureyeoman` | 18789, 443 | Gateway + dashboard (SPA via @fastify/static) + AGNOS (LLM Gateway 8088, Agent Runtime 8090) |
-| `secureyeoman-mcp` | `ghcr.io/maccracken/secureyeoman` | 3001 | MCP server (same image, different entrypoint) |
+| `secureyeoman-core` | `ghcr.io/maccracken/secureyeoman` | 18789 | API, agent engine, and the dashboard when the image contains it |
+| `secureyeoman-mcp` | built from `docker/Dockerfile.mcp`, not published | 3001 | MCP server (optional, off by default) |
 
 ### Key Features
 
@@ -709,7 +707,7 @@ See [Kubernetes Deployment Guide](../guides/deployment/kubernetes-deployment.md)
 ## Related Documentation
 
 - [API Reference](../api/)
-- [Security Model](../security/security-model.md)
+- [Security Model](../guides/security/security-model.md)
 - [Development Roadmap](roadmap.md)
 - [Kubernetes Deployment Guide](../guides/deployment/kubernetes-deployment.md)
 

@@ -422,6 +422,40 @@ describe('ExperimentRunner', () => {
       expect(propose).toHaveBeenCalledOnce();
     });
 
+    it('leaves a session completed that somebody ended while its run failed', async () => {
+      runner = new ExperimentRunner({
+        store,
+        logger: createNoopLogger(),
+        proposeExperiment: async () => ({
+          description: 'x',
+          modifications: {},
+          expectedOutcome: '',
+        }),
+        executeExperiment: async ({ id }) => {
+          await runner.completeSession(id);
+          throw new Error('GPU OOM');
+        },
+      });
+      const { id } = await runner.createSession('p-1', {
+        name: 'Auto',
+        objective: 'test',
+        metricName: 'm',
+        baselineParams: {},
+      });
+
+      await runner.onTick({ tick: 1, simTime: 1000, personalityId: 'p-1', timestamp: Date.now() });
+
+      expect(await runner.getSession(id)).toMatchObject({ status: 'completed', totalRuns: 1 });
+    });
+
+    it('takes no value past the bounds as a text', () => {
+      const constraints = { mutableKeys: [], bounds: { rank: { max: 32 } }, frozenKeys: [] };
+      const validate = (rank: unknown) =>
+        runner.validateModifications({ constraints } as never, { rank });
+      expect(validate(64)).toEqual({ rank: 32 });
+      expect(validate('64')).toEqual({});
+    });
+
     it('skips paused sessions', async () => {
       const propose = vi.fn().mockResolvedValue(null);
 

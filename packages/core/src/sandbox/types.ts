@@ -30,9 +30,9 @@ export interface SandboxOptions {
     maxCpuPercent?: number;
     maxFileSizeMb?: number;
   };
+  /** All or nothing: no sandbox can limit a task to single hosts. */
   network?: {
     allowed: boolean;
-    allowedHosts?: string[];
   };
   timeoutMs?: number;
 }
@@ -49,7 +49,8 @@ export interface SandboxResult<T> {
 }
 
 export interface SandboxViolation {
-  type: 'filesystem' | 'network' | 'resource' | 'syscall' | 'scanning';
+  /** 'isolation': the task ran, but nothing confined it. */
+  type: 'filesystem' | 'network' | 'resource' | 'syscall' | 'scanning' | 'isolation';
   description: string;
   path?: string;
   timestamp: number;
@@ -70,7 +71,7 @@ export const SANDBOX_STRENGTH: Record<string, number> = {
   sgx: 80,
   'sy-agnos': 80,
   gvisor: 70,
-  agnos: 65,
+  agnos: 50, // its tasks run under Landlock
   landlock: 50,
   wasm: 40,
   darwin: 30,

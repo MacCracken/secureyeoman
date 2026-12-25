@@ -6,20 +6,21 @@
 #
 # No Node.js in the runtime image. sy-core is the sole application process.
 #
-# Used by docker-compose.yml for local docker compose up.
+# Used by docker-compose.yml for local docker compose up. The production image,
+# Dockerfile, has the same stages; keep the two in step.
 
 # Build args (must be before FROM to be usable in FROM lines)
-ARG NODE_IMAGE=node:24-alpine
+ARG NODE_IMAGE=node:26-alpine
 
 # ---- rust builder ----
-FROM rust:1.91 AS rust-builder
+FROM rust:1.100 AS rust-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 # Copy workspace + crate manifests for layer caching (Phase 10: flat single-crate workspace)
-COPY crates/Cargo.toml crates/Cargo.toml
+COPY crates/Cargo.toml crates/Cargo.lock crates/
 COPY crates/sy-core/Cargo.toml crates/sy-core/Cargo.toml
 
 # Stub out source files so `cargo build` can resolve + fetch deps before real source is copied.
@@ -30,14 +31,19 @@ RUN mkdir -p crates/sy-core/src crates/sy-core/src/bin/sy-edge \
  && echo "fn main() {}" > crates/sy-core/src/bin/sy-edge/main.rs
 
 # Pre-fetch and compile dependencies (cached layer)
-RUN cd crates && cargo build --release -p sy-core 2>/dev/null || true
+RUN cd crates && cargo build --release --locked --bin sy-core
 
 # Copy actual source
 COPY crates/ crates/
+# The schema is compiled into sy-core
+COPY packages/core/src/storage/migrations/ packages/core/src/storage/migrations/
 
-# Build sy-core binary (the server — sy-edge is not shipped in this image)
-RUN cd crates && cargo build --release --bin sy-core && \
-    cp target/release/sy-core /build/sy-core
+# Build sy-core binary (the server — sy-edge is not shipped in this image).
+# COPY keeps the sources' own dates; without the touch cargo takes the newer stub build
+# for up to date and the image ships an empty binary.
+RUN touch crates/sy-core/src/lib.rs crates/sy-core/src/main.rs \
+ && cd crates && cargo build --release --locked --bin sy-core \
+ && cp target/release/sy-core /build/sy-core
 
 # ---- dashboard builder ----
 FROM ${NODE_IMAGE} AS dashboard-builder
@@ -61,6 +67,9 @@ COPY packages/dashboard/ packages/dashboard/
 RUN npm run build --workspace=@secureyeoman/shared && \
     npm run build --workspace=@secureyeoman/dashboard
 
+# ---- caddy ----
+FROM caddy:2.11.9-alpine AS caddy
+
 # ---- runtime ----
 FROM ghcr.io/maccracken/agnosticos:2026.3.31
 
@@ -82,18 +91,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && chown -R secureyeoman:secureyeoman /usr/share/secureyeoman \
  && chown -R secureyeoman:agnos /run/agnos /var/lib/agnos /var/log/agnos /etc/agnos
 
-# Install Caddy static binary
-RUN curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=amd64" -o /usr/local/bin/caddy \
- && chmod +x /usr/local/bin/caddy
+COPY --from=caddy /usr/bin/caddy /usr/local/bin/caddy
 
 ENV COMMUNITY_REPO_PATH=/usr/share/secureyeoman/community-repo
 
 # Copy the sy-core binary
 COPY --from=rust-builder /build/sy-core /usr/local/bin/secureyeoman
-RUN chmod +x /usr/local/bin/secureyeoman
-
-# SQL migration files — copied from source so fresh checkouts (CI) don't require a prior build
-COPY packages/core/src/storage/migrations/*.sql /usr/local/bin/migrations/
 
 # Dashboard SPA (served by sy-core via static file serving)
 COPY --from=dashboard-builder /app/packages/dashboard/dist /usr/share/secureyeoman/dashboard/
@@ -112,9 +115,6 @@ RUN mkdir -p /var/log/supervisor /etc/caddy /data/caddy \
 # Combined entrypoint: configures TLS + supervisord
 COPY docker/entrypoint-combined.sh /usr/local/bin/entrypoint-combined.sh
 RUN chmod +x /usr/local/bin/entrypoint-combined.sh
-
-# Use JSON log format
-ENV SECUREYEOMAN_LOG_FORMAT=json
 
 EXPOSE 18789 443 5432 8088 8090
 

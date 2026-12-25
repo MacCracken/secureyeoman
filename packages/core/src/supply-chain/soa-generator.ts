@@ -2,7 +2,7 @@
  * Statement of Applicability (SoA) Generator
  *
  * Enriches the compliance-mapping.ts control entries with narrative evidence
- * descriptions that explain HOW each control is satisfied — not just WHAT file
+ * descriptions that explain HOW far each control is satisfied — not just WHAT file
  * implements it — and produces JSON and Markdown output suitable for external
  * auditors and compliance officers.
  *
@@ -28,7 +28,7 @@ import { VERSION } from '../version.js';
 
 export interface SoAEntry extends ControlMapping {
   /**
-   * Narrative description of how the control is satisfied. Written in plain
+   * Narrative description of how far the control is satisfied. Written in plain
    * English for inclusion in audit reports and regulatory submissions.
    */
   narrativeEvidence: string;
@@ -45,245 +45,246 @@ export interface SoADocument {
     implemented: number;
     partial: number;
     planned: number;
+    notImplemented: number;
     coveragePercent: number;
   }[];
 }
 
 // ── Narrative Evidence Map ────────────────────────────────────────────────────
 //
-// Keyed by `${framework}:${controlId}`. For each control the narrative explains
-// the mechanism of satisfaction in prose, referencing the specific SecureYeoman
-// subsystem(s) that implement the requirement.
+// Keyed by `${framework}:${controlId}`. For each control the narrative says what the
+// program does, what it does not, and what is left to the operator. It has to stay true:
+// change it together with the code.
 
 const NARRATIVE_MAP: Record<string, string> = {
-  // ── NIST SP 800-53 Rev 5 ─────────────────────────────────────────────────
+  // ── NIST SP 800-53 Rev 5 ──────────────────────────────────────────────────
 
   'nist-800-53:AC-2':
-    'Account management is enforced through a role-based access control (RBAC) system with hierarchical role inheritance. Roles can be assigned and revoked via REST API, with per-tenant scoping for multi-tenant deployments. All role changes are captured in the immutable SHA-256-chained audit trail, providing a complete record of account lifecycle events.',
+    'Users come from single sign-on or are created by an administrator, who assigns roles over the API. A user whom the identity provider deactivates over SCIM can no longer sign in. The database keeps who assigned a role and when, but assignments are not written to the audit log. Roles apply to the whole installation: there are no roles per tenant. Unused accounts are not disabled by themselves; access review campaigns help to find them.',
 
   'nist-800-53:AC-3':
-    "Access enforcement is implemented through a convention-based route permission registry that maps URL prefixes to RBAC resources and HTTP methods to actions (GET→read, POST/PUT/PATCH/DELETE→write). Every incoming request is validated against the caller's assigned roles before the handler executes. Non-standard routes register explicit permission overrides via the `permit()` API.",
+    'Each request to the API is checked before its handler runs: the path gives the resource, the method gives the action (GET is read, the others are write), and exceptions are registered with `permit()`. A route that nobody has registered is for administrators only. Refused requests are written to the audit log.',
 
   'nist-800-53:AC-6':
-    'Least privilege is enforced through classification-aware RBAC conditions applied at the role-grant level. Roles carry optional conditions (e.g. data-classification ceiling, tenant scope, IP range) that are evaluated at request time. The classification engine prevents any principal from accessing data above their cleared level, and the RBAC system logs all conditional denials.',
+    'The built-in roles have separate permissions, and an API key cannot have more rights than the role of its owner. RBAC conditions are evaluated for screen capture and desktop control only (how long it may last). Neither the classification of data nor the network a request comes from limits access.',
 
   'nist-800-53:AU-2':
-    'Audit event generation is provided by a SHA-256-chained audit chain that records every security-relevant event. Each entry carries a cryptographic link to its predecessor, making silent deletion or modification detectable. The chain covers authentication events, role changes, configuration modifications, and data-access operations.',
+    'Security events are written to an audit log: logins and failed logins, refused requests, changes of the security policy and of stored secrets, blocked input and output, tasks and workflow runs. It does not hold every API request, and not every change of the configuration.',
 
   'nist-800-53:AU-3':
-    'Audit records include all required content fields: event type, actor user ID, tenant ID, ISO 8601 timestamp, IP address, request payload digest, and outcome. Structured JSON encoding ensures records are machine-parseable for SIEM integration. The compliance report generator can cross-reference audit entries with DLP classification and policy enforcement decisions.',
+    'An entry has an event, a level, a message, a timestamp, the user and the task if there is one, and further details depending on the event. The address of the caller is recorded for logins with the password only. There is no tenant and no digest of the request.',
 
   'nist-800-53:AU-6':
-    'Audit record review is facilitated by the compliance report generator, which joins audit chain entries with DLP classification events and policy enforcement decisions to produce cross-domain compliance reports. Reports are available in JSON and Markdown formats via REST API, supporting both automated pipelines and human review workflows.',
+    'The audit log can be searched in the dashboard and exported. Compliance reports, as JSON, HTML, CSV or Markdown, combine it with the recorded DLP scans and classifications. Reviewing is up to the operator: nothing is reviewed or reported by itself, and the log is not forwarded to a SIEM.',
 
   'nist-800-53:AU-9':
-    'Audit information integrity is protected by a cryptographic chain: each entry contains an HMAC over its own content plus the hash of the previous entry. A genesis hash anchors the chain. Chain verification can be triggered on demand via the audit export API to confirm that no entries have been tampered with or removed.',
+    'Each entry has the hash of the one before and an HMAC, so a changed or deleted entry is found when the chain is verified. That is done over the API and at each start. At a start the server signs a broken chain again, however, and only its log file tells of the break. Whoever has write access to the database can therefore remove traces. Keep exports elsewhere.',
 
   'nist-800-53:CA-7':
-    'Continuous monitoring is implemented through OpenTelemetry distributed tracing, which instruments every inbound request and outbound dependency call. Trace data is exported to an OTLP-compatible collector. A deep health endpoint (`/health/deep`) additionally measures database latency, audit chain status, and memory utilisation on every probe.',
+    'With an OTLP endpoint configured, each API request is traced. `/health/deep` reports the latency of the database, whether the audit log is initialized, the integrations and the use of memory. Alert rules compare metrics with thresholds and notify over Slack, PagerDuty, OpsGenie or a webhook.',
 
   'nist-800-53:CM-2':
-    'Baseline configuration is maintained through a security policy management subsystem backed by OPA (Open Policy Agent). Configuration is version-controlled, and a dedicated CLI command validates the running configuration against required security baselines and checks for missing secrets before startup.',
+    'The configuration is checked against a schema at the start and by `secureyeoman config validate`. The security policy is kept in the database, and its changes are written to the audit log. There is no versioned baseline, and nothing reports a deviation from one. OPA evaluates only the policies of an organizational intent document.',
 
   'nist-800-53:IA-2':
-    'Identification and authentication are implemented via a multi-protocol SSO manager that supports SAML 2.0 and OAuth 2.0/OIDC. All authentication events are recorded in the audit chain with the authenticator type, session ID, and outcome. Token-based API authentication is also available for service-to-service calls.',
+    'The administrator signs in with a password and, if set up, a time-based one-time code, or with a security key. Other users sign in over OpenID Connect with PKCE. Services use API keys. Logins are written to the audit log. SAML is not available, and a second factor cannot be required from users of single sign-on; that is up to the identity provider.',
 
   'nist-800-53:IA-5':
-    'Authenticator management is provided by the secret rotation manager, which schedules automatic rotation of API keys, database credentials, and other shared secrets. Rotation events are logged and the new credential is written to the secrets store atomically. The keyring manager tracks which credential version is active at any point in time.',
+    'Tokens expire, and API keys can be given an expiry date and revoked. With `security.rotation.enabled` (off by default) the server replaces the secrets it generated itself: the token secret, the audit signing key, the encryption key and the webhook secret. Keys of AI providers, database passwords and other secrets of the operator are not rotated.',
 
   'nist-800-53:IR-4':
-    'Incident handling capabilities are delivered by the ATHI (Adaptive Threat and Hazard Intelligence) framework. ATHI detects threats in real-time using behavioural heuristics, classifies each incident by severity, and routes response actions through a governed workflow. All incidents are persisted with full context for post-incident review.',
+    'ATHI is a register in which people describe threat scenarios, rate them and link audit events to them. It does not detect anything. Alert rules on metrics notify the operator. There is no management of incidents and no automatic response.',
 
   'nist-800-53:MP-4':
-    'Media protection for digital assets is enforced by the Data Loss Prevention (DLP) subsystem. The classification engine assigns sensitivity labels to all data items. The egress monitor intercepts outbound transfers and blocks or watermarks content according to configured policies. Steganographic watermarks embed provenance metadata into output artefacts.',
+    'The API classifies a text, scans it against the DLP policies and embeds a watermark, when somebody asks for it. Messages, files and AI responses do not pass through it by themselves, and nothing that leaves the system is blocked by it. Storage media are up to the operator.',
 
   'nist-800-53:PE-3':
-    'Physical access control for the computational environment is addressed through Trusted Execution Environment (TEE) attestation. The platform supports AWS Nitro Enclaves, Azure MAA, and NVIDIA RAA attestation, verifying that workloads run inside hardware-isolated enclaves before accepting sensitive inputs. Attestation reports are persisted and auditable.',
+    'Physical access is controlled where the server runs, not by SecureYeoman. It can name the AI providers that say they use a trusted execution environment, from a fixed list. It contacts no attestation service and blocks no provider.',
 
   'nist-800-53:RA-5':
-    'Vulnerability scanning is implemented at the sandbox layer, where all artefacts uploaded to or generated by agents are scanned against a library of threat patterns before execution or egress. Flagged items are quarantined automatically, and the quarantine ledger provides a complete history of scanner decisions.',
+    'The API and the command line scan a text or a file for dangerous code, secrets and sensitive data. The verdict is information: nothing is scanned by itself, and nothing is quarantined or blocked. The CI of the project checks its dependencies for known vulnerabilities; the installation itself is not scanned.',
 
   'nist-800-53:SA-11':
-    'Developer testing controls are met by the agent evaluation harness, which runs automated test suites against every deployed agent configuration. The harness measures response quality, safety-guardrail compliance, and latency across representative input sets. Evaluation results are recorded and can be exported for third-party review.',
+    'The CI of the project runs the tests, the linters, the type checks and the dependency audits for each change. An evaluation harness for agents exists in the code, but is not connected to the server.',
 
   'nist-800-53:SC-7':
-    'Boundary protection is enforced at two layers. The content guardrail pipeline inspects every inbound and outbound message payload against configurable rules. The DLP egress scanner independently monitors all outbound data transfers, applying anomaly detection and blocking rules to prevent data exfiltration through the API boundary.',
+    'Chat messages and tasks are checked for injection patterns, and AI responses in the chat pass the content guardrails if these are switched on. Webhooks and other configured addresses may not point to private networks. Outgoing data is not inspected: DLP scans a text only when it is sent to the API. A firewall is up to the operator.',
 
   'nist-800-53:SC-8':
-    'Transmission confidentiality is maintained through automatic TLS certificate generation and rotation. The certificate manager issues certificates for all API endpoints and rotates them before expiry. All internal service-to-service communication is also TLS-encrypted. Certificate issuance and rotation events are captured in the audit chain.',
+    'The server can serve HTTPS with a certificate of the operator or a self-signed one, which it generates again at a start after it has expired. HTTPS is off by default. Nothing renews certificates while the server runs, and changes are not written to the audit log. Encryption of the connections to the database and to the MCP service has to be configured there.',
 
   'nist-800-53:SC-12':
-    'Cryptographic key management is provided by the keyring manager working in concert with the secret rotation manager. Keys are stored encrypted at rest, rotated on a configurable schedule, and version-tracked so that decryption of older data remains possible during rotation windows. The secrets manager exposes a REST API for runtime credential lookup.',
+    'The server generates its own keys and keeps them in the database, encrypted with a key from the administrator password. Other secrets are kept in the system keyring, in Vault, in an encrypted file or in the environment. Rotation of the generated secrets can be switched on; replaced signing keys and the first token secret are kept, so that older data can be verified and read.',
 
   'nist-800-53:SC-28':
-    'Protection of information at rest is provided by the DLP retention manager, which applies classification-based retention policies. Sensitive data is stored with encryption-at-rest enforced by the database layer, and the retention manager schedules automatic purge operations for data that has exceeded its retention window.',
+    "OAuth tokens, 2FA and SSO secrets, credentials of MCP servers and the server's own keys are encrypted with AES-256-GCM. Conversations, memories, documents, audit entries and backups are not: encrypt the disks or the database.",
 
   'nist-800-53:SI-4':
-    'System monitoring is implemented through two complementary mechanisms: the abuse detector scores every LLM interaction for jailbreak attempts and policy violations, while the autonomy audit records all autonomous actions taken by agents for human review. Both systems emit structured events to the audit chain for correlation with other security signals.',
+    'The chat slows down sessions with repeated blocked messages, retries or topic changes, and injection attempts are written to the audit log. Alert rules watch metrics. Bursts of chat messages and messages at unusual hours are noted for the analytics. Nothing watches what agents do, and nothing is stopped because it is unusual.',
 
   'nist-800-53:SR-3':
-    'Supply chain controls are implemented via CycloneDX SBOM generation at every release. The SBOM lists all direct and transitive dependencies with their version, integrity hash, and registry URL. Release artefacts are signed with SHA-256 checksums that are verified on every deployment, providing end-to-end supply chain integrity.',
+    'Each release has a CycloneDX SBOM, SHA-256 checksums and Sigstore signatures. The operator verifies them with `secureyeoman verify`; nothing does so at the installation. The SBOM lists the npm packages, not the Rust crates or the system packages of the container image.',
 
   'nist-800-53:SR-4':
-    'Provenance tracking is implemented by the dependency tracker, which diffs successive package-lock.json snapshots to detect new packages, version changes, integrity hash changes, and registry URL redirects. Any suspicious change triggers a provenance alert graded by risk level (critical through info). SLSA provenance attestations are generated for first-party release artefacts.',
+    'The release workflow attaches build provenance attestations to the artifacts. `secureyeoman sbom deps` compares the npm lock file with a saved one and rates new packages, version jumps, changed hashes and changed registries. It has to be run by somebody, and does not see changes of maintainers.',
 
   // ── SOC 2 Type II ─────────────────────────────────────────────────────────
 
   'soc2:CC1.1':
-    'The control environment for integrity and ethics is maintained by the content guardrail pipeline and abuse detector. Every interaction is scored for policy compliance, jailbreak risk, and output quality. Violations are blocked before delivery and logged to the audit chain, providing continuous evidence that the AI system operates within defined ethical boundaries.',
+    'Chat messages are checked for injection patterns, and AI responses for injected instructions and, if switched on, for personal data, blocked terms and topics. Findings are written to the audit log. The integrity and ethics of the organisation are not something software can provide.',
 
   'soc2:CC2.1':
-    'Internal and external communication integrity is ensured by structured audit logging on all operations. Every API request and system event is recorded with full attribution, including user identity, tenant scope, timestamp, and outcome. This log is externally exportable in standard formats for auditor review.',
+    'Security events, tasks and workflow runs are recorded with their user, and can be exported. Not every API request is recorded.',
 
   'soc2:CC3.1':
-    'Risk assessment is formalised through the departmental risk register, which maintains risk heatmaps at the department level with owner assignments, likelihood and impact scores, and treatment plans. The register is accessible via REST API and is updated on a continuous basis as new risks are identified.',
+    'The register holds risks for each department with likelihood, impact, owner, due date and mitigations, and shows them as a heatmap and a trend. People enter and rate the risks.',
 
   'soc2:CC5.1':
-    'Control activities are governed by the security policy management system, which integrates OPA for policy-as-code enforcement. Policies are versioned, auditable, and enforced at runtime. The governance framework provides evidence that control activities are consistently applied across all operating environments.',
+    'The security policy switches features on and off for the whole installation, and its changes are written to the audit log. Boundaries and policies of an organizational intent document are checked before the chat calls a tool, with OPA if it is set up. Policy bundles from a Git repository are not supported.',
 
   'soc2:CC6.1':
-    'Logical access is restricted through the combined operation of RBAC, SSO, and route-level permissions. Access is granted only to authenticated principals holding a role that explicitly permits the requested resource and action. All authentication and authorisation decisions are recorded in the audit trail.',
+    'Only signed-in users with a role that permits the resource and the action get an answer from the API. Logins and refused requests are written to the audit log; permitted requests are not.',
 
   'soc2:CC6.6':
-    'System boundaries are enforced by the DLP egress control layer, which inspects and optionally blocks all data leaving the system boundary. The egress monitor applies classification-based rules to detect and prevent unauthorised data transfers, providing a strong boundary between the system and external networks.',
+    'API requests are limited per address, chat input is checked for injection patterns, and configured addresses may not point to private networks. Data that leaves the system is not inspected or blocked: the DLP scan has to be asked for each text.',
 
   'soc2:CC6.7':
-    'Transmission security is achieved through automatic TLS certificate management. All API endpoints, internal service channels, and inter-cluster communication are TLS-encrypted. Certificates are rotated automatically before expiry, and rotation events are logged to the audit chain.',
+    'The server can serve HTTPS. It is off by default. Connections between SecureYeoman, its database and the MCP service are encrypted only if that is configured there, and certificates are not renewed while the server runs.',
 
   'soc2:CC7.1':
-    'Detection and response monitoring is provided jointly by the ATHI threat governance framework, which performs real-time behavioural threat detection, and the OpenTelemetry tracing pipeline, which gives operators full observability into request processing. Alerts generated by ATHI are delivered to configured notification channels with full context.',
+    'Requests can be traced with OpenTelemetry, and alert rules notify when a metric passes a threshold. Threat scenarios (ATHI) are a register kept by people. They do not detect anything.',
 
   'soc2:CC7.2':
-    'Incident response is managed through the ATHI alert management system, which classifies threats, assigns response workflows, and tracks resolution status. Every incident is persisted with its full detection context and response timeline, providing the evidence needed for post-incident reports and management attestation.',
+    'Alerts are delivered to the configured channels, and audit events can be linked to a threat scenario. There are no incidents with an owner, a state and a timeline.',
 
   'soc2:CC8.1':
-    'Change management is tracked through personality versioning, which maintains immutable snapshots of every AI personality configuration. Each change is attributed, timestamped, and diffable against prior versions. Rollback to any previous snapshot is supported, and all version transitions are recorded in the audit chain.',
+    'Each change of a personality or a workflow is kept as a version that can be compared and restored. The versions do not say who made the change, and are not in the audit log. Changes of other settings are not versioned.',
 
   'soc2:CC9.1':
-    'Risk mitigation for operational availability is provided by the circuit breaker registry, which monitors downstream service health and automatically opens circuit breakers on failure thresholds to prevent cascade failures. The retry manager applies exponential back-off with jitter to transient errors, ensuring graceful degradation under load.',
+    'Failed requests to an AI provider are repeated with growing delays, and then go to the configured fallback models. A circuit breaker exists in the code, but is not in use.',
 
   'soc2:A1.2':
-    'Availability and recovery objectives are met through multi-region high-availability architecture. The HA manager provides cross-cluster federation with leader election and automatic failover. Recovery procedures are tested regularly, and failover events are fully logged for post-incident analysis.',
+    'An administrator can take a backup of the database over the API, download it and restore it. There is no schedule, no replication and no failover: those have to come from the database and the platform.',
 
   'soc2:P1.1':
-    'Privacy notice obligations are supported by the DLP classification engine, which automatically detects and labels PII, PHI, and other sensitive data categories within system inputs and outputs. Classification decisions are logged, providing evidence that the system is aware of the personal data it processes.',
+    'SecureYeoman shows users no privacy notice. The API can tell whether a text contains personal data, when somebody asks for it.',
 
   'soc2:P4.1':
-    'Privacy collection limitation is enforced by the DLP data retention manager, which applies configurable retention policies based on data classification. Data exceeding its retention window is automatically purged. The retention manager generates audit events for every purge operation, providing evidence of data minimisation compliance.',
+    'Retention policies delete old records of DLP classifications, not the content itself. Old audit entries are deleted when an administrator asks for it. Conversations, memories and documents stay until somebody deletes them.',
 
   // ── ISO 27001:2022 ────────────────────────────────────────────────────────
 
   'iso27001:A.5.1':
-    'Information security policies are maintained through the security policy management subsystem. Policies are stored as code using OPA, version-controlled, and enforced programmatically at runtime. The CLI policy command provides a standardised interface for policy management and compliance validation.',
+    'The technical security policy is stored, enforced by the server and changed over the dashboard, the API or the command line; changes are written to the audit log. The written policies of an organisation are its own task.',
 
   'iso27001:A.5.23':
-    'Information security for cloud services is addressed through multi-region HA architecture combined with encrypted communication channels. The platform runs across geographically distributed regions with automatic failover, and all inter-service communication is encrypted with automatically rotated TLS certificates.',
+    'The operator chooses the AI providers by giving their keys, and can use local models only. SecureYeoman does not check the security of a provider, and the settings for confidential computing do not block any.',
 
   'iso27001:A.5.30':
-    'ICT readiness for business continuity is ensured by the resilience subsystem, which implements circuit breakers, retry management, and graceful degradation patterns. The HA federation layer provides cross-cluster failover with automatic leader election, minimising recovery time in the event of regional or component failure.',
+    'The database can be backed up and restored on request, and AI requests go to fallback models when a provider fails. There is no failover to another server or region.',
 
   'iso27001:A.6.1':
-    'Personnel screening obligations at the software supply chain level are addressed by the dependency provenance tracker. Author change detection flags when maintainer identity changes in the dependency graph, alerting to potential insider-threat scenarios in the upstream supply chain.',
+    'Screening of people is not something SecureYeoman does. Its comparison of lock files does not see who maintains a package.',
 
   'iso27001:A.8.2':
-    'Privileged access rights are managed through RBAC with classification-aware conditions. Privileged roles carry additional conditions that restrict access by data classification ceiling, time window, or source network. The principle of least privilege is enforced structurally: no role grants more than the minimum access required for its function.',
+    'Administration needs the admin role. Emergency access is limited to an hour and written to the audit log. Access review campaigns list the roles and API keys of all users and revoke what a reviewer refuses. Rights are not limited by time of day, network or classification.',
 
   'iso27001:A.8.5':
-    'Secure authentication is provided by the SSO manager, which implements SAML 2.0 and OAuth 2.0/OIDC with PKCE. All token issuance, renewal, and revocation events are recorded. The security hardening migration adds 2FA table support and PKCE enforcement for authorisation code flows.',
+    'Sign-in with a password is limited to a few attempts per address and can require a one-time code. OpenID Connect uses the authorization code flow with PKCE. Tokens are short-lived and can be revoked. SAML is not available.',
 
   'iso27001:A.8.9':
-    'Configuration management is supported by a dedicated CLI config command that validates the running configuration against a schema, checks for required secrets, and reports misconfigurations before startup. Configuration changes are tracked in the audit chain.',
+    'The configuration is checked against a schema at the start and on the command line. Changes of the security policy are written to the audit log; changes of the configuration file are not noticed.',
 
   'iso27001:A.8.10':
-    'Information deletion is managed by the DLP retention manager, which applies classification-based lifecycle policies to all stored data. Automated purge jobs run on a configurable schedule. Each deletion is logged to the audit chain with the data classification, retention policy applied, and timestamp.',
+    'Users can delete conversations, memories and documents. Only DLP classification records are deleted by themselves after their retention period. Deletions are not written to the audit log with the classification of the data.',
 
   'iso27001:A.8.11':
-    'Data masking is implemented through DLP watermarking and PII redaction capabilities. The watermark manager embeds steganographic provenance marks in output artefacts, enabling origin tracing for leaked content. The classification engine identifies PII and can redact it prior to egress based on policy.',
+    'Content guardrails can redact e-mail addresses, phone numbers and other personal data in AI responses of the chat, if they are switched on. Stored data is not masked. A watermark is embedded only in a text sent to the API for that.',
 
   'iso27001:A.8.12':
-    'Data leakage prevention is provided by the full DLP subsystem, comprising classification, egress scanning, policy enforcement, retention management, and watermarking. The egress monitor intercepts all outbound data and applies a configurable rule set to detect and block leakage attempts in real time.',
+    'A text can be sent to the API to be checked against the DLP policies; the answer says whether it may go out, and the scan is recorded. Outgoing messages, webhooks, e-mails and AI requests are not intercepted. AI responses in the chat can be checked for personal data and blocked terms.',
 
   'iso27001:A.8.16':
-    'Monitoring activities are performed continuously through OpenTelemetry distributed tracing and the SHA-256-chained audit log. Every request is traced end-to-end, and every security-relevant event is recorded in the immutable audit chain. Both streams are available for export to external SIEM and monitoring systems.',
+    'API requests can be traced, metrics are watched by alert rules, and security events are written to the audit log. The log can be exported; it is not forwarded to a SIEM.',
 
   'iso27001:A.8.24':
-    'Use of cryptography is governed by a layered approach: the keyring manager provides symmetric key management, the certificate manager handles asymmetric TLS keys, and the audit chain uses per-entry HMAC signing to ensure log integrity. All cryptographic operations use approved algorithms (AES-256, RSA-2048+, SHA-256, Ed25519).',
+    'Credentials are encrypted with AES-256-GCM, tokens and audit entries are signed with HMAC-SHA-256, and passwords are hashed with scrypt. HTTPS is optional, and other data is stored unencrypted. There is no central place that governs which algorithms are used.',
 
   'iso27001:A.8.25':
-    'SDLC security is implemented through CycloneDX SBOM generation at every release, release artefact signing, and SHA-256 checksum verification on deployment. The supply chain subsystem provides a complete audit trail of the build pipeline, from source commit to deployed binary.',
+    'Each change passes linters, type checks, tests and dependency audits in CI. Releases have an SBOM, checksums, signatures and build provenance.',
 
   'iso27001:A.8.28':
-    'Secure coding practices are enforced through input validation middleware that applies regex-based attack pattern detection to all inbound request payloads. The content guardrail pipeline provides an additional layer of runtime defence against prompt injection, code injection, and data exfiltration patterns.',
+    'Chat messages and tasks are checked for injection patterns. The scanner for dangerous code works on request, not on the code that agents write.',
 
   // ── HIPAA Security Rule ───────────────────────────────────────────────────
 
   'hipaa:164.312(a)(1)':
-    "Access control safeguards for ePHI are implemented through RBAC with role inheritance, supported by SSO for human users and token authentication for service accounts. Every access request is authorised against the caller's assigned roles before the handler executes. Route-level permissions ensure no endpoint is reachable without explicit authorisation.",
+    'Each API request is checked against the role of the user before its handler runs, and routes that nobody has registered are for administrators only. Data is not separated by tenant or by classification: who may read conversations may read all that the API gives to that role.',
 
   'hipaa:164.312(a)(2)(i)':
-    'Unique user identification is enforced system-wide. Every API request carries a user identifier that is validated against the identity store before authorisation. The audit chain records the user ID on every entry, providing a complete attribution trail for all actions taken in the system.',
+    'Users of single sign-on, API keys and services have their own ids, which are recorded with the events they cause. The administrator is one account; several people who use it cannot be told apart. Entries that no user caused have no user id.',
 
   'hipaa:164.312(a)(2)(iv)':
-    'Encryption and decryption capabilities are provided by the keyring manager for data at rest and by the certificate manager for data in transit. All ePHI stored in the database is protected by the platform-level encryption-at-rest controls. TLS is enforced on all API endpoints with automatic certificate rotation.',
+    'Credentials and keys are encrypted. Health information in conversations, memories and documents is not: encrypt the disks or the database.',
 
   'hipaa:164.312(b)':
-    'Audit control requirements are met by the immutable SHA-256-chained audit chain, which records all ePHI access and modification events. The compliance report generator cross-references audit entries with DLP classification events to produce HIPAA-specific audit reports. Reports are exportable in machine-readable format for submission to auditors.',
+    'The audit log records logins, refused requests, changes of the security policy, tasks and workflow runs. Reading a conversation, a memory or a document is not recorded, so access to health information cannot be reconstructed from it.',
 
   'hipaa:164.312(c)(1)':
-    "Integrity safeguards for ePHI are provided by the cryptographic audit chain. Each audit entry contains a hash of its own content linked to the previous entry's hash, making any modification or deletion immediately detectable. Chain verification can be performed on demand to confirm the integrity of all stored audit records.",
+    'Changed or deleted audit entries are found when the chain is verified, although a restart signs a broken chain again. Other data, health information included, has no protection against changes beyond the permissions.',
 
   'hipaa:164.312(c)(2)':
-    'The mechanism to authenticate ePHI integrity is provided by the DLP classification engine, which identifies and labels PHI within data items, combined with SHA-256 checksums applied to data at ingestion. The integrity of stored records can be verified against their checksums at any time.',
+    'Stored data has no checksums, so nothing proves that health information was not altered. The API can tell whether a text contains some kinds of personal data, but does not label stored records.',
 
   'hipaa:164.312(d)':
-    'Person or entity authentication is implemented by the SSO manager using SAML 2.0 and OAuth 2.0/OIDC protocols. Multi-factor authentication is supported through the 2FA subsystem. All authentication events are logged to the audit chain with session metadata.',
+    'Users sign in with a password and an optional one-time code, with a security key or over OpenID Connect. Logins are written to the audit log. SAML is not available.',
 
   'hipaa:164.312(e)(1)':
-    'Transmission security for all ePHI in transit is enforced by automatic TLS certificate management. All API endpoints and internal service channels use TLS encryption. Certificates are automatically rotated before expiry, and the system refuses to start if valid certificates cannot be obtained.',
+    'The server can serve HTTPS, which is off by default. It then does not start without a certificate, and can generate a self-signed one. Connections to the database, the MCP service and chat platforms are configured separately.',
 
   'hipaa:164.312(e)(2)(ii)':
-    'Encryption in transit is enforced for all ePHI transfers. The certificate manager provisions and rotates TLS certificates for all API endpoints. No plaintext transmission of any data classified as PHI or above is permitted by the DLP egress control layer.',
+    'HTTPS has to be switched on, or be provided by a reverse proxy. Nothing prevents health information from being sent over an unencrypted connection, and DLP does not look at what is sent.',
 
   'hipaa:164.308(a)(1)(ii)(A)':
-    'Risk analysis is formalised through the departmental risk register, which maintains quantitative risk assessments at the department and asset level. Risk scores, treatment plans, and residual risk levels are tracked over time, providing the documented risk analysis required for HIPAA Security Rule compliance.',
+    'The register holds risks for each department with likelihood, impact, owner and mitigations, and keeps snapshots of the scores. The analysis itself is done by people.',
 
   'hipaa:164.308(a)(5)(ii)(C)':
-    'Log-in monitoring is implemented through the abuse detector, which scores all authentication attempts for anomalous patterns, and through the audit chain, which records every authentication event with full context. Suspicious login patterns trigger ATHI threat alerts with configurable notification routing.',
+    'Successful and failed logins are written to the audit log, those with the password with their address, and attempts with the password are limited per address. Unusual logins are not recognised, and there is no notification of failed ones unless an alert rule watches the metric.',
 
   'hipaa:164.308(a)(6)':
-    'Security incident procedures are implemented by the ATHI threat governance framework, which provides real-time threat detection, severity classification, response workflow management, and incident tracking. Every security incident is documented with its detection context, response actions taken, and resolution outcome.',
+    'Threat scenarios can be described and linked to audit events, and alert rules notify the operator. Detecting, documenting and closing incidents is up to people.',
 
   'hipaa:164.310(d)(2)(iii)':
-    'Accountability and data backup safeguards are addressed through multi-region HA architecture and DLP retention management. Data is replicated across regions with automatic failover. The retention manager applies policy-driven data lifecycle rules, ensuring that backup data is subject to the same classification and purge controls as primary data.',
+    'An administrator can take, download and restore a backup of the database. There is no schedule and no copy in another place. Backups are not encrypted.',
 
   // ── EU AI Act ─────────────────────────────────────────────────────────────
 
   'eu-ai-act:Art. 9':
-    'A formal risk management system is implemented through the ATHI threat governance framework, which continuously monitors the AI system for hazardous inputs and outputs, and the departmental risk register, which tracks identified risks with quantitative scoring, owner assignment, and treatment plans. Together these components satisfy the requirement for a documented, operational risk management system under Article 9.',
+    'Risks and threat scenarios can be recorded, rated and followed. Both are registers kept by people: the system does not watch the AI for hazards and enter them.',
 
   'eu-ai-act:Art. 10':
-    'Data and data governance requirements are addressed by the DLP classification engine, which classifies all training and inference data by sensitivity level, and the retention manager, which enforces data lifecycle policies. Data provenance is tracked through the dependency tracker and audit chain, providing a complete record of data origin, transformation, and use.',
+    'The API classifies a text when somebody asks for it. Training and inference data is not classified by itself, and there is no lifecycle for it.',
 
   'eu-ai-act:Art. 11':
-    "Technical documentation obligations are met by the CycloneDX SBOM generator, the compliance mapping module, and the compliance report generator. Together these produce machine-readable documentation of the system's components, dependencies, control mappings, and audit history. This Statement of Applicability itself constitutes part of the required technical documentation.",
+    'The SBOM, this statement and the reports are parts of technical documentation. The description of the AI system, its purpose and its tests has to be written by its provider.',
 
   'eu-ai-act:Art. 12':
-    'Record-keeping requirements are satisfied by the immutable SHA-256-chained audit log, which records all inputs, outputs, and decisions made by the AI system with cryptographic integrity guarantees. Records are retained according to the DLP retention policy and are exportable in standard formats for regulatory submission.',
+    'Security events, tasks and workflow runs are written to the audit log, and conversations of the chat are stored. Not every input, output and decision is in the audit log. Entries are kept until an administrator has old ones deleted.',
 
   'eu-ai-act:Art. 13':
-    "Transparency obligations are met through personality versioning, which maintains a complete and diffable history of the AI system's configuration. The prompt audit trail records all prompts and responses with attribution, and the MCP tool manifest documents the exact set of capabilities exposed to the AI at any given time.",
+    'The configuration of a personality is versioned and can be compared, and conversations are stored with the model that answered. Information for the people who deploy the system has to be written by its provider.',
 
   'eu-ai-act:Art. 14':
-    'Human oversight capabilities are implemented through the autonomy audit module, which records all autonomous actions taken by agents and flags those exceeding configured autonomy limits for human review. The delegation controls allow operators to restrict the scope of autonomous action to explicitly approved categories.',
+    'What a personality wants to create or delete can wait for an approval, workflows can have a step in which a person decides, and an administrator can disable a skill or a workflow at once. The autonomy level of a skill is documentation and limits nothing, and actions beyond it are not flagged.',
 
   'eu-ai-act:Art. 15':
-    'Accuracy, robustness, and cybersecurity requirements are addressed by three complementary systems: the agent evaluation harness provides continuous automated accuracy measurement; the circuit breaker and retry manager provide operational robustness against dependency failures; and the content guardrail pipeline with input validator provides defence against adversarial inputs.',
+    'Chat input is checked for injection patterns, and failed AI requests are repeated and go to fallback models. The accuracy of answers is not measured by itself.',
 
   'eu-ai-act:Art. 17':
-    'A quality management system is implemented through the compliance report generator, SBOM generation pipeline, and signed release workflow. Automated compliance artefacts are produced at every release and on demand via API. The quality gate in the CI pipeline enforces that all artefacts pass lint, typecheck, test, and security audit checks before release.',
+    'Each change passes linters, type checks, tests and dependency audits in CI, and releases come with an SBOM and signatures. A quality management system also has procedures and responsibilities, which are up to the organisation.',
 
   'eu-ai-act:Art. 52':
-    'Transparency obligations for AI-generated content are met by the DLP watermark manager, which embeds steganographic watermarks in AI-generated output artefacts. The watermarks encode content provenance metadata, enabling downstream recipients to verify the origin of AI-generated material and satisfying the Article 52 disclosure requirement.',
+    'The API embeds an invisible watermark in a text when somebody asks for it, and reads it. AI responses are not marked by themselves.',
 };
 
 // ── Framework display names ───────────────────────────────────────────────────
@@ -319,7 +320,9 @@ function expandEvidenceToNarrative(mapping: ControlMapping): string {
       ? 'This control is fully implemented'
       : mapping.status === 'partial'
         ? 'This control is partially implemented'
-        : 'This control is planned for implementation';
+        : mapping.status === 'planned'
+          ? 'This control is planned for implementation'
+          : 'This control is not implemented';
 
   return (
     `${statusClause} via the "${mapping.feature}" capability. ` +
@@ -382,9 +385,12 @@ export function generateSoAMarkdown(framework?: ComplianceFramework): string {
     '## Introduction',
     '',
     'This Statement of Applicability (SoA) documents the compliance controls applicable to',
-    'SecureYeoman and describes how each control is satisfied. It is intended for use by',
+    'SecureYeoman and describes how far each control is satisfied. It is intended for use by',
     'external auditors, compliance officers, and information security teams conducting',
     'assessments against the referenced frameworks.',
+    '',
+    'It describes what the TypeScript gateway can do. It does not check how an installation',
+    'is configured, and many of the features have to be switched on.',
     '',
     '---',
     '',
@@ -404,7 +410,9 @@ export function generateSoAMarkdown(framework?: ComplianceFramework): string {
           ? '✅ Implemented'
           : entry.status === 'partial'
             ? '⚠️ Partial'
-            : '🔲 Planned';
+            : entry.status === 'planned'
+              ? '🔲 Planned'
+              : 'Not implemented';
 
       lines.push(
         `### ${entry.controlId} — ${entry.controlTitle}`,
@@ -429,13 +437,13 @@ export function generateSoAMarkdown(framework?: ComplianceFramework): string {
   const summaries = framework ? [getFrameworkSummary(framework)] : getAllFrameworkSummaries();
   lines.push('## Coverage Summary', '');
   lines.push(
-    '| Framework | Total Controls | Implemented | Partial | Planned | Coverage |',
-    '|-----------|---------------|-------------|---------|---------|----------|'
+    '| Framework | Total Controls | Implemented | Partial | Planned | Not implemented | Coverage |',
+    '|-----------|---------------|-------------|---------|---------|-----------------|----------|'
   );
   for (const s of summaries) {
     const displayName = FRAMEWORK_DISPLAY_NAMES[s.framework];
     lines.push(
-      `| ${displayName} | ${s.total} | ${s.implemented} | ${s.partial} | ${s.planned} | ${s.coveragePercent}% |`
+      `| ${displayName} | ${s.total} | ${s.implemented} | ${s.partial} | ${s.planned} | ${s.notImplemented} | ${s.coveragePercent}% |`
     );
   }
   lines.push('');

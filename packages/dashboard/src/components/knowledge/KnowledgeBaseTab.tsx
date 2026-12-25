@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { FileText, Plug, Activity, BookOpen } from 'lucide-react';
+import { FileText, Plus, Activity, BookOpen } from 'lucide-react';
 import { DocumentsPanel } from './DocumentsPanel';
 import { ConnectorsPanel } from './ConnectorsPanel';
 import { KnowledgeHealthPanel } from './KnowledgeHealthPanel';
@@ -9,19 +9,22 @@ type SubTab = 'documents' | 'connectors' | 'mneme' | 'health';
 
 const SUB_TABS: { id: SubTab; label: string; icon: React.ReactNode }[] = [
   { id: 'documents', label: 'Documents', icon: <FileText className="w-4 h-4" /> },
-  { id: 'connectors', label: 'Connectors', icon: <Plug className="w-4 h-4" /> },
+  { id: 'connectors', label: 'Add Text', icon: <Plus className="w-4 h-4" /> },
   { id: 'mneme', label: 'Mneme', icon: <BookOpen className="w-4 h-4" /> },
   { id: 'health', label: 'Health', icon: <Activity className="w-4 h-4" /> },
 ];
 
 export function KnowledgeBaseTab() {
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('documents');
+  // Mneme is a program of its own. Pages that the core serves may talk to the core alone (its
+  // connect-src), so only the development server can reach it.
+  const tabs = SUB_TABS.filter((tab) => tab.id !== 'mneme' || import.meta.env.DEV);
 
   return (
     <div className="space-y-4">
       {/* Sub-tab bar */}
       <div className="flex overflow-x-auto scrollbar-hide gap-0.5 sm:gap-1 border-b border-border -mx-1 px-1">
-        {SUB_TABS.map((tab) => (
+        {tabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => {

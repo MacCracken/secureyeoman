@@ -79,15 +79,17 @@ export function StorybookPage() {
         </div>
       </div>
 
-      {/* Storybook iframe */}
-      <div className="space-y-2">
-        <h2 className="text-base font-semibold">Preview</h2>
-        <iframe
-          src={storybookUrl}
-          title="Storybook"
-          className="w-full h-96 rounded-lg border border-border"
-        />
-      </div>
+      {/* Pages that the core serves may not frame another origin (its default-src): link only. */}
+      {import.meta.env.DEV && (
+        <div className="space-y-2">
+          <h2 className="text-base font-semibold">Preview</h2>
+          <iframe
+            src={storybookUrl}
+            title="Storybook"
+            className="w-full h-96 rounded-lg border border-border"
+          />
+        </div>
+      )}
     </div>
   );
 }

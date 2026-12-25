@@ -8,7 +8,7 @@
  */
 
 import { useQuery } from '@tanstack/react-query';
-import { getAccessToken } from '../api/client';
+import { authorizedFetch } from '../api/client';
 
 interface AgnosticWidgetData {
   status: 'healthy' | 'degraded' | 'offline';
@@ -37,11 +37,9 @@ interface AgnosticWidgetData {
 }
 
 async function fetchWidget(): Promise<AgnosticWidgetData> {
-  const token = getAccessToken();
-  const res = await fetch('/api/v1/integrations/agnostic/widget', {
+  const res = await authorizedFetch('/api/v1/integrations/agnostic/widget', {
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

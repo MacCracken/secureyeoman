@@ -80,12 +80,14 @@ pub fn issue_access_token(
         iss: Some(config.issuer.clone()),
         aud: Some(config.audience.clone()),
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(config.secret.as_bytes()),
-    )
-    .map_err(|e| format!("JWT encode error: {e}"))
+    sign(config, &claims)
+}
+
+/// Sign claims with the current secret. An empty secret is an error, not a key.
+fn sign(config: &JwtConfig, claims: &TokenClaims) -> Result<String, String> {
+    EncodingKey::from_secret(config.secret.as_bytes())
+        .and_then(|key| encode(&Header::default(), claims, &key))
+        .map_err(|e| format!("JWT encode error: {e}"))
 }
 
 /// Issue a new refresh token.
@@ -107,12 +109,7 @@ pub fn issue_refresh_token(
         iss: Some(config.issuer.clone()),
         aud: Some(config.audience.clone()),
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(config.secret.as_bytes()),
-    )
-    .map_err(|e| format!("JWT encode error: {e}"))
+    sign(config, &claims)
 }
 
 /// Validate a token — tries current secret, falls back to previous.
@@ -150,7 +147,7 @@ fn try_validate(
     validation.set_audience(&[audience]);
     let data = decode::<TokenClaims>(
         token,
-        &DecodingKey::from_secret(secret.as_bytes()),
+        &DecodingKey::from_secret(secret.as_bytes())?,
         &validation,
     )?;
     Ok(data.claims)
@@ -166,7 +163,7 @@ fn try_validate_relaxed(
     };
     let data = decode::<TokenClaims>(
         token,
-        &DecodingKey::from_secret(secret.as_bytes()),
+        &DecodingKey::from_secret(secret.as_bytes())?,
         &validation,
     )?;
     Ok(data.claims)
@@ -244,16 +241,26 @@ mod tests {
         assert_eq!(claims.sub, "user-1");
     }
 
+    /// A well-formed admin token signed with `key`. Signed by hand, because the
+    /// library refuses an empty key and an attacker does not use the library.
+    fn sign_as_attacker(key: &str) -> String {
+        use base64::Engine;
+        use hmac::{Hmac, KeyInit, Mac};
+        let token = issue_access_token(&test_config(), "admin", "admin", &[]).unwrap();
+        let (signed_part, _) = token.rsplit_once('.').unwrap();
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(signed_part.as_bytes());
+        let signature =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        format!("{signed_part}.{signature}")
+    }
+
     #[test]
     fn weak_previous_secret_is_never_trusted() {
         // `SECUREYEOMAN_JWT_SECRET_PREVIOUS=` (cleared after a rotation) and
         // the dev placeholder must not become signing keys anyone can use.
         for weak in ["", "short", crate::state::DEV_JWT_PLACEHOLDER] {
-            let forger = JwtConfig {
-                secret: weak.to_string(),
-                ..Default::default()
-            };
-            let forged = issue_access_token(&forger, "admin", "admin", &[]).unwrap();
+            let forged = sign_as_attacker(weak);
             let server = JwtConfig {
                 secret: "current-strong-secret-at-least-32-chars!".to_string(),
                 previous_secret: Some(weak.to_string()),
@@ -264,6 +271,9 @@ mod tests {
                 "a token signed with {weak:?} was accepted"
             );
         }
+        // The forgery itself is sound: with the right key it would pass.
+        let config = test_config();
+        assert!(validate_token(&config, &sign_as_attacker(&config.secret)).is_ok());
     }
 
     #[test]

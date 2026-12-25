@@ -35,7 +35,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'crates', 
 
 CALL = re.compile(r'sqlx::(query_as|query_scalar|query)(\s*::\s*<\s*_\s*,\s*'
                   r'((?:[^<>]|<[^<>]*(?:<[^<>]*>)?[^<>]*>)+?)\s*>)?\s*\(')
-STRUCT = re.compile(r'#\[derive\(([^)]*)\)\]\s*(?:#\[[^\]]*\]\s*)*pub\s+struct\s+([A-Za-z0-9_]+)\s*\{', re.S)
+STRUCT = re.compile(r'#\[derive\(([^)]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?struct\s+([A-Za-z0-9_]+)\s*\{', re.S)
 FIELD = re.compile(r'((?:\s*#\[[^\]]*\]\s*)*)\s*(?:pub(?:\([a-z]+\))?\s+)?([a-z_][a-z0-9_]*)\s*:\s*([^,]+?),\s*(?://[^\n]*)?\n')
 
 # Rust type -> PostgreSQL types sqlx will decode it from.
@@ -100,7 +100,7 @@ def row_type_from_context(body, pos):
 
 
 def extract(root):
-    queries, structs = [], {}
+    queries, structs = [], collections.defaultdict(dict)
     for dp, _, fns in os.walk(root):
         for fn in sorted(fns):
             if not fn.endswith('.rs'):
@@ -127,7 +127,7 @@ def extract(root):
                         'default': 'sqlx(default)' in attrs,
                         'skip': 'sqlx(skip)' in attrs or 'sqlx(flatten)' in attrs,
                     })
-                structs[m.group(2)] = fields
+                structs[m.group(2)][rel] = fields
             for m in CALL.finditer(body):
                 i = m.end()
                 while body[i] in ' \t\n':
@@ -142,6 +142,17 @@ def extract(root):
     return queries, structs
 
 
+def fields_of(query, structs):
+    """Fields of the statement's row type. Several files may define a struct of
+    that name: its own file comes first, then the one its path names."""
+    *path, name = (query['row'] or '').split('::')
+    defs = structs.get(name, {})
+    if query['file'] in defs or len(defs) < 2:
+        return defs.get(query['file']) or next(iter(defs.values()), None)
+    named = [f for f in defs if path and re.search(rf'(^|/){re.escape(path[-1])}(/mod)?\.rs$', f)]
+    return defs[named[0]] if named else None
+
+
 def psql(db, script):
     p = subprocess.run(['psql', db, '-X', '-q', '-A', '-t', '-F', '|', '-v', 'ON_ERROR_STOP=1'],
                        input=script, capture_output=True, text=True)
@@ -151,8 +162,11 @@ def psql(db, script):
 
 def describe(db, sql):
     """Result columns [(name, type)] of `sql`, or an error string."""
+    # Not in the files: the server creates it before it applies them.
+    setup = ('CREATE TEMP TABLE schema_migrations (id TEXT PRIMARY KEY, applied_at BIGINT NOT NULL);\n'
+             if 'schema_migrations' in sql else '')
     for _ in range(8):
-        out, err = psql(db, sql.rstrip().rstrip(';') + '\n\\gdesc\n')
+        out, err = psql(db, setup + sql.rstrip().rstrip(';') + '\n\\gdesc\n')
         if not err:
             return [ln.split('|', 1) for ln in out.splitlines() if '|' in ln], None
         # Describe-only artefact: sqlx always sends bound parameter types, but a
@@ -184,7 +198,7 @@ def coalesced(sql, name):
 
 
 def decode_problems(query, cols, structs, tables):
-    fields = structs.get(query['row'] or '')
+    fields = fields_of(query, structs)
     if not fields or not cols:
         return []
     got = {name: re.sub(r'\(\d+(,\d+)?\)', '', ty) for name, ty in cols}

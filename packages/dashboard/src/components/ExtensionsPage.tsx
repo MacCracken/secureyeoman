@@ -5,14 +5,12 @@ import {
   Loader2,
   Plus,
   Trash2,
-  Search,
   Webhook,
   Anchor,
   ToggleLeft,
   ToggleRight,
   X,
   Bug,
-  Play,
   CheckCircle2,
   AlertCircle,
   FlaskConical,
@@ -29,60 +27,27 @@ import {
   fetchExtensionWebhooks,
   registerExtensionWebhook,
   removeExtensionWebhook,
-  discoverExtensions,
   fetchExtensionConfig,
   fetchSecurityPolicy,
   fetchHookExecutionLog,
-  testHookPoint,
 } from '../api/client';
-
-const ALL_HOOK_POINTS = [
-  'system:startup',
-  'system:shutdown',
-  'system:error',
-  'task:before-create',
-  'task:after-create',
-  'task:before-execute',
-  'task:after-execute',
-  'task:on-error',
-  'memory:before-store',
-  'memory:after-store',
-  'memory:before-recall',
-  'memory:after-recall',
-  'message:before-send',
-  'message:after-send',
-  'message:before-receive',
-  'message:after-receive',
-  'ai:before-request',
-  'ai:after-response',
-  'ai:on-error',
-  'security:auth-success',
-  'security:auth-failure',
-  'security:rate-limited',
-  'agent:before-delegate',
-  'agent:after-delegate',
-  'proactive:trigger-fired',
-  'proactive:action-executed',
-  'proactive:suggestion-approved',
-  'proactive:suggestion-dismissed',
-  'multimodal:image-analyzed',
-  'multimodal:audio-transcribed',
-  'multimodal:speech-generated',
-  'multimodal:image-generated',
-] as const;
+import { ErrorNote } from './common/ErrorNote';
 
 type TabId = 'extensions' | 'hooks' | 'webhooks' | 'debugger';
 
 export function ExtensionsPage() {
   const [activeTab, setActiveTab] = useState<TabId>('extensions');
-  const queryClient = useQueryClient();
 
   const { data: configData } = useQuery({
     queryKey: ['extensionConfig'],
     queryFn: fetchExtensionConfig,
   });
 
-  const { data: securityPolicy } = useQuery({
+  const {
+    data: securityPolicy,
+    error: policyError,
+    isPending: policyPending,
+  } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
@@ -90,12 +55,18 @@ export function ExtensionsPage() {
 
   const enabled = configData?.config?.enabled === true || securityPolicy?.allowExtensions === true;
 
-  const discoverMut = useMutation({
-    mutationFn: discoverExtensions,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['extensions'] });
-    },
-  });
+  if (policyError && !enabled) {
+    return <ErrorNote error={policyError} prefix="Could not load the security settings" />;
+  }
+
+  // Not known yet, so not to be called turned off
+  if (policyPending && !enabled) {
+    return (
+      <div className="flex justify-center p-8" role="status" aria-label="Loading">
+        <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
 
   if (!enabled) {
     return (
@@ -105,12 +76,8 @@ export function ExtensionsPage() {
           <Puzzle className="w-12 h-12 mx-auto text-muted-foreground mb-4" />
           <h2 className="text-lg font-semibold mb-2">Extensions Not Enabled</h2>
           <p className="text-muted-foreground text-sm">
-            Enable the extensions system in your configuration to use lifecycle hooks.
+            Turn on Lifecycle Extensions in Settings → Security to use this page.
           </p>
-          <pre className="mt-4 text-xs bg-muted p-3 rounded-sm text-left inline-block">
-            {`extensions:
-  enabled: true`}
-          </pre>
         </div>
       </div>
     );
@@ -125,33 +92,22 @@ export function ExtensionsPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Extensions</h1>
-        <button
-          onClick={() => {
-            discoverMut.mutate();
-          }}
-          disabled={discoverMut.isPending}
-          className="btn btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5 disabled:opacity-50"
-        >
-          {discoverMut.isPending ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <Search className="w-3.5 h-3.5" />
-          )}
-          Discover
-        </button>
-      </div>
+      <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Extensions</h1>
+
+      <p className="text-xs text-muted-foreground">
+        This server stores extensions, hooks and webhooks, but does not run them yet, nor does it
+        search for extensions: register them here.
+      </p>
 
       {/* Tabs */}
-      <div className="flex gap-1 border-b border-border">
+      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide">
         {tabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => {
               setActiveTab(tab.id);
             }}
-            className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab.id
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -181,7 +137,7 @@ function ExtensionsTab() {
   const [extHooksText, setExtHooksText] = useState('');
   const [extError, setExtError] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['extensions'],
     queryFn: fetchExtensions,
   });
@@ -190,6 +146,8 @@ function ExtensionsTab() {
     mutationFn: removeExtension,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['extensions'] });
+      // Its hooks go with it
+      void queryClient.invalidateQueries({ queryKey: ['extensionHooks'] });
     },
   });
 
@@ -203,6 +161,8 @@ function ExtensionsTab() {
       setExtError('');
       setShowRegister(false);
       void queryClient.invalidateQueries({ queryKey: ['extensions'] });
+      // The server registers the hooks it declares
+      void queryClient.invalidateQueries({ queryKey: ['extensionHooks'] });
     },
     onError: (err) => {
       setExtError(err instanceof Error ? err.message : 'Registration failed');
@@ -328,7 +288,10 @@ function ExtensionsTab() {
         </div>
       )}
 
-      {extensions.length === 0 && (
+      <ErrorNote error={removeMut.error} prefix="Could not remove the extension" />
+      <ErrorNote error={error} prefix="Could not load the extensions" />
+
+      {data && extensions.length === 0 && (
         <div className="card p-8 text-center">
           <p className="text-muted-foreground text-sm">No extensions registered</p>
         </div>
@@ -383,12 +346,12 @@ function HooksTab() {
   const [hookPriority, setHookPriority] = useState(10);
   const [hookError, setHookError] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['extensionHooks'],
     queryFn: fetchExtensionHooks,
   });
 
-  const { data: extData } = useQuery({
+  const { data: extData, error: extensionsError } = useQuery({
     queryKey: ['extensions'],
     queryFn: fetchExtensions,
   });
@@ -439,8 +402,7 @@ function HooksTab() {
   const SEMANTICS_COLORS: Record<string, string> = {
     observe: 'bg-blue-500/10 text-blue-500 border-blue-500/20',
     transform: 'bg-purple-500/10 text-purple-500 border-purple-500/20',
-    validate: 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20',
-    block: 'bg-red-500/10 text-red-500 border-red-500/20',
+    veto: 'bg-red-500/10 text-red-500 border-red-500/20',
   };
 
   return (
@@ -510,8 +472,7 @@ function HooksTab() {
             >
               <option value="observe">observe</option>
               <option value="transform">transform</option>
-              <option value="validate">validate</option>
-              <option value="block">block</option>
+              <option value="veto">veto</option>
             </select>
           </div>
           <div>
@@ -527,6 +488,7 @@ function HooksTab() {
               max={1000}
             />
           </div>
+          <ErrorNote error={extensionsError} prefix="Could not load the extensions" />
           {hookError && <p className="text-xs text-destructive">{hookError}</p>}
           <button
             className="btn btn-ghost"
@@ -546,7 +508,10 @@ function HooksTab() {
         </div>
       )}
 
-      {hooks.length === 0 && (
+      <ErrorNote error={removeMut.error} prefix="Could not remove the hook" />
+      <ErrorNote error={error} prefix="Could not load the hooks" />
+
+      {data && hooks.length === 0 && (
         <div className="card p-8 text-center">
           <p className="text-muted-foreground text-sm">No hooks registered</p>
         </div>
@@ -602,7 +567,7 @@ function WebhooksTab() {
   const [whSecret, setWhSecret] = useState('');
   const [whError, setWhError] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['extensionWebhooks'],
     queryFn: fetchExtensionWebhooks,
   });
@@ -731,7 +696,10 @@ function WebhooksTab() {
         </div>
       )}
 
-      {webhooks.length === 0 && (
+      <ErrorNote error={removeMut.error} prefix="Could not remove the webhook" />
+      <ErrorNote error={error} prefix="Could not load the webhooks" />
+
+      {data && webhooks.length === 0 && (
         <div className="card p-8 text-center">
           <p className="text-muted-foreground text-sm">No webhooks registered</p>
         </div>
@@ -845,20 +813,12 @@ const HOOK_POINT_GROUPS: { group: string; points: string[] }[] = [
 ];
 
 function DebuggerTab() {
-  const queryClient = useQueryClient();
-  const [testHookPointValue, setTestHookPointValue] = useState(ALL_HOOK_POINTS[0] as string);
-  const [testPayload, setTestPayload] = useState('{}');
-  const [testPayloadError, setTestPayloadError] = useState('');
-  const [lastResult, setLastResult] = useState<{
-    vetoed: boolean;
-    errors: string[];
-    durationMs: number;
-  } | null>(null);
   const [filterPoint, setFilterPoint] = useState('');
 
   const {
     data: logData,
     isLoading: logLoading,
+    error: logError,
     refetch: refetchLog,
     isFetching,
   } = useQuery({
@@ -867,137 +827,13 @@ function DebuggerTab() {
     refetchInterval: 5000,
   });
 
-  const testMut = useMutation({
-    mutationFn: testHookPoint,
-    onSuccess: (data) => {
-      setLastResult({ ...data.result, durationMs: data.durationMs });
-      setTestPayloadError('');
-      void queryClient.invalidateQueries({ queryKey: ['hookExecutionLog'] });
-    },
-    onError: (err) => {
-      setTestPayloadError(err instanceof Error ? err.message : 'Test failed');
-    },
-  });
-
-  const handleTest = () => {
-    setTestPayloadError('');
-    let parsedData: unknown = {};
-    if (testPayload.trim()) {
-      try {
-        parsedData = JSON.parse(testPayload);
-      } catch {
-        setTestPayloadError('Invalid JSON payload');
-        return;
-      }
-    }
-    testMut.mutate({ hookPoint: testHookPointValue, data: parsedData });
-  };
-
-  // Hook-log rows from the Rust gateway carry no `errors` list.
-  const entries = (logData?.entries ?? []).map((e) => ({ ...e, errors: e.errors ?? [] }));
+  const entries = logData?.entries ?? [];
 
   return (
     <div className="space-y-4">
-      {/* Test Trigger Panel */}
-      <div className="card p-4 space-y-3">
-        <div className="flex items-center gap-2 mb-1">
-          <Bug className="w-4 h-4 text-primary" />
-          <span className="font-medium text-sm">Test Trigger</span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          <div>
-            <label className="text-xs font-medium text-muted-foreground block mb-1">
-              Hook Point
-            </label>
-            <select
-              value={testHookPointValue}
-              onChange={(e) => {
-                setTestHookPointValue(e.target.value);
-              }}
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-sm"
-            >
-              {HOOK_POINT_GROUPS.map((group) => (
-                <optgroup key={group.group} label={group.group}>
-                  {group.points.map((point) => (
-                    <option key={point} value={point}>
-                      {point}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="text-xs font-medium text-muted-foreground block mb-1">
-              Payload (JSON)
-            </label>
-            <textarea
-              value={testPayload}
-              onChange={(e) => {
-                setTestPayload(e.target.value);
-              }}
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-xs font-mono min-h-[72px] resize-none"
-              placeholder="{}"
-            />
-          </div>
-        </div>
-
-        {testPayloadError && <p className="text-xs text-destructive">{testPayloadError}</p>}
-
-        <div className="flex items-center gap-3">
-          <button
-            onClick={handleTest}
-            disabled={testMut.isPending}
-            className="btn btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5 disabled:opacity-50"
-          >
-            {testMut.isPending ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Play className="w-3.5 h-3.5" />
-            )}
-            Fire Test
-          </button>
-
-          {lastResult && (
-            <div
-              className={`flex items-center gap-2 text-xs px-2.5 py-1.5 rounded-lg border ${
-                lastResult.errors.length > 0
-                  ? 'bg-destructive/10 text-destructive border-destructive/20'
-                  : lastResult.vetoed
-                    ? 'bg-yellow-500/10 text-yellow-600 border-yellow-500/20'
-                    : 'bg-green-500/10 text-green-600 border-green-500/20'
-              }`}
-            >
-              {lastResult.errors.length > 0 ? (
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-              ) : lastResult.vetoed ? (
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>
-                {lastResult.vetoed
-                  ? 'Vetoed'
-                  : lastResult.errors.length > 0
-                    ? `${lastResult.errors.length} error(s)`
-                    : 'OK'}
-              </span>
-              <span className="text-muted-foreground">{lastResult.durationMs}ms</span>
-              {lastResult.errors.length > 0 && (
-                <span className="truncate max-w-[200px]" title={lastResult.errors.join('; ')}>
-                  — {lastResult.errors[0]}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
       {/* Execution Log */}
       <div className="space-y-2">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Clock className="w-4 h-4 text-muted-foreground" />
             <span className="text-sm font-medium">Execution Log</span>
@@ -1040,13 +876,12 @@ function DebuggerTab() {
           <div className="flex justify-center py-8">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
+        ) : logError ? (
+          <ErrorNote error={logError} prefix="Could not load the log" />
         ) : entries.length === 0 ? (
           <div className="card p-8 text-center">
             <Bug className="w-8 h-8 mx-auto text-muted-foreground mb-3 opacity-40" />
             <p className="text-muted-foreground text-sm">No executions recorded yet</p>
-            <p className="text-muted-foreground text-xs mt-1">
-              Use the test trigger above or wait for system events
-            </p>
           </div>
         ) : (
           <div className="space-y-1.5">

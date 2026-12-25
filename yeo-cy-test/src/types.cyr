@@ -1,0 +1,773 @@
+# types.cyr — the JSON shapes sy-core shares with the dashboard and MCP clients, and its configuration.
+#
+# Port of crates/sy-core/src/types/ (api, auth, config, memory) with the rules of serde and serde_json
+# it relies on. A type is a struct with one 8-byte slot a field and a table of its JSON fields in the
+# same order. `x_parse(text)` is the value, or 0 where serde_json refuses the text; `x_json(x)` is the
+# text serde_json writes. An absent Option is 0, and a present Option<u64> the address of its value.
+# tests/oracle/types.sh runs the real Rust; tests/types.tcyr compares every answer with it.
+#
+# What differs:
+# - A HashMap's keys are written in byte order; Rust's order changes from run to run.
+# - The configuration file is read as TOML 1.0, by bayan. Rust's toml crate reads 1.1, which adds line
+#   breaks and a last comma in inline tables, the escapes \e and \xHH, and times without seconds: a
+#   file that uses one is refused here. A line break written CR LF inside a multi-line string is read
+#   as LF; Rust keeps the CR.
+# - In a setting this program does not know, an integer past i64, the year 0000 and a second 60 are
+#   refused and Rust reads them; a float past f64, and arrays, inline tables or a dotted name more than
+#   80 deep, are read and Rust refuses them. The settings it knows take no such value, except that a
+#   date for `tls` or `cors` is an empty table to serde.
+# - `tls` or `cors` given as an array with too many elements is refused; Rust drops the rest.
+# - The text of a ConfigError starts as in Rust and goes on in other words.
+#
+# What a parse or a write allocates stays on the heap: about 7 KB to read a small Memory and 4 KB to
+# write it.
+
+include "lib/unicode/utf8.cyr"
+
+struct ApiError {
+    error: Str;
+    status_code;
+}
+
+struct HealthResponse {
+    status: Str;
+    version: Str;
+    uptime_seconds: f64;
+    environment: Str;
+}
+
+struct PaginatedResponse {
+    items;              # vec of the item type's structs
+    total;
+    offset;
+    limit;
+}
+
+struct PaginationQuery {
+    offset;
+    limit;
+}
+
+struct AuthUser {
+    user_id: Str;
+    role: Str;
+    display_name: Str;
+    tenant_id: Str;
+}
+
+struct TlsConfig {
+    enabled;
+    cert_path: Str;
+    key_path: Str;
+    ca_path: Str;
+}
+
+struct CorsConfig {
+    enabled;
+    allowed_origins;    # vec of Str
+}
+
+struct CoreConfig {
+    host: Str;
+    port;
+    database_url: Str;
+    environment: Str;
+    tls: *TlsConfig;
+    cors: *CorsConfig;
+}
+
+enum MemoryType { MEMORY_EPISODIC = 0; MEMORY_SEMANTIC = 1; MEMORY_PROCEDURAL = 2; MEMORY_PREFERENCE = 3; }
+var MEMORY_TYPES = "episodic semantic procedural preference";
+
+struct Memory {
+    id: Str;
+    personality_id: Str;
+    kind;               # a MemoryType: `type` in Rust and in JSON
+    content: Str;
+    source: Str;
+    context;            # map of Str to Str
+    importance: f64;
+    access_count;
+    last_accessed_at;   # Option<u64>
+    expires_at;         # Option<u64>
+    created_at;
+    updated_at;
+}
+
+struct KnowledgeEntry {
+    id: Str;
+    personality_id: Str;
+    topic: Str;
+    content: Str;
+    source: Str;
+    confidence: f64;
+    supersedes: Str;
+    created_at;
+    updated_at;
+}
+
+# A row is a field: its JSON name, its type, and when it may be missing its default as JSON and another
+# name it is read by. `T?` is an Option, `T[]` a Vec, `map` a HashMap<String, String>, and a type not
+# named in _types_read a table here. An absent Option is not written, or as null when it has a default.
+var API_ERROR_FIELDS = "error str\nstatusCode u16";
+var HEALTH_RESPONSE_FIELDS = "status str\nversion str\nuptimeSeconds f64\nenvironment str?";
+var PAGINATED_FIELDS = "[]\ntotal u64\noffset u64\nlimit u64";      # after "items " and the item type
+var PAGINATION_QUERY_FIELDS = "offset u64 0\nlimit u64 20";
+var AUTH_USER_FIELDS = "userId str\nrole str\ndisplayName str?\ntenantId str?";
+var PERMISSION_FIELDS = "resource str\naction str";
+var TLS_CONFIG_FIELDS = "enabled bool false\n" +
+    "certPath str? null cert_path\n" +
+    "keyPath str? null key_path\n" +
+    "caPath str? null ca_path";
+var CORS_CONFIG_FIELDS = "enabled bool true\nallowedOrigins str[] [] allowed_origins";
+var CORE_CONFIG_FIELDS = "host str \"127.0.0.1\"\n" +
+    "port u16 18789\n" +
+    "databaseUrl str? null database_url\n" +
+    "environment str \"development\"\n" +
+    "tls TlsConfig {}\n" +
+    "cors CorsConfig {}";
+var MEMORY_FIELDS = "id str\npersonalityId str?\ntype MemoryType\ncontent str\nsource str\ncontext map {}\n" +
+    "importance f64\naccessCount u64\nlastAccessedAt u64?\nexpiresAt u64?\ncreatedAt u64\nupdatedAt u64";
+var KNOWLEDGE_ENTRY_FIELDS = "id str\npersonalityId str?\ntopic str\ncontent str\nsource str\nconfidence f64\n" +
+    "supersedes str?\ncreatedAt u64\nupdatedAt u64";
+
+# The table of a type that a field or a paginated response can hold.
+fn _types_table(type: Str): i64 {
+    if (str_eq_cstr(type, "TlsConfig") == 1) { return TLS_CONFIG_FIELDS; }
+    if (str_eq_cstr(type, "CorsConfig") == 1) { return CORS_CONFIG_FIELDS; }
+    if (str_eq_cstr(type, "Memory") == 1) { return MEMORY_FIELDS; }
+    if (str_eq_cstr(type, "KnowledgeEntry") == 1) { return KNOWLEDGE_ENTRY_FIELDS; }
+    return panic("types.cyr: a type without a table");
+}
+
+# ── reading JSON ──
+#
+# serde_json reads strictly what a type declares and only skims every other member: a lone surrogate
+# escape, bytes that are not UTF-8, a number too large for f64 and any depth of nesting pass there.
+# bayan refuses a document for each of them, so the text is skimmed here and bayan reads only the
+# strings and numbers a type declares. Each _skim_ function takes the unread text [p, end).
+
+fn _skim_space(p, end): i64 {
+    while (p < end) {
+        var c = load8(p);
+        if ((c != 32) && (c != 9) && (c != 10) && (c != 13)) { return p; }
+        p = p + 1;
+    }
+    return p;
+}
+
+fn _skim_digits(p, end): i64 {
+    while ((p < end) && (load8(p) >= '0') && (load8(p) <= '9')) { p = p + 1; }
+    return p;
+}
+
+# Past the string at p, or 0.
+fn _skim_string(p, end): i64 {
+    if ((p >= end) || (load8(p) != '"')) { return 0; }
+    p = p + 1;
+    while (p < end) {
+        var c = load8(p);
+        p = p + 1;
+        if (c == '"') { return p; }
+        if (c < 32) { return 0; }
+        if (c == '\\') {
+            if (p >= end) { return 0; }
+            c = load8(p);
+            p = p + 1;
+            if (c == 'u') {
+                if (p + 4 > end) { return 0; }
+                var i = 0;
+                while (i < 4) {
+                    if (strchr("0123456789abcdefABCDEF", load8(p + i)) < 0) { return 0; }
+                    i = i + 1;
+                }
+                p = p + 4;
+            } elif (strchr("\"\\/bfnrt", c) < 0) { return 0; }
+        }
+    }
+    return 0;
+}
+
+# Past the string, number, true, false or null at p, or 0.
+fn _skim_scalar(p, end): i64 {
+    if (p >= end) { return 0; }
+    if (load8(p) == '"') { return _skim_string(p, end); }
+    if ((p + 4 <= end) && ((memeq(p, "true", 4) == 1) || (memeq(p, "null", 4) == 1))) { return p + 4; }
+    if ((p + 5 <= end) && (memeq(p, "false", 5) == 1)) { return p + 5; }
+    if (load8(p) == '-') { p = p + 1; }
+    var q = _skim_digits(p, end);
+    if (q == p) { return 0; }
+    # A leading zero ends the number, and what follows it is then out of place.
+    if (load8(p) == '0') { q = p + 1; }
+    if ((q < end) && (load8(q) == '.')) {
+        p = q + 1;
+        q = _skim_digits(p, end);
+        if (q == p) { return 0; }
+    }
+    if ((q < end) && ((load8(q) == 'e') || (load8(q) == 'E'))) {
+        p = q + 1;
+        if ((p < end) && ((load8(p) == '+') || (load8(p) == '-'))) { p = p + 1; }
+        q = _skim_digits(p, end);
+        if (q == p) { return 0; }
+    }
+    return q;
+}
+
+# Past the member name and the colon at p, or 0.
+fn _skim_key(p, end): i64 {
+    p = _skim_string(_skim_space(p, end), end);
+    if (p == 0) { return 0; }
+    p = _skim_space(p, end);
+    if ((p >= end) || (load8(p) != ':')) { return 0; }
+    return p + 1;
+}
+
+# Past the value at p, or 0 when it is not JSON.
+fn _skim_value(p, end): i64 {
+    var open = vec_new();       # the `[` and `{` not closed yet
+    while (1 == 1) {
+        p = _skim_space(p, end);
+        if (p >= end) { return 0; }
+        var c = load8(p);
+        if ((c == '[') || (c == '{')) {
+            vec_push(open, c);
+            p = _skim_space(p + 1, end);
+            if (p >= end) { return 0; }
+            # `]` is `[` + 2 and `}` is `{` + 2.
+            if (load8(p) != c + 2) {
+                if (c == '{') { p = _skim_key(p, end); if (p == 0) { return 0; } }
+                continue;
+            }
+        } else {
+            p = _skim_scalar(p, end);
+            if (p == 0) { return 0; }
+        }
+        # After a value: close what ends here, up to a comma or the end of the whole value.
+        while (1 == 1) {
+            if (vec_len(open) == 0) { return p; }
+            p = _skim_space(p, end);
+            if (p >= end) { return 0; }
+            var inner = vec_get(open, vec_len(open) - 1);
+            c = load8(p);
+            p = p + 1;
+            if (c == inner + 2) { vec_pop(open); }
+            elif (c == ',') {
+                if (inner == '{') { p = _skim_key(p, end); if (p == 0) { return 0; } }
+                break;
+            } else { return 0; }
+        }
+    }
+    return 0;
+}
+
+# The string at [p, end), or 0 when it is another value or has no UTF-8 form.
+fn _types_str(p, end): Str {
+    if (load8(p) != '"') { return 0; }
+    return bayan_json_v_str(bayan_json_v_parse_buf(p, end - p));
+}
+
+# The members of the object or array at p, which _skim_value has passed: name (0 in an array), start
+# and end of each, one after another in a vec. 0 when a name has no UTF-8 form.
+fn _types_members(p, end): i64 {
+    var members = vec_new();
+    var close = load8(p) + 2;
+    p = _skim_space(p + 1, end);
+    while (load8(p) != close) {
+        var name: Str = 0;
+        if (close == '}') {
+            var after = _skim_key(p, end);
+            name = _types_str(p, _skim_string(p, end));
+            if (name == 0) { return 0; }
+            p = after;
+        }
+        p = _skim_space(p, end);
+        vec_push(members, name);
+        vec_push(members, p);
+        p = _skim_value(p, end);
+        vec_push(members, p);
+        p = _skim_space(p, end);
+        if (load8(p) == ',') { p = _skim_space(p + 1, end); }
+    }
+    return members;
+}
+
+# Can the digit d follow the digits of the u64 n?
+fn _u64_takes(n, d): i64 {
+    if (n < 0) { return 0; }
+    return (n < 1844674407370955161) || ((n == 1844674407370955161) && (d <= 5));
+}
+
+fn _f64_pow10(e): f64 {
+    var text = str_cstr(str_cat(str_lit("1e"), str_from_int(e)));
+    return bayan_f64_parse(text, strlen(text));
+}
+
+# (1, the f64) for the number at [p, end), or (0, 0) when it is too large. sy-core builds serde_json
+# without `float_roundtrip`: the digits that fit a u64 are scaled by one power of ten, which is not
+# always the nearest f64. The same steps are taken here, so either server passes a value on unchanged.
+fn _types_f64(p, end): (i64, i64) {
+    var negative = load8(p) == '-';
+    if (negative) { p = p + 1; }
+    var n = 0;
+    var e = 0;
+    var full = 0;
+    while ((p < end) && (load8(p) >= '0') && (load8(p) <= '9')) {
+        var d = load8(p) - '0';
+        if ((full == 0) && (_u64_takes(n, d) == 1)) { n = n * 10 + d; }
+        else { full = 1; e = e + 1; }
+        p = p + 1;
+    }
+    if ((p < end) && (load8(p) == '.')) {
+        p = p + 1;
+        full = 0;
+        while ((p < end) && (load8(p) >= '0') && (load8(p) <= '9')) {
+            var d2 = load8(p) - '0';
+            if ((full == 0) && (_u64_takes(n, d2) == 1)) { n = n * 10 + d2; e = e - 1; }
+            else { full = 1; }
+            p = p + 1;
+        }
+    }
+    if (p < end) {
+        p = p + 1;
+        var down = load8(p) == '-';
+        if ((down) || (load8(p) == '+')) { p = p + 1; }
+        var x = 0;
+        while (p < end) {
+            # Past 10^10 it changes nothing: the value is 0 or too large.
+            if (x < 10000000000) { x = x * 10 + load8(p) - '0'; }
+            p = p + 1;
+        }
+        if (down) { e = e - x; } else { e = e + x; }
+    }
+    var f: f64 = bayan_json_v_float(bayan_json_v_uint_new(n));
+    if (n != 0) {
+        if (e > 308) { return (0, 0); }
+        while ((e < 0 - 308) && (f != 0.0)) { f = f64_div(f, _f64_pow10(308)); e = e + 308; }
+        if (e >= 0) { f = f64_mul(f, _f64_pow10(e)); }
+        elif (f != 0.0) { f = f64_div(f, _f64_pow10(0 - e)); }
+        if (f64_is_infinite(f) == 1) { return (0, 0); }
+    }
+    if (negative) { f = f64_neg(f); }
+    return (1, f);
+}
+
+# (1, the value) of type `type` at [p, end), a value _skim_value has passed, or (0, 0).
+fn _types_read(type: Str, p, end): (i64, i64) {
+    var c = load8(p);
+    var last = load8(str_data(type) + str_len(type) - 1);
+    if (last == '?') {
+        if (c == 'n') { return (1, 0); }
+        var ok, v = _types_read(str_sub(type, 0, str_len(type) - 1), p, end);
+        if ((ok == 0) || (str_eq_cstr(type, "u64?") == 0)) { return (ok, v); }
+        var cell = alloc(8);
+        store64(cell, v);
+        return (1, cell);
+    }
+    if (last == ']') {
+        if (c != '[') { return (0, 0); }
+        var item = str_sub(type, 0, str_len(type) - 2);
+        var elements = _types_members(p, end);
+        var list = vec_new();
+        var i = 0;
+        while (i < vec_len(elements)) {
+            var item_ok, x = _types_read(item, vec_get(elements, i + 1), vec_get(elements, i + 2));
+            if (item_ok == 0) { return (0, 0); }
+            vec_push(list, x);
+            i = i + 3;
+        }
+        return (1, list);
+    }
+    if (str_eq_cstr(type, "str") == 1) {
+        var s = _types_str(p, end);
+        return (s != 0, s);
+    }
+    if (str_eq_cstr(type, "bool") == 1) { return ((c == 't') || (c == 'f'), c == 't'); }
+    var is_number = (c == '-') || ((c >= '0') && (c <= '9'));
+    if (str_eq_cstr(type, "f64") == 1) {
+        if (is_number == 0) { return (0, 0); }
+        return _types_f64(p, end);
+    }
+    var is_u16 = str_eq_cstr(type, "u16");
+    if ((is_u16 == 1) || (str_eq_cstr(type, "u64") == 1)) {
+        if (is_number == 0) { return (0, 0); }
+        # 1.0 and -0 are floats, to bayan as to serde_json.
+        var number = bayan_json_v_parse_buf(p, end - p);
+        var n = bayan_json_v_uint(number);
+        if (bayan_json_v_is_uint(number) == true) { return (is_u16 == 0, n); }
+        if (bayan_json_v_is_int(number) == false) { return (0, 0); }
+        if ((bayan_json_v_int(number) < 0) || ((is_u16 == 1) && (n > 65535))) { return (0, 0); }
+        return (1, n);
+    }
+    if (str_eq_cstr(type, "map") == 1) {
+        if (c != '{') { return (0, 0); }
+        var pairs = _types_members(p, end);
+        if (pairs == 0) { return (0, 0); }
+        var map = map_new_str();
+        var j = 0;
+        while (j < vec_len(pairs)) {
+            var value = _types_str(vec_get(pairs, j + 1), vec_get(pairs, j + 2));
+            if (value == 0) { return (0, 0); }
+            map_set(map, vec_get(pairs, j), value);
+            j = j + 3;
+        }
+        return (1, map);
+    }
+    if (str_eq_cstr(type, "MemoryType") == 1) {
+        var name = 0;
+        if (c == '{') {
+            # serde's other spelling of a variant that holds nothing: {"episodic":null}.
+            var variant = _types_members(p, end);
+            if (variant == 0) { return (0, 0); }
+            if ((vec_len(variant) != 3) || (load8(vec_get(variant, 1)) != 'n')) { return (0, 0); }
+            name = vec_get(variant, 0);
+        } else { name = _types_str(p, end); }
+        if (name == 0) { return (0, 0); }
+        var names = str_split(str_lit(MEMORY_TYPES), ' ');
+        var k = 0;
+        while (k < vec_len(names)) {
+            if (str_eq(vec_get(names, k), name) == 1) { return (1, k); }
+            k = k + 1;
+        }
+        return (0, 0);
+    }
+    var record = _types_record(_types_table(type), p, end);
+    return (record != 0, record);
+}
+
+# The struct `table` describes from the object at [p, end), or from an array of its fields in order,
+# which serde takes too; 0 when it is refused. A field may be given once, by either of its names.
+fn _types_record(table, p, end): i64 {
+    var c = load8(p);
+    if ((c != '{') && (c != '[')) { return 0; }
+    var members = _types_members(p, end);
+    if (members == 0) { return 0; }
+    var count = vec_len(members) / 3;
+    var rows = str_split(str_lit(table), 10);
+    if ((c == '[') && (count > vec_len(rows))) { return 0; }
+    var record = alloc(8 * vec_len(rows));
+    var i = 0;
+    while (i < vec_len(rows)) {
+        var row = str_split(vec_get(rows, i), ' ');
+        var type: Str = vec_get(row, 1);
+        var alias = vec_get(row, 0);
+        if (vec_len(row) == 4) { alias = vec_get(row, 3); }
+        var at = 0 - 1;                 # the member that holds this field
+        if (c == '[') { if (i < count) { at = i; } }
+        else {
+            var j = 0;
+            while (j < count) {
+                var name = vec_get(members, j * 3);
+                if ((str_eq(name, vec_get(row, 0)) == 1) || (str_eq(name, alias) == 1)) {
+                    if (at >= 0) { return 0; }
+                    at = j;
+                }
+                j = j + 1;
+            }
+        }
+        var from = "null";              # a missing Option is none, but not at the end of an array
+        var to = from + 4;
+        if (at >= 0) {
+            from = vec_get(members, at * 3 + 1);
+            to = vec_get(members, at * 3 + 2);
+        } elif (vec_len(row) > 2) {
+            from = str_data(vec_get(row, 2));
+            to = from + str_len(vec_get(row, 2));
+        } elif (c == '[') { return 0; }
+        var ok, v = _types_read(type, from, to);
+        if (ok == 0) { return 0; }
+        store64(record + 8 * i, v);
+        i = i + 1;
+    }
+    return record;
+}
+
+# The struct `table` describes from a whole document, or 0.
+fn _types_parse(table, text: Str): i64 {
+    var end = str_data(text) + str_len(text);
+    var p = _skim_space(str_data(text), end);
+    var q = _skim_value(p, end);
+    if (q == 0) { return 0; }
+    if (_skim_space(q, end) != end) { return 0; }
+    return _types_record(table, p, q);
+}
+
+# ── writing JSON ──
+
+fn _str_order(a: Str, b: Str): i64 {
+    var n = str_len(a);
+    if (str_len(b) < n) { n = str_len(b); }
+    var i = 0;
+    while (i < n) {
+        var d = load8(str_data(a) + i) - load8(str_data(b) + i);
+        if (d != 0) { return d; }
+        i = i + 1;
+    }
+    return str_len(a) - str_len(b);
+}
+
+fn _types_write(sb, type: Str, v): i64 {
+    var last = load8(str_data(type) + str_len(type) - 1);
+    if (last == '?') {
+        if (v == 0) { return str_builder_add_cstr(sb, "null"); }
+        if (str_eq_cstr(type, "u64?") == 1) { v = load64(v); }
+        return _types_write(sb, str_sub(type, 0, str_len(type) - 1), v);
+    }
+    var i = 0;
+    if (last == ']') {
+        str_builder_putc(sb, '[');
+        while (i < vec_len(v)) {
+            if (i > 0) { str_builder_putc(sb, ','); }
+            _types_write(sb, str_sub(type, 0, str_len(type) - 2), vec_get(v, i));
+            i = i + 1;
+        }
+        return str_builder_putc(sb, ']');
+    }
+    if (str_eq_cstr(type, "str") == 1) { return str_builder_add_json_str(sb, v); }
+    if (str_eq_cstr(type, "bool") == 1) { return str_builder_add(sb, bayan_json_v_build(bayan_json_v_bool_new(v))); }
+    if (str_eq_cstr(type, "f64") == 1) {
+        var digits[32];
+        return str_builder_add(sb, str_new(&digits, bayan_f64_to_json_serde(v, &digits)));
+    }
+    if ((str_eq_cstr(type, "u16") == 1) || (str_eq_cstr(type, "u64") == 1)) {
+        return str_builder_add(sb, bayan_json_v_build(bayan_json_v_uint_new(v)));
+    }
+    if (str_eq_cstr(type, "MemoryType") == 1) {
+        return str_builder_add_json_str(sb, vec_get(str_split(str_lit(MEMORY_TYPES), ' '), v));
+    }
+    if (str_eq_cstr(type, "map") == 1) {
+        var keys = map_keys(v);
+        vec_sort_by(keys, &_str_order);
+        str_builder_putc(sb, '{');
+        while (i < vec_len(keys)) {
+            if (i > 0) { str_builder_putc(sb, ','); }
+            str_builder_add_json_str(sb, vec_get(keys, i));
+            str_builder_putc(sb, ':');
+            str_builder_add_json_str(sb, map_get(v, vec_get(keys, i)));
+            i = i + 1;
+        }
+        return str_builder_putc(sb, '}');
+    }
+    return _types_write_record(sb, _types_table(type), v);
+}
+
+fn _types_write_record(sb, table, record): i64 {
+    var rows = str_split(str_lit(table), 10);
+    var before = '{';
+    var i = 0;
+    while (i < vec_len(rows)) {
+        var row = str_split(vec_get(rows, i), ' ');
+        var type: Str = vec_get(row, 1);
+        var v = load64(record + 8 * i);
+        if ((v != 0) || (vec_len(row) > 2) || (str_ends_with(type, str_lit("?")) == 0)) {
+            str_builder_putc(sb, before);
+            str_builder_add_json_str(sb, vec_get(row, 0));
+            str_builder_putc(sb, ':');
+            _types_write(sb, type, v);
+            before = ',';
+        }
+        i = i + 1;
+    }
+    return str_builder_putc(sb, '}');
+}
+
+fn _types_json(table, record): Str {
+    var sb = str_builder_new();
+    _types_write_record(sb, table, record);
+    return str_builder_build(sb);
+}
+
+# ── the types ──
+
+fn api_error_parse(text: Str): *ApiError { return _types_parse(API_ERROR_FIELDS, text); }
+fn api_error_json(e: *ApiError): Str { return _types_json(API_ERROR_FIELDS, e); }
+
+fn health_response_parse(text: Str): *HealthResponse { return _types_parse(HEALTH_RESPONSE_FIELDS, text); }
+fn health_response_json(h: *HealthResponse): Str { return _types_json(HEALTH_RESPONSE_FIELDS, h); }
+
+# PaginatedResponse<T>, for the item type named `item`: "Memory" or "KnowledgeEntry".
+fn _paginated_table(item): i64 {
+    return str_cstr(str_cat(str_cat(str_lit("items "), str_lit(item)), str_lit(PAGINATED_FIELDS)));
+}
+fn paginated_response_parse(item, text: Str): *PaginatedResponse {
+    return _types_parse(_paginated_table(item), text);
+}
+fn paginated_response_json(item, r: *PaginatedResponse): Str { return _types_json(_paginated_table(item), r); }
+
+# Rust gives this type no JSON form to write.
+fn pagination_query_parse(text: Str): *PaginationQuery { return _types_parse(PAGINATION_QUERY_FIELDS, text); }
+# The limit, within 1 to 1000. It is a u64: from 2^63 up it is below 0 here.
+fn pagination_safe_limit(q: *PaginationQuery): i64 {
+    if (q.limit == 0) { return 1; }
+    if ((q.limit < 0) || (q.limit > 1000)) { return 1000; }
+    return q.limit;
+}
+
+fn auth_user_parse(text: Str): *AuthUser { return _types_parse(AUTH_USER_FIELDS, text); }
+fn auth_user_json(u: *AuthUser): Str { return _types_json(AUTH_USER_FIELDS, u); }
+
+# A Permission is a (resource, action) pair, as src/permissions.cyr has it; (0, 0) when refused.
+fn permission_parse(text: Str): (Str, Str) {
+    var record = _types_parse(PERMISSION_FIELDS, text);
+    if (record == 0) { return (0, 0); }
+    return (load64(record), load64(record + 8));
+}
+fn permission_json(resource: Str, action: Str): Str {
+    var record: i64[2];
+    record[0] = resource;
+    record[1] = action;
+    return _types_json(PERMISSION_FIELDS, &record);
+}
+
+fn memory_parse(text: Str): *Memory { return _types_parse(MEMORY_FIELDS, text); }
+fn memory_json(m: *Memory): Str { return _types_json(MEMORY_FIELDS, m); }
+
+fn knowledge_entry_parse(text: Str): *KnowledgeEntry { return _types_parse(KNOWLEDGE_ENTRY_FIELDS, text); }
+fn knowledge_entry_json(k: *KnowledgeEntry): Str { return _types_json(KNOWLEDGE_ENTRY_FIELDS, k); }
+
+fn tls_config_parse(text: Str): *TlsConfig { return _types_parse(TLS_CONFIG_FIELDS, text); }
+fn tls_config_json(t: *TlsConfig): Str { return _types_json(TLS_CONFIG_FIELDS, t); }
+
+fn cors_config_parse(text: Str): *CorsConfig { return _types_parse(CORS_CONFIG_FIELDS, text); }
+fn cors_config_json(c: *CorsConfig): Str { return _types_json(CORS_CONFIG_FIELDS, c); }
+
+fn core_config_parse(text: Str): *CoreConfig { return _types_parse(CORE_CONFIG_FIELDS, text); }
+fn core_config_json(c: *CoreConfig): Str { return _types_json(CORE_CONFIG_FIELDS, c); }
+
+# ── the configuration ──
+
+# Every default: Rust's CoreConfig::default() and an empty document give the same.
+fn core_config_default(): *CoreConfig { return core_config_parse(str_lit("{}")); }
+
+# A TOML value as JSON that a field takes or refuses as serde takes or refuses the original. A date is
+# a map to serde: only `tls` and `cors` take it, as an empty one. No field takes a float, and JSON has
+# no inf or nan, so any float is 0.5.
+fn _config_as_json(v): i64 {
+    if (bayan_toml_v_datetime_kind(v) != 0) { return bayan_json_v_obj_new(); }
+    if (bayan_json_v_is_float(v) == true) { return bayan_json_v_float_new(0.5); }
+    var out = v;
+    var i = 0;
+    if (bayan_json_v_is_arr(v) == true) {
+        out = bayan_json_v_arr_new();
+        while (i < bayan_json_v_arr_len(v)) {
+            bayan_json_v_arr_push(out, _config_as_json(bayan_json_v_arr_get(v, i)));
+            i = i + 1;
+        }
+    }
+    if (bayan_json_v_is_obj(v) == true) {
+        out = bayan_json_v_obj_new();
+        while (i < bayan_json_v_obj_len(v)) {
+            bayan_json_v_obj_set(out, bayan_json_v_obj_key(v, i), _config_as_json(bayan_json_v_obj_val(v, i)));
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+# (the configuration, 0) from the text of a TOML file, or (0, what is wrong with it).
+fn core_config_from_toml(text: Str): (*CoreConfig, Str) {
+    # A byte order mark is skipped, as Rust skips it.
+    if (str_starts_with(text, str_lit("\xEF\xBB\xBF")) == 1) { text = str_sub(text, 3, str_len(text) - 3); }
+    var tree = bayan_toml_v_parse(text);
+    if (tree == 0) {
+        var why = str_cat(str_lit(bayan_toml_v_last_error()), str_lit(" at byte "));
+        return (0, str_cat(why, str_from_int(bayan_toml_v_last_error_pos())));
+    }
+    var doc = _config_as_json(tree);
+    var c: *CoreConfig = core_config_parse(bayan_json_v_build(doc));
+    if (c != 0) { return (c, 0); }
+    # The first setting that is refused on its own; if none is, one is there under both of its names.
+    var i = 0;
+    while (i < bayan_json_v_obj_len(doc)) {
+        var one = bayan_json_v_obj_new();
+        bayan_json_v_obj_set(one, bayan_json_v_obj_key(doc, i), bayan_json_v_obj_val(doc, i));
+        if (core_config_parse(bayan_json_v_build(one)) == 0) {
+            return (0, str_cat(str_lit("bad value for "), bayan_json_v_obj_key(doc, i)));
+        }
+        i = i + 1;
+    }
+    return (0, str_lit("a setting is given twice"));
+}
+
+fn _config_is_file(path: Str): i64 {
+    var st[144];
+    if (xstat(str_cstr(path), &st) != 0) { return 0; }
+    return (load32(&st + STAT_MODE) & 0xF000) == 0x8000;
+}
+
+# An environment variable, or 0 when it is unset or, as for Rust, not UTF-8.
+fn _config_env(name): Str {
+    var value = getenv(name);
+    if (value == 0) { return 0; }
+    if (unicode_utf8_valid(value, strlen(value)) == 0) { return 0; }
+    return str_lit(value);
+}
+
+# The file to read: `explicit` alone when it is given, else the first of the usual places that is one.
+fn core_config_path(explicit: Str): Str {
+    if (explicit != 0) {
+        if (_config_is_file(explicit) == 1) { return explicit; }
+        return 0;
+    }
+    var path = _config_env("SECUREYEOMAN_CONFIG");
+    if (path != 0) { if (_config_is_file(path) == 1) { return path; } }
+    path = str_lit("./secureyeoman.toml");
+    if (_config_is_file(path) == 1) { return path; }
+    path = str_lit("/etc/secureyeoman/config.toml");
+    if (_config_is_file(path) == 1) { return path; }
+    var home = _config_env("HOME");
+    if (home == 0) { return 0; }
+    # An empty HOME is the working directory, as Rust joins paths.
+    if (str_len(home) > 0) { home = str_cat(home, str_lit("/")); }
+    path = str_cat(home, str_lit(".secureyeoman/config.toml"));
+    if (_config_is_file(path) == 1) { return path; }
+    return 0;
+}
+
+# The port as Rust parses a u16: digits, after a `+` if any. -1 for anything else.
+fn _config_port(s: Str): i64 {
+    var p = str_data(s);
+    var end = p + str_len(s);
+    if ((p < end) && (load8(p) == '+')) { p = p + 1; }
+    if ((p == end) || (_skim_digits(p, end) != end)) { return 0 - 1; }
+    var n = 0;
+    while (p < end) {
+        n = n * 10 + load8(p) - '0';
+        if (n > 65535) { return 0 - 1; }
+        p = p + 1;
+    }
+    return n;
+}
+
+# Puts the environment on top of the configuration. PORT counts only without SECUREYEOMAN_PORT, even
+# when that one is no port; an empty DATABASE_URL counts as unset, an empty host or environment does not.
+fn core_config_apply_env(c: *CoreConfig): i64 {
+    var host = _config_env("SECUREYEOMAN_HOST");
+    if (host != 0) { c.host = host; }
+    var port = _config_env("SECUREYEOMAN_PORT");
+    if (port == 0) { port = _config_env("PORT"); }
+    if (port != 0) { if (_config_port(port) >= 0) { c.port = _config_port(port); } }
+    var url = _config_env("DATABASE_URL");
+    if (url != 0) { if (str_len(url) > 0) { c.database_url = url; } }
+    var environment = _config_env("SECUREYEOMAN_ENVIRONMENT");
+    if (environment != 0) { c.environment = environment; }
+    return 0;
+}
+
+# (the configuration, 0): defaults, then the file core_config_path finds, then the environment. (0, the
+# error) when there is a file and it cannot be read or used; no file is no error.
+fn core_config_load(explicit: Str): (*CoreConfig, Str) {
+    var path = core_config_path(explicit);
+    var text = str_lit("");
+    if (path != 0) {
+        var n = 0;
+        var buf = file_read_whole(str_cstr(path), &n);
+        if (n < 0) { return (0, str_cat(str_lit("config I/O error: os error "), str_from_int(0 - n))); }
+        # Rust reads the file as text, so other bytes are an error of the reading.
+        if (unicode_utf8_valid(buf, n) == 0) { return (0, str_lit("config I/O error: not UTF-8")); }
+        text = str_new(buf, n);
+    }
+    var c, why = core_config_from_toml(text);
+    if (c == 0) { return (0, str_cat(str_lit("config TOML parse error: "), why)); }
+    core_config_apply_env(c);
+    return (c, 0);
+}

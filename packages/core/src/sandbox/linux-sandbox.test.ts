@@ -1,15 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// ─── Mock fs and child_process ────────────────────────────────────────
-vi.mock('node:fs', () => ({
-  readFileSync: vi.fn().mockReturnValue('Linux version 6.1.0-generic #1'),
-  existsSync: vi.fn().mockReturnValue(false),
-}));
-
-vi.mock('node:child_process', () => ({
-  fork: vi.fn(),
-}));
-
 vi.mock('../logging/logger.js', () => ({
   getLogger: vi.fn().mockReturnValue({
     child: vi.fn().mockReturnValue({
@@ -33,16 +23,10 @@ vi.mock('../logging/logger.js', () => ({
 }));
 
 import { LinuxSandbox } from './linux-sandbox.js';
-import { existsSync, readFileSync } from 'node:fs';
-
-const mockExistsSync = vi.mocked(existsSync);
-const mockReadFileSync = vi.mocked(readFileSync);
 
 describe('LinuxSandbox', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockExistsSync.mockReturnValue(false);
-    mockReadFileSync.mockReturnValue('Linux version 6.1.0-generic #1' as any);
   });
 
   describe('isAvailable()', () => {
@@ -72,45 +56,6 @@ describe('LinuxSandbox', () => {
       const sandbox = new LinuxSandbox();
       const caps = sandbox.getCapabilities();
       expect(caps.rlimits).toBe(true);
-    });
-
-    it('detects landlock via /proc/sys/kernel/landlock_restrict_self', () => {
-      mockExistsSync.mockImplementation((p: any) => String(p).includes('landlock_restrict_self'));
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.landlock).toBe(true);
-    });
-
-    it('detects landlock via kernel version >= 5.13', () => {
-      mockExistsSync.mockReturnValue(false);
-      mockReadFileSync.mockReturnValue('Linux version 5.15.0-generic #1' as any);
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.landlock).toBe(true);
-    });
-
-    it('does NOT detect landlock on kernel < 5.13', () => {
-      mockExistsSync.mockReturnValue(false);
-      mockReadFileSync.mockReturnValue('Linux version 5.10.0-generic #1' as any);
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.landlock).toBe(false);
-    });
-
-    it('handles readFileSync throwing (no /proc)', () => {
-      mockExistsSync.mockReturnValue(false);
-      mockReadFileSync.mockImplementation(() => {
-        throw new Error('no /proc');
-      });
-      const sandbox = new LinuxSandbox();
-      expect(() => sandbox.getCapabilities()).not.toThrow();
-    });
-
-    it('detects user namespaces via /proc/self/ns/user', () => {
-      mockExistsSync.mockImplementation((p: any) => String(p).includes('/proc/self/ns/user'));
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.namespaces).toBe(true);
     });
   });
 
@@ -181,7 +126,13 @@ describe('LinuxSandbox', () => {
       const result = await sandbox.run(async () => 'hello world');
       expect(result.success).toBe(true);
       expect(result.result).toBe('hello world');
-      expect(result.violations).toEqual([]);
+    });
+
+    it('says in every result that nothing confined the task', async () => {
+      const result = await new LinuxSandbox().run(async () => 1);
+      expect(result.violations).toMatchObject([
+        { type: 'isolation', description: expect.stringContaining('without isolation') },
+      ]);
     });
 
     it('returns failure when function throws', async () => {
@@ -267,71 +218,6 @@ describe('LinuxSandbox', () => {
       expect(r1.result).toBe('one');
       expect(r2.success).toBe(true);
       expect(r2.result).toBe('two');
-    });
-  });
-
-  describe('getCapabilities() — Landlock unavailable fallback', () => {
-    it('returns landlock=false when both /proc file and kernel version check fail', () => {
-      mockExistsSync.mockReturnValue(false);
-      mockReadFileSync.mockImplementation(() => {
-        throw new Error('ENOENT');
-      });
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.landlock).toBe(false);
-      expect(caps.rlimits).toBe(true);
-    });
-
-    it('returns landlock=false for kernel version with major=5 minor<13', () => {
-      mockExistsSync.mockReturnValue(false);
-      mockReadFileSync.mockReturnValue('Linux version 5.4.0-generic #1' as any);
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.landlock).toBe(false);
-    });
-
-    it('returns landlock=true for kernel major > 5', () => {
-      mockExistsSync.mockReturnValue(false);
-      mockReadFileSync.mockReturnValue('Linux version 6.0.0-generic #1' as any);
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.landlock).toBe(true);
-    });
-
-    it('returns namespaces=false when /proc/self/ns/user does not exist', () => {
-      mockExistsSync.mockReturnValue(false);
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.namespaces).toBe(false);
-    });
-
-    it('returns seccomp=false (V1 does not detect seccomp)', () => {
-      const sandbox = new LinuxSandbox();
-      const caps = sandbox.getCapabilities();
-      expect(caps.seccomp).toBe(false);
-    });
-  });
-
-  describe('run() — Landlock enforcement mode', () => {
-    it('falls back to V1 when enforceLandlock is true but Landlock worker does not exist', async () => {
-      mockExistsSync.mockReturnValue(false);
-      const _sandbox = new LinuxSandbox({ enforceLandlock: true });
-      // Manually prime capabilities so landlock is detected
-      // Since existsSync returns false and readFileSync gives 6.1 kernel, landlock=true via version check
-      mockReadFileSync.mockReturnValue('Linux version 6.1.0-generic #1' as any);
-      // Reset capabilities cache by creating a fresh instance
-      const fresh = new LinuxSandbox({ enforceLandlock: true });
-      const result = await fresh.run(async () => 'fallback-works');
-      expect(result.success).toBe(true);
-      expect(result.result).toBe('fallback-works');
-    });
-
-    it('dispatches to V1 when enforceLandlock is false even if landlock is available', async () => {
-      mockExistsSync.mockImplementation((p: any) => String(p).includes('landlock_restrict_self'));
-      const sandbox = new LinuxSandbox({ enforceLandlock: false });
-      const result = await sandbox.run(async () => 'v1-path');
-      expect(result.success).toBe(true);
-      expect(result.result).toBe('v1-path');
     });
   });
 

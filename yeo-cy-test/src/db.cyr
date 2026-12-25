@@ -1,0 +1,111 @@
+# db.cyr — the probe's patra database: one handle per worker thread, one schema.
+
+# The name matters: a global called `DB_PATH` once collided with patra's exported enum constant of
+# that name and sent a store wild (FINDINGS). cyrius 6.3.24 made that an error.
+var g_dbpath = "yeo.patra";
+
+# Thread-local slot for this worker's handle; 0-15 are the application's (lib/thread_local.cyr).
+var TLS_DB = 15;
+
+# This thread's handle, opened on first use: patra's model is a connection per thread, so reads run
+# in parallel and last_insert_id / rows_affected are this worker's own. 0 only when the open fails.
+fn db(): i64 {
+    var h = thread_local_get(TLS_DB);
+    if (h == 0) {
+        h = patra_open(g_dbpath);
+        thread_local_set(TLS_DB, h);
+    }
+    return h;
+}
+
+# The one integer `sql` selects; -1 on a fault or when it selects none.
+fn db_int(d, sql): i64 {
+    var rs = patra_query(d, sql);
+    if (rs == 0) { return 0 - 1; }
+    var n = 0 - 1;
+    if (patra_result_count(rs) > 0) { n = patra_result_get_int(rs, 0, 0); }
+    patra_result_free(rs);
+    return n;
+}
+
+# Runs `sql` with its one '?' bound to `n`. PATRA_OK, or what went wrong.
+fn db_exec_int(d, sql, n): i64 {
+    var stmt = patra_prepare(d, sql);
+    if (stmt == 0) { return PATRA_ERR_SYNTAX; }
+    patra_bind_int(stmt, 0, n);
+    var rc = patra_exec_prepared(d, stmt);
+    patra_finalize(stmt);
+    return rc;
+}
+
+# Sets the counter to the newest note's id where it is behind that: in a new table, or after a version that did
+# not count has used the file. The notes are read first, as a server running already may add one in between.
+fn _note_ids_init(d): i64 {
+    var newest = db_int(d, "SELECT id FROM notes ORDER BY id DESC LIMIT 1");
+    if (newest < 0) { newest = 0; }
+    var last = db_int(d, "SELECT last FROM note_ids");
+    if (last < 0) { return db_exec_int(d, "INSERT INTO note_ids VALUES (?)", newest); }
+    if (last < newest) { return db_exec_int(d, "UPDATE note_ids SET last = ?", newest); }
+    return PATRA_OK;
+}
+
+# Creates the schema. Runs once on the main thread before any worker starts: patra_init makes the
+# global mutexes the workers share. CREATE TABLE on an existing table is refused and changes nothing.
+fn db_init(): i64 {
+    fl_init();
+    patra_init();
+    var h = patra_open(g_dbpath);
+    if (h == 0) { return 0; }
+    patra_exec(h, "CREATE TABLE notes (id INT AUTOINCREMENT, body TEXT, created INT)");
+    # The last id taken for a note, in its one row. patra's AUTOINCREMENT takes the highest id there is plus one,
+    # and so gives a deleted note's id to the next one (FINDINGS).
+    patra_exec(h, "CREATE TABLE note_ids (last INT)");
+    if (_note_ids_init(h) != PATRA_OK) { patra_close(h); return 0; }
+    g_ids_lock = mutex_new();
+    g_id_next = 0;
+    g_id_end = 0;
+    # sy-core's auth.revoked_tokens. `jti` is STR, which holds 255 bytes, because patra matches a WHERE on
+    # STR columns only.
+    patra_exec(h, "CREATE TABLE revoked_tokens (jti STR, user_id TEXT, revoked_at INT, expires_at INT)");
+    patra_close(h);
+    return 1;
+}
+
+# The ids this process may still give out: from g_id_next up to, not including, g_id_end.
+var g_ids_lock = 0;
+var g_id_next = 0;
+var g_id_end = 0;
+
+# An id that no note has had, or -1. They are taken from the table a hundred at a time, as the transaction for
+# that costs more syncs of the disk than storing a note does. A restart passes over those left.
+fn _new_note_id(d): i64 {
+    mutex_lock(g_ids_lock);
+    if (g_id_next == g_id_end) {
+        if (patra_begin(d) == PATRA_OK) {
+            var last = db_int(d, "SELECT last FROM note_ids");
+            var rc = PATRA_ERR_IO;
+            if (last >= 0) { rc = db_exec_int(d, "UPDATE note_ids SET last = ?", last + 100); }
+            if (rc != PATRA_OK) { patra_rollback(d); }
+            elif (patra_commit(d) == PATRA_OK) { g_id_next = last + 1; g_id_end = last + 101; }
+        }
+    }
+    var id = 0 - 1;
+    if (g_id_next < g_id_end) { id = g_id_next; g_id_next = id + 1; }
+    mutex_unlock(g_ids_lock);
+    return id;
+}
+
+# Stores a note. Its id, or -1.
+fn note_insert(d, body: Str, created): i64 {
+    var id = _new_note_id(d);
+    if (id < 0) { return 0 - 1; }
+    var stmt = patra_prepare(d, "INSERT INTO notes (id, body, created) VALUES (?, ?, ?)");
+    if (stmt == 0) { return 0 - 1; }
+    patra_bind_int(stmt, 0, id);
+    patra_bind_text(stmt, 1, str_data(body), str_len(body));
+    patra_bind_int(stmt, 2, created);
+    var rc = patra_exec_prepared(d, stmt);
+    patra_finalize(stmt);
+    if (rc != PATRA_OK) { return 0 - 1; }
+    return id;
+}

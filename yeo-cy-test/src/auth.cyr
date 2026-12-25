@@ -1,51 +1,26 @@
-# src/auth.cyr — SecureYeoman `auth` module (first bite: JWT sessions).
+# auth.cyr — sessions, the RBAC gate and the /api/v1/auth routes.
 #
-# The fourth sy-core module grown into the probe, and the defining SecureYeoman
-# capability. sy-core's auth is JWT + API keys + RBAC (+ OIDC/PKCE + WebAuthn). This
-# first bite is the core token mechanism: a login endpoint that ISSUES a signed
-# HS256 JWT, and a bearer-protected route that VERIFIES it.
+# Port of the core of crates/sy-core/src/auth/middleware.rs and routes/auth.rs, on src/jwt.cyr
+# (tokens), src/permissions.cyr (roles) and src/revocation.cyr (logout, single-use refresh).
+# Not ported: API keys, the user and role tables, OIDC / OAuth / SAML, WebAuthn, password reset and
+# break-glass. sy-core reads its one admin password from the environment; the probe instead checks two
+# built-in demo credentials, so that a role below admin can sign in too.
 #
-# CYRIUS TARGET / FINDING: the mapping named **bote** (it advertises "JWT HS256 +
-# PKCE + bearer"), but bote's JWT surface (src/jwt.cyr) is **verify-only** —
-# `jwt_verify_hs256`, no `jwt_create`/encode — because bote is an MCP *resource
-# server* that validates incoming bearer tokens, not an issuer/IdP. It also has no
-# thin "jwt-only" profile (you'd pull the ~93 KB MCP core for one function). So a
-# consumer that needs to ISSUE tokens (a login) builds it from primitives. That's
-# fine here: HS256 = HMAC-SHA256, which sigil already provides (this builds directly
-# on the crypto module), and base64url + JSON come from bayan. Filed as a bote gap
-# in FINDINGS (recommend a thin `bote-jwt` profile with issue + verify).
+# sandhi's router has no middleware, so a protected handler starts with auth_require(...), and a
+# handler without it is public. The public-route lists of middleware.rs have no counterpart here.
 #
-# The issued token is a standard RFC 7519 HS256 JWT, so it verifies under any
-# conforming implementation — cross-checked independently against Python's PyJWT/
-# HMAC in tests/verify.py (scenario 15), not just against our own verifier.
+# Request bodies are read as serde reads them into sy-core's structs, except that a list in place of the
+# object, a number past f64, a lone surrogate, text that is not UTF-8 and nesting deeper than 128 levels are
+# refused.
 #
-# Statelessness: the HMAC secret is generated once at init and read-only after, so
-# issuing/verifying use only per-call buffers — thread-safe, no lock.
-#
-# CREDENTIALS: Argon2id (RFC 9106) via sigil 3.12.0, at sy-core's exact parameters
-# (m=19456, t=2, p=1). This closes the probe's last plaintext-credential gap — and the
-# primitive exists because this probe filed the gap: sigil had no password KDF, and the
-# only path to Argon2id was escaping to OpenSSL's libcrypto through a soft-deprecated
-# `tls_dlsym` hatch, which would have broken sigil's "zero external crypto dependencies"
-# contract. sigil 3.12.0 (folded by cyrius 6.4.63) ships it natively instead.
-#
-# LOGIN ABUSE CONTROL: Argon2id's ~244 ms makes `/api/login` a request-amplification lever
-# (measured: 8 concurrent attempts pushed `GET /api/health` 6 ms -> 942 ms; ~40 wedged the
-# 4-worker pool). Two layers now bound it: a **per-IP token bucket** (5/min default,
-# `SY_LOGIN_BURST` / `SY_LOGIN_REFILL_MS`) that stops one source grinding indefinitely, and
-# a **concurrency cap** (2 of 4 workers) that bounds the pool even across many sources.
-# Both shed with 429 BEFORE any Argon2 work, so a rejected attempt is ~free. The per-IP half
-# only became possible when sandhi **1.9.0** added `sandhi_server_conn_peer_ip` (folded in
-# cyrius 6.4.64) — a gap this probe filed.
-#
-# LIMITATIONS (future bites): PKCE / OIDC / WebAuthn; no lockout/backoff on repeated
-# failures for a given SUBJECT (the bucket is keyed by source address only); an unknown
-# peer (ip==0, e.g. AGNOS) is NOT rate-limited — it fails open by design, since keying every
-# unknown peer to one bucket would let a single client lock out all others (see FINDINGS).
+# Login abuse control: Argon2id costs ~244 ms, so an unauthenticated POST could buy a lot of CPU. A
+# per-IP token bucket bounds one source over time and a concurrency cap bounds the pool; both answer
+# 429 before any hashing. An unknown peer address is not rate-limited, only capped: one shared bucket
+# would let a single client lock everyone else out (FINDINGS). sy-core's limits on its other routes, and the
+# Retry-After of its 429, are not ported.
 
-var g_jwt_secret     = 0;          # 32-byte HS256 HMAC secret (ephemeral)
-var g_jwt_secret_len = 32;
-var g_auth_key_path  = "yeo-auth.key"; # persisted 32-byte HS256 secret (0600, gitignored)
+var g_auth_key_path = "yeo-auth.key";  # the generated signing secret, sealed (src/tee.cyr), 0600
+var g_jwt: *JwtConfig = 0;             # set once by auth_init, read-only after
 
 # ── credentials: Argon2id-hashed, never plaintext ──
 #
@@ -69,7 +44,7 @@ var ARGON2_SALT = 16;   # salt bytes
 # admin / "changeme" → role=admin
 var g_admin_salt_hex = "a1a1a1a1a1a1a1a1b2b2b2b2b2b2b2b2";
 var g_admin_hash_hex = "076ded3c3681c3b7e0bb39087599b6e241dc2b5aaf5b2ee71cdd80d90862ae27";
-# user / "user1234" → role=user (exercises RBAC)
+# user / "user1234" → role=operator (exercises RBAC)
 var g_user_salt_hex  = "c3c3c3c3c3c3c3c3d4d4d4d4d4d4d4d4";
 var g_user_hash_hex  = "4037965ccc61ec820b310a42f5eb0153157abb1e72bf9d714a720f97e1d54f45";
 
@@ -79,11 +54,9 @@ var g_admin_hash = 0;
 var g_user_salt  = 0;
 var g_user_hash  = 0;
 
-# Per-thread Argon2 arena. Argon2id at m=19456 needs ~19 MiB of working memory; sigil's
-# allocating `argon2id` wrapper would call the non-thread-safe `fl_alloc` on every login,
-# and logins run on concurrent sandhi workers. So each worker allocates its arena ONCE
-# (first login on that thread) and reuses it via `argon2id_into`, which touches no
-# allocator. Slot 13: sigil owns 8, patra 0-4, this probe uses 14 (audit) / 15 (db).
+# Per-thread Argon2 arena. Argon2id at m=19456 needs ~19 MiB of working memory, so each worker
+# allocates it ONCE (first login on that thread) and reuses it via `argon2id_into`, which touches
+# no allocator; sigil's `argon2id` wrapper would map it anew on every login. db() has slot 15.
 var TLS_A2MEM = 13;
 
 fn _a2_mem(): i64 {
@@ -95,13 +68,36 @@ fn _a2_mem(): i64 {
     return m;
 }
 
-# Persistent HMAC secret: load if present, else generate + persist — so JWTs issued
-# before a restart still verify after. Reuses crypto_key_load/save (src/crypto.cyr).
+# The signing key: SECUREYEOMAN_JWT_SECRET when it is strong, else one generated on the first run
+# and kept, so sessions survive a restart. SECUREYEOMAN_JWT_SECRET_PREVIOUS keeps tokens from before
+# a rotation valid; a weak one is ignored. 0 when there is no key to sign with.
 fn auth_init(): i64 {
-    g_jwt_secret = alloc(32);
-    if (crypto_key_load(g_auth_key_path, g_jwt_secret, 32) == 0) {
-        random_bytes(g_jwt_secret, 32);
-        crypto_key_save(g_auth_key_path, g_jwt_secret, 32);
+    var key: Str = 0;
+    var env = getenv("SECUREYEOMAN_JWT_SECRET");
+    if (env != 0) {
+        key = str_from(env);
+        if (jwt_secret_is_strong(key) == 0) {
+            println("warning: SECUREYEOMAN_JWT_SECRET is too weak (need >= 32 bytes, not the dev placeholder); "
+              + "using the generated one");
+            key = 0;
+        }
+    }
+    if (key == 0) {
+        var raw = alloc(32);
+        if (crypto_server_key(g_auth_key_path, raw, 32) == 0) { return 0; }
+        key = str_new(raw, 32);
+    }
+    g_jwt = jwt_config_new(key);
+    var previous = getenv("SECUREYEOMAN_JWT_SECRET_PREVIOUS");
+    if (previous != 0) {
+        var old = str_from(previous);
+        if ((str_len(old) > 0) && (str_eq(old, key) == 0)) {
+            if (jwt_secret_is_strong(old) == 1) { g_jwt.previous_key = old; }
+            else {
+                println("warning: SECUREYEOMAN_JWT_SECRET_PREVIOUS is too weak (need >= 32 bytes and not the dev "
+                  + "placeholder); ignoring it, so tokens it signed are no longer accepted");
+            }
+        }
     }
     # Decode the credential salts/tags once (read-only after → no lock on the login path).
     g_admin_salt = alloc(ARGON2_SALT);
@@ -112,172 +108,9 @@ fn auth_init(): i64 {
     hex_decode_into(g_admin_hash_hex, strlen(g_admin_hash_hex), g_admin_hash);
     hex_decode_into(g_user_salt_hex,  strlen(g_user_salt_hex),  g_user_salt);
     hex_decode_into(g_user_hash_hex,  strlen(g_user_hash_hex),  g_user_hash);
+    revocation_init();
     _rl_init();
     return 1;
-}
-
-# ── small helpers ──
-
-# base64url-encode a buffer → Cyrius str (base64url_encode returns a cstr).
-fn _b64u(ptr, len): i64 { return str_from(base64url_encode(ptr, len)); }
-
-# Exact decoded byte length of a base64url (no-padding) string of `n` chars.
-fn _b64u_declen(n): i64 {
-    var full = (n / 4) * 3;
-    var rem = n % 4;
-    if (rem == 2) { return full + 1; }
-    if (rem == 3) { return full + 2; }
-    return full;
-}
-
-# base64url char → 6-bit value, or -1 if not a base64url char.
-fn _b64u_val(c): i64 {
-    if ((c >= 65) && (c <= 90))  { return c - 65; }   # A-Z → 0..25
-    if ((c >= 97) && (c <= 122)) { return c - 71; }   # a-z → 26..51
-    if ((c >= 48) && (c <= 57))  { return c + 4; }    # 0-9 → 52..61
-    if (c == 45) { return 62; }                       # '-'
-    if (c == 95) { return 63; }                       # '_'
-    return 0 - 1;
-}
-
-# Decode `elen` base64url (no-padding) chars from `enc` into an owned buffer of
-# _b64u_declen(elen) bytes (NUL-terminated). Returns 0 on an invalid char.
-# In-probe because bayan's base64url_decode did not round-trip its own encode here
-# (returned null on a valid no-pad string — see FINDINGS); bayan's ENCODE is fine.
-fn _b64u_decode(enc, elen): i64 {
-    var out_len = _b64u_declen(elen);
-    var out = alloc(out_len + 1);
-    var si = 0;
-    var di = 0;
-    while (si + 4 <= elen) {
-        var a = _b64u_val(load8(enc + si));
-        var b = _b64u_val(load8(enc + si + 1));
-        var c = _b64u_val(load8(enc + si + 2));
-        var d = _b64u_val(load8(enc + si + 3));
-        if ((a < 0) || (b < 0) || (c < 0) || (d < 0)) { return 0; }
-        store8(out + di,     ((a << 2) | (b >> 4)) & 255);
-        store8(out + di + 1, (((b & 15) << 4) | (c >> 2)) & 255);
-        store8(out + di + 2, (((c & 3) << 6) | d) & 255);
-        si = si + 4;
-        di = di + 3;
-    }
-    var rem = elen - si;
-    if (rem == 2) {
-        var a2 = _b64u_val(load8(enc + si));
-        var b2 = _b64u_val(load8(enc + si + 1));
-        if ((a2 < 0) || (b2 < 0)) { return 0; }
-        store8(out + di, ((a2 << 2) | (b2 >> 4)) & 255);
-    }
-    if (rem == 3) {
-        var a3 = _b64u_val(load8(enc + si));
-        var b3 = _b64u_val(load8(enc + si + 1));
-        var c3 = _b64u_val(load8(enc + si + 2));
-        if ((a3 < 0) || (b3 < 0) || (c3 < 0)) { return 0; }
-        store8(out + di,     ((a3 << 2) | (b3 >> 4)) & 255);
-        store8(out + di + 1, (((b3 & 15) << 4) | (c3 >> 2)) & 255);
-    }
-    store8(out + out_len, 0);
-    return out;
-}
-
-# Index of byte `ch` in cstr `s` at/after `start`, or -1.
-fn _find_byte(s, ch, start): i64 {
-    var i = start;
-    while (load8(s + i) != 0) {
-        if (load8(s + i) == ch) { return i; }
-        i = i + 1;
-    }
-    return 0 - 1;
-}
-
-# cstr `s` starts with cstr `prefix`?
-fn _starts_with(s, prefix): i64 {
-    var i = 0;
-    while (load8(prefix + i) != 0) {
-        if (load8(s + i) != load8(prefix + i)) { return 0; }
-        i = i + 1;
-    }
-    return 1;
-}
-
-# Constant-time equality of two NUL-terminated cstrs (length compared first — the
-# length of a base64url signature is not secret; the bytes are).
-fn _ct_cstr_eq(a, b): i64 {
-    var la = strlen(a);
-    if (la != strlen(b)) { return 0; }
-    var diff = 0;
-    var i = 0;
-    while (i < la) {
-        diff = diff | (load8(a + i) ^ load8(b + i));
-        i = i + 1;
-    }
-    return diff == 0;
-}
-
-# ── issue / verify ──
-
-# Issue an HS256 JWT for `sub`/`role` (cstrs) valid for `ttl` seconds → token str.
-# token = base64url(header) "." base64url(payload) "." base64url(HMAC-SHA256(signing_input)).
-fn auth_issue(sub, role, ttl): i64 {
-    var now = clock_epoch_secs();
-    var hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
-    var hb = _b64u(hdr, strlen(hdr));
-
-    var pj = json_v_obj_new();
-    json_v_obj_set(pj, str_lit("sub"),  json_v_str_new(str_from(sub)));
-    json_v_obj_set(pj, str_lit("role"), json_v_str_new(str_from(role)));
-    json_v_obj_set(pj, str_lit("iat"),  json_v_int_new(now));
-    json_v_obj_set(pj, str_lit("exp"),  json_v_int_new(now + ttl));
-    var pjs = json_v_build(pj);
-    var pb = _b64u(str_data(pjs), str_len(pjs));
-
-    # signing input = hb "." pb
-    var sib = str_builder_new();
-    str_builder_add(sib, hb);
-    str_builder_add_cstr(sib, ".");
-    str_builder_add(sib, pb);
-    var si = str_builder_build(sib);
-
-    var sig = alloc(32);
-    hmac_sha256(g_jwt_secret, g_jwt_secret_len, str_data(si), str_len(si), sig);
-    var sgb = _b64u(sig, 32);
-
-    var tb = str_builder_new();
-    str_builder_add(tb, si);
-    str_builder_add_cstr(tb, ".");
-    str_builder_add(tb, sgb);
-    return str_builder_build(tb);
-}
-
-# Verify a bearer token cstr: recompute the HS256 signature and constant-time compare,
-# then decode the payload and enforce `exp`. Returns the parsed payload json_v object
-# (the claims: sub/role/iat/exp) on success, else 0. Callers read claims from it.
-fn auth_verify_claims(token): i64 {
-    var d1 = _find_byte(token, 46, 0);        # first '.'
-    if (d1 <= 0) { return 0; }
-    var d2 = _find_byte(token, 46, d1 + 1);   # second '.'
-    if (d2 <= d1 + 1) { return 0; }
-
-    # signing input is token[0, d2) = header "." payload; recompute the HMAC.
-    var sig = alloc(32);
-    hmac_sha256(g_jwt_secret, g_jwt_secret_len, token, d2, sig);
-    if (_ct_cstr_eq(base64url_encode(sig, 32), token + d2 + 1) == 0) { return 0; }
-
-    # Signature OK — decode the payload segment and enforce exp.
-    var plen = d2 - d1 - 1;
-    var raw = _b64u_decode(token + d1 + 1, plen);
-    if (raw == 0) { return 0; }
-    var v = json_v_parse_buf(raw, _b64u_declen(plen));
-    if (v == 0) { return 0; }
-    if (json_v_int(json_v_obj_get(v, "exp")) <= clock_epoch_secs()) { return 0; }
-    return v;
-}
-
-# Convenience: the verified subject str, or 0. (Used by the unit invariant.)
-fn auth_verify_sub(token): i64 {
-    var v = auth_verify_claims(token);
-    if (v == 0) { return 0; }
-    return json_v_str(json_v_obj_get(v, "sub"));
 }
 
 # Password check: does `pw` (a str) hash to the stored Argon2id tag under `salt`?
@@ -287,29 +120,143 @@ fn auth_verify_sub(token): i64 {
 # Cost is deliberate: ~244 ms per call on this host (that is what makes offline cracking
 # expensive). Memory is NOT per-call — the ~19 MiB arena is per worker thread and reused
 # (RSS measured flat at ~80 MB across 5 or 80 logins). The cost that bites is CPU: it makes
-# /api/login a request-amplification lever, which `handle_login`'s admission control caps.
+# /api/v1/auth/login a request-amplification lever, which `handle_login`'s admission control caps.
 fn _auth_pw_ok(pw, salt, expected_tag): i64 {
     var tag = alloc(ARGON2_TAG);
     var rc = argon2id_into(_a2_mem(), str_data(pw), str_len(pw), salt, ARGON2_SALT,
-    ARGON2_T, ARGON2_M, ARGON2_P, tag, ARGON2_TAG);
+      ARGON2_T, ARGON2_M, ARGON2_P, tag, ARGON2_TAG);
     if (rc != SIGIL_ERR_NONE) { return 0; }
     return ct_eq_bytes_lens(tag, ARGON2_TAG, expected_tag, ARGON2_TAG);
 }
 
-# Role claim (str) equals a cstr?
-fn _role_is(role, want): i64 {
-    if (role == 0) { return 0; }
-    var n = strlen(want);
-    if (str_len(role) != n) { return 0; }
-    return memeq(str_data(role), want, n);
+# ── the gate ──
+
+struct AuthContext {
+    user_id: Str;
+    role: Str;
+    permissions;    # vec of Str; empty means "whatever the role holds"
+    jti: Str;
+    exp;
 }
 
-# ── handlers ──
+enum Rbac { RBAC_ALLOW = 0; RBAC_ROLE = 1; RBAC_SCOPE = 2; RBAC_UNMAPPED = 3; }
+
+# Routes any signed-in principal may use, whatever its role: they touch only its own account.
+fn auth_is_self_service(route: Str): i64 {
+    if (str_eq_cstr(route, "/api/v1/auth/me") == 1) { return 1; }
+    if (str_eq_cstr(route, "/api/v1/auth/logout") == 1) { return 1; }
+    if (str_eq_cstr(route, "/api/v1/users/me/notification-prefs") == 1) { return 1; }
+    return str_eq_cstr(route, "/api/v1/users/me/notification-prefs/{id}");
+}
+
+# May this principal use `method route`? (verdict, resource, action); the last two are 0 for an
+# unmapped route. The role must hold the permission, and a token that names its own permissions must
+# too: they narrow a role, never widen it. An unmapped route needs admin, and `*:*` of such a token.
+fn auth_decide(ctx: *AuthContext, method: Str, route: Str): (i64, Str, Str) {
+    if (auth_is_self_service(route) == 1) { return (RBAC_ALLOW, 0, 0); }
+    var scoped = vec_len(ctx.permissions) > 0;
+    var res, act = permission_resolve(method, route);
+    if (res == 0) {
+        if (str_eq_cstr(ctx.role, "admin") == 0) { return (RBAC_UNMAPPED, 0, 0); }
+        if (scoped == 1) {
+            if (permission_check_strings(ctx.permissions, str_lit("*"), str_lit("*")) == 0) {
+                return (RBAC_UNMAPPED, 0, 0);
+            }
+        }
+        return (RBAC_ALLOW, 0, 0);
+    }
+    if (permission_check(ctx.role, res, act) == 0) { return (RBAC_ROLE, res, act); }
+    if (scoped == 1) {
+        if (permission_check_strings(ctx.permissions, res, act) == 0) { return (RBAC_SCOPE, res, act); }
+    }
+    return (RBAC_ALLOW, res, act);
+}
+
+# The token of an `Authorization: Bearer <token>` header value, in `a`, or 0.
+fn auth_bearer_a(a, header): Str {
+    if (header == 0) { return 0; }
+    var h = str_from_a(a, header);
+    if (str_starts_with(h, str_lit("Bearer ")) == 0) { return 0; }
+    var token = str_trim_a(a, str_sub_a(a, h, 7, str_len(h) - 7));
+    if (str_len(token) == 0) { return 0; }
+    return token;
+}
+
+fn _refusal(code, msg): i64 {
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("error"), json_v_str_new(str_lit(msg)));
+    json_v_obj_set(o, str_lit("statusCode"), json_v_int_new(code));
+    return o;
+}
+
+# The principal behind a live, unrevoked access token, or 0 once a 401 / 503 has been sent.
+fn auth_authenticate(conn, buf, blen): *AuthContext {
+    var a = request_mem();
+    var token = auth_bearer_a(a, sandhi_server_find_header_a(a, buf, blen, "Authorization"));
+    var c: *TokenClaims = 0;
+    if (token != 0) { c = jwt_validate(g_jwt, token); }
+    if (c != 0) { if (str_eq_cstr(c.token_type, "access") == 0) { c = 0; } }
+    if (c == 0) {
+        resp_json(conn, "401 Unauthorized", _refusal(401, "Missing authentication credentials"));
+        return 0;
+    }
+    var revoked = token_is_revoked(db(), c.jti);
+    if (revoked < 0) {
+        resp_json(conn, "503 Service Unavailable", _refusal(503, "Token revocation status is unavailable"));
+        return 0;
+    }
+    if (revoked == 1) {
+        resp_json(conn, "401 Unauthorized", _refusal(401, "Token has been revoked"));
+        return 0;
+    }
+    var ctx: AuthContext = alloc(sizeof(AuthContext));
+    ctx.user_id = c.sub;
+    ctx.role = c.role;
+    ctx.permissions = c.permissions;
+    ctx.jti = c.jti;
+    ctx.exp = c.exp;
+    return ctx;
+}
+
+# Records a refusal in the audit chain.
+fn _audit_denial(ctx: *AuthContext, method, route, res: Str, act: Str): i64 {
+    var m = json_v_obj_new();
+    json_v_obj_set(m, str_lit("role"), json_v_str_new(ctx.role));
+    json_v_obj_set(m, str_lit("method"), json_v_str_new(str_lit(method)));
+    json_v_obj_set(m, str_lit("path"), json_v_str_new(str_lit(route)));
+    json_v_obj_set(m, str_lit("resource"), _str_or_null(res));
+    json_v_obj_set(m, str_lit("action"), _str_or_null(act));
+    var message = str_cat(str_cat(str_lit("RBAC denied "), str_lit(method)), str_cat(str_lit(" "), str_lit(route)));
+    return audit_event("permission_denied", "warn", message, ctx.user_id, m);
+}
+
+# Guards a handler: the principal when it may use `method route`, else 0 once the refusal (401, 403
+# or 503) has been sent. `route` is a sy-core route template, or the probe's own path for a route
+# sy-core does not have, which is then unmapped: admin only.
+fn auth_require(conn, buf, blen, method, route): *AuthContext {
+    var ctx: *AuthContext = auth_authenticate(conn, buf, blen);
+    if (ctx == 0) { return 0; }
+    var verdict, res, act = auth_decide(ctx, str_lit(method), str_lit(route));
+    if (verdict == RBAC_ALLOW) { return ctx; }
+    _audit_denial(ctx, method, route, res, act);
+    var o = 0;
+    if (verdict == RBAC_UNMAPPED) {
+        o = _refusal(403, "Access denied — unmapped route requires admin");
+    } else {
+        if (verdict == RBAC_ROLE) { o = _refusal(403, "Insufficient permissions"); }
+        else { o = _refusal(403, "Outside token permission scope"); }
+        json_v_obj_set(o, str_lit("resource"), json_v_str_new(res));
+        json_v_obj_set(o, str_lit("action"), json_v_str_new(act));
+        if (verdict == RBAC_ROLE) { json_v_obj_set(o, str_lit("role"), json_v_str_new(ctx.role)); }
+    }
+    resp_json(conn, "403 Forbidden", o);
+    return 0;
+}
 
 # ── login admission control ──
 #
 # Argon2id is deliberately expensive (~244 ms of CPU per attempt), which makes an
-# unauthenticated POST /api/login a request-amplification lever: a few hundred bytes buys
+# unauthenticated POST /api/v1/auth/login a request-amplification lever: a few hundred bytes buys
 # a quarter-second of a worker. The pool is 4 workers, so 8 concurrent attempts starved
 # real traffic — a measured `GET /api/health` went **6 ms → 942 ms**, and ~40 concurrent
 # attempts wedged the server outright. Making passwords costly to crack made the endpoint
@@ -332,7 +279,8 @@ var g_login_inflight = 0;
 #
 # 5 attempts per minute per IP, burst 5. Costly-to-crack passwords must not become a
 # cheap way to burn the server: the concurrency cap stops a burst from starving the pool,
-# and this stops one source from grinding it indefinitely.
+# and this stops one source from grinding it indefinitely. All of 127.0.0.0/8 is one source:
+# a local program may send from any address in it.
 #
 # Fixed-size table, so the limiter itself can't be turned into a memory-exhaustion vector
 # by spraying source addresses (the classic own-goal in naive per-IP maps). On overflow the
@@ -340,7 +288,8 @@ var g_login_inflight = 0;
 # while a sustained single-source attacker (the case that matters) stays pinned in the
 # table and stays limited.
 #
-# Tokens are scaled by 1000 (milli-tokens) — integer math only, no floats.
+# The budget is kept as time: an attempt costs LOGIN_RL_REFILL_MS of it, and every ms gives one back. So nothing
+# is divided, and no attempt, however soon after the last, loses or gains a part of a token to rounding.
 #
 # FAIL OPEN on an unknown peer: sandhi reports ip==0 when the address is unavailable
 # (AGNOS has no BSD getpeername — its contract says 0 means "unknown", never a real peer).
@@ -353,9 +302,9 @@ var g_login_inflight = 0;
 # otherwise rate-limit itself — the honest fix is a configurable limit, not a weak default.
 # Scenario 21 restarts the server with a deliberately tiny burst to prove the limiter.
 var LOGIN_RL_SLOTS     = 64;      # tracked source IPs (fixed — bounded memory)
-var LOGIN_RL_BURST     = 5;       # max tokens (SY_LOGIN_BURST)
-var LOGIN_RL_REFILL_MS = 12000;   # 1 token per 12s -> 5/min sustained (SY_LOGIN_REFILL_MS)
-var LOGIN_RL_ENTRY     = 24;      # ip(8) | milli_tokens(8) | last_ms(8)
+var LOGIN_RL_BURST     = 5;       # attempts in a full budget (SY_LOGIN_BURST)
+var LOGIN_RL_REFILL_MS = 12000;   # one attempt per 12 s, 5 a minute (SY_LOGIN_REFILL_MS)
+var LOGIN_RL_ENTRY     = 24;      # ip(8) | budget, ms(8) | last seen, ms(8)
 var g_rl_table = 0;
 var g_rl_lock  = 0;
 
@@ -376,11 +325,12 @@ fn _rl_init(): i64 {
     return 0;
 }
 
-# Consume one token for `ip`. Returns 1 = allow, 0 = rate-limited.
+# Takes one attempt from the budget of `ip`: 1, or 0 when it is spent.
 # Serialized by g_rl_lock: the table is shared across sandhi workers, and the critical
 # section is a few microseconds against Argon2id's ~244 ms — contention is irrelevant.
 fn _rl_allow(ip): i64 {
     if (ip == 0) { return 1; }              # unknown peer -> fail open (see above)
+    if ((ip & 255) == 127) { ip = 127; }    # the first byte is the lowest
     mutex_lock(g_rl_lock);
     var now = clock_now_ms();
 
@@ -394,148 +344,310 @@ fn _rl_allow(ip): i64 {
         var eip = load64(e);
         if (eip == ip) { slot = i; i = LOGIN_RL_SLOTS; }
         else {
-            if (eip == 0) {
-                if (oldest > 0) { victim = i; oldest = 0; }   # prefer a free slot
-            } else {
-                var last = load64(e + 16);
-                if (last < oldest) { oldest = last; victim = i; }
-            }
+            var last = load64(e + 16);                       # 0 in a free slot, so that one goes first
+            if (last < oldest) { oldest = last; victim = i; }
             i = i + 1;
         }
     }
 
-    var e = 0;
-    if (slot < 0) {
-        # New source: claim the victim slot with a full bucket.
-        e = g_rl_table + victim * LOGIN_RL_ENTRY;
-        store64(e, ip);
-        store64(e + 8, LOGIN_RL_BURST * 1000);
-        store64(e + 16, now);
-    } else {
-        e = g_rl_table + slot * LOGIN_RL_ENTRY;
-        # Refill for elapsed time, capped at the burst ceiling.
-        var elapsed = now - load64(e + 16);
-        if (elapsed < 0) { elapsed = 0; }        # clock went backwards -> no free tokens
-        var toks = load64(e + 8) + (elapsed * 1000) / LOGIN_RL_REFILL_MS;
-        if (toks > (LOGIN_RL_BURST * 1000)) { toks = LOGIN_RL_BURST * 1000; }
-        store64(e + 8, toks);
-        store64(e + 16, now);
+    # A new source takes the victim's slot with a full budget.
+    var full = LOGIN_RL_BURST * LOGIN_RL_REFILL_MS;
+    var budget = full;
+    if (slot >= 0) {
+        victim = slot;
+        var before = g_rl_table + slot * LOGIN_RL_ENTRY;
+        budget = load64(before + 8);
+        # Nothing is given back when the clock went backwards.
+        if (now > load64(before + 16)) { budget = budget + now - load64(before + 16); }
+        if (budget > full) { budget = full; }
     }
+    var allowed = 0;
+    if (budget >= LOGIN_RL_REFILL_MS) { allowed = 1; budget = budget - LOGIN_RL_REFILL_MS; }
 
-    var have = load64(e + 8);
-    if (have < 1000) {
-        mutex_unlock(g_rl_lock);
-        return 0;                               # limited
-    }
-    store64(e + 8, have - 1000);
+    var entry = g_rl_table + victim * LOGIN_RL_ENTRY;
+    store64(entry, ip);
+    store64(entry + 8, budget);
+    store64(entry + 16, now);
     mutex_unlock(g_rl_lock);
-    return 1;
+    return allowed;
 }
 
-# POST /api/login {"password":"..."} → {token, token_type, expires_in}, 401, or 429.
-# Admission control wraps the real handler so there is exactly one decrement path.
-fn handle_login(ctx, conn, buf, blen, params): i64 {
-    # 1. Per-IP budget FIRST — cheapest check, and it sheds a sustained attacker before
-    #    they can occupy an in-flight slot at all. (sandhi 1.9.0 peer address.)
-    if (_rl_allow(sandhi_server_conn_peer_ip(conn)) == 0) {
-        return resp_json_err(conn, "429 Too Many Requests", "too many sign-in attempts from this address");
+# Takes a sign-in attempt from this peer's budget: 1, or 0 once a 429 has been sent.
+fn _within_login_limit(conn): i64 {
+    if (_rl_allow(sandhi_server_conn_peer_ip(conn)) == 1) { return 1; }
+    resp_json_err(conn, "429 Too Many Requests", "too many sign-in attempts from this address");
+    return 0;
+}
+
+# ── routes ──
+
+# "Remember me" keeps access tokens short-lived and extends only the refresh token.
+var REMEMBER_ME_ACCESS_SECS = 3600;
+var REMEMBER_ME_REFRESH_SECS = 2592000;   # 30 days
+
+const AUTH_BODY_MAX = 16384;      # middleware/body_limit.rs: 16 KB on /api/v1/auth
+
+# The request body's JSON in the request's memory, or 0. Repeated names are kept: they matter only for the
+# fields a route reads, and _field sees to those.
+fn _json_body(buf, blen): i64 {
+    var p = req_body_ptr(buf, blen);
+    var n = req_body_len(buf, blen);
+    if ((p == 0) || (n <= 0)) { return 0; }
+    var state = alloc_via(request_mem(), bayan_json_parse_state_size());
+    return bayan_json_v_parse_opts_a(request_mem(), state, p, n, JSON_OPT_KEEP_DUPLICATES, 0);
+}
+
+# 1 when the body is within the auth routes' limit, 0 once a 413 has been sent.
+fn _within_body_limit(conn, buf, blen): i64 {
+    var n = req_body_len(buf, blen);
+    if (n <= AUTH_BODY_MAX) { return 1; }
+    var o = _refusal(413, "Payload too large");
+    json_v_obj_set(o, str_lit("maxBytes"), json_v_int_new(AUTH_BODY_MAX));
+    json_v_obj_set(o, str_lit("receivedBytes"), json_v_int_new(n));
+    resp_json(conn, "413 Payload Too Large", o);
+    return 0;
+}
+
+# Is the body declared as application/json, or application/<x>+json? axum's rule, but for malformed types and
+# parameters, which axum refuses. It keeps other sites' pages out: the types a browser sends across origins
+# without asking first are none of these.
+fn _is_json_request(buf, blen): i64 {
+    var a = request_mem();
+    var header = sandhi_server_find_header_a(a, buf, blen, "Content-Type");
+    if (header == 0) { return 0; }
+    var s = str_from_a(a, header);
+    var end = str_index_of(s, ';');
+    if (end < 0) { end = str_len(s); }
+    s = str_trim_a(a, str_sub_a(a, s, 0, end));
+    var lower = str_builder_new_a(a);
+    var i = 0;
+    while (i < str_len(s)) {
+        var c = load8(str_data(s) + i);
+        if ((c >= 'A') && (c <= 'Z')) { c = c + 32; }
+        str_builder_putc_a(a, lower, c);
+        i = i + 1;
     }
-    # 2. Global concurrency cap — bounds how much of the worker pool Argon2id can hold at
-    #    once, including across many distinct sources.
-    var n = atomic_fetch_add(&g_login_inflight, 1);
-    if (n >= LOGIN_MAX_INFLIGHT) {
-        atomic_fetch_add(&g_login_inflight, 0 - 1);
-        return resp_json_err(conn, "429 Too Many Requests", "too many concurrent sign-in attempts");
+    s = str_builder_build_a(a, lower);
+    if (str_eq_cstr(s, "application/json") == 1) { return 1; }
+    return (str_starts_with(s, str_lit("application/")) == 1) && (str_ends_with(s, str_lit("+json")) == 1);
+}
+
+# The JSON object an API route requires, or 0 once a 415, 400 or 422 has been sent.
+fn _json_request(conn, buf, blen): i64 {
+    if (_is_json_request(buf, blen) == 0) {
+        resp_json_err(conn, "415 Unsupported Media Type", "Expected request with `Content-Type: application/json`");
+        return 0;
     }
-    var rc = _handle_login_inner(ctx, conn, buf, blen, params);
+    var v = _json_body(buf, blen);
+    if (v == 0) { resp_json_err(conn, "400 Bad Request", "invalid JSON body"); return 0; }
+    if (bayan_json_v_is_obj(v) == false) {
+        resp_json_err(conn, "422 Unprocessable Entity", "the JSON body must be an object");
+        return 0;
+    }
+    return v;
+}
+
+# A field under its name or its alias (0 for none), or 0. serde refuses one given twice, under either: that
+# reads as a list, which no field takes.
+fn _field(o, name, alias): i64 {
+    var v = bayan_json_v_obj_get_by_cstr(o, name);
+    var given = bayan_json_v_obj_count_by_cstr(o, name);
+    if (alias != 0) {
+        if (v == 0) { v = bayan_json_v_obj_get_by_cstr(o, alias); }
+        given = given + bayan_json_v_obj_count_by_cstr(o, alias);
+    }
+    if (given > 1) { return json_v_arr_new(); }
+    return v;
+}
+
+fn _strs_json(v): i64 {
+    var arr = json_v_arr_new();
+    var i = 0;
+    while (i < vec_len(v)) { json_v_arr_push(arr, json_v_str_new(vec_get(v, i))); i = i + 1; }
+    return arr;
+}
+
+fn _send_session(conn, cfg: *JwtConfig, sub: Str, role: Str, permissions): i64 {
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("accessToken"), json_v_str_new(jwt_issue_access(cfg, sub, role, permissions)));
+    json_v_obj_set(o, str_lit("refreshToken"), json_v_str_new(jwt_issue_refresh(cfg, sub, role)));
+    json_v_obj_set(o, str_lit("expiresIn"), json_v_int_new(cfg.access_secs));
+    json_v_obj_set(o, str_lit("tokenType"), json_v_str_new(str_lit("Bearer")));
+    return resp_json(conn, "200 OK", o);
+}
+
+enum SignIn { SIGN_IN_NONE = 0; SIGN_IN_ADMIN = 1; SIGN_IN_USER = 2; SIGN_IN_BUSY = 3; }
+
+# Whose password `pw` is. BUSY, without looking, when as many are being hashed as may be.
+fn _sign_in(pw: Str): i64 {
+    var who = SIGN_IN_BUSY;
+    if (atomic_fetch_add(&g_login_inflight, 1) < LOGIN_MAX_INFLIGHT) {
+        who = SIGN_IN_NONE;
+        if (_auth_pw_ok(pw, g_admin_salt, g_admin_hash) == 1) { who = SIGN_IN_ADMIN; }
+        elif (_auth_pw_ok(pw, g_user_salt, g_user_hash) == 1) { who = SIGN_IN_USER; }
+    }
     atomic_fetch_add(&g_login_inflight, 0 - 1);
-    return rc;
+    return who;
 }
 
-fn _handle_login_inner(ctx, conn, buf, blen, params): i64 {
-    var bptr = req_body_ptr(buf, blen);
-    var bln = req_body_len(buf, blen);
-    if (bptr == 0 || bln <= 0) { return resp_json_err(conn, "400 Bad Request", "missing request body"); }
-    var v = json_v_parse_buf(bptr, bln);
-    if (v == 0) { return resp_json_err(conn, "400 Bad Request", "invalid JSON"); }
-    var pw = json_v_str(json_v_obj_get(v, "password"));
-    if (pw == 0) { return resp_json_err(conn, "400 Bad Request", "missing string field 'password'"); }
-
-    # Map the credential to a (subject, role) by Argon2id-verifying against the stored
-    # salted tags. Two demo credentials exercise RBAC.
-    var sub = 0;
-    var role = 0;
-    if (_auth_pw_ok(pw, g_admin_salt, g_admin_hash) == 1) {
-        sub = "admin"; role = "admin";
-    } else {
-        if (_auth_pw_ok(pw, g_user_salt, g_user_hash) == 1) {
-            sub = "user"; role = "user";
-        } else {
-            return resp_json_err(conn, "401 Unauthorized", "invalid credentials");
+# POST /api/v1/auth/login {"password", "rememberMe"?} → a session, 400, 401 or 429.
+fn handle_login(ctx, conn, buf, blen, params): i64 {
+    if (_within_login_limit(conn) == 0) { return 0; }
+    if (_within_body_limit(conn, buf, blen) == 0) { return 0; }
+    var v = _json_request(conn, buf, blen);
+    if (v == 0) { return 0; }
+    var pw = bayan_json_v_str(_field(v, "password", 0));
+    if (pw == 0) { return resp_json_err(conn, "422 Unprocessable Entity", "missing string field 'password'"); }
+    var remember = _field(v, "rememberMe", "remember_me");
+    if (remember != 0) {
+        if (bayan_json_v_is_bool(remember) == false) {
+            return resp_json_err(conn, "422 Unprocessable Entity", "'rememberMe' must be a boolean");
         }
     }
+    if (str_len(pw) < 8) { return resp_json_err(conn, "400 Bad Request", "Password must be at least 8 characters"); }
 
-    var ttl = 3600;
-    var o = json_v_obj_new();
-    json_v_obj_set(o, str_lit("token"),      json_v_str_new(auth_issue(sub, role, ttl)));
-    json_v_obj_set(o, str_lit("token_type"), json_v_str_new(str_lit("Bearer")));
-    json_v_obj_set(o, str_lit("expires_in"), json_v_int_new(ttl));
-    return resp_json(conn, "200 OK", o);
+    var who = _sign_in(pw);
+    if (who == SIGN_IN_BUSY) {
+        return resp_json_err(conn, "429 Too Many Requests", "too many concurrent sign-in attempts");
+    }
+    if (who == SIGN_IN_NONE) {
+        audit_event("auth_failure", "warn", str_lit("Invalid admin password"), 0, audit_peer(conn));
+        return resp_json_err(conn, "401 Unauthorized", "Invalid credentials");
+    }
+    var sub = str_lit("user");                       # the demo operator
+    var role = str_lit("operator");
+    var message = str_lit("User login");
+    var permissions = vec_new();
+    if (who == SIGN_IN_ADMIN) {
+        sub = str_lit("admin");
+        role = str_lit("admin");
+        message = str_lit("Admin login");
+        vec_push(permissions, str_lit("*:*"));
+    }
+    var where = audit_peer(conn);
+    json_v_obj_set(where, str_lit("rememberMe"), json_v_bool_new(bayan_json_v_bool(remember)));
+    audit_event("auth_success", "info", message, sub, where);
+    if (bayan_json_v_bool(remember) == 0) { return _send_session(conn, g_jwt, sub, role, permissions); }
+    var cfg: *JwtConfig = jwt_config_new(g_jwt.key);
+    cfg.access_secs = REMEMBER_ME_ACCESS_SECS;
+    cfg.refresh_secs = REMEMBER_ME_REFRESH_SECS;
+    return _send_session(conn, cfg, sub, role, permissions);
 }
 
-# Extract the Bearer token cstr from the request, or 0 if absent/malformed.
-fn _bearer_token(buf, blen): i64 {
-    var authz = sandhi_server_find_header(buf, blen, "Authorization");
-    if (authz == 0) { return 0; }
-    if (_starts_with(authz, "Bearer ") == 0) { return 0; }
-    return authz + 7;
-}
-
-# Request-guard used by protected resource handlers (e.g. note mutations in main.cyr):
-# verify the request's Bearer token and return its claims obj (sub/role/…), or 0 when
-# the token is absent, malformed, invalid, or expired. On 0 the caller replies 401.
-# (Guards the null token — auth_verify_claims walks the cstr and must not see 0.)
-fn auth_req_claims(buf, blen): i64 {
-    var tok = _bearer_token(buf, blen);
-    if (tok == 0) { return 0; }
-    return auth_verify_claims(tok);
-}
-
-# The verified `role` claim (str) for the request, or 0 if unauthenticated. Lets a
-# handler apply RBAC (e.g. `_role_is(auth_req_role(...), "admin")`) without re-parsing.
-fn auth_req_role(buf, blen): i64 {
-    var v = auth_req_claims(buf, blen);
+# POST /api/v1/auth/refresh {"refreshToken"} → a new pair. Public, as the access token has usually
+# expired, so it shares the sign-in limit. A refresh token works once: a replayed, stolen or logged-out
+# one is refused.
+fn handle_refresh(ctx, conn, buf, blen, params): i64 {
+    if (_within_login_limit(conn) == 0) { return 0; }
+    if (_within_body_limit(conn, buf, blen) == 0) { return 0; }
+    var v = _json_request(conn, buf, blen);
     if (v == 0) { return 0; }
-    return json_v_str(json_v_obj_get(v, "role"));
+    var token = bayan_json_v_str(_field(v, "refreshToken", "refresh_token"));
+    if (token == 0) { return resp_json_err(conn, "422 Unprocessable Entity", "missing string field 'refreshToken'"); }
+    var c: *TokenClaims = jwt_validate(g_jwt, token);
+    if (c != 0) { if (str_eq_cstr(c.token_type, "refresh") == 0) { c = 0; } }
+    if (c == 0) { return resp_json_err(conn, "401 Unauthorized", "Invalid refresh token"); }
+    if (token_consume(db(), c.jti, c.sub, c.exp) == 0) {
+        return resp_json_err(conn, "401 Unauthorized", "Refresh token has been revoked");
+    }
+    return _send_session(conn, g_jwt, c.sub, c.role, c.permissions);
 }
 
-# GET /api/me — requires `Authorization: Bearer <token>`. Returns {sub, role,
-# authenticated} on a valid, unexpired token, else 401. The authentication demonstrator.
+# POST /api/v1/auth/logout {"refreshToken"?} → 204. Ends the presenting access token, and the
+# caller's own refresh token when given. A missing or malformed body never blocks a logout.
+fn handle_logout(ctx, conn, buf, blen, params): i64 {
+    if (_within_body_limit(conn, buf, blen) == 0) { return 0; }
+    var auth: *AuthContext = auth_require(conn, buf, blen, "POST", "/api/v1/auth/logout");
+    if (auth == 0) { return 0; }
+    var saved = token_revoke(db(), auth.jti, auth.user_id, auth.exp);
+    var body = 0;
+    if (_is_json_request(buf, blen) == 1) { body = _json_body(buf, blen); }
+    var token = bayan_json_v_str(_field(body, "refreshToken", "refresh_token"));
+    if (token != 0) {
+        var c: *TokenClaims = jwt_validate(g_jwt, token);
+        if (c != 0) {
+            if ((str_eq_cstr(c.token_type, "refresh") == 1) && (str_eq(c.sub, auth.user_id) == 1)) {
+                if (token_revoke(db(), c.jti, c.sub, c.exp) == 0) { saved = 0; }
+            }
+        }
+    }
+    audit_event("auth_success", "info", str_lit("User logout"), auth.user_id, 0);
+    if (saved == 0) {
+        return resp_json_err(conn, "503 Service Unavailable", "Logout failed: the revocation could not be saved");
+    }
+    return sandhi_server_send_status_c(conn, 204, "No Content");
+}
+
+# GET /api/v1/auth/me → {userId, role, permissions, authMethod}.
 fn handle_me(ctx, conn, buf, blen, params): i64 {
-    var tok = _bearer_token(buf, blen);
-    if (tok == 0) { return resp_json_err(conn, "401 Unauthorized", "missing or malformed Authorization header"); }
-    var v = auth_verify_claims(tok);
-    if (v == 0) { return resp_json_err(conn, "401 Unauthorized", "invalid or expired token"); }
+    var auth: *AuthContext = auth_require(conn, buf, blen, "GET", "/api/v1/auth/me");
+    if (auth == 0) { return 0; }
     var o = json_v_obj_new();
-    json_v_obj_set(o, str_lit("sub"),           json_v_str_new(json_v_str(json_v_obj_get(v, "sub"))));
-    json_v_obj_set(o, str_lit("role"),          json_v_str_new(json_v_str(json_v_obj_get(v, "role"))));
-    json_v_obj_set(o, str_lit("authenticated"), json_v_bool_new(1));
+    json_v_obj_set(o, str_lit("userId"), json_v_str_new(auth.user_id));
+    json_v_obj_set(o, str_lit("role"), json_v_str_new(auth.role));
+    json_v_obj_set(o, str_lit("permissions"), _strs_json(auth.permissions));
+    json_v_obj_set(o, str_lit("authMethod"), json_v_str_new(str_lit("Jwt")));
     return resp_json(conn, "200 OK", o);
 }
 
-# GET /api/admin — RBAC-gated: requires a valid token whose `role` claim is "admin".
-# 401 (unauthenticated: no/invalid token) vs 403 (authenticated but wrong role) are
-# distinguished — the authentication/authorization split.
+fn _verify_refused(conn, status, msg): i64 {
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("valid"), json_v_bool_new(0));
+    json_v_obj_set(o, str_lit("error"), json_v_str_new(str_lit(msg)));
+    return resp_json(conn, status, o);
+}
+
+# POST /api/v1/auth/verify {"token", "resource"?, "action"?} → what a live access token carries, and
+# with both of the others, `authorized`: whether its principal holds that permission. For admins and
+# the service role (auth:verify).
+fn handle_verify(ctx, conn, buf, blen, params): i64 {
+    if (_within_body_limit(conn, buf, blen) == 0) { return 0; }
+    if (auth_require(conn, buf, blen, "POST", "/api/v1/auth/verify") == 0) { return 0; }
+    var v = _json_request(conn, buf, blen);
+    if (v == 0) { return 0; }
+    var token = bayan_json_v_str(_field(v, "token", 0));
+    if (token == 0) { return resp_json_err(conn, "422 Unprocessable Entity", "missing string field 'token'"); }
+    if ((json_opt_str(v, "resource") & json_opt_str(v, "action")) == 0) {
+        return resp_json_err(conn, "422 Unprocessable Entity", "'resource' and 'action' must be strings");
+    }
+    var c: *TokenClaims = jwt_validate(g_jwt, token);
+    if (c == 0) { return _verify_refused(conn, "401 Unauthorized", "Invalid or expired token"); }
+    if (str_eq_cstr(c.token_type, "access") == 0) {
+        return _verify_refused(conn, "401 Unauthorized", "Not an access token");
+    }
+    var revoked = token_is_revoked(db(), c.jti);
+    if (revoked < 0) {
+        return _verify_refused(conn, "503 Service Unavailable", "Token revocation status is unavailable");
+    }
+    if (revoked == 1) { return _verify_refused(conn, "401 Unauthorized", "Token has been revoked"); }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("valid"), json_v_bool_new(1));
+    json_v_obj_set(o, str_lit("sub"), json_v_str_new(c.sub));
+    json_v_obj_set(o, str_lit("userId"), json_v_str_new(c.sub));
+    json_v_obj_set(o, str_lit("role"), json_v_str_new(c.role));
+    json_v_obj_set(o, str_lit("permissions"), _strs_json(c.permissions));
+    json_v_obj_set(o, str_lit("tokenType"), json_v_str_new(c.token_type));
+    json_v_obj_set(o, str_lit("exp"), json_v_int_new(c.exp));
+    json_v_obj_set(o, str_lit("iat"), json_v_int_new(c.iat));
+    json_v_obj_set(o, str_lit("jti"), json_v_str_new(c.jti));
+    var resource = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(v, "resource"));
+    var action = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(v, "action"));
+    if ((resource != 0) && (action != 0)) {
+        var held = permission_check(c.role, resource, action);
+        if ((held == 1) && (vec_len(c.permissions) > 0)) {
+            held = permission_check_strings(c.permissions, resource, action);
+        }
+        json_v_obj_set(o, str_lit("authorized"), json_v_bool_new(held));
+    }
+    return resp_json(conn, "200 OK", o);
+}
+
+# GET /api/admin — the probe's own route, unknown to sy-core's tables: admin only.
 fn handle_admin(ctx, conn, buf, blen, params): i64 {
-    var tok = _bearer_token(buf, blen);
-    if (tok == 0) { return resp_json_err(conn, "401 Unauthorized", "missing or malformed Authorization header"); }
-    var v = auth_verify_claims(tok);
-    if (v == 0) { return resp_json_err(conn, "401 Unauthorized", "invalid or expired token"); }
-    var role = json_v_str(json_v_obj_get(v, "role"));
-    if (_role_is(role, "admin") == 0) { return resp_json_err(conn, "403 Forbidden", "requires admin role"); }
+    var auth: *AuthContext = auth_require(conn, buf, blen, "GET", "/api/admin");
+    if (auth == 0) { return 0; }
     var o = json_v_obj_new();
     json_v_obj_set(o, str_lit("authorized"), json_v_bool_new(1));
-    json_v_obj_set(o, str_lit("role"),       json_v_str_new(role));
-    json_v_obj_set(o, str_lit("message"),    json_v_str_new(str_lit("admin access granted")));
+    json_v_obj_set(o, str_lit("role"), json_v_str_new(auth.role));
     return resp_json(conn, "200 OK", o);
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import Fastify from 'fastify';
+import { actingPersonality } from '../ai/mcp-tool-selection.js';
 import { registerMcpRoutes } from './mcp-routes.js';
 import type { McpClientManager } from './client.js';
 import type { McpStorage } from './storage.js';
@@ -219,6 +220,43 @@ describe('DELETE /api/v1/mcp/servers/:id', () => {
 // ── Tool routes ──────────────────────────────────────────────────────
 
 describe('GET /api/v1/mcp/tools', () => {
+  it('and tools/list for MCP clients show only what is switched on', async () => {
+    const names = ['docker_ps', 'web_search', 'netbox_devices', 'brain_search'];
+    const tools = names.map((name) => ({ ...TOOL, serverName: 'YEOMAN MCP', name }));
+    const app = buildApp(
+      {
+        getConfig: vi
+          .fn()
+          .mockResolvedValue({ ...CONFIG, exposeWebSearch: true, exposeNetworkTools: true }),
+      },
+      { getAllTools: vi.fn().mockReturnValue(tools) },
+      undefined,
+      true,
+      () => false
+    );
+    const shown = async (url: string) =>
+      (await app.inject({ method: 'GET', url })).json().tools.map((t: { name: string }) => t.name);
+    expect(await shown('/api/v1/mcp/tools')).toEqual(['brain_search']);
+    expect(await shown('/api/v1/mcp/tools/list')).toEqual(['brain_search']);
+  });
+
+  it('shows on behalf of a personality only what is switched on for it, too', async () => {
+    const names = ['web_search', 'git_status', 'brain_search'];
+    const tools = names.map((name) => ({ ...TOOL, serverName: 'YEOMAN MCP', name }));
+    const config = { ...CONFIG, exposeWeb: true, exposeWebSearch: true, exposeGit: true };
+    const app = buildApp(
+      { getConfig: vi.fn().mockResolvedValue(config) },
+      { getAllTools: vi.fn().mockReturnValue([...tools, TOOL]) }
+    );
+    const shown = async () =>
+      (await app.inject({ method: 'GET', url: '/api/v1/mcp/tools' }))
+        .json()
+        .tools.map((t: { name: string }) => t.name);
+    expect(await shown()).toEqual([...names, TOOL.name]);
+    const personality = { id: 'p1', selectedServers: [], mcpFeatures: { exposeGit: true } };
+    expect(await actingPersonality.run(personality, shown)).toEqual(['git_status', 'brain_search']);
+  });
+
   it('returns all tools', async () => {
     const app = buildApp();
     const res = await app.inject({ method: 'GET', url: '/api/v1/mcp/tools' });
@@ -311,6 +349,25 @@ describe('GET /api/v1/mcp/tools', () => {
 });
 
 describe('POST /api/v1/mcp/tools/call', () => {
+  it('answers 403 for a tool that is switched off, or NetBox against the policy', async () => {
+    const callTool = vi
+      .fn()
+      .mockRejectedValue(new Error("MCP tool 'docker_ps' is switched off in the MCP settings"));
+    const app = buildApp(undefined, { callTool }, undefined, true, () => false);
+    const call = (toolName: string) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/mcp/tools/call',
+        payload: { serverId: 'srv-1', toolName },
+      });
+    const switchedOff = await call('docker_ps');
+    expect(switchedOff.statusCode).toBe(403);
+    expect(switchedOff.json().message).toContain('switched off');
+
+    expect((await call('netbox_devices')).statusCode).toBe(403);
+    expect(callTool).toHaveBeenCalledOnce();
+  });
+
   it('calls external tool', async () => {
     const app = buildApp();
     const res = await app.inject({
@@ -528,6 +585,54 @@ describe('PATCH /api/v1/mcp/config', () => {
       payload: { exposeGit: true },
     });
     expect(res.statusCode).toBe(200);
+  });
+});
+
+describe('keys and tokens in the answers', () => {
+  const secret = 'glpat-stored-secret';
+
+  it('are left out of the settings, for readers and after a change', async () => {
+    const config = {
+      exposeGitlabCi: true,
+      gitlabUrl: 'https://gitlab.example',
+      gitlabToken: secret,
+    };
+    const app = buildApp({
+      getConfig: vi.fn().mockResolvedValue(config),
+      setConfig: vi.fn().mockResolvedValue(config),
+    });
+    const url = '/api/v1/mcp/config';
+    for (const res of [
+      await app.inject({ method: 'GET', url }),
+      await app.inject({ method: 'PATCH', url, payload: { gitlabToken: secret } }),
+    ]) {
+      expect(res.json()).toEqual({ exposeGitlabCi: true, gitlabUrl: 'https://gitlab.example' });
+    }
+  });
+
+  it('are left out of the environment of a server, whose names stay', async () => {
+    const server = { id: 'srv-1', name: 'GitLab', enabled: true, env: { GITLAB_TOKEN: secret } };
+    const app = buildApp({
+      listServers: vi.fn().mockResolvedValue({ servers: [server], total: 1 }),
+      getServer: vi.fn().mockResolvedValue(server),
+      findServerByName: vi.fn().mockResolvedValue(null),
+      addServer: vi.fn().mockResolvedValue(server),
+      updateServer: vi.fn().mockResolvedValue(true),
+    });
+    const url = '/api/v1/mcp/servers';
+    const listed = await app.inject({ method: 'GET', url });
+    const added = await app.inject({ method: 'POST', url, payload: server });
+    const switched = await app.inject({
+      method: 'PATCH',
+      url: `${url}/srv-1`,
+      payload: { enabled: true },
+    });
+    expect(listed.json()).toMatchObject({ total: 1, servers: [{ env: { GITLAB_TOKEN: '' } }] });
+    for (const { body, statusCode } of [listed, added, switched]) {
+      expect(statusCode).toBeLessThan(300);
+      expect(body).toContain('GITLAB_TOKEN');
+      expect(body).not.toContain(secret);
+    }
   });
 });
 

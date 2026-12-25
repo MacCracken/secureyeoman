@@ -417,3 +417,165 @@ describe('usePushToTalk', () => {
     expect(result.current.error).toBe('Failed to start capture');
   });
 });
+
+describe('usePushToTalk while the hotkey is held', () => {
+  /** Recognises what was said so far when it is stopped, and nothing when it is aborted. */
+  class FakeRecognition {
+    static last: FakeRecognition;
+    running = false;
+    said = '';
+    onresult: ((e: unknown) => void) | null = null;
+    onerror: ((e: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    constructor() {
+      FakeRecognition.last = this;
+    }
+    start() {
+      this.running = true;
+    }
+    stop() {
+      if (!this.running) return;
+      this.running = false;
+      setTimeout(() => {
+        if (this.said) {
+          const result = Object.assign([{ transcript: this.said }], { isFinal: true });
+          this.onresult?.({ resultIndex: 0, results: [result] });
+        }
+        this.onend?.();
+      }, 0);
+    }
+    abort() {
+      this.running = false;
+      setTimeout(() => this.onend?.(), 0);
+    }
+  }
+
+  let track: { stop: ReturnType<typeof vi.fn> };
+  let allowMicrophone: () => void;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('SpeechRecognition', FakeRecognition);
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => undefined);
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        createMediaStreamSource = () => ({ connect: () => undefined });
+        createAnalyser = () => ({ fftSize: 256, getByteTimeDomainData: () => undefined });
+        close = () => Promise.resolve();
+      }
+    );
+    track = { stop: vi.fn() };
+    const permission = new Promise<void>((resolve) => (allowMicrophone = resolve));
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: () => permission.then(() => ({ getTracks: () => [track] })) },
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const press = (
+    type: 'keydown' | 'keyup',
+    key: string,
+    held = { ctrlKey: true, shiftKey: true }
+  ) =>
+    act(async () => {
+      window.dispatchEvent(new KeyboardEvent(type, { key, ...held }));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+  /** Like the callers, which pass new objects and an inline callback on every render. */
+  function start(onTranscript: (text: string) => void) {
+    return renderHook(() =>
+      usePushToTalk({ hotkey: 'ctrl+shift+v' }, (text) => {
+        onTranscript(text);
+      })
+    );
+  }
+
+  it('records until the key is released and hands over what was said', async () => {
+    allowMicrophone();
+    const heard = vi.fn();
+    const { result, rerender } = start(heard);
+    await press('keydown', 'V');
+    rerender();
+    expect(result.current.isActive).toBe(true);
+    expect(FakeRecognition.last.running).toBe(true);
+    expect(track.stop).not.toHaveBeenCalled();
+
+    FakeRecognition.last.said = 'hello world';
+    const recognition = FakeRecognition.last;
+    await press('keydown', 'V'); // key repeat
+    expect(FakeRecognition.last).toBe(recognition);
+    await press('keyup', 'V');
+
+    expect(result.current.isActive).toBe(false);
+    expect(track.stop).toHaveBeenCalled();
+    expect(result.current.transcript).toBe('hello world');
+    expect(heard.mock.calls).toEqual([['hello world']]);
+  });
+
+  it('stops when a modifier is released first', async () => {
+    allowMicrophone();
+    const { result } = start(() => undefined);
+    await press('keydown', 'V');
+    expect(result.current.isActive).toBe(true);
+    await press('keyup', 'Control', { ctrlKey: false, shiftKey: true });
+    expect(result.current.isActive).toBe(false);
+    expect(track.stop).toHaveBeenCalled();
+  });
+
+  it('stops when the window loses the focus, where the release of the key is not seen', async () => {
+    allowMicrophone();
+    const { result } = start(() => undefined);
+    await press('keydown', 'V');
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    expect(result.current.isActive).toBe(false);
+    expect(track.stop).toHaveBeenCalled();
+
+    await press('keydown', 'V');
+    expect(result.current.isActive).toBe(true);
+  });
+
+  it('does not start when the key was released before the microphone was allowed', async () => {
+    const { result } = start(() => undefined);
+    await press('keydown', 'V');
+    await press('keyup', 'V');
+    await act(async () => {
+      allowMicrophone();
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.isActive).toBe(false);
+    expect(track.stop).toHaveBeenCalled();
+  });
+
+  it('shows the end when the browser stops listening, and turns the microphone off', async () => {
+    allowMicrophone();
+    const { result } = start(() => undefined);
+    await press('keydown', 'V');
+    act(() => {
+      FakeRecognition.last.onend?.();
+    });
+    expect(result.current.isActive).toBe(false);
+    expect(track.stop).toHaveBeenCalled();
+  });
+
+  it('turns the microphone off when the page is left', async () => {
+    allowMicrophone();
+    const heard = vi.fn();
+    const { unmount } = start(heard);
+    await press('keydown', 'V');
+    FakeRecognition.last.said = 'hello';
+    unmount();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(track.stop).toHaveBeenCalled();
+    expect(FakeRecognition.last.running).toBe(false);
+    expect(heard).not.toHaveBeenCalled();
+  });
+});

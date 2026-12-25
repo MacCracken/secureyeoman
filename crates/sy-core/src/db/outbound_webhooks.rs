@@ -1,14 +1,24 @@
-//! Outbound webhook storage — webhook configurations via PostgreSQL.
+//! Outbound webhook storage — `public.outbound_webhooks`, as the TS
+//! `OutboundWebhookStorage` kept it.
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+/// What a webhook can subscribe to.
+pub const EVENTS: &[&str] = &[
+    "message.inbound",
+    "message.outbound",
+    "integration.started",
+    "integration.stopped",
+    "integration.error",
+];
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct OutboundWebhookRow {
     pub id: String,
+    pub name: String,
     pub url: String,
-    pub events: serde_json::Value,
     /// The HMAC signing secret is never returned; responses carry
     /// `hasSecret` instead.
     #[serde(
@@ -16,23 +26,37 @@ pub struct OutboundWebhookRow {
         serialize_with = "crate::privacy::redact::serialize_is_set"
     )]
     pub secret: Option<String>,
-    pub description: Option<String>,
+    pub events: serde_json::Value,
     pub enabled: bool,
-    pub last_triggered_at: Option<i64>,
+    pub last_fired_at: Option<i64>,
+    pub last_status_code: Option<i32>,
+    pub consecutive_failures: i32,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
+/// The fields to set; on an update, one that is absent stays as it is.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WebhookFields {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    #[serde(deserialize_with = "super::explicit_null")]
+    pub secret: Option<Option<String>>,
+    pub events: Option<Vec<String>>,
+    pub enabled: Option<bool>,
+}
+
+/// Every webhook, or those that are enabled or not, oldest first.
 pub async fn list_webhooks(
     pool: &PgPool,
-    limit: i64,
-    offset: i64,
+    enabled: Option<bool>,
 ) -> Result<Vec<OutboundWebhookRow>, sqlx::Error> {
     sqlx::query_as::<_, OutboundWebhookRow>(
-        "SELECT * FROM public.outbound_webhooks ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+        "SELECT * FROM public.outbound_webhooks WHERE $1::boolean IS NULL OR enabled = $1
+         ORDER BY created_at, id",
     )
-    .bind(limit)
-    .bind(offset)
+    .bind(enabled)
     .fetch_all(pool)
     .await
 }
@@ -47,60 +71,52 @@ pub async fn get_webhook(
         .await
 }
 
+/// Create a webhook. `name` and `url` must be set (NOT NULL columns).
 pub async fn create_webhook(
     pool: &PgPool,
-    id: &str,
-    url: &str,
-    events: &[String],
-    secret: Option<&str>,
-    description: Option<&str>,
+    webhook: &WebhookFields,
 ) -> Result<OutboundWebhookRow, sqlx::Error> {
-    let now = now_ms();
-    let events_json = serde_json::to_value(events).unwrap_or_default();
     sqlx::query_as::<_, OutboundWebhookRow>(
-        "INSERT INTO public.outbound_webhooks (id, url, events, secret, description, enabled, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, true, $6, $6)
+        "INSERT INTO public.outbound_webhooks
+            (id, name, url, secret, events, enabled, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, COALESCE($5, '[]'::jsonb), COALESCE($6, true), $7, $7)
          RETURNING *",
     )
-    .bind(id)
-    .bind(url)
-    .bind(events_json)
-    .bind(secret)
-    .bind(description)
-    .bind(now)
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(webhook.name.as_deref())
+    .bind(webhook.url.as_deref())
+    .bind(webhook.secret.clone().flatten())
+    .bind(webhook.events.as_ref().map(sqlx::types::Json))
+    .bind(webhook.enabled)
+    .bind(chrono::Utc::now().timestamp_millis())
     .fetch_one(pool)
     .await
 }
 
+/// Apply `changes`; `None` when there is no such webhook.
 pub async fn update_webhook(
     pool: &PgPool,
     id: &str,
-    url: Option<&str>,
-    events: Option<&[String]>,
-    secret: Option<&str>,
-    description: Option<&str>,
-    enabled: Option<bool>,
+    changes: &WebhookFields,
 ) -> Result<Option<OutboundWebhookRow>, sqlx::Error> {
-    let now = now_ms();
-    let events_json = events.map(|e| serde_json::to_value(e).unwrap_or_default());
     sqlx::query_as::<_, OutboundWebhookRow>(
-        "UPDATE public.outbound_webhooks
-         SET url         = COALESCE($2, url),
-             events      = COALESCE($3, events),
-             secret      = COALESCE($4, secret),
-             description = COALESCE($5, description),
-             enabled     = COALESCE($6, enabled),
-             updated_at  = $7
-         WHERE id = $1
-         RETURNING *",
+        "UPDATE public.outbound_webhooks SET
+            name = COALESCE($2, name),
+            url = COALESCE($3, url),
+            secret = CASE WHEN $4 THEN $5 ELSE secret END,
+            events = COALESCE($6, events),
+            enabled = COALESCE($7, enabled),
+            updated_at = $8
+         WHERE id = $1 RETURNING *",
     )
     .bind(id)
-    .bind(url)
-    .bind(events_json)
-    .bind(secret)
-    .bind(description)
-    .bind(enabled)
-    .bind(now)
+    .bind(changes.name.as_deref())
+    .bind(changes.url.as_deref())
+    .bind(changes.secret.is_some())
+    .bind(changes.secret.clone().flatten())
+    .bind(changes.events.as_ref().map(sqlx::types::Json))
+    .bind(changes.enabled)
+    .bind(chrono::Utc::now().timestamp_millis())
     .fetch_optional(pool)
     .await
 }
@@ -111,11 +127,4 @@ pub async fn delete_webhook(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }

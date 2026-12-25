@@ -5,7 +5,7 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import type { MemoryAuditScheduler } from './scheduler.js';
+import { AuditRunningError, type MemoryAuditScheduler } from './scheduler.js';
 import type { MemoryAuditStorage } from './audit-store.js';
 import type { MemoryAuditScope, MemoryAuditStatus } from '@secureyeoman/shared';
 import { toErrorMessage, sendError } from '../../utils/errors.js';
@@ -73,7 +73,7 @@ export function registerAuditRoutes(app: FastifyInstance, opts: AuditRoutesOptio
         const report = await auditScheduler.runManualAudit(scope, body.personalityId);
         return { report };
       } catch (err) {
-        return sendError(reply, 500, toErrorMessage(err));
+        return sendError(reply, err instanceof AuditRunningError ? 409 : 500, toErrorMessage(err));
       }
     }
   );

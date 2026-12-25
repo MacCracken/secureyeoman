@@ -4,30 +4,75 @@
 # Includes: soul, AI providers, A2A transport, auth delegation.
 # Excludes: brain/RAG, training, dashboard, PostgreSQL, Caddy, AGNOS.
 #
-# Build the agent binary first:
-#   npm run build:binary --dev   # or full production build
-#
-# Then build this image:
+# Compiles the agent binary from source, so a git checkout is all it needs:
 #   docker build -f Dockerfile.agent -t secureyeoman-agent .
-#
-# Target: <120 MB image, <5s boot, 100–200 MB RAM.
 
-FROM node:22-alpine
+# Build args (must be before FROM to be usable in FROM lines)
+ARG NODE_IMAGE=node:26-slim
+ARG BUN_IMAGE=oven/bun:1-debian
+
+# ---- bun ----
+FROM ${BUN_IMAGE} AS bun
+
+# ---- builder ----
+FROM ${NODE_IMAGE} AS builder
+
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+
+WORKDIR /app
+
+# Copy workspace manifests for layer caching
+COPY .npmrc package.json package-lock.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/core/package.json packages/core/
+
+RUN npm ci --ignore-scripts --workspace=@secureyeoman/shared --workspace=@secureyeoman/core
+
+COPY tsconfig.json ./
+COPY packages/shared/ packages/shared/
+COPY packages/core/ packages/core/
+
+RUN npm run build --workspace=@secureyeoman/shared
+
+# Same externals as AGENT_EXTERNAL in scripts/build-binary.sh
+RUN bun build --compile --target bun-linux-x64 \
+    --external playwright \
+    --external playwright-core \
+    --external electron \
+    --external chromium-bidi \
+    --external node-saml \
+    --external canvas \
+    --external kokoro-js \
+    --external better-sqlite3 \
+    --external @qdrant/js-client-rest \
+    --external faiss-node \
+    --external pdfjs-dist \
+    --external sharp \
+    --external mammoth \
+    --external xlsx \
+    --external csv-parse \
+    packages/core/src/agent/cli.ts \
+    --outfile /build/secureyeoman-agent
+
+# ---- runtime ----
+# The binary is linked against glibc, so an Alpine base cannot run it.
+FROM debian:trixie-slim
 
 LABEL org.opencontainers.image.source="https://github.com/MacCracken/secureyeoman"
 LABEL org.opencontainers.image.description="SecureYeoman Agent — Autonomous AI agent runtime (Tier 2.5)"
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 
 # tini for proper signal handling (PID 1)
-RUN apk add --no-cache tini curl \
- && addgroup -g 1001 secureyeoman \
- && adduser -u 1001 -G secureyeoman -D -h /home/secureyeoman secureyeoman \
+RUN apt-get update && apt-get install -y --no-install-recommends tini curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd -g 1001 secureyeoman \
+ && useradd -u 1001 -g secureyeoman -d /home/secureyeoman -m secureyeoman \
  && mkdir -p /home/secureyeoman/.secureyeoman \
  && chown -R secureyeoman:secureyeoman /home/secureyeoman
 
-# Copy the pre-built agent binary
-COPY dist/secureyeoman-agent-linux-x64 /usr/local/bin/secureyeoman-agent
-RUN chmod +x /usr/local/bin/secureyeoman-agent
+COPY --from=builder /build/secureyeoman-agent /usr/local/bin/secureyeoman-agent
+# The binary reads the SQL files from migrations/ in its own directory
+COPY packages/core/src/storage/migrations/*.sql /usr/local/bin/migrations/
 
 # Use JSON log format
 ENV SECUREYEOMAN_LOG_FORMAT=json

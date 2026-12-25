@@ -3,17 +3,9 @@ import { OnlineUpdateManager } from './online-update-manager.js';
 
 // ── Node mocks ───────────────────────────────────────────────────────────────
 
-vi.mock('node:child_process', () => ({
-  spawn: vi.fn(() => ({
-    unref: vi.fn(),
-    on: vi.fn((event: string, cb: Function) => {
-      if (event === 'close') setTimeout(() => cb(0), 10);
-    }),
-    stdout: { on: vi.fn() },
-    stderr: { on: vi.fn() },
-  })),
-  execSync: vi.fn(),
-  execFileSync: vi.fn(),
+// What this does is in training-containers-db.test.ts
+vi.mock('./training-container.js', () => ({
+  startContainer: vi.fn(async () => ({ ended: new Promise(() => {}), stop: vi.fn() })),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {

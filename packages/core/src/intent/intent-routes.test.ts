@@ -55,8 +55,7 @@ function makeManager(storageOverrides: Partial<IntentStorage> = {}): IntentManag
   const storage = makeStorage(storageOverrides);
   return {
     getStorage: vi.fn().mockReturnValue(storage),
-    reloadActiveIntent: vi.fn().mockResolvedValue(undefined),
-    syncPoliciesWithOpa: vi.fn().mockResolvedValue(undefined),
+    reloadActiveIntent: vi.fn().mockResolvedValue([]),
     readSignal: vi.fn().mockResolvedValue({
       signalId: 's1',
       value: 3.2,
@@ -217,7 +216,23 @@ describe('POST /api/v1/intent/:id/activate', () => {
       url: '/api/v1/intent/intent-1/activate',
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json().success).toBe(true);
+    expect(res.json()).toEqual({ success: true });
+  });
+
+  it('names the Rego policies that OPA refused', async () => {
+    const policyErrors = [{ id: 'hb1', error: 'rego_parse_error' }];
+    const storage = makeStorage({ updateIntent: vi.fn().mockResolvedValue(ACTIVE_RECORD) });
+    const mgr = makeManager();
+    mgr.getStorage = vi.fn().mockReturnValue(storage);
+    mgr.reloadActiveIntent = vi.fn().mockResolvedValue(policyErrors);
+    const app = Fastify({ logger: false });
+    registerIntentRoutes(app, { intentManager: mgr });
+
+    const url = '/api/v1/intent/intent-1';
+    const activated = await app.inject({ method: 'POST', url: `${url}/activate` });
+    expect(activated.json()).toEqual({ success: true, policyErrors });
+    const saved = await app.inject({ method: 'PUT', url, payload: { name: 'x' } });
+    expect(saved.json().policyErrors).toEqual(policyErrors);
   });
 
   it('returns 404 when intent not found', async () => {

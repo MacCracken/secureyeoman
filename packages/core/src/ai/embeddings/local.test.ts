@@ -22,7 +22,7 @@ const { LocalEmbeddingProvider } = await import('./local.js');
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function makeProcessMock() {
-  const stdin = { write: vi.fn() };
+  const stdin = Object.assign(new EventEmitter(), { write: vi.fn() });
   const stdout = new EventEmitter();
   const stderr = new EventEmitter();
 

@@ -3,25 +3,48 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import type { AuthService } from '../security/auth.js';
-import { AuthError } from '../security/auth.js';
+import type { AuthService, AuthUser } from '../security/auth.js';
+import { AuthError, hasFixedRole, mayHaveKeyRole } from '../security/auth.js';
 import type { RateLimiterLike } from '../security/rate-limiter.js';
 import type { Role } from '@secureyeoman/shared';
-import { RoleDefinitionSchema } from '@secureyeoman/shared';
-import type { RBAC } from '../security/rbac.js';
+import { RoleDefinitionSchema, type RoleDefinition } from '@secureyeoman/shared';
+import { isBuiltinRole, roleIdFor, type RBAC } from '../security/rbac.js';
 import type { TokenFederationService } from '../integrations/token-federation.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 
-/** Built-in role IDs that cannot be mutated or deleted via the API. */
-const BUILTIN_ROLE_IDS = new Set([
-  'role_admin',
-  'role_operator',
-  'role_auditor',
-  'role_viewer',
-  'role_capture_operator',
-  'role_security_auditor',
-  'role_voice_operator',
-]);
+/** A permission as clients send it: the dashboard one action each, the CLI and older ones a list. */
+type PermissionInput = Record<string, unknown> & { action?: unknown; actions?: unknown };
+
+/** The permissions as they are stored, one entry with all its `actions` for each sent. */
+function storedPermissions(permissions: PermissionInput[]): unknown[] {
+  return permissions.map(({ action, actions, ...rest }) => ({
+    ...rest,
+    actions: actions ?? (typeof action === 'string' && action ? [action] : undefined),
+  }));
+}
+
+/** A role as clients read it, with one `{ resource, action }` for each action, as sy-core. */
+function roleJson(role: RoleDefinition) {
+  return {
+    ...role,
+    permissions: role.permissions.flatMap(({ actions, ...rest }) =>
+      actions.map((action) => ({ ...rest, action }))
+    ),
+    isBuiltin: isBuiltinRole(role.id),
+  };
+}
+
+/**
+ * Whoever may define or hand out roles can give themselves any of them, so `auth:write` (which a
+ * role of the installation's own may hold) is not enough.
+ */
+const adminOnly: Record<string, unknown> = {
+  preHandler: async (request: FastifyRequest, reply: FastifyReply) => {
+    if (request.authUser?.role !== 'admin') {
+      return sendError(reply, 403, 'Only an administrator can change roles and who has them');
+    }
+  },
+};
 
 export interface AuthRoutesOptions {
   authService: AuthService;
@@ -37,6 +60,7 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   app.post(
     '/api/v1/auth/login',
     {
+      config: { access: 'public' },
       schema: {
         body: {
           type: 'object',
@@ -53,20 +77,16 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
       request: FastifyRequest<{ Body: { password: string; rememberMe?: boolean } }>,
       reply: FastifyReply
     ) => {
-      // Rate-limit by IP: max 5 attempts per 15 minutes (configurable via SecurityConfig)
-      const rl = await rateLimiter.check('auth_attempts', request.ip, { ipAddress: request.ip });
-      if (!rl.allowed) {
-        reply.header('Retry-After', String(rl.retryAfter ?? 60));
-        return sendError(reply, 429, 'Too many login attempts. Please try again later.');
-      }
-
       const { password, rememberMe } = request.body;
 
       try {
+        // Rate-limited in there, by IP: max 5 attempts per 15 minutes (configurable via
+        // SecurityConfig). A second check here would count every attempt twice.
         const result = await authService.login(password, request.ip, !!rememberMe);
         return result;
       } catch (err) {
         if (err instanceof AuthError) {
+          if (err.statusCode === 429) reply.header('Retry-After', String(err.retryAfter ?? 60));
           return sendError(reply, err.statusCode, err.message);
         }
         return sendError(reply, 500, 'Internal server error');
@@ -78,6 +98,9 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   app.post(
     '/api/v1/auth/refresh',
     {
+      // The refresh token in the body is the credential: by the time it is needed the access
+      // token is no longer good.
+      config: { access: 'public' },
       schema: {
         body: {
           type: 'object',
@@ -112,20 +135,25 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   );
 
   // ── POST /api/v1/auth/logout ──────────────────────────────────────
-  app.post('/api/v1/auth/logout', async (request: FastifyRequest, reply: FastifyReply) => {
-    const user = request.authUser;
-    if (!user?.jti || !user.exp) {
-      return sendError(reply, 400, 'No active JWT session');
-    }
+  app.post(
+    '/api/v1/auth/logout',
+    { config: { access: 'signed-in' } },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const user = request.authUser;
+      if (!user?.jti || !user.exp) {
+        return sendError(reply, 400, 'No active JWT session');
+      }
 
-    await authService.logout(user.jti, user.userId, user.exp);
-    return { message: 'Logged out' };
-  });
+      await authService.logout(user.jti, user.userId, user.exp);
+      return { message: 'Logged out' };
+    }
+  );
 
   // ── POST /api/v1/auth/reset-password ─────────────────────────────
   app.post(
     '/api/v1/auth/reset-password',
     {
+      config: { access: 'signed-in' },
       schema: {
         body: {
           type: 'object',
@@ -191,20 +219,8 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
       const { name, role, expiresInDays } = request.body;
 
       // Prevent privilege escalation: users cannot create API keys with higher privileges
-      // than their own role. Role hierarchy: admin > operator > auditor > viewer.
-      const ROLE_HIERARCHY: Record<string, number> = {
-        viewer: 0,
-        capture_operator: 1,
-        voice_operator: 1,
-        auditor: 2,
-        security_auditor: 2,
-        operator: 3,
-        admin: 4,
-        service: 5,
-      };
-      const callerLevel = ROLE_HIERARCHY[request.authUser?.role ?? ''] ?? 0;
-      const requestedLevel = ROLE_HIERARCHY[role] ?? 0;
-      if (requestedLevel > callerLevel) {
+      // than their own role.
+      if (!mayHaveKeyRole(request.authUser?.role ?? '', role)) {
         return sendError(
           reply,
           403,
@@ -266,29 +282,45 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
           additionalProperties: false,
           properties: {
             token: { type: 'string', minLength: 1 },
+            resource: { type: 'string', minLength: 1 },
+            action: { type: 'string', minLength: 1 },
           },
         },
       },
     },
-    async (request: FastifyRequest<{ Body: { token: string } }>, _reply: FastifyReply) => {
-      const { token } = request.body;
+    async (
+      request: FastifyRequest<{ Body: { token: string; resource?: string; action?: string } }>,
+      reply: FastifyReply
+    ) => {
+      const { token, resource, action } = request.body;
+
+      // With `resource` and `action` the caller also asks whether the token's
+      // principal may do that, as the RBAC of the REST routes would decide. The
+      // MCP service runs a tool only when `authorized` is true.
+      const describe = (user: AuthUser) => ({
+        valid: true,
+        userId: user.userId,
+        role: user.role,
+        permissions: user.permissions,
+        ...(resource && action
+          ? {
+              authorized: rbac.checkPermission(user.role, { resource, action }, user.userId)
+                .granted,
+            }
+          : {}),
+      });
 
       // Try JWT first, then fall back to API key validation
       try {
-        const user = await authService.validateToken(token);
-        return { valid: true, userId: user.userId, role: user.role, permissions: user.permissions };
-      } catch {
+        return describe(await authService.validateToken(token));
+      } catch (jwtErr) {
         // JWT failed — try as an API key (sck_… prefix or any non-JWT token)
         try {
-          const user = await authService.validateApiKey(token);
-          return {
-            valid: true,
-            userId: user.userId,
-            role: user.role,
-            permissions: user.permissions,
-          };
-        } catch {
-          return { valid: false };
+          return describe(await authService.validateApiKey(token));
+        } catch (keyErr) {
+          if (jwtErr instanceof AuthError && keyErr instanceof AuthError) return { valid: false };
+          // The storage did not answer: that does not make the token invalid
+          return sendError(reply, 503, 'The token could not be checked. Try again later');
         }
       }
     }
@@ -308,17 +340,14 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
 
   // ── GET /api/v1/auth/roles ─────────────────────────────────────────
   app.get('/api/v1/auth/roles', async () => {
-    const roles = rbac.getAllRoles().map((r) => ({
-      ...r,
-      isBuiltin: BUILTIN_ROLE_IDS.has(r.id),
-    }));
-    return { roles };
+    return { roles: rbac.getAllRoles().map(roleJson) };
   });
 
   // ── POST /api/v1/auth/roles ────────────────────────────────────────
   app.post(
     '/api/v1/auth/roles',
     {
+      ...adminOnly,
       schema: {
         body: {
           type: 'object',
@@ -343,7 +372,7 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
         Body: {
           name: string;
           description?: string;
-          permissions: { resource: string; action: string }[];
+          permissions: PermissionInput[];
           inheritFrom?: string[];
         };
       }>,
@@ -351,8 +380,20 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
     ) => {
       const { name, description, permissions, inheritFrom } = request.body;
 
-      const id = `role_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
-      const role = { id, name, description, permissions, inheritFrom };
+      const id = roleIdFor(name);
+      if (isBuiltinRole(id)) {
+        return sendError(reply, 403, 'Cannot create a role with the name of a built-in role');
+      }
+      if (rbac.getRole(id)) {
+        return sendError(reply, 409, `A role with the id ${id} already exists`);
+      }
+      const role = {
+        id,
+        name,
+        description,
+        permissions: storedPermissions(permissions),
+        inheritFrom,
+      };
 
       const parsed = RoleDefinitionSchema.safeParse(role);
       if (!parsed.success) {
@@ -363,7 +404,7 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
 
       try {
         await rbac.defineRole(parsed.data);
-        return reply.code(201).send({ role: { ...parsed.data, isBuiltin: false } });
+        return reply.code(201).send({ role: roleJson(parsed.data) });
       } catch (err) {
         return sendError(reply, 500, toErrorMessage(err));
       }
@@ -374,6 +415,7 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   app.put(
     '/api/v1/auth/roles/:id',
     {
+      ...adminOnly,
       schema: {
         body: {
           type: 'object',
@@ -396,26 +438,27 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
         Body: {
           name?: string;
           description?: string;
-          permissions?: { resource: string; action: string }[];
+          permissions?: PermissionInput[];
           inheritFrom?: string[];
         };
       }>,
       reply: FastifyReply
     ) => {
-      const { id } = request.params;
-      if (BUILTIN_ROLE_IDS.has(id)) {
+      if (isBuiltinRole(request.params.id)) {
         return sendError(reply, 403, 'Cannot modify built-in roles');
       }
 
-      const existing = rbac.getRole(id);
+      const existing = rbac.getRole(request.params.id);
       if (!existing) {
         return sendError(reply, 404, 'Role not found');
       }
 
+      const { permissions, ...changes } = request.body;
       const updated = {
         ...existing,
-        ...request.body,
-        id, // Preserve original ID
+        ...changes,
+        ...(permissions ? { permissions: storedPermissions(permissions) } : {}),
+        id: existing.id, // The request may name the role instead of giving its id
       };
 
       const parsed = RoleDefinitionSchema.safeParse(updated);
@@ -427,7 +470,7 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
 
       try {
         await rbac.defineRole(parsed.data);
-        return { role: { ...parsed.data, isBuiltin: false } };
+        return { role: roleJson(parsed.data) };
       } catch (err) {
         return sendError(reply, 500, toErrorMessage(err));
       }
@@ -437,14 +480,14 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   // ── DELETE /api/v1/auth/roles/:id ──────────────────────────────────
   app.delete(
     '/api/v1/auth/roles/:id',
+    adminOnly,
     async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      const { id } = request.params;
-      if (BUILTIN_ROLE_IDS.has(id)) {
+      if (isBuiltinRole(request.params.id)) {
         return sendError(reply, 403, 'Cannot delete built-in roles');
       }
 
-      const removed = await rbac.removeRole(id);
-      if (!removed) {
+      const role = rbac.getRole(request.params.id);
+      if (!role || !(await rbac.removeRole(role.id))) {
         return sendError(reply, 404, 'Role not found');
       }
       return { message: 'Role deleted' };
@@ -461,6 +504,7 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   app.post(
     '/api/v1/auth/assignments',
     {
+      ...adminOnly,
       schema: {
         body: {
           type: 'object',
@@ -480,6 +524,9 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
       reply: FastifyReply
     ) => {
       const { userId, roleId } = request.body;
+      if (hasFixedRole(userId)) {
+        return sendError(reply, 400, 'The configured administrator always has the admin role');
+      }
 
       const role = rbac.getRole(roleId);
       if (!role) {
@@ -488,8 +535,9 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
 
       try {
         const assignedBy = request.authUser?.userId ?? 'system';
-        await rbac.assignUserRole(userId, roleId, assignedBy);
-        return reply.code(201).send({ assignment: { userId, roleId } });
+        // The request may name the role instead of giving its id.
+        await rbac.assignUserRole(userId, role.id, assignedBy);
+        return reply.code(201).send({ assignment: { userId, roleId: role.id } });
       } catch (err) {
         return sendError(reply, 500, toErrorMessage(err));
       }
@@ -499,12 +547,18 @@ export function registerAuthRoutes(app: FastifyInstance, opts: AuthRoutesOptions
   // ── DELETE /api/v1/auth/assignments/:userId ────────────────────────
   app.delete(
     '/api/v1/auth/assignments/:userId',
+    adminOnly,
     async (request: FastifyRequest<{ Params: { userId: string } }>, reply: FastifyReply) => {
-      const revoked = await rbac.revokeUserRole(request.params.userId);
+      const { userId } = request.params;
+      const revoked = await rbac.revokeUserRole(userId);
       if (!revoked) {
         return sendError(reply, 404, 'No active assignment for this user');
       }
-      return { message: 'Assignment revoked' };
+      // The user goes back to the role they sign in with, and so do not keep keys with this one.
+      return {
+        message: 'Assignment revoked',
+        revokedKeys: await authService.revokeApiKeysOf(userId),
+      };
     }
   );
 

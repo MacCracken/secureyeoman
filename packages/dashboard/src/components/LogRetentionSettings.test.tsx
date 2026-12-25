@@ -56,6 +56,13 @@ describe('LogRetentionSettings', () => {
     });
   });
 
+  it('says that the statistics could not be loaded instead of showing zero entries', async () => {
+    mockFetchAuditStats.mockRejectedValue(new Error('Database unavailable'));
+    renderSettings();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database unavailable');
+    expect(screen.queryByText('Total Audit Entries')).not.toBeInTheDocument();
+  });
+
   it('shows max age input', async () => {
     renderSettings();
     await waitFor(() => {

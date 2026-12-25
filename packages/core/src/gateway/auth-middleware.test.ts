@@ -85,8 +85,10 @@ describe('Auth Middleware', () => {
 
     // Register test routes that match the permission map
     app.get('/health', async () => ({ status: 'ok' }));
-    app.post('/api/v1/auth/login', async () => ({ ok: true }));
-    app.post('/api/v1/auth/logout', async (req) => ({ user: req.authUser?.userId }));
+    app.post('/api/v1/auth/login', { config: { access: 'public' } }, async () => ({ ok: true }));
+    app.post('/api/v1/auth/logout', { config: { access: 'signed-in' } }, async (req) => ({
+      user: req.authUser?.userId,
+    }));
     app.get('/api/v1/metrics', async (req) => ({ user: req.authUser?.userId }));
     app.get('/api/v1/tasks', async (req) => ({ user: req.authUser?.userId }));
     app.get('/api/v1/audit', async (req) => ({ user: req.authUser?.userId }));
@@ -674,7 +676,7 @@ describe('Auth Middleware', () => {
       };
 
       await hook(mockRequest as any, {} as any);
-      expect(mockRequest.authUser.role).toBe('role_viewer');
+      expect(mockRequest.authUser.role).toBe('viewer');
       expect(mockRequest.authUser.userId).toBe('cert-viewer');
     });
   });
@@ -703,7 +705,10 @@ describe('Auth Middleware', () => {
       const hook = createAuthHook({ authService, logger: noopLogger() });
       const req: any = {
         method: 'GET',
-        routeOptions: { url: '/api/v1/soul/personalities/:id/avatar' },
+        routeOptions: {
+          url: '/api/v1/soul/personalities/:id/avatar',
+          config: { access: 'public' },
+        },
         url: '/api/v1/soul/personalities/abc123/avatar',
         headers: {},
         raw: { socket: {} },
@@ -775,7 +780,7 @@ describe('Auth Middleware', () => {
       expect(reply.sentCode()).toBe(401);
     });
 
-    it('returns 401 when Bearer token throws generic (non-AuthError)', async () => {
+    it('answers 503, not 401, when Bearer token throws generic (non-AuthError)', async () => {
       const fakeAuth = {
         verifyToken: async () => {
           throw new Error('unexpected internal error');
@@ -792,14 +797,15 @@ describe('Auth Middleware', () => {
         url: '/api/v1/metrics',
         headers: { authorization: 'Bearer some-token' },
         raw: { socket: {} },
+        log: noopLogger(),
       };
       const reply = makeReply();
       await hook(req, reply as any);
       expect(reply.wasSent()).toBe(true);
-      expect(reply.sentCode()).toBe(401);
+      expect(reply.sentCode()).toBe(503);
     });
 
-    it('returns 401 when API key throws generic (non-AuthError)', async () => {
+    it('answers 503, not 401, when API key throws generic (non-AuthError)', async () => {
       const fakeAuth = {
         verifyToken: async () => {
           throw new Error('no token');
@@ -816,11 +822,12 @@ describe('Auth Middleware', () => {
         url: '/api/v1/metrics',
         headers: { 'x-api-key': 'bad-key-value' },
         raw: { socket: {} },
+        log: noopLogger(),
       };
       const reply = makeReply();
       await hook(req, reply as any);
       expect(reply.wasSent()).toBe(true);
-      expect(reply.sentCode()).toBe(401);
+      expect(reply.sentCode()).toBe(503);
     });
 
     it('returns 401 "Missing authentication credentials" when no Bearer and no API key', async () => {
@@ -934,7 +941,10 @@ describe('Auth Middleware', () => {
       const rbacHook = createRbacHook({ rbac, auditChain, logger: noopLogger() });
       const req: any = {
         method: 'GET',
-        routeOptions: { url: '/api/v1/soul/personalities/:id/avatar' },
+        routeOptions: {
+          url: '/api/v1/soul/personalities/:id/avatar',
+          config: { access: 'public' },
+        },
         url: '/api/v1/soul/personalities/abc/avatar',
         authUser: undefined,
       };

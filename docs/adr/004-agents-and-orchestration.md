@@ -61,7 +61,7 @@ Swarms are gated by the `allowSwarms` security policy toggle and per-personality
 
 The **Team** primitive introduces dynamic task assignment by a coordinator LLM, distinct from swarms' deterministic topology. A coordinator reads member descriptions and assigns each task at runtime by responding with structured JSON (`{"assignTo": [...], "reasoning": "..."}`). Multiple assigned members are dispatched in parallel with results synthesized by a second coordinator call. Invalid coordinator JSON falls back to the first team member.
 
-Teams are stored in `agents.teams` with runs tracked in `agents.team_runs`. Three built-in team templates are seeded on startup. The `secureyeoman crew` CLI (aliased as `team`) provides `list`, `show`, `import`, `export`, `run`, and `runs` subcommands, with YAML import/export for portable team definitions.
+Teams are stored in `agents.teams` with runs tracked in `agents.team_runs`. Three built-in team templates are seeded on startup. The `secureyeoman crew` CLI (aliased as `team`) provides `list`, `show`, `import`, `export`, and `run` subcommands, with YAML import/export for portable team definitions.
 
 **QA team integration** bridges SecureYeoman agents to the external Agnostic QA platform, a 6-agent CrewAI system providing QA management, testing, security/compliance, and performance analysis. Nine MCP tools bridge the connection (health, agent status, queue depths, dashboard metrics, session management, report generation, task submission, and task polling). Container lifecycle management is first-class via the `secureyeoman agnostic` CLI command, with optional auto-start on gateway boot.
 

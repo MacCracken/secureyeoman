@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, writeResponse, pathSegment } from './tool-utils.js';
 
 export function registerTaskTools(
   server: McpServer,
@@ -25,7 +25,7 @@ export function registerTaskTools(
     },
     wrapToolHandler('task_create', middleware, async (args) => {
       const result = await client.post('/api/v1/tasks', args);
-      return jsonResponse(result);
+      return writeResponse(result);
     })
   );
 
@@ -56,7 +56,7 @@ export function registerTaskTools(
       inputSchema: { id: z.string().describe('Task ID') },
     },
     wrapToolHandler('task_get', middleware, async (args) => {
-      const result = await client.get(`/api/v1/tasks/${args.id}`);
+      const result = await client.get(`/api/v1/tasks/${pathSegment(args.id)}`);
       return jsonResponse(result);
     })
   );
@@ -68,8 +68,8 @@ export function registerTaskTools(
       inputSchema: { id: z.string().describe('Task ID') },
     },
     wrapToolHandler('task_cancel', middleware, async (args) => {
-      const result = await client.delete(`/api/v1/tasks/${args.id}`);
-      return jsonResponse(result);
+      const result = await client.delete(`/api/v1/tasks/${pathSegment(args.id)}`);
+      return writeResponse(result);
     })
   );
 }

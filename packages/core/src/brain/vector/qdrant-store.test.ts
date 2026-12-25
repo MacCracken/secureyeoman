@@ -1,202 +1,80 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { QdrantVectorStore } from './qdrant-store.js';
-
-// ─── Hoisted mock for @qdrant/js-client-rest ──────────────────
-
-const { mockQdrantClient, MockQdrantClient } = vi.hoisted(() => {
-  const mockQdrantClient = {
-    getCollection: vi.fn().mockResolvedValue({ points_count: 5 }),
-    createCollection: vi.fn().mockResolvedValue({}),
-    upsert: vi.fn().mockResolvedValue({}),
-    search: vi.fn().mockResolvedValue([]),
-    delete: vi.fn().mockResolvedValue({}),
-  };
-
-  const MockQdrantClient = vi.fn().mockImplementation(function () {
-    return mockQdrantClient;
-  });
-  return { mockQdrantClient, MockQdrantClient };
-});
-
-vi.mock('@qdrant/js-client-rest', () => ({
-  QdrantClient: MockQdrantClient,
-}));
-
-// ─── Tests ────────────────────────────────────────────────────
+import { startQdrant } from './test-services.js';
 
 describe('QdrantVectorStore', () => {
+  let qdrant: Awaited<ReturnType<typeof startQdrant>>;
   let store: QdrantVectorStore;
+  const open = (dimensions = 3) =>
+    new QdrantVectorStore({ url: qdrant.url, collection: 'c', dimensions });
 
-  beforeEach(() => {
-    mockQdrantClient.getCollection.mockClear().mockResolvedValue({ points_count: 5 });
-    mockQdrantClient.createCollection.mockClear().mockResolvedValue({});
-    mockQdrantClient.upsert.mockClear().mockResolvedValue({});
-    mockQdrantClient.search.mockClear().mockResolvedValue([]);
-    mockQdrantClient.delete.mockClear().mockResolvedValue({});
-    MockQdrantClient.mockClear();
-
-    store = new QdrantVectorStore({
-      url: 'http://localhost:6333',
-      collection: 'test-collection',
-      dimensions: 3,
-    });
+  beforeEach(async () => {
+    qdrant = await startQdrant();
+    store = open();
+  });
+  afterEach(async () => {
+    await store.close();
+    await qdrant.close();
   });
 
-  describe('initialization', () => {
-    it('does not create collection when it already exists', async () => {
-      await store.insert('id-1', [0.1, 0.2, 0.3]);
-      expect(mockQdrantClient.createCollection).not.toHaveBeenCalled();
-    });
+  it('stores entries under our ids, which Qdrant itself does not take', async () => {
+    await store.insert('memory:0198b2a0', [1, 0, 0], { type: 'memory', personalityId: null });
+    await store.insertBatch([
+      { id: 'knowledge:k1', vector: [1, 1, 0], metadata: { type: 'knowledge' } },
+      { id: 'knowledge:k2', vector: [0, 0, 1] },
+    ]);
 
-    it('creates collection if getCollection throws', async () => {
-      mockQdrantClient.getCollection.mockRejectedValueOnce(new Error('Not found'));
-      await store.insert('id-1', [0.1, 0.2, 0.3]);
-      expect(mockQdrantClient.createCollection).toHaveBeenCalledWith(
-        'test-collection',
-        expect.objectContaining({ vectors: expect.any(Object) })
-      );
-    });
+    expect(await store.search([1, 0, 0], 10, 0.5)).toEqual([
+      {
+        id: 'memory:0198b2a0',
+        score: expect.closeTo(1, 5),
+        metadata: { type: 'memory', personalityId: null },
+      },
+      {
+        id: 'knowledge:k1',
+        score: expect.closeTo(Math.SQRT1_2, 5),
+        metadata: { type: 'knowledge' },
+      },
+    ]);
+    expect(await store.search([1, 0, 0], 1)).toHaveLength(1);
   });
 
-  describe('healthCheck', () => {
-    it('returns true when collection is accessible', async () => {
-      const result = await store.healthCheck();
-      expect(result).toBe(true);
-    });
+  it('replaces, deletes and counts', async () => {
+    await store.insert('memory:a', [1, 0, 0]);
+    await store.insert('memory:a', [0, 1, 0]);
+    await store.insert('knowledge:a', [0, 0, 1]);
+    expect(await store.count()).toBe(2);
+    expect(await store.search([1, 0, 0], 5, 0.5)).toEqual([]);
 
-    it('returns false when unable to connect', async () => {
-      mockQdrantClient.getCollection.mockRejectedValue(new Error('Connection refused'));
-      const result = await store.healthCheck();
-      expect(result).toBe(false);
-    });
+    expect(await store.delete('memory:a')).toBe(true);
+    expect(await store.count()).toBe(1);
+    expect((await open().search([0, 0, 1], 5, 0.5)).map((r) => r.id)).toEqual(['knowledge:a']);
   });
 
-  describe('insert', () => {
-    it('upserts a point with metadata', async () => {
-      await store.insert('id-1', [0.1, 0.2, 0.3], { source: 'test' });
-      expect(mockQdrantClient.upsert).toHaveBeenCalledWith(
-        'test-collection',
-        expect.objectContaining({
-          points: [{ id: 'id-1', vector: [0.1, 0.2, 0.3], payload: { source: 'test' } }],
-        })
-      );
-    });
-
-    it('uses empty payload when no metadata provided', async () => {
-      await store.insert('id-1', [0.1, 0.2, 0.3]);
-      const call = mockQdrantClient.upsert.mock.calls[0][1] as any;
-      expect(call.points[0].payload).toEqual({});
-    });
-
-    it('retries once on connection error (withReconnect)', async () => {
-      mockQdrantClient.upsert
-        .mockRejectedValueOnce(new Error('Connection lost'))
-        .mockResolvedValueOnce({});
-
-      await store.insert('id-1', [0.1, 0.2, 0.3]);
-      expect(mockQdrantClient.upsert).toHaveBeenCalledTimes(2);
-    });
+  it('goes on when the collection was lost', async () => {
+    await store.insert('a', [1, 0, 0]);
+    qdrant.collections.clear();
+    await store.insert('b', [1, 0, 0]);
+    expect(await store.count()).toBe(1);
   });
 
-  describe('insertBatch', () => {
-    it('upserts multiple points in one call', async () => {
-      await store.insertBatch([
-        { id: 'a', vector: [1, 0, 0] },
-        { id: 'b', vector: [0, 1, 0], metadata: { tag: 'x' } },
-      ]);
-
-      const call = mockQdrantClient.upsert.mock.calls[0][1] as any;
-      expect(call.points).toHaveLength(2);
-      expect(call.points[0]).toEqual({ id: 'a', vector: [1, 0, 0], payload: {} });
-      expect(call.points[1]).toEqual({ id: 'b', vector: [0, 1, 0], payload: { tag: 'x' } });
-    });
+  it('leaves a collection of another width alone, and says what to do', async () => {
+    await store.insert('a', [1, 0, 0]);
+    const wider = open(4);
+    await expect(wider.count()).rejects.toThrow('holds vectors of 3 dimensions');
+    await expect(wider.count()).rejects.toThrow('brain.vector.qdrant.collection');
+    expect(await store.count()).toBe(1);
   });
 
-  describe('search', () => {
-    it('returns empty array when no results', async () => {
-      mockQdrantClient.search.mockResolvedValueOnce([]);
-      const results = await store.search([1, 0, 0], 5);
-      expect(results).toEqual([]);
-    });
-
-    it('maps Qdrant results to VectorResult shape', async () => {
-      mockQdrantClient.search.mockResolvedValueOnce([
-        { id: 'id-1', score: 0.95, payload: { source: 'test' } },
-        { id: 42, score: 0.8 },
-      ]);
-
-      const results = await store.search([1, 0, 0], 5);
-      expect(results).toHaveLength(2);
-      expect(results[0].id).toBe('id-1');
-      expect(results[0].score).toBe(0.95);
-      expect(results[0].metadata).toEqual({ source: 'test' });
-      expect(results[1].id).toBe('42'); // numeric id converted to string
-    });
-
-    it('passes limit and score_threshold to Qdrant', async () => {
-      await store.search([1, 0, 0], 10, 0.8);
-      expect(mockQdrantClient.search).toHaveBeenCalledWith(
-        'test-collection',
-        expect.objectContaining({ limit: 10, score_threshold: 0.8 })
-      );
-    });
-
-    it('retries once on connection error', async () => {
-      mockQdrantClient.search.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce([]);
-
-      const results = await store.search([1, 0, 0], 5);
-      expect(results).toEqual([]);
-      expect(mockQdrantClient.search).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  describe('delete', () => {
-    it('returns true when delete succeeds', async () => {
-      const result = await store.delete('id-1');
-      expect(result).toBe(true);
-      expect(mockQdrantClient.delete).toHaveBeenCalledWith(
-        'test-collection',
-        expect.objectContaining({ points: ['id-1'] })
-      );
-    });
-
-    it('returns false when delete throws (after withReconnect exhausted)', async () => {
-      // Both the original call and the retry fail
-      mockQdrantClient.delete.mockRejectedValue(new Error('Not found'));
-      // withReconnect also calls ensureInitialized again — mock getCollection for reconnect
-      mockQdrantClient.getCollection.mockResolvedValue({ points_count: 0 });
-      const result = await store.delete('id-1');
-      expect(result).toBe(false);
-    });
-  });
-
-  describe('count', () => {
-    it('returns points_count from collection info', async () => {
-      mockQdrantClient.getCollection
-        .mockResolvedValueOnce({ points_count: 5 }) // ensureInitialized
-        .mockResolvedValueOnce({ points_count: 7 }); // count query
-
-      const count = await store.count();
-      expect(count).toBe(7);
-    });
-
-    it('returns 0 when points_count is missing', async () => {
-      mockQdrantClient.getCollection
-        .mockResolvedValueOnce({ points_count: 5 }) // ensureInitialized
-        .mockResolvedValueOnce({}); // count query (no points_count)
-
-      const count = await store.count();
-      expect(count).toBe(0);
-    });
-  });
-
-  describe('close', () => {
-    it('resets client and initialized state so next call re-initializes', async () => {
-      await store.healthCheck(); // Initialize
-      await store.close();
-      // After close, client is null → next call initializes again
-      await store.healthCheck();
-      expect(MockQdrantClient).toHaveBeenCalledTimes(2);
-    });
+  it('throws when Qdrant does not answer, and does not say that it deleted', async () => {
+    await store.insert('a', [1, 0, 0]);
+    qdrant.down = true;
+    expect(await store.healthCheck()).toBe(false);
+    await expect(store.delete('a')).rejects.toThrow();
+    await expect(store.count()).rejects.toThrow();
+    await expect(store.search([1, 0, 0], 1)).rejects.toThrow();
+    qdrant.down = false;
+    expect(await store.healthCheck()).toBe(true);
+    expect(await store.count()).toBe(1);
   });
 });

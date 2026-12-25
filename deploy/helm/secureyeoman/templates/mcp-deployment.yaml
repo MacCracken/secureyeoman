@@ -22,11 +22,12 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         {{- with .Values.mcp.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
-        {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "mcp") | nindent 8 }}
+        {{- include "secureyeoman.podLabels" (dict "context" . "component" "mcp") | nindent 8 }}
     spec:
       serviceAccountName: {{ include "secureyeoman.serviceAccountName" . }}
       securityContext:
@@ -38,7 +39,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mcp
-          image: "{{ .Values.image.mcp.repository }}:{{ .Values.image.mcp.tag | default .Chart.AppVersion }}"
+          image: "{{ required "mcp.enabled needs image.mcp.repository: no MCP image is published, build docker/Dockerfile.mcp" .Values.image.mcp.repository }}:{{ .Values.image.mcp.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.mcp.pullPolicy }}
           command: ["node", "packages/mcp/dist/cli.js"]
           ports:
@@ -48,6 +49,16 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "secureyeoman.fullname" . }}-config
+          env:
+            # The only secret this service gets: tools have no use for the others.
+            - name: MCP_CORE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secureyeoman.fullname" . }}-secrets
+                  key: MCP_CORE_API_KEY
+            # Where the core reaches this service; it would register its bind address otherwise.
+            - name: MCP_ADVERTISE_URL
+              value: "http://{{ include "secureyeoman.fullname" . }}-mcp:{{ .Values.mcp.port }}"
           readinessProbe:
             httpGet:
               path: /health

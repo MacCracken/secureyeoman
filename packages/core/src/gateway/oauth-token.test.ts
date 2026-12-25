@@ -210,7 +210,7 @@ describe('OAuthTokenService', () => {
     const serviceWithCreds = new OAuthTokenService({
       storage,
       logger: noopLogger(),
-      googleCredentials: { clientId: 'client_id', clientSecret: 'client_secret' },
+      credentials: () => ({ clientId: 'client_id', clientSecret: 'client_secret' }),
     });
 
     await storage.upsertToken({
@@ -239,7 +239,7 @@ describe('OAuthTokenService', () => {
     const serviceWithCreds = new OAuthTokenService({
       storage,
       logger: noopLogger(),
-      googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+      credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
     });
 
     await storage.upsertToken({

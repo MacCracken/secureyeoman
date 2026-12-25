@@ -23,7 +23,7 @@
  */
 
 import { useState, useEffect, useRef } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchPersonalities, fetchTasks, fetchActiveDelegations } from '../api/client';
 import { useWebSocket } from '../hooks/useWebSocket';
 import type { ActiveDelegationInfo } from '../api/client';
@@ -651,12 +651,9 @@ export function AgentWorldWidget({
   }, []);
 
   // WebSocket for real-time tasks + soul (personalities) updates
-  const { lastMessage, subscribe } = useWebSocket('/ws/metrics');
+  const queryClient = useQueryClient();
+  const { connected, lastMessage, subscribe } = useWebSocket('/ws/metrics');
   const [wsTasksData, setWsTasksData] = useState<{ tasks: Task[]; total: number } | null>(null);
-  const [wsPersonalitiesData, setWsPersonalitiesData] = useState<{
-    personalities: Personality[];
-  } | null>(null);
-  const wsHasDataRef = useRef(false);
 
   useEffect(() => {
     subscribe(['tasks', 'soul']);
@@ -666,20 +663,24 @@ export function AgentWorldWidget({
     if (!lastMessage) return;
     if (lastMessage.channel === 'tasks') {
       setWsTasksData(lastMessage.payload as { tasks: Task[]; total: number });
-      wsHasDataRef.current = true;
     }
+    // Says only that a personality has changed
     if (lastMessage.channel === 'soul') {
-      setWsPersonalitiesData(lastMessage.payload as { personalities: Personality[] });
-      wsHasDataRef.current = true;
+      void queryClient.invalidateQueries({ queryKey: ['world-personalities'] });
     }
-  }, [lastMessage]);
+  }, [lastMessage, queryClient]);
+
+  // What came before the connection broke says nothing about now
+  useEffect(() => {
+    if (!connected) setWsTasksData(null);
+  }, [connected]);
 
   // Queries — serve as initial data load and reconnect hydration.
-  // refetchInterval is disabled once WebSocket data has arrived.
+  // The tasks are not polled any more once the WebSocket has sent some.
   const { data: personalitiesData } = useQuery({
     queryKey: ['world-personalities'],
     queryFn: fetchPersonalities,
-    refetchInterval: isVisible && !wsHasDataRef.current ? 10_000 : false,
+    refetchInterval: isVisible ? 10_000 : false,
     staleTime: 5_000,
     enabled: isVisible,
   });
@@ -687,7 +688,7 @@ export function AgentWorldWidget({
   const { data: tasksData } = useQuery({
     queryKey: ['world-tasks-running'],
     queryFn: () => fetchTasks({ status: 'running', limit: 20 }),
-    refetchInterval: isVisible && !wsHasDataRef.current ? 3_000 : false,
+    refetchInterval: isVisible && !wsTasksData ? 3_000 : false,
     enabled: isVisible,
   });
 
@@ -700,7 +701,6 @@ export function AgentWorldWidget({
   });
 
   // Merge WS data with query cache (WS wins when available)
-  const resolvedPersonalitiesData = wsPersonalitiesData ?? personalitiesData;
   const resolvedTasksData = wsTasksData ?? tasksData;
 
   // Animation loop — 4 fps; paused when off-screen
@@ -717,7 +717,7 @@ export function AgentWorldWidget({
     };
   }, [isVisible]);
 
-  const personalities = (resolvedPersonalitiesData?.personalities ?? []).slice(0, maxAgents);
+  const personalities = (personalitiesData?.personalities ?? []).slice(0, maxAgents);
   const tasks: Task[] = resolvedTasksData?.tasks ?? [];
   const delegations: ActiveDelegationInfo[] = delegationsData?.delegations ?? [];
   const now = Date.now();

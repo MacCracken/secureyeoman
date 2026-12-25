@@ -1,42 +1,36 @@
 /**
  * DarwinSandbox — macOS sandbox using sandbox-exec(1).
  *
- * Generates a Scheme-based .sb profile from SandboxOptions and runs
- * the task function in a child process under `sandbox-exec -p <profile>`.
+ * Generates a Scheme-based .sb profile from SandboxOptions and runs the task in a process of
+ * its own under `sandbox-exec -p <profile>`. A task is refused where sandbox-exec is missing.
  *
- * Falls back to in-process execution with resource tracking when
- * sandbox-exec is not available (non-macOS or SIP restrictions).
+ * The profile covers files and the network. macOS offers no limit for the memory or the CPU of
+ * a process here, and the one for the size of a file is not set, so those options have no effect.
  */
 
-import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
-import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
-import type {
-  Sandbox,
-  SandboxCapabilities,
-  SandboxOptions,
-  SandboxResult,
-  SandboxViolation,
-} from './types.js';
+import {
+  buildTaskScript,
+  findProgram,
+  hostInterpreter,
+  refused,
+  runTaskProcess,
+  taskEnvironment,
+} from './task-process.js';
+import type { Sandbox, SandboxCapabilities, SandboxOptions, SandboxResult } from './types.js';
+
+/** A path as a string of the profile language. The profile works on paths without symlinks. */
+function quoted(p: string): string {
+  const resolved = path.resolve(p);
+  const real = existsSync(resolved) ? realpathSync(resolved) : resolved;
+  return `"${real.replace(/["\\]/g, '\\$&')}"`;
+}
 
 export class DarwinSandbox implements Sandbox {
-  private logger: SecureLogger | null = null;
-  private sandboxExecAvailable: boolean | null = null;
-
-  private getLogger(): SecureLogger {
-    if (!this.logger) {
-      try {
-        this.logger = getLogger().child({ component: 'DarwinSandbox' });
-      } catch {
-        return createNoopLogger();
-      }
-    }
-    return this.logger;
-  }
-
   isAvailable(): boolean {
-    if (process.platform !== 'darwin') return false;
-    return this.detectSandboxExec();
+    return process.platform === 'darwin' && findProgram('sandbox-exec') !== null;
   }
 
   getCapabilities(): SandboxCapabilities {
@@ -44,7 +38,7 @@ export class DarwinSandbox implements Sandbox {
       landlock: false,
       seccomp: false,
       namespaces: false,
-      rlimits: true,
+      rlimits: false,
       platform: 'darwin',
     };
   }
@@ -78,7 +72,9 @@ export class DarwinSandbox implements Sandbox {
     lines.push('(allow process-fork)');
     lines.push('(allow sysctl-read)');
     lines.push('(allow mach-lookup)');
-    lines.push('(allow signal)');
+    lines.push('(allow signal (target self))');
+    // Names and dates, not contents: the interpreter looks up every directory above the script
+    lines.push('(allow file-read-metadata)');
 
     // System read access
     for (const p of systemReadPaths) {
@@ -88,125 +84,52 @@ export class DarwinSandbox implements Sandbox {
     // User-specified filesystem access
     if (opts?.filesystem) {
       for (const p of opts.filesystem.readPaths) {
-        const resolved = path.resolve(p);
-        lines.push(`(allow file-read* (subpath "${resolved}"))`);
+        lines.push(`(allow file-read* (subpath ${quoted(p)}))`);
       }
       for (const p of opts.filesystem.writePaths) {
-        const resolved = path.resolve(p);
-        lines.push(`(allow file-read* (subpath "${resolved}"))`);
-        lines.push(`(allow file-write* (subpath "${resolved}"))`);
+        lines.push(`(allow file-read* (subpath ${quoted(p)}))`);
+        lines.push(`(allow file-write* (subpath ${quoted(p)}))`);
       }
       for (const p of opts.filesystem.execPaths) {
-        const resolved = path.resolve(p);
-        lines.push(`(allow file-read* (subpath "${resolved}"))`);
+        lines.push(`(allow file-read* (subpath ${quoted(p)}))`);
       }
     }
 
     // Network access
     if (opts?.network?.allowed !== false) {
       lines.push('(allow network*)');
-    } else {
-      // Allow localhost only for IPC
-      lines.push('(allow network-outbound (remote ip "localhost:*"))');
-      lines.push('(allow network-inbound (local ip "localhost:*"))');
     }
 
     return lines.join('\n');
   }
 
   async run<T>(fn: () => Promise<T>, opts?: SandboxOptions): Promise<SandboxResult<T>> {
-    const violations: SandboxViolation[] = [];
-    const startTime = Date.now();
-    const memBefore = process.memoryUsage().heapUsed;
-    let peakMemoryBytes: number;
+    if (!this.isAvailable()) return refused('sandbox-exec', 'it is a program of macOS');
 
-    // If sandbox-exec is not available, fall back to in-process execution
-    if (!this.isAvailable()) {
-      this.getLogger().warn(
-        'sandbox-exec not available, running without macOS sandbox restrictions'
-      );
-      return this.runFallback(fn, opts);
-    }
-
-    // For in-process functions, we apply the sandbox profile but run in-process
-    // since sandbox-exec applies to the current process's child operations.
-    // The real isolation happens via the profile applied to spawned child processes.
+    const taskDir = mkdtempSync(path.join(os.tmpdir(), 'sy-darwin-'));
+    const cleanUp = () => {
+      rmSync(taskDir, { recursive: true, force: true });
+    };
     try {
-      const result = await fn();
-      const endTime = Date.now();
-      const memAfter = process.memoryUsage().heapUsed;
-      peakMemoryBytes = Math.max(memBefore, memAfter);
+      const scriptPath = path.join(taskDir, 'task.mjs');
+      writeFileSync(scriptPath, buildTaskScript(fn));
+      const interpreter = hostInterpreter();
+      const profile = [
+        this.generateProfile(opts),
+        `(allow file-read* (subpath ${quoted(taskDir)}))`,
+        `(allow file-read* (literal ${quoted(interpreter.path)}))`,
+      ].join('\n');
 
-      return {
-        success: true,
-        result,
-        resourceUsage: {
-          memoryPeakMb: peakMemoryBytes / 1024 / 1024,
-          cpuTimeMs: endTime - startTime,
-        },
-        violations,
-      };
-    } catch (error) {
-      const endTime = Date.now();
-      return {
-        success: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-        resourceUsage: {
-          memoryPeakMb: Math.max(memBefore, process.memoryUsage().heapUsed) / 1024 / 1024,
-          cpuTimeMs: endTime - startTime,
-        },
-        violations,
-      };
+      return await runTaskProcess<T>({
+        technology: 'sandbox-exec',
+        command: findProgram('sandbox-exec')!,
+        args: ['-p', profile, interpreter.path, scriptPath],
+        timeoutMs: opts?.timeoutMs ?? 30000,
+        env: taskEnvironment(interpreter.env),
+        onGatewayExit: cleanUp,
+      });
+    } finally {
+      cleanUp();
     }
-  }
-
-  /**
-   * Fallback execution without sandbox — same as NoopSandbox
-   * but with resource tracking.
-   */
-  private async runFallback<T>(
-    fn: () => Promise<T>,
-    _opts?: SandboxOptions
-  ): Promise<SandboxResult<T>> {
-    const startTime = Date.now();
-    const memBefore = process.memoryUsage().heapUsed;
-
-    try {
-      const result = await fn();
-      const endTime = Date.now();
-      const memAfter = process.memoryUsage().heapUsed;
-
-      return {
-        success: true,
-        result,
-        resourceUsage: {
-          memoryPeakMb: Math.max(memBefore, memAfter) / 1024 / 1024,
-          cpuTimeMs: endTime - startTime,
-        },
-        violations: [],
-      };
-    } catch (error) {
-      const endTime = Date.now();
-      return {
-        success: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-        resourceUsage: {
-          memoryPeakMb: process.memoryUsage().heapUsed / 1024 / 1024,
-          cpuTimeMs: endTime - startTime,
-        },
-        violations: [],
-      };
-    }
-  }
-
-  private detectSandboxExec(): boolean {
-    if (this.sandboxExecAvailable !== null) return this.sandboxExecAvailable;
-    try {
-      execFileSync('which', ['sandbox-exec'], { stdio: 'pipe' });
-      this.sandboxExecAvailable = true;
-    } catch {
-      this.sandboxExecAvailable = false;
-    }
-    return this.sandboxExecAvailable;
   }
 }

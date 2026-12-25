@@ -1,16 +1,20 @@
-//! Jira proxy routes — Jira REST API v3.
+//! Jira proxy routes — Jira Cloud REST API v3.
 //!
-//! Credentials: Basic auth (email:apiToken base64) from integration config or
-//! `JIRA_BASE_URL` + `JIRA_EMAIL` + `JIRA_API_TOKEN` env vars (typed client).
+//! Credentials: `instanceUrl`, `email` and `apiToken` from the integration
+//! config, or `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN`.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{get, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use reqwest::Method;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::integrations::proxy::{self, AuthMode};
+use crate::integrations::access::{self, Account};
+use crate::integrations::message::{Message, created_id};
+use crate::integrations::upstream::{Refusal, Upstream, missing, refuse, set};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -19,8 +23,11 @@ pub fn router() -> Router<AppState> {
             "/api/v1/integrations/jira/issues/search",
             get(search_issues),
         )
-        .route("/api/v1/integrations/jira/issues/{key}", get(get_issue))
-        .route("/api/v1/integrations/jira/issues/{key}", put(update_issue))
+        .route("/api/v1/integrations/jira/issues", post(create_issue))
+        .route(
+            "/api/v1/integrations/jira/issues/{key}",
+            get(get_issue).put(update_issue),
+        )
         .route(
             "/api/v1/integrations/jira/issues/{issueKey}/transitions",
             get(list_transitions).post(execute_transition),
@@ -36,292 +43,252 @@ pub fn router() -> Router<AppState> {
         ))
 }
 
-async fn resolve_jira(
-    state: &AppState,
-) -> Result<(String, AuthMode), (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
-    ))?;
-    let config = proxy::resolve_config(pool, "jira").await?;
-    let instance_url = config
-        .get("instanceUrl")
-        .and_then(|v| v.as_str())
-        .ok_or((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": "Jira integration missing instanceUrl"})),
-        ))?
-        .trim_end_matches('/')
-        .to_string();
-    let email = config.get("email").and_then(|v| v.as_str()).unwrap_or("");
-    let api_token = config.get("apiToken").and_then(|v| v.as_str()).ok_or((
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": "Jira integration missing apiToken"})),
-    ))?;
+fn api(account: &Account) -> Result<Upstream, Refusal> {
+    let instance = account.require(&["instanceUrl"])?.trim_end_matches('/');
+    let login = format!(
+        "{}:{}",
+        account.require(&["email"])?,
+        account.require(&["apiToken"])?
+    );
+    let login = base64::engine::general_purpose::STANDARD.encode(login);
+    Ok(Upstream::new(format!("{instance}/rest/api/3"))
+        .header("authorization", format!("Basic {login}"))
+        .header("accept", "application/json"))
+}
 
-    use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{email}:{api_token}"));
-    Ok((instance_url, AuthMode::Basic(encoded)))
+/// Ask Jira who the credentials belong to.
+pub(crate) async fn check(account: &Account) -> Result<(), Refusal> {
+    api(account)?.get(&["myself"], &[]).await.map(drop)
+}
+
+/// Comment on the issue `chat_id`.
+pub(crate) async fn send(account: &Account, message: &Message<'_>) -> Result<String, Refusal> {
+    if !crate::net::is_safe_path_segment(message.chat_id) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "A Jira message goes to an issue: chatId is its key",
+        ));
+    }
+    let created = post_comment(&api(account)?, message.chat_id, message.text.into()).await?;
+    created_id(&created, "/id")
+}
+
+async fn post_comment(jira: &Upstream, issue: &str, text: Value) -> Result<Value, Refusal> {
+    jira.post(
+        &["issue", issue, "comment"],
+        &json!({ "body": document(text) }),
+    )
+    .await
+}
+
+async fn jira(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account(state, "jira").await?)
+}
+
+/// The API for a change.
+async fn writable_jira(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account_for_write(state, "jira").await?)
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SearchQuery {
     jql: Option<String>,
-    #[serde(rename = "maxResults")]
-    max_results: Option<u32>,
-    #[serde(rename = "startAt")]
-    start_at: Option<u32>,
+    max_results: Option<String>,
+    fields: Option<String>,
+    next_page_token: Option<String>,
 }
 
 async fn search_issues(
     State(state): State<AppState>,
     Query(q): Query<SearchQuery>,
-) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        let jql = q.jql.as_deref().unwrap_or("order by created DESC");
-        let max = q.max_results.unwrap_or(50);
-        return match client.search(jql, max).await {
-            Ok(result) => Json(serde_json::to_value(result).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    let mut params = Vec::new();
-    if let Some(ref jql) = q.jql {
-        params.push(format!("jql={}", jql.replace(' ', "%20")));
-    }
-    if let Some(max) = q.max_results {
-        params.push(format!("maxResults={max}"));
-    }
-    if let Some(start) = q.start_at {
-        params.push(format!("startAt={start}"));
-    }
-    let qs = if params.is_empty() {
-        None
-    } else {
-        Some(params.join("&"))
-    };
-    proxy::proxy_get(
-        &format!("{base_url}/rest/api/3"),
-        "/search",
-        &auth,
-        qs.as_deref(),
-    )
-    .await
-    .into_response()
+) -> Result<Json<Value>, Refusal> {
+    let jql = q.jql.filter(|jql| !jql.is_empty()).ok_or_else(|| {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            "Missing required query parameter: jql",
+        )
+    })?;
+    let query = [
+        ("jql", Some(jql.as_str())),
+        ("maxResults", Some(q.max_results.as_deref().unwrap_or("25"))),
+        // Jira answers with bare ids unless fields are asked for. This is
+        // the set its former search endpoint returned.
+        ("fields", Some(q.fields.as_deref().unwrap_or("*navigable"))),
+        ("nextPageToken", q.next_page_token.as_deref()),
+    ];
+    let jira = jira(&state).await?;
+    jira.get(&["search", "jql"], &query).await.map(Json)
 }
 
-async fn get_issue(State(state): State<AppState>, Path(key): Path<String>) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        return match client.get_issue(&key).await {
-            Ok(issue) => Json(serde_json::to_value(issue).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
+async fn get_issue(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let jira = jira(&state).await?;
+    jira.get(&["issue", &key], &[("expand", Some("renderedFields"))])
+        .await
+        .map(Json)
+}
+
+/// The issue fields the MCP tools set, by the names they use.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Issue {
+    project_key: Option<String>,
+    issue_type: Option<String>,
+    summary: Option<String>,
+    description: Option<Value>,
+    /// The assignee's account id.
+    assignee: Option<String>,
+    /// The priority's name.
+    priority: Option<String>,
+}
+
+impl Issue {
+    /// The part of Jira's `fields` an issue can be created and changed with.
+    fn fields(&mut self) -> Value {
+        let mut fields = json!({});
+        set(&mut fields, "summary", self.summary.take());
+        set(
+            &mut fields,
+            "description",
+            self.description.take().map(document),
+        );
+        set(
+            &mut fields,
+            "assignee",
+            self.assignee.take().map(|id| json!({ "accountId": id })),
+        );
+        set(
+            &mut fields,
+            "priority",
+            self.priority.take().map(|name| json!({ "name": name })),
+        );
+        fields
     }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
+}
+
+/// Plain text as an Atlassian document, a paragraph per line. Something that
+/// is not text is taken for a document already.
+fn document(text: Value) -> Value {
+    let Value::String(text) = text else {
+        return text;
     };
-    proxy::proxy_get(
-        &format!("{base_url}/rest/api/3"),
-        &format!("/issue/{key}"),
-        &auth,
-        None,
-    )
-    .await
-    .into_response()
+    let paragraphs: Vec<Value> = text
+        .lines()
+        .map(|line| {
+            // An empty text node is not valid.
+            if line.is_empty() {
+                json!({ "type": "paragraph", "content": [] })
+            } else {
+                json!({ "type": "paragraph", "content": [{ "type": "text", "text": line }] })
+            }
+        })
+        .collect();
+    json!({ "type": "doc", "version": 1, "content": paragraphs })
+}
+
+async fn create_issue(
+    State(state): State<AppState>,
+    Json(mut issue): Json<Issue>,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    let mut fields = issue.fields();
+    let (Some(project), true) = (issue.project_key, fields.get("summary").is_some()) else {
+        return Err(missing("projectKey, summary"));
+    };
+    fields["project"] = json!({ "key": project });
+    fields["issuetype"] = json!({ "name": issue.issue_type.as_deref().unwrap_or("Task") });
+    let created = writable_jira(&state)
+        .await?
+        .post(&["issue"], &json!({ "fields": fields }))
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn update_issue(
     State(state): State<AppState>,
     Path(key): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    let url = format!("{base_url}/rest/api/3/issue/{key}");
-    let client = crate::net::client();
-    let mut req = client.put(&url).json(&body);
-    if let AuthMode::Basic(ref encoded) = auth {
-        req = req.header("Authorization", format!("Basic {encoded}"));
+    Json(mut issue): Json<Issue>,
+) -> Result<StatusCode, Refusal> {
+    let fields = issue.fields();
+    if fields == json!({}) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "At least one field to update is required",
+        ));
     }
-    match req.send().await {
-        Ok(res) if res.status().is_success() => StatusCode::NO_CONTENT.into_response(),
-        Ok(res) => {
-            let s = res.status().as_u16();
-            let data = res.text().await.unwrap_or_default();
-            (
-                StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY),
-                Json(serde_json::json!({"error": data})),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e.to_string()})),
+    writable_jira(&state)
+        .await?
+        .send(
+            Method::PUT,
+            &["issue", &key],
+            &[],
+            Some(&json!({ "fields": fields })),
         )
-            .into_response(),
-    }
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_transitions(
     State(state): State<AppState>,
-    Path(issue_key): Path<String>,
-) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        return match client.list_transitions(&issue_key).await {
-            Ok(transitions) => Json(serde_json::to_value(transitions).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(
-        &format!("{base_url}/rest/api/3"),
-        &format!("/issue/{issue_key}/transitions"),
-        &auth,
-        None,
-    )
-    .await
-    .into_response()
+    Path(key): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let jira = jira(&state).await?;
+    jira.get(&["issue", &key, "transitions"], &[])
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Transition {
+    transition_id: Option<String>,
 }
 
 async fn execute_transition(
     State(state): State<AppState>,
-    Path(issue_key): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        let transition_id = body
-            .get("transition")
-            .and_then(|t| t.get("id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        return match client.do_transition(&issue_key, &transition_id).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_post(
-        &format!("{base_url}/rest/api/3"),
-        &format!("/issue/{issue_key}/transitions"),
-        &auth,
-        &body,
-    )
-    .await
-    .into_response()
+    Path(key): Path<String>,
+    Json(body): Json<Transition>,
+) -> Result<StatusCode, Refusal> {
+    let id = body.transition_id.ok_or_else(|| missing("transitionId"))?;
+    writable_jira(&state)
+        .await?
+        .post(
+            &["issue", &key, "transitions"],
+            &json!({ "transition": { "id": id } }),
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_comments(
     State(state): State<AppState>,
-    Path(issue_key): Path<String>,
-) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        return match client.list_comments(&issue_key).await {
-            Ok(comments) => Json(serde_json::to_value(comments).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(
-        &format!("{base_url}/rest/api/3"),
-        &format!("/issue/{issue_key}/comment"),
-        &auth,
-        None,
-    )
-    .await
-    .into_response()
+    Path(key): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let jira = jira(&state).await?;
+    jira.get(&["issue", &key, "comment"], &[]).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct Comment {
+    body: Option<Value>,
 }
 
 async fn add_comment(
     State(state): State<AppState>,
-    Path(issue_key): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        let text = body
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        return match client.add_comment(&issue_key, &text).await {
-            Ok(comment) => (
-                StatusCode::CREATED,
-                Json(serde_json::to_value(comment).unwrap()),
-            )
-                .into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_post(
-        &format!("{base_url}/rest/api/3"),
-        &format!("/issue/{issue_key}/comment"),
-        &auth,
-        &body,
-    )
-    .await
-    .into_response()
+    Path(key): Path<String>,
+    Json(comment): Json<Comment>,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    let body = comment
+        .body
+        .filter(|body| body != "")
+        .ok_or_else(|| missing("body"))?;
+    let created = post_comment(&writable_jira(&state).await?, &key, body).await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
-async fn list_projects(State(state): State<AppState>) -> impl IntoResponse {
-    if let Some(client) = state.jira() {
-        return match client.list_projects().await {
-            Ok(projects) => Json(serde_json::to_value(projects).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let (base_url, auth) = match resolve_jira(&state).await {
-        Ok(v) => v,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(&format!("{base_url}/rest/api/3"), "/project", &auth, None)
-        .await
-        .into_response()
+async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Refusal> {
+    let jira = jira(&state).await?;
+    jira.get(&["project"], &[]).await.map(Json)
 }

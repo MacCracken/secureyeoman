@@ -12,7 +12,7 @@ SecureYeoman exposes a comprehensive Model Context Protocol (MCP) server with 40
 
 **Dedicated Package.** MCP is extracted into a dedicated `@secureyeoman/mcp` package as a peer of `core`, `dashboard`, and `shared` in the monorepo.
 
-**Auth Delegation.** The MCP service requires a live SecureYeoman core instance. On first boot, core auto-provisions a service API key (`sck_…` prefix, `role: service`) — the hash is stored in `auth.api_keys` and the raw key encrypted (AES-256-GCM) in `internal.auto_secrets`. MCP retrieves the key on startup by polling core's private-network-only bootstrap endpoint (`GET /api/v1/internal/mcp-bootstrap`) with exponential backoff (8 retries). All MCP→core requests use the `x-api-key` header. User-facing requests are authenticated by delegating JWT validation to `POST /api/v1/auth/verify` on the core gateway. The service role has scoped permissions: `auth:read`, `mcp:execute,read,write`, `brain:read,write`, `soul:read`, `internal:read`, `integrations:read,write`. RBAC permissions enforced per-tool. Every tool call logged to the audit chain. All tool outputs pass through `secret-redactor` middleware.
+**Auth Delegation.** The MCP service requires a live SecureYeoman core instance. The operator gives both the same service key, `MCP_CORE_API_KEY` (at least 32 characters), which core accepts as an API key with `role: service`. An earlier version generated the key in core and handed it out on an unauthenticated endpoint restricted to private addresses; it was removed because behind a reverse proxy every client has a private address. All MCP→core requests use the `x-api-key` header. User-facing requests are authenticated by delegating JWT validation to `POST /api/v1/auth/verify` on the core gateway. The service role has scoped permissions: `auth:read`, `mcp:execute,read,write`, `brain:read,write`, `soul:read`, `internal:read`, `integrations:read,write`. On `sy-core` only the service key itself can read the routes under `/api/v1/internal`. It may also store and delete secrets whose names start with `GITHUB_SSH_`, the encrypted copies of the SSH keys it made; the role alone does not allow that. RBAC permissions enforced per-tool. Every tool call logged to the audit chain. All tool outputs pass through `secret-redactor` middleware.
 
 **Filesystem Isolation.** Disabled by default (`MCP_EXPOSE_FILESYSTEM=false`). When enabled, paths validated against an explicit allowlist. Requires `system.admin` RBAC role.
 
@@ -20,11 +20,22 @@ SecureYeoman exposes a comprehensive Model Context Protocol (MCP) server with 40
 
 ### 2. Tool Registration & Manifest
 
-Tools registered via `registerTool` + `wrapToolHandler`, which automatically applies rate limiting, input validation, audit logging, and secret redaction. The tool manifest (`packages/mcp/src/tools/manifest.ts`) is the single source of truth for AI-visible tools.
+Tools registered via `registerTool` + `wrapToolHandler`, which automatically applies rate limiting, input validation, audit logging, and secret redaction. At startup the service sends core every registered tool with its description and argument schema; that list is what the AI sees.
 
-**Skills/MCP Tool Separation.** `/api/v1/mcp/tools` returns tools discovered from external MCP servers only. SecureYeoman's own skills are managed through the Skills system, preventing leakage between the two roles.
+**Skills/MCP Tool Separation.** `/api/v1/mcp/tools` returns the tools of the registered MCP servers that are enabled, those of the YEOMAN service only as far as the operator has them switched on. SecureYeoman's own skills are managed through the Skills system, preventing leakage between the two roles.
 
-**Two-Level Feature Gating.** All tool categories use global (`mcp.config` table) and per-personality (`soul.personalities.body.mcpFeatures` JSONB) gates. `filterMcpTools()` applies both: `globalConfig.expose<Feature> && perPersonality.expose<Feature>`. Per-personality toggles greyed out when global is off. All flags default to `false`.
+**Two-Level Feature Gating.** The tools of the YEOMAN service have two gates: the operator's switches (`mcp.config` table) and those of the personality (`soul.personalities.body.mcpFeatures` JSONB). A tool is offered, and runs, only while both are on. Per-personality toggles greyed out when global is off. All flags of a personality default to `false`, and so do those of the operator, except `exposeWebScraping`, `exposeWebSearch` and `exposeVoiceTools`.
+
+- One table, `packages/core/src/mcp/tool-switches.ts`, says which switches hold a tool. Chat, sub-agents, the list of discovered tools and the execution of a call all read it.
+- `exposeWeb` is the master switch of every `web_*` tool. Scraping (`web_scrape_*`, `web_extract_structured`, `web_fetch_markdown`) and search (`web_search*`) need their own switch as well.
+- NetBox also needs `allowNetBoxWrite` of the security policy.
+- `kb_*`, `sec_*`, `agnos_*`, `agnostic_*` and `shruti_*` have no switch in the personality; the operator decides alone. Tools without any switch (brain, tasks, system, soul) are always there.
+- The switches are checked again when a call arrives, because a model can name a tool that it was not offered. `McpClientManager.callTool()` refuses a tool that the operator has switched off, whoever calls it.
+- A call whose arguments are not a JSON object does not run; the model is asked to send it again. The emergency stop of a personality (`body.resourcePolicy.emergencyStop`) stops its MCP tools as well as the creation tools.
+- A skill brings no rights: a tool that it lists under the name of an MCP or creation tool is that tool, with its switches.
+- The tools of another server need the personality to have selected that server (`body.selectedServers`, which holds ids; names from older versions still work). A server that is disabled offers nothing, also when it registers its tools again.
+- A sub-agent works for the personality that starts it, directly or by a swarm or a workflow, and gets no tool that this personality does not have (`actingPersonality`). An agent that the operator starts is held by the operator's switches alone.
+- The creation tools of a personality (`body.creationConfig`) follow the same rule with the security policy: `allowSubAgents`, `allowSwarms`, `allowA2A`, `allowWorkflows`, `allowExperiments`, `allowDynamicTools`.
 
 **Pre-built Catalog.** "Featured MCP Servers" grid with one-click connect. Cards show name, description, transport type, and required env var count. Supports both `stdio` and `streamable-http` transports.
 
@@ -60,9 +71,15 @@ Three MCP transports: **Streamable HTTP** (primary, JSON-RPC over HTTP POST), **
 
 ### 5. Context Optimization
 
-**Smart Schema Delivery.** Two-pass tool schema selector: Pass 1 filters by feature flags. Pass 2 selects schemas by relevance -- core tools always included, optional-group tools included only when recent conversation matches group keywords. A compact catalog block lists all available tools so the AI knows what exists without full schemas.
+**Smart Schema Delivery.** `packages/core/src/ai/mcp-tool-selection.ts` chooses in three steps. First what is allowed, by the switches above. Then what matters: core tools and those of selected servers always, a group of optional tools when the recent conversation matches its keywords, and any tool that the message or the personality's prompt names. A compact catalog block lists all allowed tools so the AI knows what exists without full schemas. At last what fits.
 
-Configuration: `alwaysSendFullSchemas` (default `false`) bypasses relevance filter when `true`.
+**Provider Limits.** Providers refuse a request with too many tools: OpenAI, Groq and Gemini take 128, xAI 1,000, Anthropic and local servers any number; 128 also holds for those that publish no limit (`packages/core/src/ai/tool-limit.ts`). With a fallback model the lowest limit counts. What stays is, in this order: tools that the user names, those that the personality or the conversation names, those that the message is about, those chosen for the personality, and the core tools. Between equals the name decides, so the same input gives the same tools. The log says how many were left out and which.
+
+**OpenAI.** From GPT-5.4 on, Chat Completions refuses tools unless the reasoning effort is `none`. Requests with tools for these models go to the Responses API (`packages/core/src/ai/providers/openai-responses.ts`), over HTTP or over the WebSocket, and the reasoning goes back with the results. The conversation is not stored (`store: false`).
+
+**Sub-Agents.** A profile that lists its tools gets their schemas. One with an empty list or `*` gets the core tools and those that its task is about.
+
+Configuration: `alwaysSendFullSchemas` (default `false`) bypasses the relevance step when `true`; the provider's limit still holds.
 
 ## Consequences
 
@@ -75,5 +92,4 @@ Configuration: `alwaysSendFullSchemas` (default `false`) bypasses relevance filt
 
 **Negative:**
 - Service-to-service communication adds ~1-5ms latency per core API call.
-- Tools in `index.ts` but missing from `manifest.ts` are silently invisible.
 - Smart schema delivery may miss relevant tools if keywords don't match; `alwaysSendFullSchemas` restores deterministic behavior.

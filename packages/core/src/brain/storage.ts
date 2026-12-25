@@ -4,6 +4,7 @@
  * Extends PgBaseStorage for shared pool access, async methods, and transactions.
  */
 
+import { createHash } from 'node:crypto';
 import { PgBaseStorage } from '../storage/pg-base.js';
 import type {
   Memory,
@@ -39,6 +40,11 @@ const CHARS_PER_TOKEN_ESTIMATE = 4;
 const RRF_CONSTANT = 60.0;
 /** RRF fallback rank for missing results — effectively zero contribution. */
 const RRF_MAX_RANK = 9999;
+
+// The expressions of idx_memories_content_fts and idx_knowledge_content_fts
+// (migration 004). PostgreSQL uses an index only for the very same expression.
+const MEMORY_TSVECTOR = `to_tsvector('english', left(content, 100000))`;
+const KNOWLEDGE_TSVECTOR = `to_tsvector('english', left(topic || ' ' || content, 100000))`;
 
 // ── Row Types ────────────────────────────────────────────────
 
@@ -206,7 +212,7 @@ function rowToSkill(row: SkillRow): Skill {
     source: row.source as Skill['source'],
     status: row.status as Skill['status'],
     usageCount: row.usage_count,
-    invokedCount: (row as unknown as { invoked_count?: number }).invoked_count ?? 0,
+    invokedCount: row.invoked_count ?? 0,
     lastUsedAt: row.last_used_at,
     personalityId: row.personality_id,
     createdAt: row.created_at,
@@ -221,6 +227,33 @@ function rowToSkill(row: SkillRow): Skill {
 }
 
 // ── BrainStorage ─────────────────────────────────────────────
+
+/**
+ * What a vector in the index was made from; `model` made it. The same as in `unindexedSql`.
+ */
+export function indexFingerprint(model: string, personalityId: string | null, text: string) {
+  return createHash('sha256')
+    .update([model, personalityId ?? '', text].join('\n'))
+    .digest('hex');
+}
+
+/** One vector index: `store` tells it from those of other gateways, `model` makes its vectors. */
+export interface VectorIndexName {
+  store: string;
+  model: string;
+}
+
+function unindexedSql(table: string, kind: string, text: string): string {
+  return `SELECT e.* FROM ${table} e
+     LEFT JOIN brain.vector_index v ON v.store = $1 AND v.entry_id = '${kind}:' || e.id
+     WHERE e.id > $3 AND v.fingerprint IS DISTINCT FROM encode(sha256(convert_to(
+       concat_ws(E'\\n', $2::text, COALESCE(e.personality_id, ''), ${text}), 'UTF8')), 'hex')
+     ORDER BY e.id LIMIT $4`;
+}
+
+/** What there is to index, by the ids of the index. */
+const INDEXABLE_IDS = `(SELECT 'memory:' || id FROM brain.memories
+  UNION ALL SELECT 'knowledge:' || id FROM brain.knowledge)`;
 
 export class BrainStorage extends PgBaseStorage {
   // ── Memories ─────────────────────────────────────────────────
@@ -246,6 +279,13 @@ export class BrainStorage extends PgBaseStorage {
       ]
     );
 
+    this.publish?.('memory.created', {
+      memoryId: id,
+      type: data.type,
+      source: data.source,
+      personalityId: personalityId ?? null,
+    });
+
     const result = await this.getMemory(id);
     if (!result) throw new Error(`Failed to retrieve memory after insert: ${id}`);
     return result;
@@ -261,6 +301,15 @@ export class BrainStorage extends PgBaseStorage {
     const rows = await this.queryMany<MemoryRow>(
       'SELECT * FROM brain.memories WHERE id = ANY($1)',
       [ids]
+    );
+    return rows.map(rowToMemory);
+  }
+
+  /** One page of all memories, by id; the next page starts after its last one. */
+  async listMemoriesAfter(id: string, limit: number): Promise<Memory[]> {
+    const rows = await this.queryMany<MemoryRow>(
+      'SELECT * FROM brain.memories WHERE id > $1 ORDER BY id LIMIT $2',
+      [id, limit]
     );
     return rows.map(rowToMemory);
   }
@@ -315,12 +364,23 @@ export class BrainStorage extends PgBaseStorage {
 
   async deleteMemory(id: string): Promise<boolean> {
     const count = await this.execute('DELETE FROM brain.memories WHERE id = $1', [id]);
+    if (count > 0) this.reportDeleted([{ id }]);
     return count > 0;
   }
 
   async deleteMemories(ids: string[]): Promise<number> {
     if (ids.length === 0) return 0;
-    return this.execute('DELETE FROM brain.memories WHERE id = ANY($1)', [ids]);
+    const rows = await this.queryMany<{ id: string }>(
+      'DELETE FROM brain.memories WHERE id = ANY($1) RETURNING id',
+      [ids]
+    );
+    return this.reportDeleted(rows).length;
+  }
+
+  private reportDeleted(rows: { id: string }[]): string[] {
+    const ids = rows.map((r) => r.id);
+    for (const memoryId of ids) this.publish?.('memory.deleted', { memoryId });
+    return ids;
   }
 
   async queryMemories(query: MemoryQuery & { personalityId?: string } = {}): Promise<Memory[]> {
@@ -425,7 +485,7 @@ export class BrainStorage extends PgBaseStorage {
       'DELETE FROM brain.memories WHERE expires_at IS NOT NULL AND expires_at < $1 RETURNING id',
       [now]
     );
-    return rows.map((r) => r.id);
+    return this.reportDeleted(rows);
   }
 
   async pruneByImportanceFloor(floor: number): Promise<string[]> {
@@ -433,7 +493,7 @@ export class BrainStorage extends PgBaseStorage {
       'DELETE FROM brain.memories WHERE importance < $1 AND importance > 0 RETURNING id',
       [floor]
     );
-    return rows.map((r) => r.id);
+    return this.reportDeleted(rows);
   }
 
   async getMemoryCount(personalityId?: string): Promise<number> {
@@ -450,9 +510,12 @@ export class BrainStorage extends PgBaseStorage {
     return Number(row?.count ?? 0);
   }
 
-  async getMemoryCountByType(): Promise<Record<string, number>> {
+  async getMemoryCountByType(personalityId?: string): Promise<Record<string, number>> {
     const rows = await this.queryMany<{ type: string; count: string }>(
-      'SELECT type, COUNT(*) as count FROM brain.memories GROUP BY type'
+      `SELECT type, COUNT(*) as count FROM brain.memories
+       WHERE $1::text IS NULL OR personality_id = $1 OR personality_id IS NULL
+       GROUP BY type`,
+      [personalityId ?? null]
     );
     const result: Record<string, number> = {};
     for (const row of rows) {
@@ -492,6 +555,82 @@ export class BrainStorage extends PgBaseStorage {
       id,
     ]);
     return row ? rowToKnowledge(row) : null;
+  }
+
+  /** One page of all knowledge, by id; the next page starts after its last entry. */
+  async listKnowledgeAfter(id: string, limit: number): Promise<KnowledgeEntry[]> {
+    const rows = await this.queryMany<KnowledgeRow>(
+      'SELECT * FROM brain.knowledge WHERE id > $1 ORDER BY id LIMIT $2',
+      [id, limit]
+    );
+    return rows.map(rowToKnowledge);
+  }
+
+  // ── Vector index ───────────────────────────────────────────
+
+  /** As `listMemoriesAfter`, only those that the index does not hold as they are now. */
+  async listUnindexedMemories(
+    { store, model }: VectorIndexName,
+    after: string,
+    limit: number
+  ): Promise<Memory[]> {
+    const rows = await this.queryMany<MemoryRow>(
+      unindexedSql('brain.memories', 'memory', 'e.content'),
+      [store, model, after, limit]
+    );
+    return rows.map(rowToMemory);
+  }
+
+  /** As `listKnowledgeAfter`, only those that the index does not hold as they are now. */
+  async listUnindexedKnowledge(
+    { store, model }: VectorIndexName,
+    after: string,
+    limit: number
+  ): Promise<KnowledgeEntry[]> {
+    const rows = await this.queryMany<KnowledgeRow>(
+      unindexedSql('brain.knowledge', 'knowledge', `e.topic || ': ' || e.content`),
+      [store, model, after, limit]
+    );
+    return rows.map(rowToKnowledge);
+  }
+
+  /** What the index holds, but is no longer in the database. */
+  async listDeletedFromIndex(store: string, limit: number): Promise<string[]> {
+    const rows = await this.queryMany<{ entry_id: string }>(
+      `SELECT entry_id FROM brain.vector_index WHERE store = $1 EXCEPT ${INDEXABLE_IDS} LIMIT $2`,
+      [store, limit]
+    );
+    return rows.map((r) => r.entry_id);
+  }
+
+  async markIndexed(store: string, entries: { id: string; fingerprint: string }[]): Promise<void> {
+    await this.execute(
+      `INSERT INTO brain.vector_index (store, entry_id, fingerprint)
+       SELECT $1, * FROM unnest($2::text[], $3::text[])
+       ON CONFLICT (store, entry_id) DO UPDATE SET fingerprint = EXCLUDED.fingerprint`,
+      [store, entries.map((e) => e.id), entries.map((e) => e.fingerprint)]
+    );
+  }
+
+  async unmarkIndexed(store: string, id: string): Promise<void> {
+    await this.execute('DELETE FROM brain.vector_index WHERE store = $1 AND entry_id = $2', [
+      store,
+      id,
+    ]);
+  }
+
+  async clearIndexed(store: string): Promise<void> {
+    await this.execute('DELETE FROM brain.vector_index WHERE store = $1', [store]);
+  }
+
+  /** How many entries the index must hold: not those that are being taken out of it. */
+  async countIndexed(store: string): Promise<number> {
+    const row = await this.queryOne<{ count: string }>(
+      `SELECT COUNT(*) AS count FROM
+         (SELECT entry_id FROM brain.vector_index WHERE store = $1 INTERSECT ${INDEXABLE_IDS}) held`,
+      [store]
+    );
+    return Number(row?.count ?? 0);
   }
 
   async queryKnowledge(query: KnowledgeQuery = {}): Promise<KnowledgeEntry[]> {
@@ -796,6 +935,12 @@ export class BrainStorage extends PgBaseStorage {
     );
   }
 
+  async incrementInvoked(skillId: string): Promise<void> {
+    await this.execute('UPDATE brain.skills SET invoked_count = invoked_count + 1 WHERE id = $1', [
+      skillId,
+    ]);
+  }
+
   async getSkillCount(): Promise<number> {
     const row = await this.queryOne<{ count: string }>(
       'SELECT COUNT(*) as count FROM brain.skills'
@@ -812,7 +957,7 @@ export class BrainStorage extends PgBaseStorage {
    * similarity query independently, then merges results via RRF:
    *   score = Σ 1 / (60 + rank_i)
    *
-   * Degrades gracefully when `search_vec` is NULL or embeddings are absent.
+   * Rows without an embedding are found by their text alone.
    */
   async queryMemoriesByRRF(
     query: string,
@@ -842,9 +987,9 @@ export class BrainStorage extends PgBaseStorage {
     }
 
     const ftsSubquery = `
-      SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank(search_vec, plainto_tsquery('english', $${ftsParam})) DESC) AS fts_rank
+      SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank(${MEMORY_TSVECTOR}, plainto_tsquery('english', $${ftsParam})) DESC) AS fts_rank
       FROM brain.memories
-      WHERE search_vec @@ plainto_tsquery('english', $${ftsParam}) ${personalityClause}
+      WHERE ${MEMORY_TSVECTOR} @@ plainto_tsquery('english', $${ftsParam}) ${personalityClause}
     `;
 
     let vectorSubquery: string;
@@ -914,9 +1059,9 @@ export class BrainStorage extends PgBaseStorage {
     }
 
     const ftsSubquery = `
-      SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank(search_vec, plainto_tsquery('english', $${ftsParam})) DESC) AS fts_rank
+      SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank(${KNOWLEDGE_TSVECTOR}, plainto_tsquery('english', $${ftsParam})) DESC) AS fts_rank
       FROM brain.knowledge
-      WHERE search_vec @@ plainto_tsquery('english', $${ftsParam}) ${personalityClause}
+      WHERE ${KNOWLEDGE_TSVECTOR} @@ plainto_tsquery('english', $${ftsParam}) ${personalityClause}
     `;
 
     let vectorSubquery: string;
@@ -1042,8 +1187,8 @@ export class BrainStorage extends PgBaseStorage {
                     COALESCE(fts.source_id, vec.source_id) AS source_id,
                     COALESCE(fts.source_table, vec.source_table) AS source_table,
                     COALESCE(fts.content, vec.content) AS content,
-                    1.0 / (${RRF_CONSTANT} + COALESCE(fts.fts_rank, ${RRF_MAX_RANK}))
-                    + 1.0 / (${RRF_CONSTANT} + COALESCE(vec.vec_rank, ${RRF_MAX_RANK})) AS rrf_score
+                    1::float8 / (${RRF_CONSTANT} + COALESCE(fts.fts_rank, ${RRF_MAX_RANK}))
+                    + 1::float8 / (${RRF_CONSTANT} + COALESCE(vec.vec_rank, ${RRF_MAX_RANK})) AS rrf_score
              FROM fts FULL OUTER JOIN vec ON fts.id = vec.id
            )
       SELECT * FROM combined ORDER BY rrf_score DESC LIMIT $${limitParam}
@@ -1145,13 +1290,42 @@ export class BrainStorage extends PgBaseStorage {
     await this.execute('DELETE FROM brain.meta WHERE key = $1', [key]);
   }
 
+  /**
+   * Take a lock that all servers on this database share; false while somebody
+   * else has it. Without renewal it runs out after `ttlMs`, in case its holder
+   * crashed. One statement, so that two callers cannot both find it free.
+   */
+  async acquireLock(key: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    const count = await this.execute(
+      `INSERT INTO brain.meta (key, value, updated_at) VALUES ($1, $2, $3)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+       WHERE brain.meta.value::bigint <= $4`,
+      [key, String(now), now, now - ttlMs]
+    );
+    return count > 0;
+  }
+
+  /** Keep a lock for longer. One that was released meanwhile stays released. */
+  async renewLock(key: string): Promise<void> {
+    const now = Date.now();
+    await this.execute(
+      `UPDATE brain.meta SET value = $2, updated_at = $3 WHERE key = $1 AND value <> '0'`,
+      [key, String(now), now]
+    );
+  }
+
+  async releaseLock(key: string): Promise<void> {
+    await this.setMeta(key, '0');
+  }
+
   // ── Stats ────────────────────────────────────────────────────
 
   async getStats(personalityId?: string): Promise<BrainStats> {
     return {
       memories: {
         total: await this.getMemoryCount(personalityId),
-        byType: await this.getMemoryCountByType(),
+        byType: await this.getMemoryCountByType(personalityId),
       },
       knowledge: {
         total: await this.getKnowledgeCount(personalityId),

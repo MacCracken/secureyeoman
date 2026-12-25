@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { IntegrationStorage } from './storage.js';
 import { IntegrationManager } from './manager.js';
 import { MessageRouter } from './message-router.js';
+import { WebhookDeliveryStorage } from './webhook-delivery-storage.js';
 import type { Integration } from './types.js';
 import type { SecureLogger } from '../logging/logger.js';
 import { setupTestDb, teardownTestDb, truncateAllTables } from '../test-setup.js';
@@ -611,6 +612,7 @@ describe('MessageRouter', () => {
       } as any,
       integrationManager,
       integrationStorage: storage,
+      deliveries: new WebhookDeliveryStorage(),
     });
   });
 
@@ -619,7 +621,7 @@ describe('MessageRouter', () => {
       platform: 'telegram',
       displayName: 'Bot',
       enabled: true,
-      config: {},
+      config: { allowedSenders: 'user1' },
     });
 
     await router.handleInbound({
@@ -635,6 +637,7 @@ describe('MessageRouter', () => {
       metadata: {},
       timestamp: Date.now(),
     });
+    await router.settled();
 
     const messages = await storage.listMessages(config.id);
     expect(messages).toHaveLength(1);
@@ -646,7 +649,7 @@ describe('MessageRouter', () => {
       platform: 'telegram',
       displayName: 'Bot',
       enabled: true,
-      config: {},
+      config: { allowedSenders: 'user1' },
     });
 
     await router.handleInbound({
@@ -662,6 +665,7 @@ describe('MessageRouter', () => {
       metadata: {},
       timestamp: Date.now(),
     });
+    await router.settled();
 
     expect(mockSubmit).toHaveBeenCalledTimes(1);
     expect(mockSubmit.mock.calls[0][0].type).toBe('query');
@@ -673,7 +677,7 @@ describe('MessageRouter', () => {
       platform: 'telegram',
       displayName: 'Bot',
       enabled: true,
-      config: {},
+      config: { allowedSenders: 'user1' },
     });
 
     await router.handleInbound({
@@ -689,6 +693,7 @@ describe('MessageRouter', () => {
       metadata: {},
       timestamp: Date.now(),
     });
+    await router.settled();
 
     expect(mockSubmit).not.toHaveBeenCalled();
   });
@@ -698,7 +703,7 @@ describe('MessageRouter', () => {
       platform: 'telegram',
       displayName: 'Bot',
       enabled: true,
-      config: {},
+      config: { allowedSenders: 'user1' },
     });
     mockSubmit.mockRejectedValue(new Error('Task executor error'));
 
@@ -716,6 +721,7 @@ describe('MessageRouter', () => {
       metadata: {},
       timestamp: Date.now(),
     });
+    await router.settled();
   });
 });
 

@@ -260,33 +260,6 @@ export class ProxyManager {
     return provider;
   }
 
-  buildFetchOptions(
-    targetUrl: string,
-    options?: ProxyRequestOptions
-  ): { url: string; headers: Record<string, string> } | null {
-    const provider = this.getNextProvider();
-    if (!provider) return null;
-
-    const country = options?.country;
-    const reqOpts: ProxyRequestOptions = { country };
-
-    if (provider.type === 'api-rewrite') {
-      return {
-        url: provider.formatUrl(targetUrl, reqOpts),
-        headers: provider.formatHeaders(reqOpts),
-      };
-    }
-
-    // http-proxy: the proxy URL is the server, target is the actual URL
-    return {
-      url: targetUrl,
-      headers: {
-        ...provider.formatHeaders(reqOpts),
-        'X-Proxy-Server': provider.formatUrl(targetUrl, reqOpts),
-      },
-    };
-  }
-
   getPlaywrightProxyConfig(): { server: string; username?: string; password?: string } | null {
     // Only HTTP-proxy type providers work with Playwright
     const httpProxy = this.providers.find((p) => p.type === 'http-proxy');

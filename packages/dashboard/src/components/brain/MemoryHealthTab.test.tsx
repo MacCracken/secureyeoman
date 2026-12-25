@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import MemoryHealthTab from './MemoryHealthTab';
 
 vi.mock('../../api/client', () => ({
+  fetchBrainStats: vi.fn(),
   fetchMemoryHealth: vi.fn(),
   fetchAuditReports: vi.fn(),
   triggerMemoryAudit: vi.fn(),
@@ -212,6 +213,32 @@ describe('MemoryHealthTab', () => {
     await waitFor(() => {
       expect(mockApproveAuditReport).toHaveBeenCalledWith('rpt-2');
     });
+  });
+
+  it('shows the totals, but no score and no audits, when the server has none', async () => {
+    mockFetchMemoryHealth.mockRejectedValue(new Error('Not Found'));
+    mockFetchAuditReports.mockRejectedValue(new Error('Not Found'));
+    vi.mocked(api.fetchBrainStats).mockResolvedValue({ memoriesTotal: 4711, knowledgeTotal: 12 });
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent('not available: Not Found');
+    expect(await screen.findByText('4711')).toBeInTheDocument();
+    expect(screen.queryByText('Degraded')).not.toBeInTheDocument();
+    expect(screen.queryByText('No audits run yet')).not.toBeInTheDocument();
+    expect(screen.queryByText('Run')).not.toBeInTheDocument();
+  });
+
+  it('shows why the audits could not be loaded', async () => {
+    mockFetchAuditReports.mockRejectedValue(new Error('Database not available'));
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(screen.queryByText('No audits run yet')).not.toBeInTheDocument();
+  });
+
+  it('shows why an audit was not run', async () => {
+    mockTriggerMemoryAudit.mockRejectedValue(new Error('An audit is running'));
+    renderComponent();
+    await userEvent.click(await screen.findByText('Run'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('An audit is running');
   });
 
   it('shows last audit timestamp and scope', async () => {

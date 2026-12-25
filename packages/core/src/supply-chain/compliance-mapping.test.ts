@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
 import {
   getComplianceMappings,
@@ -42,8 +44,32 @@ describe('Compliance Mapping', () => {
       expect(m.framework).toBeTruthy();
       expect(m.feature).toBeTruthy();
       expect(m.evidence).toBeTruthy();
-      expect(['implemented', 'partial', 'planned']).toContain(m.status);
+      expect(['implemented', 'partial', 'planned', 'not_implemented']).toContain(m.status);
     }
+  });
+
+  it('names evidence that exists', () => {
+    const src = join(import.meta.dirname, '..');
+    const missing = getComplianceMappings().flatMap((m) =>
+      m.evidence.split(', ').filter((file) => !existsSync(join(src, file)))
+    );
+    expect(missing).toEqual([]);
+  });
+
+  it('does not count what works on request, or not at all, as implemented', () => {
+    const status = (fw: ComplianceFramework, id: string) =>
+      getComplianceMappings(fw).find((m) => m.controlId === id)?.status;
+
+    // DLP scans, watermarks and classification only answer the API
+    expect(status('iso27001', 'A.8.12')).toBe('partial');
+    expect(status('nist-800-53', 'MP-4')).toBe('partial');
+    expect(status('eu-ai-act', 'Art. 52')).toBe('partial');
+    // HTTPS is off by default, conversations are stored unencrypted
+    expect(status('hipaa', '164.312(e)(1)')).toBe('partial');
+    expect(status('hipaa', '164.312(a)(2)(iv)')).toBe('partial');
+    // There is no failover, and the building is not ours
+    expect(status('soc2', 'A1.2')).toBe('partial');
+    expect(status('nist-800-53', 'PE-3')).toBe('not_implemented');
   });
 
   describe('getFrameworkSummary', () => {
@@ -59,7 +85,7 @@ describe('Compliance Mapping', () => {
     it('coverage math is correct', () => {
       for (const fw of ALL_FRAMEWORKS) {
         const s = getFrameworkSummary(fw);
-        expect(s.implemented + s.partial + s.planned).toBe(s.total);
+        expect(s.implemented + s.partial + s.planned + s.notImplemented).toBe(s.total);
         if (s.total > 0) {
           expect(s.coveragePercent).toBe(Math.round((s.implemented / s.total) * 100));
         }

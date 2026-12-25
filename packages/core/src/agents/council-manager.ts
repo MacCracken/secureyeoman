@@ -19,6 +19,8 @@ import type {
   CouncilPosition,
 } from '@secureyeoman/shared';
 import { errorToString } from '../utils/errors.js';
+import { RunningRuns } from '../utils/running-runs.js';
+import { untilAborted } from '../utils/sleep.js';
 
 export interface CouncilManagerDeps {
   storage: CouncilStorage;
@@ -34,6 +36,9 @@ export class CouncilManager {
   private readonly aiClientConfig: CouncilManagerDeps['aiClientConfig'];
   private readonly aiClientDeps: Record<string, unknown>;
   private readonly logger: SecureLogger;
+  private readonly runs = new RunningRuns(
+    async (runId) => (await this.storage.getRun(runId))?.status === 'cancelled'
+  );
 
   constructor(deps: CouncilManagerDeps) {
     this.storage = deps.storage;
@@ -120,17 +125,31 @@ export class CouncilManager {
       throw new Error(`Cannot cancel council in status: ${run.status}`);
     }
     await this.storage.updateRun(id, { status: 'cancelled', completedAt: Date.now() });
+    this.runs.cancel(id);
   }
 
   // ── Convene (main entry point) ──────────────────────────────────
 
-  async convene(params: CouncilRunParams): Promise<CouncilRun> {
+  /** @param partOf The signal of the workflow run that this council is a step of. */
+  async convene(params: CouncilRunParams, partOf?: AbortSignal): Promise<CouncilRun> {
     const template = await this.storage.getTemplate(params.templateId);
     if (!template) {
       throw new Error(`Council template not found: ${params.templateId}`);
     }
 
     const run = await this.storage.createRun(params, template);
+    await this.runs.supervise(run.id, partOf, (signal) =>
+      this.executeRun(run, template, params, signal)
+    );
+    return (await this.getRun(run.id))!;
+  }
+
+  private async executeRun(
+    run: CouncilRun,
+    template: CouncilTemplate,
+    params: CouncilRunParams,
+    signal: AbortSignal
+  ): Promise<void> {
     await this.storage.updateRun(run.id, { status: 'running', startedAt: Date.now() });
 
     try {
@@ -153,15 +172,20 @@ export class CouncilManager {
         const memberResults = await Promise.allSettled(
           template.members.map(async (member) => {
             const prompt = this.buildMemberPrompt(member, template, params, round, priorPositions);
-            const delegation = await this.subAgentManager.delegate({
-              profile: member.profileName,
-              task: prompt,
-              maxTokenBudget: perCallBudget,
-            });
+            const delegation = await this.subAgentManager.delegate(
+              {
+                profile: member.profileName,
+                task: prompt,
+                maxTokenBudget: perCallBudget,
+              },
+              { signal }
+            );
             tokensUsed += delegation.tokenUsage?.total ?? 0;
             return { member, response: delegation.result ?? '' };
           })
         );
+
+        signal.throwIfAborted();
 
         // Parse and store positions
         for (const settledResult of memberResults) {
@@ -203,10 +227,9 @@ export class CouncilManager {
         // ── Convergence check (until_consensus only) ─────────────
         if (template.deliberationStrategy === 'until_consensus' && round < maxRounds) {
           const roundPositions = await this.storage.getPositionsForRound(run.id, round);
-          const converged = await this.checkConvergence(
-            roundPositions,
-            params.topic,
-            perCallBudget
+          const converged = await untilAborted(
+            this.checkConvergence(roundPositions, params.topic, perCallBudget),
+            signal
           );
           tokensUsed += converged.tokensUsed;
           if (converged.result) {
@@ -228,7 +251,10 @@ export class CouncilManager {
 
       // ── Synthesis ───────────────────────────────────────────────
       const allPositions = await this.storage.getPositionsForRun(run.id);
-      const synthesis = await this.synthesize(template, params.topic, allPositions, perCallBudget);
+      const synthesis = await untilAborted(
+        this.synthesize(template, params.topic, allPositions, perCallBudget),
+        signal
+      );
       tokensUsed += synthesis.tokensUsed;
 
       await this.storage.updateRun(run.id, {
@@ -243,6 +269,12 @@ export class CouncilManager {
         completedAt: Date.now(),
       });
     } catch (err) {
+      if (signal.aborted) {
+        // The database says so already, unless it is the workflow that was cancelled
+        await this.storage.updateRun(run.id, { status: 'cancelled', completedAt: Date.now() });
+        this.logger.info({ runId: run.id }, 'Council run cancelled');
+        return;
+      }
       const msg = errorToString(err);
       this.logger.error({ runId: run.id, error: msg }, 'Council deliberation failed');
       await this.storage.updateRun(run.id, {
@@ -251,8 +283,6 @@ export class CouncilManager {
         completedAt: Date.now(),
       });
     }
-
-    return (await this.getRun(run.id))!;
   }
 
   // ── Member prompts ──────────────────────────────────────────────

@@ -141,7 +141,7 @@ export const IacDeploymentSchema = z.object({
   templateVersion: z.string(),
   status: IacDeploymentStatusSchema,
   /** Variable values used for this deployment (sensitive values redacted) */
-  variables: z.record(z.unknown()).default({}),
+  variables: z.record(z.string(), z.unknown()).default({}),
   /** Plan output (terraform plan, cfn changeset, etc.) */
   planOutput: z.string().default(''),
   /** Apply output */
@@ -175,7 +175,7 @@ export const IacRepoConfigSchema = z
     /** Auto-sync interval in seconds (0 = disabled) */
     syncIntervalSec: z.number().int().min(0).default(0),
   })
-  .default({});
+  .prefault({});
 export type IacRepoConfig = z.infer<typeof IacRepoConfigSchema>;
 
 // ─── IaC Config ─────────────────────────────────────────────────────────────
@@ -195,5 +195,5 @@ export const IacConfigSchema = z
     /** Enable built-in SRA remediation templates */
     enableBuiltinTemplates: z.boolean().default(true),
   })
-  .default({});
+  .prefault({});
 export type IacConfig = z.infer<typeof IacConfigSchema>;

@@ -86,9 +86,6 @@ def main():
             report_to="none",
         )
 
-        if resume_from:
-            training_args.resume_from_checkpoint = resume_from
-
         # DPO Trainer
         trainer = DPOTrainer(
             model=model,
@@ -99,7 +96,7 @@ def main():
             beta=0.1,
         )
 
-        trainer.train()
+        trainer.train(resume_from_checkpoint=resume_from)
         trainer.save_model(output_dir)
         print(f"DPO training complete. Adapter saved to {output_dir}")
 

@@ -18,6 +18,7 @@ import {
   fetchSwarmTemplates,
   executeSwarm,
   fetchSwarmRuns,
+  fetchSwarmRun,
   cancelSwarmRun,
   createSwarmTemplate,
   updateSwarmTemplate,
@@ -26,6 +27,7 @@ import {
   type SwarmRun,
   type SwarmMember,
 } from '../api/client';
+import { FailureNote } from './personality/shared';
 
 // ── Strategy colors ───────────────────────────────────────────────
 
@@ -53,6 +55,8 @@ const STATUS_COLORS: Record<string, string> = {
 
 type Strategy = 'sequential' | 'parallel' | 'dynamic';
 
+const isUnfinished = (run: SwarmRun) => run.status === 'pending' || run.status === 'running';
+
 interface RoleDraft {
   role: string;
   profileName: string;
@@ -70,17 +74,25 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
   const [editingTemplate, setEditingTemplate] = useState<SwarmTemplate | null>(null);
   const queryClient = useQueryClient();
 
-  const { data: templatesData, isLoading: templatesLoading } = useQuery({
+  const {
+    data: templatesData,
+    isLoading: templatesLoading,
+    error: templatesError,
+  } = useQuery({
     queryKey: ['swarmTemplates'],
     queryFn: fetchSwarmTemplates,
     enabled: allowSubAgents,
   });
 
-  const { data: runsData, isLoading: runsLoading } = useQuery({
+  const {
+    data: runsData,
+    isLoading: runsLoading,
+    error: runsError,
+  } = useQuery({
     queryKey: ['swarmRuns'],
     queryFn: () => fetchSwarmRuns({ limit: 50 }),
     enabled: allowSubAgents,
-    refetchInterval: 5000,
+    refetchInterval: (query) => (query.state.data?.runs.some(isUnfinished) ? 5000 : false),
   });
 
   const executeMut = useMutation({
@@ -95,8 +107,10 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
 
   const cancelMut = useMutation({
     mutationFn: cancelSwarmRun,
-    onSuccess: () => {
+    // Also after a refusal: the run has ended then
+    onSettled: (_answer, _error, id) => {
       void queryClient.invalidateQueries({ queryKey: ['swarmRuns'] });
+      void queryClient.invalidateQueries({ queryKey: ['swarmRun', id] });
     },
   });
 
@@ -119,8 +133,12 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
 
   const deleteMut = useMutation({
     mutationFn: deleteSwarmTemplate,
-    onSuccess: () => {
+    onSuccess: (_answer, id) => {
+      setSelectedTemplate((selected) => (selected?.id === id ? null : selected));
+      setEditingTemplate((edited) => (edited?.id === id ? null : edited));
       void queryClient.invalidateQueries({ queryKey: ['swarmTemplates'] });
+      // The server deletes the runs of the template with it.
+      void queryClient.invalidateQueries({ queryKey: ['swarmRuns'] });
     },
   });
 
@@ -150,6 +168,7 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
           <h2 className="text-base font-semibold">Templates</h2>
           <button
             onClick={() => {
+              createMut.reset();
               setShowCreateTemplate(!showCreateTemplate);
             }}
             className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border rounded-lg hover:bg-muted/50 transition-colors"
@@ -164,6 +183,7 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
           <TemplateForm
             mode="create"
             isPending={createMut.isPending}
+            error={createMut.error}
             onCancel={() => {
               setShowCreateTemplate(false);
             }}
@@ -176,9 +196,11 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
         {/* Edit template form */}
         {editingTemplate && (
           <TemplateForm
+            key={editingTemplate.id}
             mode="edit"
             initialValues={editingTemplate}
             isPending={updateMut.isPending}
+            error={updateMut.error}
             onCancel={() => {
               setEditingTemplate(null);
             }}
@@ -188,6 +210,7 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
           />
         )}
 
+        <FailureNote errors={[templatesError, deleteMut.error]} />
         {templatesLoading ? (
           <div className="flex justify-center py-6">
             <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
@@ -201,6 +224,7 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
                 isSelected={selectedTemplate?.id === tmpl.id}
                 isDeleting={deleteMut.isPending}
                 onLaunch={() => {
+                  executeMut.reset();
                   setSelectedTemplate(selectedTemplate?.id === tmpl.id ? null : tmpl);
                   setTask('');
                   setContext('');
@@ -208,6 +232,7 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
                 onEdit={
                   !tmpl.isBuiltin
                     ? () => {
+                        updateMut.reset();
                         setShowCreateTemplate(false);
                         setEditingTemplate(tmpl);
                       }
@@ -264,6 +289,7 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
               placeholder="Additional context..."
             />
           </div>
+          <FailureNote errors={[executeMut.error]} />
           <div className="flex items-center gap-2">
             <button
               className="btn btn-ghost"
@@ -300,11 +326,12 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
       {/* Run history */}
       <div>
         <h2 className="text-base font-semibold mb-3">Run History</h2>
+        <FailureNote errors={[runsError, cancelMut.error]} />
         {runsLoading ? (
           <div className="flex justify-center py-6">
             <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
           </div>
-        ) : runs.length === 0 ? (
+        ) : runs.length === 0 && !runsError ? (
           <div className="card p-8 text-center">
             <p className="text-muted-foreground text-sm">No swarm runs yet</p>
           </div>
@@ -347,14 +374,10 @@ export function SwarmsPage({ allowSubAgents }: { allowSubAgents: boolean }) {
 
                 {expandedRunId === run.id && (
                   <RunDetail
-                    run={run}
-                    onCancel={
-                      run.status === 'running' || run.status === 'pending'
-                        ? () => {
-                            cancelMut.mutate(run.id);
-                          }
-                        : undefined
-                    }
+                    listed={run}
+                    onCancel={() => {
+                      cancelMut.mutate(run.id);
+                    }}
                   />
                 )}
               </div>
@@ -372,12 +395,14 @@ function TemplateForm({
   mode,
   initialValues,
   isPending,
+  error,
   onCancel,
   onSubmit,
 }: {
   mode: 'create' | 'edit';
   initialValues?: SwarmTemplate;
   isPending: boolean;
+  error: Error | null;
   onCancel: () => void;
   onSubmit: (data: {
     name: string;
@@ -550,10 +575,12 @@ function TemplateForm({
           placeholder="e.g. analyst — synthesizes parallel results"
         />
         <p className="text-[10px] text-muted-foreground mt-0.5">
-          Required for parallel strategy. Leave blank for sequential/dynamic.
+          Combines the results of a parallel swarm, or runs a dynamic one. Not used by a sequential
+          swarm.
         </p>
       </div>
 
+      <FailureNote errors={[error]} />
       <button
         className="btn btn-ghost"
         disabled={!canSubmit}
@@ -661,11 +688,21 @@ function TemplateCard({
 
 // ── Run detail ────────────────────────────────────────────────────
 
-function RunDetail({ run, onCancel }: { run: SwarmRun; onCancel?: () => void }) {
+function RunDetail({ listed, onCancel }: { listed: SwarmRun; onCancel: () => void }) {
+  // The list has the runs without their members.
+  const { data, error } = useQuery({
+    queryKey: ['swarmRun', listed.id],
+    queryFn: () => fetchSwarmRun(listed.id),
+    // Also after a failed request: what is on screen would stay "running" for good
+    refetchInterval: (query) => (isUnfinished(query.state.data?.run ?? listed) ? 5000 : false),
+  });
+  const run = data?.run ?? listed;
   const members: SwarmMember[] = run.members ?? [];
 
   return (
     <div className="border-t px-4 py-3 space-y-3">
+      <FailureNote errors={[error]} />
+
       {/* Member pipeline */}
       {members.length > 0 && (
         <div>
@@ -674,18 +711,21 @@ function RunDetail({ run, onCancel }: { run: SwarmRun; onCancel?: () => void }) 
           </p>
           <div className="space-y-1">
             {members.map((m: SwarmMember) => (
-              <div
-                key={m.id}
-                className="flex items-center gap-2 text-xs py-1 px-2 rounded-sm bg-muted/30"
-              >
-                {STATUS_ICONS[m.status] ?? STATUS_ICONS.pending}
-                <span className="font-mono font-medium">{m.role}</span>
-                <span className="text-muted-foreground">→ {m.profileName}</span>
-                <span
-                  className={`ml-auto px-1.5 py-0.5 rounded-sm border ${STATUS_COLORS[m.status] ?? ''}`}
-                >
-                  {m.status}
-                </span>
+              <div key={m.id} className="text-xs py-1 px-2 rounded-sm bg-muted/30">
+                <div className="flex items-center gap-2">
+                  {STATUS_ICONS[m.status] ?? STATUS_ICONS.pending}
+                  <span className="font-mono font-medium">{m.role}</span>
+                  <span className="text-muted-foreground">→ {m.profileName}</span>
+                  <span
+                    className={`ml-auto px-1.5 py-0.5 rounded-sm border ${STATUS_COLORS[m.status] ?? ''}`}
+                  >
+                    {m.status}
+                  </span>
+                </div>
+                {/* The result of a failed member is the reason. */}
+                {m.status === 'failed' && m.result && (
+                  <p className="mt-1 text-destructive wrap-break-word">{m.result}</p>
+                )}
               </div>
             ))}
           </div>
@@ -710,7 +750,7 @@ function RunDetail({ run, onCancel }: { run: SwarmRun; onCancel?: () => void }) 
         </div>
       )}
 
-      {onCancel && (
+      {isUnfinished(run) && (
         <button onClick={onCancel} className="text-xs text-destructive hover:underline">
           Cancel run
         </button>

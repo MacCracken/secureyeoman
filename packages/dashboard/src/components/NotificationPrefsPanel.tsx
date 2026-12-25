@@ -9,6 +9,7 @@ import {
   type CreateNotificationPrefBody,
 } from '../api/client';
 import type { UserNotificationPref } from '../types';
+import { ErrorNote } from './common/ErrorNote';
 
 const CHANNEL_LABELS: Record<string, string> = {
   slack: 'Slack',
@@ -54,9 +55,10 @@ function QuietHoursDisplay({ start, end }: { start: number | null; end: number |
 interface AddPrefFormProps {
   onSave: (body: CreateNotificationPrefBody) => void;
   saving: boolean;
+  error: Error | null;
 }
 
-function AddPrefForm({ onSave, saving }: AddPrefFormProps) {
+function AddPrefForm({ onSave, saving, error }: AddPrefFormProps) {
   const [channel, setChannel] = useState<'slack' | 'telegram' | 'discord' | 'email'>('telegram');
   const [chatId, setChatId] = useState('');
   const [integrationId, setIntegrationId] = useState('');
@@ -187,6 +189,8 @@ function AddPrefForm({ onSave, saving }: AddPrefFormProps) {
         </div>
       </div>
 
+      <ErrorNote error={error} prefix="Could not add the channel" />
+
       <div className="flex justify-end">
         <button
           type="submit"
@@ -205,7 +209,7 @@ export function NotificationPrefsPanel() {
   const queryClient = useQueryClient();
   const [showForm, setShowForm] = useState(false);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['notification-prefs'],
     queryFn: fetchNotificationPrefs,
   });
@@ -240,6 +244,7 @@ export function NotificationPrefsPanel() {
         </div>
         <button
           onClick={() => {
+            createMut.reset();
             setShowForm((v) => !v);
           }}
           className="btn btn-ghost btn-sm flex items-center gap-1"
@@ -256,12 +261,17 @@ export function NotificationPrefsPanel() {
               createMut.mutate(body);
             }}
             saving={createMut.isPending}
+            error={createMut.error}
           />
         )}
 
+        <ErrorNote error={error} prefix="Could not load the channels" />
+        <ErrorNote error={toggleMut.error} prefix="Could not change the channel" />
+        <ErrorNote error={deleteMut.error} prefix="Could not delete the channel" />
+
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading preferences…</p>
-        ) : prefs.length === 0 ? (
+        ) : error ? null : prefs.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No notification channels configured. Add one to receive alerts via Telegram, Slack,
             Discord, or email.

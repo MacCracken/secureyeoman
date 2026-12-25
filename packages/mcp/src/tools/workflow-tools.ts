@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, writeResponse, pathSegment } from './tool-utils.js';
 
 export function registerWorkflowTools(
   server: McpServer,
@@ -34,7 +34,7 @@ export function registerWorkflowTools(
       inputSchema: { id: z.string().describe('Workflow definition ID') },
     },
     wrapToolHandler('workflow_get', middleware, async (args) => {
-      const result = await client.get(`/api/v1/workflows/${args.id}`);
+      const result = await client.get(`/api/v1/workflows/${pathSegment(args.id)}`);
       return jsonResponse(result);
     })
   );
@@ -45,16 +45,16 @@ export function registerWorkflowTools(
       description: 'Trigger a workflow run',
       inputSchema: {
         id: z.string().describe('Workflow definition ID'),
-        input: z.record(z.unknown()).optional().describe('Input data for the workflow'),
+        input: z.record(z.string(), z.unknown()).optional().describe('Input data for the workflow'),
         triggeredBy: z.string().optional().describe('Who triggered this run'),
       },
     },
     wrapToolHandler('workflow_run', middleware, async (args) => {
-      const result = await client.post(`/api/v1/workflows/${args.id}/run`, {
+      const result = await client.post(`/api/v1/workflows/${pathSegment(args.id)}/run`, {
         input: args.input,
         triggeredBy: args.triggeredBy ?? 'mcp',
       });
-      return jsonResponse(result);
+      return writeResponse(result);
     })
   );
 
@@ -65,7 +65,7 @@ export function registerWorkflowTools(
       inputSchema: { runId: z.string().describe('Workflow run ID') },
     },
     wrapToolHandler('workflow_run_status', middleware, async (args) => {
-      const result = await client.get(`/api/v1/workflows/runs/${args.runId}`);
+      const result = await client.get(`/api/v1/workflows/runs/${pathSegment(args.runId)}`);
       return jsonResponse(result);
     })
   );
@@ -77,8 +77,8 @@ export function registerWorkflowTools(
       inputSchema: { runId: z.string().describe('Workflow run ID to cancel') },
     },
     wrapToolHandler('workflow_cancel', middleware, async (args) => {
-      const result = await client.delete(`/api/v1/workflows/runs/${args.runId}`);
-      return jsonResponse(result);
+      const result = await client.delete(`/api/v1/workflows/runs/${pathSegment(args.runId)}`);
+      return writeResponse(result);
     })
   );
 }

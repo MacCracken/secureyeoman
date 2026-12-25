@@ -185,6 +185,33 @@ pub fn client_ip_from(
     client.to_string()
 }
 
+/// Whether the request says that a proxy passed it on.
+fn is_forwarded(headers: &axum::http::HeaderMap) -> bool {
+    [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "forwarded",
+        "via",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+/// Whether the client is known to be on a private network. Behind a proxy that
+/// is not trusted only the proxy's own address is known, which says nothing
+/// about the client, so such a request does not count.
+pub fn is_private_client(
+    peer: Option<SocketAddr>,
+    headers: &axum::http::HeaderMap,
+    proxies: &TrustedProxies,
+) -> bool {
+    let vouched_for = peer.is_some_and(|p| proxies.contains(p.ip()));
+    (vouched_for || !is_forwarded(headers))
+        && crate::middleware::local_network::is_private_ip(&client_ip_from(peer, headers, proxies))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +299,26 @@ mod tests {
         assert_eq!(rejected, vec!["10.0.0.0/33", "banana"]);
         assert!(TrustedProxies::private_networks().contains("172.17.0.1".parse().unwrap()));
         assert!(!TrustedProxies::private_networks().contains("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_private_client_is_one_that_is_known_to_be_private() {
+        let check = |peer: &str, xff: &[&str], trusted: &str| {
+            let req = req(Some(peer), xff);
+            let peer = Some(peer.parse().unwrap());
+            is_private_client(peer, req.headers(), &proxies(trusted))
+        };
+        assert!(check("10.0.0.5:1", &[], ""));
+        assert!(!check("203.0.113.9:1", &[], ""));
+        // Passed on by a proxy: only a trusted one says for whom.
+        assert!(!check("10.0.0.5:1", &["203.0.113.9"], ""));
+        assert!(!check("10.0.0.5:1", &["192.168.1.2"], ""));
+        assert!(!check("10.0.0.5:1", &["203.0.113.9"], "10.0.0.5"));
+        assert!(check("10.0.0.5:1", &["192.168.1.2"], "10.0.0.5"));
+        assert!(!is_private_client(
+            None,
+            &axum::http::HeaderMap::new(),
+            &proxies("")
+        ));
     }
 }

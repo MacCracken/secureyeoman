@@ -6,47 +6,84 @@
 import type { VectorStore, VectorResult } from './types.js';
 import type { AgnosClient } from '../../integrations/agnos/agnos-client.js';
 
+const COLLECTION = 'secureyeoman_memories';
+/** In chunks, to avoid oversized payloads. */
+const CHUNK_SIZE = 100;
+
+/**
+ * The runtime gives its own ids, cannot delete or replace a single vector, and forgets all
+ * when it stops. So this store knows which of its vectors stand for which entry, and begins
+ * anew, with an empty collection, whenever one of the two was restarted.
+ */
 export class AgnosVectorStore implements VectorStore {
   private readonly client: AgnosClient;
-  private _count = 0;
+  /** The valid vector of each entry. */
+  private readonly current = new Map<string, string>();
+  /** How many vectors the runtime got, with those that are no longer valid. */
+  private sent = 0;
+  private ready: Promise<void> | null = null;
 
   constructor(client: AgnosClient) {
     this.client = client;
   }
 
+  private ensureInitialized(): Promise<void> {
+    this.ready ??= this.reset().catch((err: unknown) => {
+      this.ready = null;
+      throw err;
+    });
+    return this.ready;
+  }
+
+  private async reset(): Promise<void> {
+    if ((await this.client.vectorCollections()).has(COLLECTION)) {
+      await this.client.deleteVectorCollection(COLLECTION);
+    }
+    this.current.clear();
+    this.sent = 0;
+  }
+
   async insert(id: string, vector: number[], metadata?: Record<string, unknown>): Promise<void> {
-    await this.client.vectorInsert([{ id, vector, metadata }]);
-    this._count++;
+    await this.insertBatch([{ id, vector, metadata }]);
   }
 
   async insertBatch(
     items: { id: string; vector: number[]; metadata?: Record<string, unknown> }[]
   ): Promise<void> {
-    if (items.length === 0) return;
-    // Batch in chunks of 100 to avoid oversized payloads
-    const chunkSize = 100;
-    for (let i = 0; i < items.length; i += chunkSize) {
-      await this.client.vectorInsert(items.slice(i, i + chunkSize));
+    await this.ensureInitialized();
+    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+      const chunk = items.slice(i, i + CHUNK_SIZE);
+      const ids = await this.client.vectorInsert(
+        COLLECTION,
+        // The runtime wants a text. It gets our id: what an entry says could not be deleted
+        chunk.map(({ id, vector, metadata }) => ({ embedding: vector, content: id, metadata }))
+      );
+      this.sent += chunk.length;
+      chunk.forEach(({ id }, n) => this.current.set(id, ids[n]!));
     }
-    this._count += items.length;
   }
 
   async search(vector: number[], limit: number, threshold?: number): Promise<VectorResult[]> {
-    const results = await this.client.vectorSearch(vector, limit, threshold);
-    return results.map((r) => ({
-      id: r.id,
-      score: r.score,
-      metadata: r.metadata,
-    }));
+    await this.ensureInitialized();
+    if (this.current.size === 0) return [];
+    // The vectors that are no longer valid take places among the nearest
+    const outdated = this.sent - this.current.size;
+    const results = await this.client.vectorSearch(COLLECTION, vector, limit + outdated, threshold);
+    return results
+      .filter(({ id, content }) => this.current.get(content) === id)
+      .slice(0, limit)
+      .map(({ content, score, metadata }) => ({ id: content, score, metadata }));
   }
 
-  async delete(_id: string): Promise<boolean> {
-    // AGNOS vector delete is not yet exposed — return false
-    return false;
+  async delete(id: string): Promise<boolean> {
+    return this.current.delete(id);
   }
 
   async count(): Promise<number> {
-    return this._count;
+    await this.ensureInitialized();
+    const held = (await this.client.vectorCollections()).get(COLLECTION) ?? 0;
+    if (held < this.sent) await this.reset();
+    return this.current.size;
   }
 
   async close(): Promise<void> {

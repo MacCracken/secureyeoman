@@ -5,6 +5,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import type { KeyringProvider } from './types.js';
+import { errorToString } from '../../utils/errors.js';
 
 export class LinuxSecretServiceProvider implements KeyringProvider {
   readonly name = 'linux-secret-service';
@@ -36,8 +37,12 @@ export class LinuxSecretServiceProvider implements KeyringProvider {
       });
       const value = result.toString('utf-8').trimEnd();
       return value || undefined;
-    } catch {
-      return undefined;
+    } catch (err) {
+      // There is no such secret, if secret-tool has nothing to say about it
+      const { status, stderr } = err as { status?: number | null; stderr?: Buffer };
+      const reason = stderr?.toString('utf-8').trim();
+      if (status === 1 && !reason) return undefined;
+      throw new Error(`secret-tool lookup failed: ${reason || errorToString(err)}`, { cause: err });
     }
   }
 

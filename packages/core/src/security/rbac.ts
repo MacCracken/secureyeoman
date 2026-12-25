@@ -9,7 +9,7 @@
  */
 
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
-import { RoleSchema, type Permission, type RoleDefinition } from '@secureyeoman/shared';
+import { RoleSchema, type Permission, type Role, type RoleDefinition } from '@secureyeoman/shared';
 import type { RBACStorage } from './rbac-storage.js';
 import { CLASSIFICATION_RANK, type ClassificationLevel } from './dlp/types.js';
 
@@ -191,6 +191,31 @@ export const VOICE_ROLES: RoleDefinition[] = [
   },
 ];
 
+const BUILTIN_ROLES = [...DEFAULT_ROLES, ...CAPTURE_ROLES, ...VOICE_ROLES];
+const BUILTIN_ROLE_IDS = new Set(BUILTIN_ROLES.map((role) => role.id));
+
+/** The id of a role that is given by name or id: `role_viewer` for `Viewer` and `viewer`. */
+export function roleIdFor(nameOrId: string): string {
+  const slug = nameOrId
+    .replace(/^role_/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_');
+  return `role_${slug}`;
+}
+
+/** Whether a role, given by name or id, is one of those that are defined here and stay so. */
+export function isBuiltinRole(nameOrId: string): boolean {
+  return BUILTIN_ROLE_IDS.has(roleIdFor(nameOrId));
+}
+
+/** The role an administrator gave a user, in the form a token names it, if there is one. */
+export function assignedRole(rbac: Pick<RBAC, 'getUserRole'>, userId: string): Role | undefined {
+  const id = rbac.getUserRole(userId);
+  const role = RoleSchema.safeParse(id?.replace(/^role_/, ''));
+  // The id of a role of the installation's own is no `Role`, but is accepted wherever one is.
+  return role.success ? role.data : (id as Role | undefined);
+}
+
 export interface PermissionCheck {
   resource: string;
   action: string;
@@ -231,23 +256,12 @@ export class RBAC {
    * Create a new RBAC instance.
    *
    * @param storage — Optional RBACStorage for persistence.  When provided,
-   *   persisted custom role definitions are loaded on construction and
-   *   merged with the hard-coded defaults (persisted roles take precedence).
+   *   persisted custom role definitions are loaded by loadFromStorage() and
+   *   added to the built-in ones.
    *   User-role assignments are also loaded into memory for fast lookups.
    */
   constructor(storage?: RBACStorage) {
-    // Initialize with default roles
-    for (const role of DEFAULT_ROLES) {
-      this.roles.set(role.id, role);
-    }
-
-    // Load capture-specific roles
-    for (const role of CAPTURE_ROLES) {
-      this.roles.set(role.id, role);
-    }
-
-    // Load voice-specific roles
-    for (const role of VOICE_ROLES) {
+    for (const role of BUILTIN_ROLES) {
       this.roles.set(role.id, role);
     }
 
@@ -266,11 +280,17 @@ export class RBAC {
   async loadFromStorage(): Promise<void> {
     if (!this.storage) return;
 
-    // Merge persisted custom role definitions on top of defaults.
-    // Persisted roles override defaults when IDs collide — this allows
-    // admins to customise the built-in roles via the API.
+    // Add the persisted custom roles. One under the id or name of a built-in role was stored
+    // by mistake, when the API still let a new role replace it.
     const persistedRoles = await this.storage.getAllRoleDefinitions();
     for (const role of persistedRoles) {
+      if (isBuiltinRole(role.id)) {
+        this.getLogger().warn(
+          { roleId: role.id },
+          'A stored role has the id of a built-in role and is ignored'
+        );
+        continue;
+      }
       this.roles.set(role.id, role);
     }
 
@@ -302,8 +322,14 @@ export class RBAC {
    * SQLite so it survives process restarts.  The in-memory permission
    * cache is invalidated because the new/updated role may change the
    * outcome of cached permission checks.
+   *
+   * @throws Error for the id or name of a built-in role: everyone who has it
+   *   would get other rights.
    */
   async defineRole(role: RoleDefinition): Promise<void> {
+    if (isBuiltinRole(role.id)) {
+      throw new Error(`Cannot replace the built-in role ${role.id}`);
+    }
     this.roles.set(role.id, role);
     this.clearCache(); // Invalidate cache on role change
 
@@ -322,8 +348,11 @@ export class RBAC {
    * SQLite.  Note: this does NOT automatically revoke user assignments
    * referencing this role — the application layer should handle that to
    * avoid dangling references.
+   *
+   * @returns false if there is no such role or it is a built-in one.
    */
   async removeRole(roleId: string): Promise<boolean> {
+    if (isBuiltinRole(roleId)) return false;
     const removed = this.roles.delete(roleId);
     if (removed) {
       this.clearCache();
@@ -362,11 +391,14 @@ export class RBAC {
     const roleParseResult = RoleSchema.safeParse(roleIdOrName.toLowerCase());
     const normalizedRole = roleParseResult.success ? roleIdOrName.toLowerCase() : roleIdOrName;
 
-    // Check cache first
-    const cacheKey = `${normalizedRole}:${check.resource}:${check.action}`;
-    const cached = this.permissionCache.get(cacheKey);
+    // Check cache first. Conditions on a permission look at the context, so an answer for one
+    // context says nothing about another: a check with a context is always made.
+    const cacheKey = check.context
+      ? undefined
+      : `${normalizedRole}:${check.resource}:${check.action}`;
+    const cached = cacheKey === undefined ? undefined : this.permissionCache.get(cacheKey);
 
-    if (cached !== undefined) {
+    if (cacheKey !== undefined && cached !== undefined) {
       // Move to end for LRU eviction (Map preserves insertion order)
       this.permissionCache.delete(cacheKey);
       this.permissionCache.set(cacheKey, cached);
@@ -391,7 +423,7 @@ export class RBAC {
     const result = this.checkRolePermissions(role, check);
 
     // Cache the result
-    this.cacheResult(cacheKey, result.granted);
+    if (cacheKey !== undefined) this.cacheResult(cacheKey, result.granted);
 
     // Log the check
     this.logPermissionCheck(userId, check, result.granted, result.reason);

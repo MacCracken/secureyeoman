@@ -40,7 +40,15 @@ impl MetricsCollector {
         let started_at = self.started_at;
 
         tokio::spawn(async move {
-            let mut sampler = Some(Sampler::new());
+            // Creating it sleeps for one CPU interval, so not on an async worker.
+            let mut sampler = match tokio::task::spawn_blocking(Sampler::new).await {
+                Ok(Ok(s)) => Some(s),
+                Ok(Err(e)) => {
+                    tracing::error!("system metrics unavailable: {e}");
+                    return;
+                }
+                Err(_) => return,
+            };
             loop {
                 // Reading /proc and statvfs can block (a hung network mount),
                 // so it runs off the async workers.
@@ -69,7 +77,7 @@ impl MetricsCollector {
     /// sampler task).
     #[cfg(test)]
     pub fn record_now(&self) {
-        let sample = Sampler::new().sample(self.started_at);
+        let sample = Sampler::new().unwrap().sample(self.started_at);
         self.history.write().unwrap().push(sample);
     }
 
@@ -132,29 +140,34 @@ impl MetricsCollector {
 /// refreshes, so a fresh `System` per sample always read 0%.
 struct Sampler {
     sys: sysinfo::System,
-    disks: sysinfo::Disks,
+    /// `None` where the platform cannot list disks; usage then reads 0%.
+    disks: Option<sysinfo::Disks>,
 }
 
 impl Sampler {
-    fn new() -> Self {
-        let mut sys = sysinfo::System::new();
+    fn new() -> Result<Self, sysinfo::Error> {
+        let mut sys = sysinfo::System::new()?;
         sys.refresh_cpu_usage();
         // The first reading needs an interval behind it.
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-        Self {
+        Ok(Self {
             sys,
-            disks: sysinfo::Disks::new_with_refreshed_list(),
-        }
+            disks: sysinfo::Disks::new_with_refreshed_list()
+                .inspect_err(|e| tracing::warn!("disk usage unavailable: {e}"))
+                .ok(),
+        })
     }
 
     fn sample(&mut self, started_at: Instant) -> MetricsSample {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.disks.refresh(true);
+        if let Some(disks) = &mut self.disks {
+            disks.refresh(true);
+        }
         let disk_percent = self
             .disks
-            .list()
-            .first()
+            .as_deref()
+            .and_then(|disks| disks.first())
             .map(|d| {
                 let total = d.total_space() as f64;
                 if total > 0.0 {

@@ -5,17 +5,17 @@
  */
 
 import { unlinkSync } from 'node:fs';
-import { mkdir, writeFile, readFile, unlink } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { McpServiceConfig } from '@secureyeoman/shared';
-import { CoreApiClient } from './core-client.js';
-import { ProxyAuth, canExecuteTools } from './auth/proxy-auth.js';
+import { ACTING_PERSONALITY_HEADER, type McpServiceConfig } from '@secureyeoman/shared';
+import { actingPersonality, CoreApiClient } from './core-client.js';
+import { ProxyAuth, toolRefusal } from './auth/proxy-auth.js';
 import { AutoRegistration } from './registration/auto-register.js';
 import { registerStreamableHttpTransport } from './transport/streamable-http.js';
 import { registerAllTools, type ToolMiddleware } from './tools/index.js';
-import { globalToolRegistry } from './tools/tool-utils.js';
+import { callRegisteredTool } from './tools/tool-utils.js';
 import { shutdownBrowserPool } from './tools/browser-tools.js';
 import { shutdownNetworkTools } from './tools/network-tools.js';
 import { shutdownTwingateTools } from './tools/twingate-tools.js';
@@ -25,7 +25,6 @@ import { createRateLimiter } from './middleware/rate-limiter.js';
 import { createInputValidator } from './middleware/input-validator.js';
 import { createAuditLogger } from './middleware/audit-logger.js';
 import { createSecretRedactor } from './middleware/secret-redactor.js';
-import { registerDashboardRoutes } from './dashboard/routes.js';
 import { decryptSshKey } from './utils/ssh-crypto.js';
 import { MCP_VERSION } from './utils/version.js';
 
@@ -121,10 +120,7 @@ export class McpServiceServer {
       });
     }
 
-    // 5. Register dashboard routes
-    registerDashboardRoutes(this.app, this.auth, this.mcpServer);
-
-    // 5a. Internal tool-call endpoint — lets core call YEOMAN MCP tools directly
+    // 5. Internal tool-call endpoint — lets core call YEOMAN MCP tools directly
     // without going through the full MCP protocol (initialize → tools/call → close).
     // Auth: same ProxyAuth JWT as all other endpoints, and the caller must
     // hold mcp:execute — a valid token alone does not run tools.
@@ -132,24 +128,19 @@ export class McpServiceServer {
       const token = this.auth.extractToken(request.headers.authorization);
       if (!token) return reply.code(401).send({ error: 'Unauthorized' });
       const authResult = await this.auth.verify(token);
-      if (!authResult.valid) return reply.code(401).send({ error: 'Unauthorized' });
-      if (!canExecuteTools(authResult)) return reply.code(403).send({ error: 'Forbidden' });
+      const refusal = toolRefusal(authResult);
+      if (refusal) return reply.code(refusal.status).send({ error: refusal.error });
 
-      const { name, arguments: args } = request.body as {
-        name?: string;
-        arguments?: Record<string, unknown>;
+      const { name, arguments: args } = (request.body ?? {}) as {
+        name?: unknown;
+        arguments?: unknown;
       };
-      if (!name) return reply.code(400).send({ error: 'Missing tool name' });
+      if (typeof name !== 'string' || !name)
+        return reply.code(400).send({ error: 'Missing tool name' });
 
-      const handler = globalToolRegistry.get(name);
-      if (!handler) return reply.code(404).send({ error: `Tool not found: ${name}` });
-
-      try {
-        const result = await handler(args ?? {});
-        return result;
-      } catch (err) {
-        return reply.code(500).send({ error: String(err) });
-      }
+      const acting = String(request.headers[ACTING_PERSONALITY_HEADER] ?? '');
+      const result = await actingPersonality.run(acting, () => callRegisteredTool(name, args));
+      return result ?? reply.code(404).send({ error: `Tool not found: ${name}` });
     });
 
     // 6. Health endpoint
@@ -232,13 +223,6 @@ export class McpServiceServer {
     const sshDir = `${homedir()}/.ssh`;
     const keyPath = `${sshDir}/yeoman_github_ed25519`;
 
-    // Clean up stale key files from previous runs before writing new ones
-    try {
-      await unlink(keyPath);
-    } catch {
-      // File didn't exist — that's fine
-    }
-
     try {
       const result = await this.coreClient.get<{
         keys: { name: string; ciphertext: string }[];
@@ -250,6 +234,9 @@ export class McpServiceServer {
       for (const { name, ciphertext } of result.keys) {
         try {
           const privateKey = decryptSshKey(ciphertext, tokenSecret);
+          // Only a stored copy replaces the key on disk: the tools keep one there
+          // that core would not store. Removed first, as writing keeps the old mode.
+          await rm(keyPath, { force: true });
           await writeFile(keyPath, privateKey, { mode: 0o600 });
 
           // Track for cleanup on exit

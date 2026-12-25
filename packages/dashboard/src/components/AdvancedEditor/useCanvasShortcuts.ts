@@ -10,12 +10,11 @@
  */
 
 import { useEffect, useCallback } from 'react';
-import type { Node } from 'reactflow';
-import type { CanvasWidgetData } from './CanvasWidget';
+import type { CanvasNode } from './CanvasWidget';
 
 export interface CanvasShortcutActions {
   /** Current nodes on the canvas */
-  nodes: Node<CanvasWidgetData>[];
+  nodes: CanvasNode[];
   /** Select/focus a node by ID */
   focusNode: (nodeId: string) => void;
   /** Close a node by ID */
@@ -29,7 +28,7 @@ export interface CanvasShortcutActions {
 }
 
 /** Sort nodes by position: left-to-right, then top-to-bottom (50px row threshold). */
-function sortNodesByPosition(nodes: Node<CanvasWidgetData>[]): Node<CanvasWidgetData>[] {
+function sortNodesByPosition(nodes: CanvasNode[]): CanvasNode[] {
   return [...nodes].sort((a, b) => {
     const rowA = Math.floor(a.position.y / 50);
     const rowB = Math.floor(b.position.y / 50);

@@ -6,10 +6,26 @@ import { ReplayDialog } from './ReplayDialog';
 
 vi.mock('../../api/client', () => ({
   replayConversation: vi.fn(),
+  fetchReplayJob: vi.fn(),
   getAccessToken: vi.fn(() => null),
 }));
 
-const { replayConversation } = await import('../../api/client');
+const { replayConversation, fetchReplayJob } = await import('../../api/client');
+
+const job = (status: 'running' | 'completed' | 'failed', errorMessage: string | null = null) => ({
+  id: 'job-1',
+  status,
+  sourceConversationIds: ['conv-1'],
+  replayModel: 'gpt-4',
+  replayProvider: 'openai',
+  replayPersonalityId: null,
+  totalConversations: 1,
+  completedConversations: status === 'completed' ? 1 : 0,
+  failedConversations: status === 'failed' ? 1 : 0,
+  errorMessage,
+  createdAt: 0,
+  updatedAt: 0,
+});
 
 function renderDialog(props?: Partial<Parameters<typeof ReplayDialog>[0]>) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -49,47 +65,56 @@ describe('ReplayDialog', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it('submits replay request', async () => {
-    const onReplayCreated = vi.fn();
+  async function submit() {
+    const user = userEvent.setup();
+    await user.type(screen.getByTestId('replay-model-input'), 'gpt-4');
+    await user.type(screen.getByTestId('replay-provider-input'), 'openai');
+    await user.click(screen.getByTestId('replay-submit'));
+  }
+
+  it('opens the replay when the server has asked every question', async () => {
+    const onReplayDone = vi.fn();
     vi.mocked(replayConversation).mockResolvedValue({
       replayConversationId: 'replay-1',
       replayJobId: 'job-1',
     });
+    vi.mocked(fetchReplayJob)
+      .mockResolvedValueOnce(job('running'))
+      .mockResolvedValue(job('completed'));
 
-    renderDialog({ onReplayCreated });
-    const user = userEvent.setup();
+    renderDialog({ onReplayDone });
+    await submit();
 
-    await user.type(screen.getByTestId('replay-model-input'), 'gpt-4');
-    await user.type(screen.getByTestId('replay-provider-input'), 'openai');
-    await user.click(screen.getByTestId('replay-submit'));
-
-    await waitFor(() => {
-      expect(replayConversation).toHaveBeenCalledWith('conv-1', {
-        model: 'gpt-4',
-        provider: 'openai',
-        personalityId: undefined,
-      });
+    expect(replayConversation).toHaveBeenCalledWith('conv-1', {
+      model: 'gpt-4',
+      provider: 'openai',
+      personalityId: undefined,
     });
-
-    await waitFor(() => {
-      expect(onReplayCreated).toHaveBeenCalledWith('replay-1');
-    });
+    expect(await screen.findByTestId('replay-running')).toBeInTheDocument();
+    expect(screen.getByTestId('replay-submit')).toBeDisabled();
+    expect(onReplayDone).not.toHaveBeenCalled();
+    await waitFor(
+      () => {
+        expect(onReplayDone).toHaveBeenCalledWith('replay-1');
+      },
+      { timeout: 4_000 }
+    );
+    expect(fetchReplayJob).toHaveBeenCalledWith('job-1');
   });
 
-  it('shows success message after replay created', async () => {
+  it('shows why a replay was refused or failed', async () => {
+    vi.mocked(replayConversation).mockRejectedValueOnce(new Error('No user messages to replay'));
+    renderDialog();
+    await submit();
+    expect(await screen.findByRole('alert')).toHaveTextContent('No user messages to replay');
+
     vi.mocked(replayConversation).mockResolvedValue({
       replayConversationId: 'replay-1',
       replayJobId: 'job-1',
     });
-
-    renderDialog();
-    const user = userEvent.setup();
-    await user.type(screen.getByTestId('replay-model-input'), 'gpt-4');
-    await user.type(screen.getByTestId('replay-provider-input'), 'openai');
-    await user.click(screen.getByTestId('replay-submit'));
-
-    await waitFor(() => {
-      expect(screen.getByTestId('replay-success')).toBeInTheDocument();
-    });
+    vi.mocked(fetchReplayJob).mockResolvedValue(job('failed', 'openai: model not found'));
+    await userEvent.click(screen.getByTestId('replay-submit'));
+    expect(await screen.findByText('openai: model not found')).toBeInTheDocument();
+    expect(screen.getByTestId('replay-submit')).toBeEnabled();
   });
 });

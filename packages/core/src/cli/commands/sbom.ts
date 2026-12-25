@@ -18,7 +18,8 @@ Usage: secureyeoman sbom <subcommand> [options]
 Subcommands:
   generate            Generate CycloneDX 1.5 SBOM (default)
   compliance          Show compliance framework control mapping
-  deps                Track dependency provenance changes
+  deps                Track dependency provenance changes (exit code 1 on a critical or
+                      high alert)
   deps baseline       Update dependency tracking baseline
 
 Options (generate):
@@ -56,8 +57,9 @@ export const sbomCommand: Command = {
 
     const sub = argv[0];
 
-    if (!sub || sub === 'generate') {
-      return runGenerate(ctx, argv.slice(sub ? 1 : 0));
+    // Without a subcommand, the first argument may be an option of "generate".
+    if (!sub || sub === 'generate' || sub.startsWith('-')) {
+      return runGenerate(ctx, argv.slice(sub === 'generate' ? 1 : 0));
     }
 
     if (sub === 'compliance') {
@@ -129,6 +131,11 @@ async function runCompliance(ctx: CommandContext, argv: string[]): Promise<numbe
     return 1;
   }
 
+  if (format !== 'json' && format !== 'md') {
+    ctx.stderr.write(`Unknown format: ${format}\nAvailable: json, md\n`);
+    return 1;
+  }
+
   if (format === 'json') {
     const mappings = getComplianceMappings(framework);
     const summaries = getAllFrameworkSummaries();
@@ -174,12 +181,19 @@ async function runDeps(ctx: CommandContext, argv: string[]): Promise<number> {
     try {
       updateBaseline(rootDir);
       const c = colorContext(ctx.stdout);
-      ctx.stdout.write(`${c.green('✓')} Dependency baseline updated\n`);
+      ctx.stdout.write(
+        jsonResult.value ? '{ "updated": true }\n' : `${c.green('✓')} Dependency baseline updated\n`
+      );
       return 0;
     } catch (err: unknown) {
       ctx.stderr.write(`Error: ${errorToString(err)}\n`);
       return 1;
     }
+  }
+
+  if (sub !== undefined) {
+    ctx.stderr.write(`Unknown subcommand: deps ${sub}\n${USAGE}\n`);
+    return 1;
   }
 
   // Track changes
@@ -188,10 +202,14 @@ async function runDeps(ctx: CommandContext, argv: string[]): Promise<number> {
 
   try {
     const result = trackDependencies(rootDir);
+    // Non-zero exit if critical/high alerts
+    const exitCode = result.alerts.some((a) => a.level === 'critical' || a.level === 'high')
+      ? 1
+      : 0;
 
     if (jsonResult.value) {
       ctx.stdout.write(JSON.stringify(result, null, 2) + '\n');
-      return 0;
+      return exitCode;
     }
 
     const c = colorContext(ctx.stdout);
@@ -237,10 +255,7 @@ async function runDeps(ctx: CommandContext, argv: string[]): Promise<number> {
     }
 
     ctx.stdout.write(`\n  Run 'secureyeoman sbom deps baseline' to accept changes.\n\n`);
-
-    // Non-zero exit if critical/high alerts
-    const hasCritical = alerts.some((a) => a.level === 'critical' || a.level === 'high');
-    return hasCritical ? 1 : 0;
+    return exitCode;
   } catch (err: unknown) {
     ctx.stderr.write(`Error: ${errorToString(err)}\n`);
     return 1;

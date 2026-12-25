@@ -76,7 +76,7 @@ export interface OAIStreamChunk {
     };
     finish_reason: string | null;
   }[];
-  usage?: OAIUsage;
+  usage?: OAIUsage | null;
 }
 
 // ─── Mappers ──────────────────────────────────────────────────────
@@ -118,15 +118,15 @@ export function mapToolsToOAI(tools: Tool[]): OAITool[] {
   }));
 }
 
-export function mapOAIUsage(usage?: OAIUsage): TokenUsage {
+export function mapOAIUsage(usage?: OAIUsage | null): TokenUsage {
   if (!usage) {
     return { inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
   }
   return {
-    inputTokens: usage.prompt_tokens,
-    outputTokens: usage.completion_tokens,
+    inputTokens: usage.prompt_tokens ?? 0,
+    outputTokens: usage.completion_tokens ?? 0,
     cachedTokens: 0,
-    totalTokens: usage.total_tokens,
+    totalTokens: usage.total_tokens ?? 0,
   };
 }
 
@@ -145,16 +145,36 @@ export function mapOAIFinishReason(reason: string): AIResponse['stopReason'] {
 
 export function mapOAIToolCalls(toolCalls?: OAIToolCall[]): ToolCall[] | undefined {
   if (!toolCalls?.length) return undefined;
-  return toolCalls.map((tc) => {
-    let parsedArgs: Record<string, unknown>;
-    try {
-      parsedArgs = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-    } catch {
-      parsedArgs = {};
-    }
-    return { id: tc.id, name: tc.function.name, arguments: parsedArgs };
-  });
+  return toolCalls.map((tc) => ({
+    id: tc.id,
+    name: tc.function.name,
+    arguments: parseArguments(tc.function.arguments),
+  }));
 }
+
+/**
+ * The arguments of a call. A tool without arguments may come with no JSON at all; what is
+ * not an object is kept as it came, for `isMalformedCall` to tell.
+ */
+export function parseArguments(json: string | undefined): Record<string, unknown> {
+  try {
+    const args = JSON.parse(json || '{}') as Record<string, unknown> | null;
+    if (args === null) return {};
+    if (typeof args === 'object' && !Array.isArray(args)) return args;
+  } catch {
+    // Below
+  }
+  return { _raw: json };
+}
+
+/** Whether the model wrote arguments that nothing can read. Without them a tool would run on defaults. */
+export function isMalformedCall({ arguments: args }: ToolCall): boolean {
+  return typeof args?._raw === 'string';
+}
+
+/** What the model is told instead of a result. */
+export const MALFORMED_CALL =
+  'The arguments are not a valid JSON object, so the tool did not run. Send the call again.';
 
 export function mapOAIResponse(
   data: OAIChatResponse,
@@ -235,32 +255,60 @@ export async function* parseOAISSEStream(
 }
 
 /**
- * Convert a parsed OAI stream chunk into SY AIStreamChunk yields.
+ * Convert the chunks of a chat completion into SY AIStreamChunk yields.
+ *
+ * `done` comes last and is complete: the arguments of a tool call arrive in pieces that
+ * belong together by their index, and the usage arrives in a chunk after the finish reason.
  */
-export function* mapOAIStreamChunk(chunk: OAIStreamChunk): Generator<AIStreamChunk, void, unknown> {
-  const choice = chunk.choices[0];
-  if (!choice) return;
+export async function* mapOAIStream(
+  chunks: AsyncIterable<OAIStreamChunk>
+): AsyncGenerator<AIStreamChunk, void, unknown> {
+  const calls: { id: string; name: string; json: string }[] = [];
+  const latest = new Map<number, (typeof calls)[number]>();
+  let finishReason: string | undefined;
+  let usage: TokenUsage | undefined;
 
-  if (choice.delta.content) {
-    yield { type: 'content_delta', content: choice.delta.content };
-  }
+  for await (const chunk of chunks) {
+    const choice = chunk.choices[0];
 
-  if (choice.delta.tool_calls?.length) {
-    for (const tc of choice.delta.tool_calls) {
-      if (tc.id && tc.function?.name) {
-        yield {
-          type: 'tool_call_delta',
-          toolCall: { id: tc.id, name: tc.function.name },
-        };
-      }
+    if (choice?.delta?.content) {
+      yield { type: 'content_delta', content: choice.delta.content };
     }
+
+    for (const { index = 0, id, function: fn } of choice?.delta?.tool_calls ?? []) {
+      let call = latest.get(index);
+      // Some servers number every call 0; a new id is a new call all the same
+      if (!call || (id && call.id && id !== call.id)) {
+        call = { id: '', name: '', json: '' };
+        calls.push(call);
+        latest.set(index, call);
+      }
+      call.id ||= id ?? '';
+      call.name ||= fn?.name ?? '';
+      call.json += fn?.arguments ?? '';
+      yield { type: 'tool_call_delta', toolCall: { id: call.id, name: call.name } };
+    }
+
+    if (chunk.usage) {
+      usage = mapOAIUsage(chunk.usage);
+      yield { type: 'usage', usage };
+    }
+    finishReason = choice?.finish_reason ?? finishReason;
   }
 
-  if (choice.finish_reason) {
+  if (finishReason) {
     yield {
       type: 'done',
-      stopReason: mapOAIFinishReason(choice.finish_reason),
-      usage: mapOAIUsage(chunk.usage),
+      stopReason: mapOAIFinishReason(finishReason),
+      usage,
+      toolCalls: calls.length
+        ? calls.map(({ id, name, json }, i) => ({
+            // The result goes back under this id, so there has to be one
+            id: id || `call_${i}_${Date.now()}`,
+            name,
+            arguments: parseArguments(json),
+          }))
+        : undefined,
     };
   }
 }

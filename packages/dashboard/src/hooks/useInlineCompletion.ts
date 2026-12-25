@@ -47,11 +47,12 @@ export function useInlineCompletion(options: InlineCompletionOptions) {
         if (debounceTimer) clearTimeout(debounceTimer);
 
         // Wait for debounce
-        await new Promise<void>((resolve, reject) => {
+        await new Promise<void>((resolve) => {
           debounceTimer = setTimeout(resolve, DEBOUNCE_MS);
+          // Every key cancels the request of the one before. Monaco reports a rejection as an error.
           token.onCancellationRequested(() => {
             if (debounceTimer) clearTimeout(debounceTimer);
-            reject(new Error('cancelled'));
+            resolve();
           });
         });
 

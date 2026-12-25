@@ -1,6 +1,6 @@
 # yeo-cy-test — top-level test entry (referenced by cyrius.cyml [build].test).
 #
-# Two invariants the app relies on:
+# What the app relies on:
 #   1. patra bound-text storage (1.11.2): a note body in a TEXT column written
 #      through a bound `?` param stores/reads byte-for-byte and never reparses
 #      as SQL (injection-safe).
@@ -8,30 +8,38 @@
 #      capture, and numeric parsing — the routing the /api/notes/:id resource
 #      depends on.
 #   3. libro audit chain: appends build a hash-linked chain that verifies and
-#      whose head hash advances per entry — the tamper-evidence the sy-core
-#      `audit` module (src/audit.cyr) is built on.
+#      whose head hash advances per entry. The server's own chain is sy-core's
+#      format (src/audit_chain.cyr, tests/audit.tcyr); this keeps the pin honest.
 #   4. ai-hwaccel detection: registry_detect_no_exec() → registry_to_summary_json
 #      produces a non-empty JSON summary — the sy-core `hwprobe` module
 #      (src/hwprobe.cyr) integration.
 #   5. sigil crypto: an Ed25519 sign→verify round-trip (tamper is rejected) and a
 #      SHA-256 known-answer (RFC 6234 vector, independent of the impl) — the sy-core
 #      `crypto` module (src/crypto.cyr) integration.
-#   6. auth JWT: an HS256 issue→verify round-trip returns the subject; a tampered
-#      token and an expired token are both rejected — the sy-core `auth` module
-#      (src/auth.cyr) integration.
+#   6. auth: the stored signing secret issues tokens that validate, and a tampered one is
+#      rejected (the token rules are in tests/jwt.tcyr, the roles in tests/permissions.tcyr).
 #   7. key persistence: crypto_key_save → crypto_key_load round-trips 32 bytes at
-#      rest (through tee sealing), and a missing file loads as absent.
+#      rest (through tee sealing), a missing file loads as absent, and an existing file
+#      is not overwritten (the rest is in tests/crypto.tcyr).
 #   8. tee sealing: AES-256-GCM tee_seal → tee_unseal round-trips, and a tampered
 #      ciphertext/tag/IV is rejected — the sy-core `tee` module (src/tee.cyr).
 #   9. auth credentials: passwords verify by re-deriving **Argon2id** (sigil 3.12.0,
 #      sy-core's m=19456/t=2/p=1) and constant-time comparing the tag — a wrong/empty/
 #      off-by-one-byte password is rejected, and the right password under the WRONG salt
 #      is rejected (the salt is bound into the tag). No plaintext compare remains.
+#
+# The key files it needs are its own, under build/, and are removed again.
 
 include "src/httpd.cyr"
 include "src/tee.cyr"
 include "src/crypto.cyr"
+include "src/permissions.cyr"
+include "src/db.cyr"
+include "src/jwt.cyr"
+include "src/revocation.cyr"
 include "src/auth.cyr"
+include "src/audit_chain.cyr"
+include "src/audit.cyr"
 
 # Returns 0 on pass, non-zero on failure.
 fn test_bind_text_verbatim_and_safe(): i64 {
@@ -46,9 +54,13 @@ fn test_bind_text_verbatim_and_safe(): i64 {
     if (patra_exec(db, "CREATE TABLE t (id INT, body TEXT)") != PATRA_OK) { return 2; }
 
     # A body that would inject or truncate if inlined as a SQL literal, plus
-    # unicode and a length past the old 256-byte STR cap.
-    var s = "O'Brien'; DROP TABLE t-- café ☕ \"quoted\"";
-    var slen = strlen(s);
+    # unicode and a length (344 bytes) past the 256-byte STR cap.
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < 8) { str_builder_add_cstr(sb, "O'Brien'; DROP TABLE t-- café ☕ \"quoted\""); i = i + 1; }
+    var text = str_builder_build(sb);
+    var s = str_data(text);
+    var slen = str_len(text);
 
     var stmt = patra_prepare(db, "INSERT INTO t VALUES (?, ?)");
     if (stmt == 0) { return 3; }
@@ -133,7 +145,7 @@ fn test_route_match(): i64 {
 }
 
 # Returns 0 on pass, non-zero (case code) on failure. Consumer-side integration
-# guard on libro (the sy-core `audit` module's Cyrius target): appends build a
+# guard on libro (pinned, not used by the server): appends build a
 # chain that self-verifies, and the head hash advances with each entry — i.e. the
 # entries are hash-LINKED, not independent (the property that makes past-entry
 # tampering detectable). libro tests the tamper case itself; this guards that the
@@ -192,43 +204,21 @@ fn test_crypto(): i64 {
     if (crypto_verify("audit-heaD", 10, sig) != 0) { return 4; }   # tamper rejected
     # SHA-256("abc") = ba7816bf... (RFC 6234 / NIST vector) — independent correctness.
     if (_cstr_eq(sha256_hex("abc", 3),
-    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0) {
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0) {
         return 5;
     }
     return 0;
 }
 
-# Returns 0 on pass, non-zero (case code) on failure. Consumer-side guard on the
-# `auth` module (src/auth.cyr): an issued HS256 JWT verifies and yields its subject,
-# a tampered token is rejected, and an expired token is rejected. The token is
-# issued with sigil HMAC-SHA256; verification recomputes + constant-time compares
-# and enforces exp.
+# Returns 0 on pass, non-zero (case code) on failure. auth_init's stored secret signs tokens that
+# validate, and a changed one does not. The rules themselves are in tests/jwt.tcyr.
 fn test_auth(): i64 {
-    auth_init();
-    var tok = auth_issue("admin", "admin", 3600);
-    var tl = str_len(tok);
-    var c = alloc(tl + 1);
-    memcpy(c, str_data(tok), tl);
-    store8(c + tl, 0);
-    var sub = auth_verify_sub(c);
-    if (sub == 0) { return 1; }                                # valid token rejected
-    if (str_len(sub) != 5) { return 2; }
-    if (memeq(str_data(sub), "admin", 5) == 0) { return 3; }   # wrong subject
-    # The role claim round-trips (RBAC).
-    var vc = auth_verify_claims(c);
-    if (vc == 0) { return 6; }
-    var rl = json_v_str(json_v_obj_get(vc, "role"));
-    if (_role_is(rl, "admin") == 0) { return 7; }              # role claim wrong/missing
-    # Tamper the last byte (a signature char) → must be rejected.
-    store8(c + tl - 1, load8(c + tl - 1) ^ 1);
-    if (auth_verify_sub(c) != 0) { return 4; }                 # tampered token accepted
-    # Expired (exp in the past) → must be rejected.
-    var et = auth_issue("admin", "admin", 0 - 100);
-    var el = str_len(et);
-    var ec = alloc(el + 1);
-    memcpy(ec, str_data(et), el);
-    store8(ec + el, 0);
-    if (auth_verify_sub(ec) != 0) { return 5; }                # expired token accepted
+    if (auth_init() == 0) { return 1; }
+    if (jwt_secret_is_strong(g_jwt.key) == 0) { return 2; }
+    var tok = jwt_issue_access(g_jwt, str_lit("admin"), str_lit("admin"), vec_new());
+    if (jwt_validate(g_jwt, tok) == 0) { return 3; }
+    store8(str_data(tok) + 60, load8(str_data(tok) + 60) ^ 1);
+    if (jwt_validate(g_jwt, tok) != 0) { return 4; }
     return 0;
 }
 
@@ -251,15 +241,11 @@ fn test_auth_creds(): i64 {
     return 0;
 }
 
-# Returns 0 on pass, non-zero (case code) on failure. Guard on the at-rest key I/O
-# (crypto_key_save/load) behind the persistent HMAC secret + Ed25519 seed: a 32-byte
-# blob round-trips through a file, and a missing file loads as absent. Temp path.
 # Returns 0 on pass, non-zero (case code) on failure. Guard on the `tee` module
-# (src/tee.cyr): AES-256-GCM seal→unseal round-trips, and a tampered ciphertext or tag
-# is rejected (sigil's GCM auth tag, checked via aes_gcm_decrypt's SIGIL_ERR_NONE=0
+# (src/tee.cyr): AES-256-GCM seal→unseal round-trips, and a tampered ciphertext, tag or
+# IV is rejected (sigil's GCM auth tag, checked via aes_gcm_decrypt's SIGIL_ERR_NONE=0
 # success convention — see FINDINGS).
 fn test_tee(): i64 {
-    tee_init();
     var src = alloc(32);
     var i = 0; while (i < 32) { store8(src + i, i * 5 + 3); i = i + 1; }
     var b = tee_seal(src, 32);                       # 32 + 28 = 60 bytes
@@ -271,28 +257,49 @@ fn test_tee(): i64 {
     var b2 = tee_seal(src, 32);
     store8(b2 + 50, load8(b2 + 50) ^ 1);              # tamper a tag byte
     if (tee_unseal(b2, 60) != 0) { return 4; }
+    var b3 = tee_seal(src, 32);
+    store8(b3, load8(b3) ^ 1);                        # tamper an IV byte
+    if (tee_unseal(b3, 60) != 0) { return 5; }
     return 0;
 }
 
+# Returns 0 on pass, non-zero (case code) on failure. Guard on the at-rest key I/O
+# (crypto_key_save/load) behind the persistent HMAC secret + Ed25519 seed: a 32-byte
+# key round-trips through a file, a missing file loads as absent, and a file that is
+# there is not overwritten.
 fn test_keys(): i64 {
-    tee_init();
+    var path = "build/test-key.key";
+    sys_unlink(path);
     var src = alloc(32);
     random_bytes(src, 32);
-    if (crypto_key_save("/tmp/_yeo_keytest.key", src, 32) == 0) { return 1; }
     var dst = alloc(32);
-    if (crypto_key_load("/tmp/_yeo_keytest.key", dst, 32) == 0) { return 2; }
-    if (memeq(src, dst, 32) == 0) { return 3; }                       # round-trip mismatch
-    if (crypto_key_load("/tmp/_yeo_absent_ffff.key", dst, 32) != 0) { return 4; }  # missing → 0
+    if (crypto_key_load(path, dst, 32) != 0) { return 1; }            # missing → 0
+    if (crypto_key_save(path, src, 32) != 1) { return 2; }
+    if (crypto_key_load(path, dst, 32) != 1) { return 3; }
+    if (memeq(src, dst, 32) == 0) { return 4; }                       # round-trip mismatch
+    if (crypto_key_save(path, src, 32) != 0) { return 5; }            # no overwrite
+    sys_unlink(path);
+    return 0;
+}
+
+# Removes the server's two key files of this run, or of one that stopped half way.
+fn remove_server_keys(): i64 {
+    sys_unlink(g_identity_path);
+    sys_unlink(g_auth_key_path);
     return 0;
 }
 
 fn main() {
     alloc_init();
-    tee_init();   # crypto_init/auth_init seal/unseal via tee — derive the KEK first
+    if (tee_init() == 0) { return 1; }   # crypto_init/auth_init seal/unseal via tee — derive the KEK first
+    sys_mkdir("build", 493);
+    g_identity_path = "build/test-identity.key";
+    g_auth_key_path = "build/test-auth.key";
+    remove_server_keys();
 
     var rm = test_route_match();
     if (rm != 0) {
-        print("FAIL: httpd route_match (code ", 31);
+        print("FAIL: httpd route_match (code ", 30);
         fmt_int(rm);
         println(")");
         return 1;
@@ -301,7 +308,7 @@ fn main() {
 
     var r = test_bind_text_verbatim_and_safe();
     if (r != 0) {
-        print("FAIL: patra bind-text verbatim/safe (code ", 43);
+        print("FAIL: patra bind-text verbatim/safe (code ", 42);
         fmt_int(r);
         println(")");
         return 1;
@@ -320,7 +327,7 @@ fn main() {
 
     var hw = test_hwprobe();
     if (hw != 0) {
-        print("FAIL: ai-hwaccel hwprobe detect/summarize (code ", 47);
+        print("FAIL: ai-hwaccel hwprobe detect/summarize (code ", 48);
         fmt_int(hw);
         println(")");
         return 1;
@@ -329,7 +336,7 @@ fn main() {
 
     var cr = test_crypto();
     if (cr != 0) {
-        print("FAIL: sigil crypto (Ed25519 sign/verify + SHA-256) (code ", 52);
+        print("FAIL: sigil crypto (Ed25519 sign/verify + SHA-256) (code ", 57);
         fmt_int(cr);
         println(")");
         return 1;
@@ -338,16 +345,16 @@ fn main() {
 
     var au = test_auth();
     if (au != 0) {
-        print("FAIL: auth JWT (issue/verify/tamper/expiry) (code ", 49);
+        print("FAIL: auth stored secret (issue/verify/tamper) (code ", 53);
         fmt_int(au);
         println(")");
         return 1;
     }
-    println("ok: auth HS256 JWT issue/verify + tamper & expiry rejected");
+    println("ok: auth stored secret signs and validates, tamper rejected");
 
     var ac = test_auth_creds();
     if (ac != 0) {
-        print("FAIL: auth argon2id credential verify (code ", 45);
+        print("FAIL: auth argon2id credential verify (code ", 44);
         fmt_int(ac);
         println(")");
         return 1;
@@ -356,7 +363,7 @@ fn main() {
 
     var te = test_tee();
     if (te != 0) {
-        print("FAIL: tee AES-256-GCM seal/unseal (code ", 42);
+        print("FAIL: tee AES-256-GCM seal/unseal (code ", 40);
         fmt_int(te);
         println(")");
         return 1;
@@ -365,12 +372,13 @@ fn main() {
 
     var ky = test_keys();
     if (ky != 0) {
-        print("FAIL: key persistence save/load (code ", 40);
+        print("FAIL: key persistence save/load (code ", 38);
         fmt_int(ky);
         println(")");
         return 1;
     }
     println("ok: key persistence save/load round-trips at rest");
+    remove_server_keys();
     return 0;
 }
 

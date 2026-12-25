@@ -1,5 +1,8 @@
+import fastifyWebsocket from '@fastify/websocket';
+import Fastify, { type FastifyInstance } from 'fastify';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { RateLimiter, createRateLimiter } from './rate-limiter.js';
+import { RateLimiter, createRateLimiter, createRateLimitHook } from './rate-limiter.js';
+import { registerWorkflowRoutes } from '../workflow/workflow-routes.js';
 
 function createTestLimiter(): RateLimiter {
   return new RateLimiter({
@@ -415,7 +418,7 @@ describe('RateLimiter', () => {
     });
   });
 
-  describe('createFastifyHook', () => {
+  describe('createRateLimitHook', () => {
     function makeRateLimiter() {
       return new RateLimiter({
         defaultWindowMs: 60000,
@@ -423,8 +426,8 @@ describe('RateLimiter', () => {
       } as any);
     }
 
-    function makeRequest(url: string, ip = '127.0.0.1', headers: Record<string, string> = {}) {
-      return { url, ip, headers };
+    function makeRequest(url: string, ip = '127.0.0.1', ws = false) {
+      return { url, ip, ws };
     }
 
     function makeReply() {
@@ -453,7 +456,7 @@ describe('RateLimiter', () => {
 
     it('allows normal API requests through', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       let called = false;
       hook(makeRequest('/api/v1/brain/notes'), makeReply(), () => {
         called = true;
@@ -464,7 +467,7 @@ describe('RateLimiter', () => {
 
     it('skips health check endpoints', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       let called = false;
       hook(makeRequest('/api/v1/terminal/health'), makeReply(), () => {
         called = true;
@@ -475,7 +478,7 @@ describe('RateLimiter', () => {
 
     it('skips non-API routes', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       let called = false;
       hook(makeRequest('/index.html'), makeReply(), () => {
         called = true;
@@ -486,9 +489,9 @@ describe('RateLimiter', () => {
 
     it('skips WebSocket upgrade requests', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       let called = false;
-      hook(makeRequest('/api/v1/ws', '127.0.0.1', { upgrade: 'websocket' }), makeReply(), () => {
+      hook(makeRequest('/api/v1/ws', '127.0.0.1', true), makeReply(), () => {
         called = true;
       });
       expect(called).toBe(true);
@@ -497,7 +500,7 @@ describe('RateLimiter', () => {
 
     it('blocks after exceeding terminal route limit (10/min)', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       const ip = '10.0.0.1';
 
       for (let i = 0; i < 10; i++) {
@@ -522,7 +525,7 @@ describe('RateLimiter', () => {
 
     it('blocks after exceeding auth route limit (5/min)', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       const ip = '10.0.0.2';
 
       for (let i = 0; i < 5; i++) {
@@ -543,32 +546,110 @@ describe('RateLimiter', () => {
       rl.stop();
     });
 
-    it('blocks after exceeding workflow execute limit (10/min)', () => {
-      const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
-      const ip = '10.0.0.3';
+    describe('on a server', () => {
+      let app: FastifyInstance;
+      let rl: RateLimiter;
 
-      for (let i = 0; i < 10; i++) {
-        let passed = false;
-        hook(makeRequest('/api/v1/workflow/abc/execute', ip), makeReply(), () => {
-          passed = true;
-        });
-        expect(passed).toBe(true);
+      beforeEach(async () => {
+        rl = makeRateLimiter();
+        app = Fastify();
+        await app.register(fastifyWebsocket);
+        app.addHook('onRequest', createRateLimitHook(rl));
+        app.post('/api/v1/auth/login', async () => 'login');
+        app.post('/api/v1/auth/verify', async () => 'verify');
+        app.get('/api/v1/auth/roles', async () => 'roles');
+        app.get('/api/v1/auth/oauth/tokens/:id', async () => 'token');
+        app.get('/api/v1/auth/oauth/:provider/callback', async () => 'callback');
+        // The files of the dashboard, which are looked for under every other path
+        app.get('/*', async (_request, reply) => reply.code(404).send());
+        await app.ready();
+      });
+
+      afterEach(async () => {
+        await app.close();
+        rl.stop();
+      });
+
+      /** The status codes of `n` calls. */
+      async function call(
+        n: number,
+        url: string,
+        headers = {},
+        method: 'GET' | 'POST' = 'POST'
+      ): Promise<number[]> {
+        const answers = [];
+        for (let i = 0; i < n; i++) {
+          answers.push((await app.inject({ method, url, headers })).statusCode);
+        }
+        return answers;
       }
 
-      const reply = makeReply();
-      let passed = false;
-      hook(makeRequest('/api/v1/workflow/abc/execute', ip), reply, () => {
-        passed = true;
+      it('lets a service have the tokens of many users checked', async () => {
+        // The MCP service asks for each user twice a minute, all from one address
+        expect(new Set(await call(200, '/api/v1/auth/verify'))).toEqual(new Set([200]));
+        // Checking tokens leaves the attempts at the password as they were, and the reverse
+        expect(await call(6, '/api/v1/auth/login')).toEqual([200, 200, 200, 200, 200, 429]);
+        expect(await call(1, '/api/v1/auth/verify')).toEqual([200]);
       });
-      expect(passed).toBe(false);
-      expect(reply.sent.code).toBe(429);
+
+      it('counts what a user manages under /auth as ordinary requests', async () => {
+        expect(await call(6, '/api/v1/auth/login')).toContain(429);
+        const answers = [
+          ...(await call(50, '/api/v1/auth/roles', {}, 'GET')),
+          ...(await call(51, '/api/v1/auth/oauth/tokens/t1', {}, 'GET')),
+        ];
+        expect(answers.indexOf(429)).toBe(100);
+        expect(await call(1, '/api/v1/auth/oauth/github/callback', {}, 'GET')).toEqual([429]);
+      });
+
+      it('limits the checking of tokens too', async () => {
+        const answers = await call(601, '/api/v1/auth/verify');
+        expect(answers.indexOf(429)).toBe(600);
+      });
+
+      it('limits paths of the API that do not exist, but no files of the dashboard', async () => {
+        const answers = await call(101, '/api/v1/no-such-route', {}, 'GET');
+        expect(answers.indexOf(429)).toBe(100);
+        expect(new Set(await call(101, '/assets/index.js', {}, 'GET'))).toEqual(new Set([404]));
+      });
+
+      it.each([
+        ['an escaped path', '/%61pi/v1/auth/login', {}],
+        ['another escaped path', '/api/v1/%61uth/login', {}],
+        ['a query', '/api/v1/auth/login?/api/v1/auth/verify', {}],
+        ['a header of WebSockets', '/api/v1/auth/login', { upgrade: 'websocket' }],
+      ])('is not got around by %s', async (_name, url, headers) => {
+        expect(await call(6, url, headers)).toEqual([200, 200, 200, 200, 200, 429]);
+      });
+    });
+
+    it('allows 10 starts of workflows a minute, on the routes that start them', async () => {
+      const rl = makeRateLimiter();
+      const app = Fastify();
+      app.addHook('onRequest', createRateLimitHook(rl));
+      registerWorkflowRoutes(app, {
+        workflowManager: {
+          triggerRun: vi.fn().mockResolvedValue({ id: 'run-1' }),
+          getDefinition: vi.fn().mockResolvedValue({ id: 'wf-1' }),
+          listRuns: vi.fn().mockResolvedValue({ runs: [], total: 0 }),
+        } as any,
+      });
+      const start = async (id: string) =>
+        (await app.inject({ method: 'POST', url: `/api/v1/workflows/${id}/run`, payload: {} }))
+          .statusCode;
+
+      for (let i = 0; i < 10; i++) expect(await start(`wf-${i}`)).toBe(202);
+      expect(await start('wf-10')).toBe(429);
+      // Looking at the runs is not a start
+      const runs = await app.inject({ method: 'GET', url: '/api/v1/workflows/wf-1/runs' });
+      expect(runs.statusCode).toBe(200);
+      await app.close();
       rl.stop();
     });
 
     it('allows 100 general API requests per IP', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       const ip = '10.0.0.4';
 
       for (let i = 0; i < 100; i++) {
@@ -592,7 +673,7 @@ describe('RateLimiter', () => {
 
     it('different IPs have independent limits', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
 
       // Exhaust IP A
       for (let i = 0; i < 10; i++) {
@@ -610,7 +691,7 @@ describe('RateLimiter', () => {
 
     it('returns proper rate limit headers on 429', () => {
       const rl = makeRateLimiter();
-      const hook = rl.createFastifyHook();
+      const hook = createRateLimitHook(rl);
       const ip = '10.0.0.5';
 
       // Exhaust auth limit

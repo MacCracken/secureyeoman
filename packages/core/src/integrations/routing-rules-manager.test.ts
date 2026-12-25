@@ -310,24 +310,8 @@ describe('RoutingRulesManager', () => {
   });
 
   describe('applyRule — personality action', () => {
-    it('calls onPersonalityOverride when set', async () => {
-      const onPersonalityOverride = vi.fn().mockResolvedValue(undefined);
-      const mgr = new RoutingRulesManager({ ...deps, onPersonalityOverride });
-      const rule = makeRule({ actionType: 'personality', actionPersonalityId: 'persona-1' });
-      const msg = makeMessage();
-      await mgr.applyRule(rule, msg);
-      expect(onPersonalityOverride).toHaveBeenCalledWith('persona-1', msg);
-    });
-
     it('warns when actionPersonalityId is missing', async () => {
       const rule = makeRule({ actionType: 'personality', actionPersonalityId: null });
-      await manager.applyRule(rule, makeMessage());
-      expect(deps.logger.warn).toHaveBeenCalled();
-    });
-
-    it('warns when onPersonalityOverride is not provided', async () => {
-      const rule = makeRule({ actionType: 'personality', actionPersonalityId: 'persona-1' });
-      // deps has no onPersonalityOverride → should warn
       await manager.applyRule(rule, makeMessage());
       expect(deps.logger.warn).toHaveBeenCalled();
     });
@@ -409,6 +393,26 @@ describe('RoutingRulesManager', () => {
       deps.storage.listEnabled.mockResolvedValue([makeRule({ enabled: false })]);
       await manager.processMessage(makeMessage());
       expect(deps.integrationManager.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('returns the personality of the first rule that names one', async () => {
+      deps.storage.listEnabled.mockResolvedValue([
+        makeRule({ id: 'r1' }),
+        makeRule({ id: 'r2', actionType: 'personality', actionPersonalityId: 'support' }),
+        makeRule({ id: 'r3', actionType: 'personality', actionPersonalityId: 'sales' }),
+      ]);
+      expect(await manager.processMessage(makeMessage())).toBe('support');
+    });
+
+    it('does not write back into a chat that must get no answer, but still forwards', async () => {
+      const chat = { actionTargetIntegrationId: null, actionTargetChatId: null };
+      deps.storage.listEnabled.mockResolvedValue([
+        makeRule({ id: 'r1', actionType: 'reply', ...chat }),
+        makeRule({ id: 'r2', actionTargetChatId: 'archive' }),
+      ]);
+      await manager.processMessage(makeMessage(), () => false);
+      expect(deps.integrationManager.sendMessage).toHaveBeenCalledOnce();
+      expect(deps.integrationManager.sendMessage.mock.calls[0][1]).toBe('archive');
     });
   });
 

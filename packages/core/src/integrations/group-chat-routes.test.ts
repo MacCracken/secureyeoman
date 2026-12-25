@@ -34,6 +34,7 @@ function buildApp(
   registerGroupChatRoutes(app, {
     groupChatStorage: makeStorage(storageOverrides) as any,
     integrationManager: makeIntegrationManager(managerOverrides) as any,
+    integrationStorage: { listChatMessages: async () => [] } as any,
   });
   return app;
 }
@@ -175,8 +176,12 @@ describe('POST /api/v1/group-chat/channels/:integrationId/:chatId/messages', () 
     });
     expect(res.statusCode).toBe(201);
     expect(res.json().text).toBe('hello');
-    expect(sendSpy).toHaveBeenCalledWith('int-1', 'chat-1', 'hello', {
-      source: 'group_chat_dashboard',
-    });
+    expect(sendSpy).toHaveBeenCalledWith(
+      'int-1',
+      'chat-1',
+      'hello',
+      { source: 'group_chat_dashboard' },
+      expect.anything()
+    );
   });
 });

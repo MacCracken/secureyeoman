@@ -1,13 +1,23 @@
-//! Agent routes — profiles, delegations, swarms, councils, teams, profile skills.
+//! Agent routes — profiles and their skills, delegations and their settings.
+//! Agents that work together are in [`super::agent_runs`].
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use crate::db::agents;
+use super::respond::{db_unavailable, error, internal_error};
+use crate::db::agents::{self, NewDelegation};
+use crate::db::marketplace::CatalogItem;
+use crate::db::security::policy_allows;
+use crate::orchestration::delegation::{
+    DEFAULT_MAX_DEPTH, DEFAULT_TIMEOUT_MS, MAX_CONCURRENT, MAX_TIMEOUT_MS, PolicyGatedDelegate,
+    SLOTS, run_recorded,
+};
+use crate::orchestration::hoosh::HooshDelegate;
+use crate::orchestration::running;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -50,79 +60,7 @@ pub fn router() -> Router<AppState> {
             "/api/v1/agents/delegations/{id}/messages",
             get(get_delegation_messages),
         )
-        // ── Swarm Templates ──
-        .route("/api/v1/agents/swarms/templates", get(list_swarm_templates))
-        .route(
-            "/api/v1/agents/swarms/templates",
-            post(create_swarm_template),
-        )
-        .route(
-            "/api/v1/agents/swarms/templates/{id}",
-            get(get_swarm_template),
-        )
-        .route(
-            "/api/v1/agents/swarms/templates/{id}",
-            patch(update_swarm_template),
-        )
-        .route(
-            "/api/v1/agents/swarms/templates/{id}",
-            delete(delete_swarm_template),
-        )
-        .route(
-            "/api/v1/agents/swarms/templates/{id}/export",
-            get(export_swarm_template),
-        )
-        .route(
-            "/api/v1/agents/swarms/templates/import",
-            post(import_swarm_template),
-        )
-        // ── Swarm Runs ──
-        .route("/api/v1/agents/swarms", get(list_swarm_runs))
-        .route("/api/v1/agents/swarms", post(execute_swarm))
-        .route("/api/v1/agents/swarms/{id}", get(get_swarm_run))
-        .route("/api/v1/agents/swarms/{id}/cancel", post(cancel_swarm))
-        // ── Council Templates ──
-        .route("/api/v1/agents/councils/catalog", get(get_council_catalog))
-        .route(
-            "/api/v1/agents/councils/catalog/{name}/install",
-            post(install_council_from_catalog),
-        )
-        .route(
-            "/api/v1/agents/councils/templates",
-            get(list_council_templates),
-        )
-        .route(
-            "/api/v1/agents/councils/templates",
-            post(create_council_template),
-        )
-        .route(
-            "/api/v1/agents/councils/templates/{id}",
-            get(get_council_template),
-        )
-        .route(
-            "/api/v1/agents/councils/templates/{id}",
-            put(update_council_template),
-        )
-        .route(
-            "/api/v1/agents/councils/templates/{id}",
-            delete(delete_council_template),
-        )
-        // ── Council Runs ──
-        .route("/api/v1/agents/councils", post(convene_council))
-        .route("/api/v1/agents/councils/runs", get(list_council_runs))
-        .route("/api/v1/agents/councils/runs/{id}", get(get_council_run))
-        .route(
-            "/api/v1/agents/councils/runs/{id}/cancel",
-            post(cancel_council_run),
-        )
-        // ── Teams ──
-        .route("/api/v1/agents/teams", get(list_teams))
-        .route("/api/v1/agents/teams", post(create_team))
-        .route("/api/v1/agents/teams/runs/{runId}", get(get_team_run))
-        .route("/api/v1/agents/teams/{id}", get(get_team))
-        .route("/api/v1/agents/teams/{id}", put(update_team))
-        .route("/api/v1/agents/teams/{id}", delete(delete_team))
-        .route("/api/v1/agents/teams/{id}/run", post(run_team))
+        .merge(super::agent_runs::router())
 }
 
 async fn list_profiles(State(state): State<AppState>) -> impl IntoResponse {
@@ -153,6 +91,8 @@ struct CreateProfileRequest {
     #[serde(default = "default_tools")]
     allowed_tools: serde_json::Value,
     default_model: Option<String>,
+    #[serde(default = "default_profile_budget")]
+    max_token_budget: i32,
     #[serde(default = "default_type")]
     r#type: String,
 }
@@ -162,6 +102,40 @@ fn default_tools() -> serde_json::Value {
 }
 fn default_type() -> String {
     "llm".to_string()
+}
+fn default_profile_budget() -> i32 {
+    50_000
+}
+
+/// Most tokens a profile or a delegation may be given (as in the TS gateway).
+const MAX_AGENT_TOKEN_BUDGET: i32 = 500_000;
+
+fn budget_error(budget: Option<i32>) -> Option<Response> {
+    budget
+        .is_some_and(|b| !(1..=MAX_AGENT_TOKEN_BUDGET).contains(&b))
+        .then(|| {
+            bad_request(format!(
+                "maxTokenBudget must be between 1 and {MAX_AGENT_TOKEN_BUDGET}"
+            ))
+        })
+}
+
+/// A name that is taken and a profile that is still referred to are the
+/// caller's conflicts, not server errors.
+fn profile_write_error(e: sqlx::Error) -> Response {
+    let code = e.as_database_error().and_then(|db| db.code());
+    match code.as_deref() {
+        Some("23505") => error(
+            StatusCode::CONFLICT,
+            "An agent profile with this name already exists",
+        ),
+        // PostgreSQL 18 has a code of its own for ON DELETE RESTRICT.
+        Some("23503" | "23001") => error(
+            StatusCode::CONFLICT,
+            "The profile cannot be deleted: there are delegations to it on record",
+        ),
+        _ => internal_error(e),
+    }
 }
 
 async fn create_profile(
@@ -175,6 +149,9 @@ async fn create_profile(
         )
             .into_response();
     };
+    if let Some(refused) = budget_error(Some(body.max_token_budget)) {
+        return refused;
+    }
     let id = uuid::Uuid::now_v7().to_string();
     match agents::create_profile(
         pool,
@@ -184,20 +161,17 @@ async fn create_profile(
         &body.system_prompt,
         &body.allowed_tools,
         body.default_model.as_deref(),
+        body.max_token_budget,
         &body.r#type,
     )
     .await
     {
         Ok(row) => (
             StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
+            Json(serde_json::json!({ "profile": row })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => profile_write_error(e),
     }
 }
 
@@ -238,11 +212,7 @@ async fn delete_profile(
             Json(serde_json::json!({"error": "Profile not found or is builtin"})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => profile_write_error(e),
     }
 }
 
@@ -269,113 +239,126 @@ async fn get_agent(State(state): State<AppState>, Path(id): Path<String>) -> imp
     }
 }
 
-async fn get_agent_config(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match agents::list_profiles(pool).await {
-        Ok(profiles) => {
-            let builtin_count = profiles.iter().filter(|p| p.is_builtin).count();
-            let custom_count = profiles.len() - builtin_count;
-            Json(serde_json::json!({
-                "totalProfiles": profiles.len(),
-                "builtinCount": builtin_count,
-                "customCount": custom_count,
-                "delegationEnabled": true,
-            }))
-            .into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DelegateTaskRequest {
-    profile_id: String,
+    /// The agent profile, by id or name.
+    profile: String,
     task: String,
     context: Option<String>,
-    initiated_by: Option<String>,
+    /// Defaults to, and is limited by, the profile's budget.
+    max_token_budget: Option<i32>,
     #[serde(default = "default_max_depth")]
     max_depth: i32,
-    #[serde(default = "default_token_budget")]
-    token_budget: i32,
-    #[serde(default = "default_timeout_ms")]
-    timeout_ms: i32,
+    /// Milliseconds.
+    #[serde(default = "default_delegation_timeout_ms")]
+    timeout: i32,
 }
 
 fn default_max_depth() -> i32 {
-    3
+    DEFAULT_MAX_DEPTH
 }
-fn default_token_budget() -> i32 {
-    4096
-}
-fn default_timeout_ms() -> i32 {
-    60000
+fn default_delegation_timeout_ms() -> i32 {
+    DEFAULT_TIMEOUT_MS
 }
 
-/// Upper bound on a per-run token budget. Prevents a negative or absurdly large
-/// client-supplied `i32` from becoming a huge `u32` after casting (which would
-/// schedule a runaway number of LLM calls — a resource-exhaustion DoS).
-const MAX_TOKEN_BUDGET: i32 = 10_000_000;
-/// Upper bound on council deliberation rounds (each round fans out one LLM call
-/// per member). Caps the `1..=max_rounds` loop.
-const MAX_COUNCIL_ROUNDS: i32 = 50;
-
-/// Clamp a client-supplied token budget into `[0, MAX_TOKEN_BUDGET]` before the
-/// unsigned cast.
-fn clamp_token_budget(v: i32) -> u32 {
-    v.clamp(0, MAX_TOKEN_BUDGET) as u32
-}
-
-/// Clamp client-supplied council rounds into `[1, MAX_COUNCIL_ROUNDS]`.
-fn clamp_max_rounds(v: i32) -> u32 {
-    v.clamp(1, MAX_COUNCIL_ROUNDS) as u32
-}
-
+/// POST /api/v1/agents/delegate — run a task with an agent profile and answer
+/// `201` with how it went, a failure of the model included.
 async fn delegate_task(
     State(state): State<AppState>,
     Json(body): Json<DelegateTaskRequest>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    if body.task.is_empty() || body.task.chars().count() > 50_000 {
+        return bad_request("task must be 1 to 50000 characters");
+    }
+    if body
+        .context
+        .as_ref()
+        .is_some_and(|c| c.chars().count() > 100_000)
+    {
+        return bad_request("context must be at most 100000 characters");
+    }
+    if let Some(refused) = budget_error(body.max_token_budget) {
+        return refused;
+    }
+    if !(1..=10).contains(&body.max_depth) {
+        return bad_request("maxDepth must be between 1 and 10");
+    }
+    if !u32::try_from(body.timeout).is_ok_and(|ms| (1..=MAX_TIMEOUT_MS).contains(&ms)) {
+        return bad_request(format!("timeout must be between 1 and {MAX_TIMEOUT_MS} ms"));
+    }
+    if !policy_allows(pool, "allowSubAgents").await {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Sub-agent delegation is disabled by security policy",
+            })),
         )
             .into_response();
+    }
+    let profile = match agents::find_profile(pool, &body.profile).await {
+        Ok(Some(profile)) => profile,
+        Ok(None) => return not_found(&format!("Agent profile not found: {}", body.profile)),
+        Err(e) => return internal_error(e),
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match agents::create_delegation(
-        pool,
-        &id,
-        &body.profile_id,
-        &body.task,
-        body.context.as_deref(),
-        body.initiated_by.as_deref(),
-        body.max_depth,
-        body.token_budget,
-        body.timeout_ms,
-    )
-    .await
-    {
-        Ok(row) => (
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Maximum concurrent delegations ({MAX_CONCURRENT}) reached"),
+        );
+    };
+
+    // In a task of its own: a client that stops waiting must not end it.
+    let profile_name = profile.name.clone();
+    let pool = pool.clone();
+    let run = tokio::spawn(async move {
+        let _slot = slot;
+        let delegate = PolicyGatedDelegate::new(HooshDelegate::from_env(), pool.clone());
+        let new = NewDelegation {
+            profile_id: &profile.id,
+            task: &body.task,
+            context: body.context.as_deref(),
+            max_depth: body.max_depth,
+            token_budget: body.max_token_budget.map_or(profile.max_token_budget, |b| {
+                b.min(profile.max_token_budget)
+            }),
+            timeout_ms: body.timeout,
+            initiated_by: "user",
+            correlation_id: None,
+        };
+        run_recorded(&delegate, &pool, &new).await
+    });
+    match run.await {
+        Ok(Ok(Some(done))) => (
             StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
+            Json(serde_json::json!({
+                "delegationId": done.id,
+                "profile": profile_name,
+                "status": done.status,
+                "result": done.result,
+                "error": done.error,
+                "tokenUsage": {
+                    "prompt": done.tokens_used_prompt,
+                    "completion": done.tokens_used_completion,
+                    "total": done.tokens_used_prompt + done.tokens_used_completion,
+                },
+                "durationMs": done
+                    .completed_at
+                    .zip(done.started_at)
+                    .map_or(0, |(end, start)| (end - start).num_milliseconds()),
+                "subDelegations": [],
+            })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Ok(None)) => not_found("Delegation not found"),
+        Ok(Err(e)) => internal_error(e),
+        Err(e) => {
+            tracing::error!(error = %e, "a delegation was lost");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+        }
     }
 }
 
@@ -399,7 +382,10 @@ async fn list_active_delegations(
             .into_response();
     };
     match agents::list_active_delegations(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::json!({"delegations": rows})).into_response(),
+        Ok(rows) => {
+            let total = rows.len();
+            Json(serde_json::json!({"delegations": rows, "total": total})).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -409,8 +395,10 @@ async fn list_active_delegations(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DelegationQuery {
     status: Option<String>,
+    profile_id: Option<String>,
     #[serde(default = "default_limit")]
     limit: i64,
     #[serde(default)]
@@ -432,9 +420,16 @@ async fn list_delegations(
         )
             .into_response();
     };
-    match agents::list_delegations(pool, q.status.as_deref(), q.limit.min(100), q.offset).await {
-        Ok(rows) => {
-            let total = rows.len();
+    match agents::list_delegations(
+        pool,
+        q.status.as_deref(),
+        q.profile_id.as_deref(),
+        q.limit.min(100),
+        q.offset,
+    )
+    .await
+    {
+        Ok((rows, total)) => {
             Json(serde_json::json!({"delegations": rows, "total": total})).into_response()
         }
         Err(e) => (
@@ -456,13 +451,12 @@ async fn get_delegation(
         )
             .into_response();
     };
-    match agents::get_delegation(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Delegation not found"})),
-        )
-            .into_response(),
+    match agents::delegation_tree(pool, &id).await {
+        // The delegation itself comes first.
+        Ok(tree) if !tree.is_empty() => {
+            Json(serde_json::json!({ "delegation": tree[0], "tree": tree })).into_response()
+        }
+        Ok(_) => not_found("Delegation not found"),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": e.to_string()})),
@@ -479,7 +473,10 @@ async fn cancel_delegation(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     match agents::cancel_delegation(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            running::stop(pool, &id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Delegation not found or not running"})),
@@ -502,7 +499,9 @@ struct UpdateProfileRequest {
     description: Option<String>,
     system_prompt: Option<String>,
     allowed_tools: Option<serde_json::Value>,
-    default_model: Option<String>,
+    #[serde(default, deserialize_with = "crate::db::explicit_null")]
+    default_model: Option<Option<String>>,
+    max_token_budget: Option<i32>,
 }
 
 async fn update_profile(
@@ -511,8 +510,11 @@ async fn update_profile(
     Json(body): Json<UpdateProfileRequest>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return err_unavailable();
+        return db_unavailable();
     };
+    if let Some(refused) = budget_error(body.max_token_budget) {
+        return refused;
+    }
     match agents::update_profile(
         pool,
         &id,
@@ -520,31 +522,67 @@ async fn update_profile(
         body.description.as_deref(),
         body.system_prompt.as_deref(),
         body.allowed_tools.as_ref(),
-        body.default_model.as_deref(),
+        body.default_model.as_ref().map(Option::as_deref),
+        body.max_token_budget,
     )
     .await
     {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
+        Ok(Some(row)) => Json(serde_json::json!({ "profile": row })).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "Profile not found or is builtin"})),
         )
             .into_response(),
-        Err(e) => err_internal(&e),
+        Err(e) => profile_write_error(e),
     }
 }
 
+/// GET /api/v1/agents/delegations/{id}/messages — `{ messages }`.
 async fn get_delegation_messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return err_unavailable();
+        return db_unavailable();
     };
     match agents::get_delegation_messages(pool, &id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
+        Ok(messages) => Json(serde_json::json!({ "messages": messages })).into_response(),
+        Err(e) => internal_error(e),
     }
+}
+
+// ── Config ──────────────────────────────────────────────────────────────────
+
+/// `{ config, allowedBySecurityPolicy }`. What allows delegations is the
+/// security policy; `config.enabled` is the choice the dashboard keeps, as in
+/// the TS gateway. The rest is what this server keeps to.
+async fn config_response(pool: &sqlx::PgPool) -> Response {
+    let enabled = match agents::delegation_enabled(pool).await {
+        Ok(enabled) => enabled,
+        Err(e) => return internal_error(e),
+    };
+    Json(serde_json::json!({
+        "config": {
+            "enabled": enabled,
+            "maxDepth": DEFAULT_MAX_DEPTH,
+            "defaultTimeout": DEFAULT_TIMEOUT_MS,
+            "maxConcurrent": MAX_CONCURRENT,
+            "tokenBudget": {
+                "default": default_profile_budget(),
+                "max": MAX_AGENT_TOKEN_BUDGET,
+            },
+        },
+        "allowedBySecurityPolicy": policy_allows(pool, "allowSubAgents").await,
+    }))
+    .into_response()
+}
+
+/// GET /api/v1/agents/config
+async fn get_agent_config(State(state): State<AppState>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    config_response(pool).await
 }
 
 #[derive(Deserialize)]
@@ -552,763 +590,43 @@ struct UpdateConfigRequest {
     enabled: Option<bool>,
 }
 
+/// PATCH /api/v1/agents/config — `{ enabled? }`; answers as GET does.
 async fn update_agent_config(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Json(body): Json<UpdateConfigRequest>,
-) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "delegationEnabled": body.enabled.unwrap_or(true),
-    }))
-    .into_response()
-}
-
-// ── Swarm Template Handlers ─────────────────────────────────────────────────
-
-async fn list_swarm_templates(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return err_unavailable();
+        return db_unavailable();
     };
-    match agents::list_swarm_templates(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn get_swarm_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_swarm_template(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Swarm template not found"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateSwarmTemplateRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default = "default_swarm_strategy")]
-    strategy: String,
-    #[serde(default)]
-    roles: serde_json::Value,
-    coordinator_profile: Option<String>,
-}
-
-fn default_swarm_strategy() -> String {
-    "parallel".to_string()
-}
-
-async fn create_swarm_template(
-    State(state): State<AppState>,
-    Json(body): Json<CreateSwarmTemplateRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match agents::create_swarm_template(
-        pool,
-        &id,
-        &body.name,
-        &body.description,
-        &body.strategy,
-        &body.roles,
-        body.coordinator_profile.as_deref(),
-    )
-    .await
+    if let Some(enabled) = body.enabled
+        && let Err(e) = agents::set_delegation_enabled(pool, enabled).await
     {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => err_internal(&e),
+        return internal_error(e);
     }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateSwarmTemplateRequest {
-    name: Option<String>,
-    description: Option<String>,
-    strategy: Option<String>,
-    roles: Option<serde_json::Value>,
-}
-
-async fn update_swarm_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateSwarmTemplateRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::update_swarm_template(
-        pool,
-        &id,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        body.strategy.as_deref(),
-        body.roles.as_ref(),
-    )
-    .await
-    {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Swarm template not found or is builtin"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn delete_swarm_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match agents::delete_swarm_template(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Swarm template not found or is builtin"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn export_swarm_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_swarm_template(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::json!({
-            "template": row,
-            "version": "1.0",
-            "exportedAt": chrono::Utc::now(),
-        }))
-        .into_response(),
-        Ok(None) => not_found("Swarm template not found"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn import_swarm_template(
-    State(state): State<AppState>,
-    Json(body): Json<CreateSwarmTemplateRequest>,
-) -> impl IntoResponse {
-    create_swarm_template(State(state), Json(body)).await
-}
-
-// ── Swarm Run Handlers ──────────────────────────────────────────────────────
-
-async fn list_swarm_runs(
-    State(state): State<AppState>,
-    Query(q): Query<StatusPaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::list_swarm_runs(pool, q.status.as_deref(), q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ExecuteSwarmRequest {
-    template_id: String,
-    task: String,
-    context: Option<String>,
-    #[serde(default = "default_token_budget")]
-    token_budget: i32,
-}
-
-async fn execute_swarm(
-    State(state): State<AppState>,
-    Json(body): Json<ExecuteSwarmRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match agents::create_swarm_run(
-        pool,
-        &id,
-        &body.template_id,
-        &body.task,
-        body.context.as_deref(),
-        body.token_budget,
-    )
-    .await
-    {
-        Ok(row) => {
-            // Fire-and-forget: transition to running asynchronously.
-            let pool = pool.clone();
-            let run_id = id.clone();
-            let template_id = body.template_id.clone();
-            let task = body.task.clone();
-            let context = body.context.clone();
-            let token_budget = clamp_token_budget(body.token_budget);
-            tokio::spawn(async move {
-                let _ = agents::start_swarm_run(&pool, &run_id).await;
-
-                // Load template and execute swarm
-                match agents::get_swarm_template(&pool, &template_id).await {
-                    Ok(Some(template)) => {
-                        let delegate = crate::orchestration::delegation::PolicyGatedDelegate::new(
-                            crate::orchestration::hoosh::HooshDelegate::from_env(),
-                            pool.clone(),
-                        );
-                        let executor =
-                            crate::orchestration::swarm::SwarmExecutor::new(delegate, pool.clone());
-                        match executor
-                            .execute(&run_id, &template, &task, context.as_deref(), token_budget)
-                            .await
-                        {
-                            Ok(result) => {
-                                tracing::info!(run_id = %run_id, tokens = result.tokens_used, "swarm completed")
-                            }
-                            Err(e) => {
-                                let _ = sqlx::query("UPDATE agents.swarm_runs SET status = 'failed', error = $1, completed_at = NOW() WHERE id = $2")
-                                    .bind(e.to_string()).bind(&run_id).execute(&pool).await;
-                                tracing::error!(run_id = %run_id, error = %e, "swarm failed");
-                            }
-                        }
-                    }
-                    _ => tracing::error!(run_id = %run_id, "swarm template not found"),
-                }
-            });
-            (
-                StatusCode::CREATED,
-                Json(serde_json::to_value(row).unwrap()),
-            )
-                .into_response()
-        }
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn get_swarm_run(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_swarm_run(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Swarm run not found"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn cancel_swarm(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match agents::cancel_swarm_run(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Swarm run not found or not active"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-// ── Council Template Handlers ───────────────────────────────────────────────
-
-async fn get_council_catalog(State(_state): State<AppState>) -> impl IntoResponse {
-    // Built-in council catalog — static for now, will be populated from presets
-    Json(serde_json::json!({
-        "templates": [],
-    }))
-    .into_response()
-}
-
-async fn install_council_from_catalog(
-    State(_state): State<AppState>,
-    Path(_name): Path<String>,
-) -> impl IntoResponse {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": "Catalog template not found"})),
-    )
-        .into_response()
-}
-
-async fn list_council_templates(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::list_council_templates(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn get_council_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_council_template(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Council template not found"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateCouncilTemplateRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    members: serde_json::Value,
-    facilitator_profile: Option<String>,
-    #[serde(default = "default_deliberation_strategy")]
-    deliberation_strategy: String,
-    #[serde(default = "default_voting_strategy")]
-    voting_strategy: String,
-    #[serde(default = "default_max_rounds")]
-    max_rounds: i32,
-}
-
-fn default_deliberation_strategy() -> String {
-    "rounds".to_string()
-}
-fn default_voting_strategy() -> String {
-    "facilitator_judgment".to_string()
-}
-fn default_max_rounds() -> i32 {
-    3
-}
-
-async fn create_council_template(
-    State(state): State<AppState>,
-    Json(body): Json<CreateCouncilTemplateRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match agents::create_council_template(
-        pool,
-        &id,
-        &body.name,
-        &body.description,
-        &body.members,
-        body.facilitator_profile.as_deref(),
-        &body.deliberation_strategy,
-        &body.voting_strategy,
-        body.max_rounds,
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateCouncilTemplateRequest {
-    name: Option<String>,
-    description: Option<String>,
-    members: Option<serde_json::Value>,
-    deliberation_strategy: Option<String>,
-    voting_strategy: Option<String>,
-    max_rounds: Option<i32>,
-}
-
-async fn update_council_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateCouncilTemplateRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::update_council_template(
-        pool,
-        &id,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        body.members.as_ref(),
-        body.deliberation_strategy.as_deref(),
-        body.voting_strategy.as_deref(),
-        body.max_rounds,
-    )
-    .await
-    {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Council template not found or is builtin"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn delete_council_template(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match agents::delete_council_template(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Council template not found or is builtin"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-// ── Council Run Handlers ────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConveneCouncilRequest {
-    template_id: String,
-    topic: String,
-    context: Option<String>,
-    #[serde(default = "default_token_budget")]
-    token_budget: i32,
-    #[serde(default = "default_max_rounds")]
-    max_rounds: i32,
-}
-
-async fn convene_council(
-    State(state): State<AppState>,
-    Json(body): Json<ConveneCouncilRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match agents::create_council_run(
-        pool,
-        &id,
-        &body.template_id,
-        &body.topic,
-        body.context.as_deref(),
-        body.token_budget,
-        body.max_rounds,
-    )
-    .await
-    {
-        Ok(row) => {
-            // Fire-and-forget: transition to running asynchronously.
-            let pool = pool.clone();
-            let run_id = id.clone();
-            let template_id = body.template_id.clone();
-            let topic = body.topic.clone();
-            let context = body.context.clone();
-            let token_budget = clamp_token_budget(body.token_budget);
-            let max_rounds = clamp_max_rounds(body.max_rounds);
-            tokio::spawn(async move {
-                let _ = agents::start_council_run(&pool, &run_id).await;
-
-                match agents::get_council_template(&pool, &template_id).await {
-                    Ok(Some(template)) => {
-                        let delegate = crate::orchestration::delegation::PolicyGatedDelegate::new(
-                            crate::orchestration::hoosh::HooshDelegate::from_env(),
-                            pool.clone(),
-                        );
-                        let executor = crate::orchestration::council::CouncilExecutor::new(
-                            delegate,
-                            pool.clone(),
-                        );
-                        match executor
-                            .execute(
-                                &run_id,
-                                &template,
-                                &topic,
-                                context.as_deref(),
-                                token_budget,
-                                max_rounds,
-                            )
-                            .await
-                        {
-                            Ok(result) => {
-                                tracing::info!(run_id = %run_id, consensus = result.consensus, rounds = result.rounds_completed, "council completed")
-                            }
-                            Err(e) => {
-                                let _ = sqlx::query("UPDATE agents.council_runs SET status = 'failed', error = $1, completed_at = NOW() WHERE id = $2")
-                                    .bind(e.to_string()).bind(&run_id).execute(&pool).await;
-                                tracing::error!(run_id = %run_id, error = %e, "council failed");
-                            }
-                        }
-                    }
-                    _ => tracing::error!(run_id = %run_id, "council template not found"),
-                }
-            });
-            (
-                StatusCode::CREATED,
-                Json(serde_json::to_value(row).unwrap()),
-            )
-                .into_response()
-        }
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn list_council_runs(
-    State(state): State<AppState>,
-    Query(q): Query<StatusPaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::list_council_runs(pool, q.status.as_deref(), q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn get_council_run(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_council_run(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Council run not found"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn cancel_council_run(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match agents::cancel_council_run(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Council run not found or not active"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-// ── Team Handlers ───────────────────────────────────────────────────────────
-
-async fn list_teams(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::list_teams(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn get_team(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_team(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Team not found"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateTeamRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    members: serde_json::Value,
-}
-
-async fn create_team(
-    State(state): State<AppState>,
-    Json(body): Json<CreateTeamRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match agents::create_team(pool, &id, &body.name, &body.description, &body.members).await {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateTeamRequest {
-    name: Option<String>,
-    description: Option<String>,
-    members: Option<serde_json::Value>,
-}
-
-async fn update_team(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateTeamRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::update_team(
-        pool,
-        &id,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        body.members.as_ref(),
-    )
-    .await
-    {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Team not found or is builtin"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn delete_team(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match agents::delete_team(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Team not found or is builtin"),
-        Err(e) => err_internal(&e),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunTeamRequest {
-    task: String,
-    context: Option<String>,
-    #[serde(default = "default_token_budget")]
-    token_budget: i32,
-}
-
-async fn run_team(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<RunTeamRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    let run_id = uuid::Uuid::now_v7().to_string();
-    match agents::create_team_run(
-        pool,
-        &run_id,
-        &id,
-        &body.task,
-        body.context.as_deref(),
-        body.token_budget,
-    )
-    .await
-    {
-        Ok(row) => {
-            // Fire-and-forget: transition to running asynchronously.
-            let pool = pool.clone();
-            let spawn_run_id = run_id.clone();
-            let team_id = id.clone();
-            let task = body.task.clone();
-            let context = body.context.clone();
-            let token_budget = clamp_token_budget(body.token_budget);
-            tokio::spawn(async move {
-                let _ = agents::start_team_run(&pool, &spawn_run_id).await;
-
-                match agents::get_team(&pool, &team_id).await {
-                    Ok(Some(team)) => {
-                        let delegate = crate::orchestration::delegation::PolicyGatedDelegate::new(
-                            crate::orchestration::hoosh::HooshDelegate::from_env(),
-                            pool.clone(),
-                        );
-                        let executor =
-                            crate::orchestration::team::TeamExecutor::new(delegate, pool.clone());
-                        match executor
-                            .execute(
-                                &spawn_run_id,
-                                &team,
-                                &task,
-                                context.as_deref(),
-                                token_budget,
-                            )
-                            .await
-                        {
-                            Ok(result) => {
-                                tracing::info!(run_id = %spawn_run_id, assigned = ?result.assigned_to, "team completed")
-                            }
-                            Err(e) => {
-                                let _ = sqlx::query("UPDATE agents.team_runs SET status = 'failed', error = $1, completed_at = NOW() WHERE id = $2")
-                                    .bind(e.to_string()).bind(&spawn_run_id).execute(&pool).await;
-                                tracing::error!(run_id = %spawn_run_id, error = %e, "team failed");
-                            }
-                        }
-                    }
-                    _ => tracing::error!(run_id = %spawn_run_id, "team not found"),
-                }
-            });
-            (
-                StatusCode::ACCEPTED,
-                Json(serde_json::to_value(row).unwrap()),
-            )
-                .into_response()
-        }
-        Err(e) => err_internal(&e),
-    }
-}
-
-async fn get_team_run(
-    State(state): State<AppState>,
-    Path(run_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return err_unavailable();
-    };
-    match agents::get_team_run(pool, &run_id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Team run not found"),
-        Err(e) => err_internal(&e),
-    }
+    config_response(pool).await
 }
 
 // ── Profile Skills Handlers ─────────────────────────────────────────────────
 
+/// GET /api/v1/agents/profiles/{id}/skills — `{ skills }`, as catalog items.
 async fn list_profile_skills(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return err_unavailable();
+        return db_unavailable();
     };
-    match agents::list_profile_skills(pool, &id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => err_internal(&e),
+    match agents::get_profile(pool, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found("Profile not found"),
+        Err(e) => return internal_error(e),
+    }
+    match agents::profile_skills(pool, &id).await {
+        Ok(rows) => {
+            let skills: Vec<CatalogItem> = rows.into_iter().map(CatalogItem::from).collect();
+            Json(serde_json::json!({ "skills": skills })).into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
@@ -1318,21 +636,32 @@ struct AddSkillRequest {
     skill_id: String,
 }
 
+/// POST /api/v1/agents/profiles/{id}/skills — `201 { skill }`.
 async fn add_profile_skill(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<AddSkillRequest>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return err_unavailable();
+        return db_unavailable();
+    };
+    match agents::get_profile(pool, &id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found("Profile not found"),
+        Err(e) => return internal_error(e),
+    }
+    let skill = match crate::db::marketplace::get_skill(pool, &body.skill_id).await {
+        Ok(Some(row)) => CatalogItem::from(row),
+        Ok(None) => return not_found("Skill not found"),
+        Err(e) => return internal_error(e),
     };
     match agents::add_profile_skill(pool, &id, &body.skill_id).await {
-        Ok(row) => (
+        Ok(()) => (
             StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
+            Json(serde_json::json!({ "skill": skill })),
         )
             .into_response(),
-        Err(e) => err_internal(&e),
+        Err(e) => internal_error(e),
     }
 }
 
@@ -1354,49 +683,16 @@ async fn remove_profile_skill(
     match agents::remove_profile_skill(pool, &p.profile_id, &p.skill_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found("Skill not found on profile"),
-        Err(e) => err_internal(&e),
+        Err(e) => internal_error(e),
     }
 }
 
-// ── Shared query types & helpers ────────────────────────────────────────────
+// ── Helpers ─────────────────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-struct PaginationQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
+fn bad_request(message: impl Into<String>) -> Response {
+    error(StatusCode::BAD_REQUEST, message.into())
 }
 
-#[derive(Deserialize)]
-struct StatusPaginationQuery {
-    status: Option<String>,
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
-}
-
-fn err_unavailable() -> axum::response::Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
-    )
-        .into_response()
-}
-
-fn err_internal(e: &dyn std::fmt::Display) -> axum::response::Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": e.to_string()})),
-    )
-        .into_response()
-}
-
-fn not_found(msg: &str) -> axum::response::Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": msg})),
-    )
-        .into_response()
+fn not_found(message: &str) -> Response {
+    error(StatusCode::NOT_FOUND, message)
 }

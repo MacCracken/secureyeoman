@@ -1,17 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { FinetuneManager } from './finetune-manager.js';
+import { startContainer, stopContainer } from './training-container.js';
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
 vi.mock('node:child_process', () => ({
-  spawn: vi.fn(() => ({
-    unref: vi.fn(),
-    on: vi.fn(),
-    stdout: { on: vi.fn() },
-    stderr: { on: vi.fn() },
-  })),
-  execSync: vi.fn(),
-  execFileSync: vi.fn(),
+  spawn: vi.fn(),
+  execFile: vi.fn((_command, _args, _options, done) => done(null, '', '')),
+}));
+
+// What these do is in training-containers-db.test.ts
+vi.mock('./training-container.js', () => ({
+  startContainer: vi.fn(async () => ({ ended: new Promise(() => {}), stop: vi.fn() })),
+  stopContainer: vi.fn(async () => true),
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -164,10 +165,7 @@ describe('FinetuneManager', () => {
     });
 
     it('cancels a job without containerId', async () => {
-      pool.query = vi
-        .fn()
-        .mockResolvedValueOnce({ rows: [makeJobRow()], rowCount: 1 }) // getJob
-        .mockResolvedValueOnce({ rows: [], rowCount: 1 }); // UPDATE
+      pool.query = vi.fn().mockResolvedValueOnce({ rows: [makeJobRow()], rowCount: 1 }); // UPDATE
 
       const result = await manager.cancelJob('ft-1');
       expect(result).toBe(true);
@@ -180,13 +178,12 @@ describe('FinetuneManager', () => {
     it('cancels then deletes', async () => {
       pool.query = vi
         .fn()
-        .mockResolvedValueOnce({ rows: [makeJobRow()], rowCount: 1 }) // getJob for cancel
-        .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // cancel UPDATE
+        .mockResolvedValueOnce({ rows: [makeJobRow()], rowCount: 1 }) // cancel UPDATE
         .mockResolvedValueOnce({ rows: [], rowCount: 1 }); // DELETE
 
       const result = await manager.deleteJob('ft-1');
       expect(result).toBe(true);
-      expect(pool.query).toHaveBeenCalledTimes(3);
+      expect(pool.query).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -207,22 +204,20 @@ describe('FinetuneManager', () => {
     });
 
     it('starts Docker container for a pending job', async () => {
-      const { spawn } = await import('node:child_process');
-      const mockSpawn = vi.mocked(spawn);
-
       pool.query = vi
         .fn()
         .mockResolvedValueOnce({ rows: [makeJobRow()], rowCount: 1 }) // getJob
-        .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // UPDATE running+containerId
-        .mockResolvedValue({ rows: [makeJobRow({ status: 'running' })], rowCount: 1 }); // _watchContainer getJob calls
+        .mockResolvedValue({ rows: [], rowCount: 1 }); // UPDATE running+containerId
 
       await manager.startJob('ft-1');
 
-      // docker run called
-      expect(mockSpawn).toHaveBeenCalledWith(
-        'docker',
-        expect.arrayContaining(['run', '--rm', '--gpus', 'all']),
-        expect.any(Object)
+      expect(startContainer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'sy-finetune-ft-1',
+          image: 'ghcr.io/secureyeoman/unsloth-trainer:latest',
+          gpus: 'all',
+          workspace: '/tmp/test-finetune/ft-1',
+        })
       );
     });
   });
@@ -275,8 +270,7 @@ describe('FinetuneManager', () => {
     });
 
     it('calls ollama create for a complete job', async () => {
-      const { execFileSync } = await import('node:child_process');
-      const mockExecFileSync = vi.mocked(execFileSync);
+      const { execFile } = await import('node:child_process');
 
       pool.query = vi.fn(async () => ({
         rows: [makeJobRow({ status: 'complete', adapter_path: '/workspace/adapter' })],
@@ -285,10 +279,11 @@ describe('FinetuneManager', () => {
 
       await manager.registerWithOllama('ft-1', 'http://localhost:11434');
 
-      expect(mockExecFileSync).toHaveBeenCalledWith(
+      expect(execFile).toHaveBeenCalledWith(
         'ollama',
         ['create', 'my-adapter', '-f', expect.stringContaining('Modelfile')],
-        expect.any(Object)
+        expect.any(Object),
+        expect.any(Function)
       );
     });
 
@@ -308,48 +303,30 @@ describe('FinetuneManager', () => {
 
   describe('cancelJob() with containerId', () => {
     it('cancels a running job with containerId — stops docker container', async () => {
-      const { execFileSync } = await import('node:child_process');
-      const mockExecFileSync = vi.mocked(execFileSync);
-
-      pool.query = vi
-        .fn()
-        .mockResolvedValueOnce({
-          rows: [makeJobRow({ status: 'running', container_id: 'sy-finetune-ft-1' })],
-          rowCount: 1,
-        }) // getJob
-        .mockResolvedValueOnce({ rows: [], rowCount: 1 }); // UPDATE
+      pool.query = vi.fn().mockResolvedValueOnce({
+        rows: [makeJobRow({ status: 'running', container_id: 'sy-finetune-ft-1' })],
+        rowCount: 1,
+      }); // UPDATE
 
       const result = await manager.cancelJob('ft-1');
       expect(result).toBe(true);
-      expect(mockExecFileSync).toHaveBeenCalledWith('docker', ['stop', 'sy-finetune-ft-1'], {
-        stdio: 'ignore',
-      });
+      expect(stopContainer).toHaveBeenCalledWith('sy-finetune-ft-1');
     });
 
     it('handles docker stop failure gracefully', async () => {
-      const { execFileSync } = await import('node:child_process');
-      const mockExecFileSync = vi.mocked(execFileSync);
-      mockExecFileSync.mockImplementation(() => {
-        throw new Error('container not found');
-      });
+      vi.mocked(stopContainer).mockResolvedValueOnce(false);
 
-      pool.query = vi
-        .fn()
-        .mockResolvedValueOnce({
-          rows: [makeJobRow({ status: 'running', container_id: 'sy-finetune-ft-1' })],
-          rowCount: 1,
-        }) // getJob
-        .mockResolvedValueOnce({ rows: [], rowCount: 1 }); // UPDATE
+      pool.query = vi.fn().mockResolvedValueOnce({
+        rows: [makeJobRow({ status: 'running', container_id: 'sy-finetune-ft-1' })],
+        rowCount: 1,
+      }); // UPDATE
 
       const result = await manager.cancelJob('ft-1');
       expect(result).toBe(true);
     });
 
     it('returns false when update affects 0 rows (already cancelled/completed)', async () => {
-      pool.query = vi
-        .fn()
-        .mockResolvedValueOnce({ rows: [makeJobRow()], rowCount: 1 }) // getJob
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 }); // UPDATE affects 0 rows
+      pool.query = vi.fn().mockResolvedValueOnce({ rows: [], rowCount: 0 }); // UPDATE affects 0 rows
 
       const result = await manager.cancelJob('ft-1');
       expect(result).toBe(false);
@@ -362,7 +339,7 @@ describe('FinetuneManager', () => {
     it('returns false when delete affects 0 rows', async () => {
       pool.query = vi
         .fn()
-        .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // getJob returns nothing (cancel)
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 }) // cancel UPDATE affects 0
         .mockResolvedValueOnce({ rows: [], rowCount: 0 }); // DELETE affects 0
 
       const result = await manager.deleteJob('missing');
@@ -434,7 +411,7 @@ describe('FinetuneManager', () => {
       setTimeout(() => {
         stdoutHandlers['data']?.(Buffer.from('line1\nline2\n'));
         stderrHandlers['data']?.(Buffer.from('error-line\n'));
-        childHandlers['exit']?.(0);
+        childHandlers['close']?.(0);
       }, 10);
 
       const lines: string[] = [];
@@ -516,21 +493,13 @@ describe('FinetuneManager', () => {
     });
 
     it('accepts valid containerId', async () => {
-      const { execFileSync } = await import('node:child_process');
-      const mockExecFileSync = vi.mocked(execFileSync);
-
-      pool.query = vi
-        .fn()
-        .mockResolvedValueOnce({
-          rows: [makeJobRow({ status: 'running', container_id: 'sy-finetune-ft.1_test' })],
-          rowCount: 1,
-        })
-        .mockResolvedValueOnce({ rows: [], rowCount: 1 });
+      pool.query = vi.fn().mockResolvedValueOnce({
+        rows: [makeJobRow({ status: 'running', container_id: 'sy-finetune-ft.1_test' })],
+        rowCount: 1,
+      });
 
       await manager.cancelJob('ft-1');
-      expect(mockExecFileSync).toHaveBeenCalledWith('docker', ['stop', 'sy-finetune-ft.1_test'], {
-        stdio: 'ignore',
-      });
+      expect(stopContainer).toHaveBeenCalledWith('sy-finetune-ft.1_test');
     });
   });
 
@@ -553,9 +522,6 @@ describe('FinetuneManager', () => {
     });
 
     it('accepts valid adapterName with hyphens and underscores', async () => {
-      const { execFileSync } = await import('node:child_process');
-      vi.mocked(execFileSync).mockReturnValue(Buffer.from(''));
-
       pool.query = vi.fn(async () => ({
         rows: [
           makeJobRow({
@@ -792,9 +758,6 @@ describe('FinetuneManager — Phase 131 (Advanced Training)', () => {
 
   describe('startJob() image selection', () => {
     it('uses dpo-trainer image for dpo method', async () => {
-      const { spawn } = await import('node:child_process');
-      const mockSpawn = vi.mocked(spawn);
-
       pool.query = vi
         .fn()
         .mockResolvedValueOnce({ rows: [makeJobRow({ training_method: 'dpo' })], rowCount: 1 })
@@ -803,14 +766,12 @@ describe('FinetuneManager — Phase 131 (Advanced Training)', () => {
 
       await manager.startJob('ft-1');
 
-      const dockerArgs = mockSpawn.mock.calls[0]![1] as string[];
-      expect(dockerArgs).toContain('ghcr.io/secureyeoman/dpo-trainer:latest');
+      expect(startContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ image: 'ghcr.io/secureyeoman/dpo-trainer:latest' })
+      );
     });
 
     it('uses rlhf-trainer image for rlhf method', async () => {
-      const { spawn } = await import('node:child_process');
-      const mockSpawn = vi.mocked(spawn);
-
       pool.query = vi
         .fn()
         .mockResolvedValueOnce({ rows: [makeJobRow({ training_method: 'rlhf' })], rowCount: 1 })
@@ -819,14 +780,12 @@ describe('FinetuneManager — Phase 131 (Advanced Training)', () => {
 
       await manager.startJob('ft-1');
 
-      const dockerArgs = mockSpawn.mock.calls[0]![1] as string[];
-      expect(dockerArgs).toContain('ghcr.io/secureyeoman/rlhf-trainer:latest');
+      expect(startContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ image: 'ghcr.io/secureyeoman/rlhf-trainer:latest' })
+      );
     });
 
     it('uses reward-trainer image for reward method', async () => {
-      const { spawn } = await import('node:child_process');
-      const mockSpawn = vi.mocked(spawn);
-
       pool.query = vi
         .fn()
         .mockResolvedValueOnce({ rows: [makeJobRow({ training_method: 'reward' })], rowCount: 1 })
@@ -835,8 +794,9 @@ describe('FinetuneManager — Phase 131 (Advanced Training)', () => {
 
       await manager.startJob('ft-1');
 
-      const dockerArgs = mockSpawn.mock.calls[0]![1] as string[];
-      expect(dockerArgs).toContain('ghcr.io/secureyeoman/reward-trainer:latest');
+      expect(startContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ image: 'ghcr.io/secureyeoman/reward-trainer:latest' })
+      );
     });
   });
 
@@ -844,9 +804,6 @@ describe('FinetuneManager — Phase 131 (Advanced Training)', () => {
 
   describe('startJob() multi-GPU', () => {
     it('builds correct device string for multi-GPU', async () => {
-      const { spawn } = await import('node:child_process');
-      const mockSpawn = vi.mocked(spawn);
-
       pool.query = vi
         .fn()
         .mockResolvedValueOnce({ rows: [makeJobRow({ num_gpus: 3 })], rowCount: 1 })
@@ -855,9 +812,10 @@ describe('FinetuneManager — Phase 131 (Advanced Training)', () => {
 
       await manager.startJob('ft-1');
 
-      const dockerArgs = mockSpawn.mock.calls[0]![1] as string[];
-      // For numGpus=3, gpuArg should be '"device=0,1,2"'
-      expect(dockerArgs).toContain('"device=0,1,2"');
+      // The quotes are part of what docker reads
+      expect(startContainer).toHaveBeenCalledWith(
+        expect.objectContaining({ gpus: '"device=0,1,2"' })
+      );
     });
   });
 

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { HeartbeatActionTriggerSchema } from '@secureyeoman/shared';
 import { HeartbeatManager } from './heartbeat.js';
 import type { BrainManager } from '../brain/manager.js';
 import type { AuditChain } from '../logging/audit-chain.js';
@@ -735,10 +736,9 @@ describe('HeartbeatManager', () => {
 
   describe('webhook action', () => {
     it('should send webhook on matching condition', async () => {
-      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: true,
-        status: 200,
-      } as Response);
+      const fetchSpy = vi
+        .spyOn(global, 'fetch')
+        .mockResolvedValue(new Response(null, { status: 200 }));
 
       const config = defaultConfig({
         checks: [
@@ -783,10 +783,9 @@ describe('HeartbeatManager', () => {
     });
 
     it('should include correct payload in webhook', async () => {
-      const fetchSpy = vi.spyOn(global, 'fetch').mockResolvedValue({
-        ok: true,
-        status: 200,
-      } as Response);
+      const fetchSpy = vi
+        .spyOn(global, 'fetch')
+        .mockResolvedValue(new Response(null, { status: 200 }));
 
       const config = defaultConfig({
         checks: [
@@ -840,7 +839,7 @@ describe('HeartbeatManager', () => {
         .spyOn(global, 'fetch')
         .mockRejectedValueOnce(new Error('Network error'))
         .mockRejectedValueOnce(new Error('Network error'))
-        .mockResolvedValueOnce({ ok: true, status: 200 } as Response);
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
 
       const config = defaultConfig({
         checks: [
@@ -2173,16 +2172,17 @@ describe('HeartbeatManager', () => {
             enabled: true,
             intervalMs: 0,
             config: {},
+            // As the gateway reads it from its config file
             actions: [
-              {
-                condition: 'always' as const,
-                action: 'notify' as const,
+              HeartbeatActionTriggerSchema.parse({
+                condition: 'always',
+                action: 'notify',
                 config: {
                   channel: 'slack',
                   integrationId: 'int-123',
                   recipients: ['#general'],
                 },
-              },
+              }),
             ],
           },
         ],
@@ -2357,12 +2357,10 @@ describe('HeartbeatManager', () => {
     it('retries on HTTP error response', async () => {
       const fetchSpy = vi
         .spyOn(global, 'fetch')
-        .mockResolvedValueOnce({
-          ok: false,
-          status: 500,
-          statusText: 'Internal Server Error',
-        } as Response)
-        .mockResolvedValueOnce({ ok: true, status: 200 } as Response);
+        .mockResolvedValueOnce(
+          new Response(null, { status: 500, statusText: 'Internal Server Error' })
+        )
+        .mockResolvedValueOnce(new Response(null, { status: 200 }));
 
       const config = defaultConfig({
         checks: [

@@ -10,9 +10,8 @@ use tokio::task::JoinHandle;
 const MIN_INTERVAL_SECS: u64 = 10;
 
 fn random_hex_suffix() -> [u8; 8] {
-    use rand::RngCore;
     let mut bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::fill(&mut bytes);
     bytes
 }
 

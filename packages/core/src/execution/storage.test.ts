@@ -185,6 +185,7 @@ describe('ExecutionStorage', () => {
   describe('recordExecution', () => {
     const execData = {
       sessionId: 'sess-1',
+      code: 'print(1)',
       exitCode: 0,
       stdout: 'output',
       stderr: '',
@@ -277,22 +278,25 @@ describe('ExecutionStorage', () => {
   });
 
   describe('createApproval', () => {
-    it('inserts and returns approval record', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [approvalRow], rowCount: 1 });
+    const asked = { requestId: 'runtime:node', requestedBy: 'admin', maxAgeMs: 1000 };
 
-      const result = await storage.createApproval({ requestId: 'req-1' });
+    it('inserts and returns approval record', async () => {
+      mockQuery
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        .mockResolvedValueOnce({ rows: [approvalRow], rowCount: 1 });
+
+      const result = await storage.createApproval(asked);
       expect(result.id).toBe('appr-1');
       expect(result.requestId).toBe('req-1');
       expect(result.status).toBe('pending');
       expect(result.resolvedAt).toBeUndefined();
+      expect((mockQuery.mock.calls[1][1] as unknown[]).slice(1)).toEqual(['runtime:node', 'admin']);
     });
 
-    it('passes requestId as param', async () => {
+    it('returns the request that is still open', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [approvalRow], rowCount: 1 });
-
-      await storage.createApproval({ requestId: 'req-42' });
-      const params = mockQuery.mock.calls[0][1] as unknown[];
-      expect(params[1]).toBe('req-42');
+      expect((await storage.createApproval(asked)).id).toBe('appr-1');
+      expect(mockQuery).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -332,20 +336,20 @@ describe('ExecutionStorage', () => {
       };
       mockQuery.mockResolvedValueOnce({ rows: [updated], rowCount: 1 });
 
-      const result = await storage.updateApproval('appr-1', 'approved');
+      const result = await storage.updateApproval('appr-1', 'approved', 1000);
       expect(result!.status).toBe('approved');
       expect(result!.resolvedAt).toBeDefined();
     });
 
     it('returns null when not found or not pending', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
-      const result = await storage.updateApproval('appr-1', 'rejected');
+      const result = await storage.updateApproval('appr-1', 'rejected', 1000);
       expect(result).toBeNull();
     });
 
     it('passes status as first param', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
-      await storage.updateApproval('appr-1', 'rejected');
+      await storage.updateApproval('appr-1', 'rejected', 1000);
       const params = mockQuery.mock.calls[0][1] as unknown[];
       expect(params[0]).toBe('rejected');
       expect(params[1]).toBe('appr-1');

@@ -59,19 +59,101 @@ async fn oauth_sign_in_flow_stays_public() {
 }
 
 #[tokio::test]
-async fn saml_metadata_refuses_markup_in_the_provider_id() {
-    let req = Request::get("/api/v1/auth/sso/saml/x%22%3E%3Cmd%3AEvil%2F%3E/metadata")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _) = common::send(common::test_app(), req).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+async fn connecting_an_account_says_that_it_is_not_implemented() {
+    let token = common::test_token("admin");
+    for (method, path, body) in [
+        ("GET", "/api/v1/auth/oauth/google", None),
+        (
+            "GET",
+            "/api/v1/auth/oauth/google/callback?code=c&state=s",
+            None,
+        ),
+        (
+            "POST",
+            "/api/v1/auth/oauth/claim",
+            Some(r#"{"connectionToken":"t"}"#),
+        ),
+        ("POST", "/api/v1/auth/oauth/tokens/abc/refresh", None),
+    ] {
+        let req = common::authed_request(method, path, &token, body);
+        let (status, answer) = common::send(common::test_app(), req).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
+        let error = json(&answer)["error"].as_str().unwrap().to_string();
+        assert!(error.contains("not implemented"), "{error}");
+    }
+    // No provider can be connected, so none is offered.
+    for (method, path) in [
+        ("GET", "/api/v1/auth/oauth/config"),
+        ("POST", "/api/v1/auth/oauth/reload"),
+    ] {
+        let req = common::authed_request(method, path, &token, None);
+        let (status, answer) = common::send(common::test_app(), req).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}");
+        assert_eq!(json(&answer), serde_json::json!({ "providers": [] }));
+    }
+}
 
-    let req = Request::get("/api/v1/auth/sso/saml/okta-1/metadata")
-        .body(Body::empty())
-        .unwrap();
-    let (status, body) = common::send(common::test_app(), req).await;
+/// The admin password and the identity provider are part of the environment,
+/// and nothing validates SAML. No request can pretend otherwise.
+#[tokio::test]
+async fn what_the_environment_decides_cannot_be_changed_by_a_request() {
+    let token = common::test_token("admin");
+    let provider = r#"{"name":"Okta","type":"saml"}"#;
+    for (method, path, body, names) in [
+        (
+            "POST",
+            "/api/v1/auth/reset-password",
+            Some(r#"{"currentPassword":"old password","newPassword":"new password"}"#),
+            "SECUREYEOMAN_ADMIN_PASSWORD_HASH",
+        ),
+        (
+            "POST",
+            "/api/v1/auth/sso/providers",
+            Some(provider),
+            "OIDC_",
+        ),
+        (
+            "PUT",
+            "/api/v1/auth/sso/providers/okta",
+            Some(provider),
+            "OIDC_",
+        ),
+        ("DELETE", "/api/v1/auth/sso/providers/okta", None, "OIDC_"),
+        (
+            "GET",
+            "/api/v1/auth/sso/callback/okta",
+            None,
+            "/api/v1/auth/sso/exchange",
+        ),
+        (
+            "GET",
+            "/api/v1/auth/sso/saml/okta/metadata",
+            None,
+            "OpenID Connect",
+        ),
+        (
+            "POST",
+            "/api/v1/auth/sso/saml/okta/acs",
+            Some("{}"),
+            "OpenID Connect",
+        ),
+    ] {
+        let req = common::authed_request(method, path, &token, body);
+        let (status, answer) = common::send(common::test_app(), req).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{method} {path}");
+        let message = json(&answer)["message"].as_str().unwrap().to_string();
+        assert!(message.contains(names), "{method} {path}: {message}");
+    }
+    let (status, body) = common::send(
+        common::test_app(),
+        common::authed_get("/api/v1/auth/sso/providers", &token),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&body).contains(r#"entityID="urn:secureyeoman:sp:okta-1""#));
+    assert_eq!(
+        json(&body),
+        serde_json::json!({ "providers": [], "total": 0 })
+    );
 }
 
 // ── Self-service routes ──────────────────────────────────────────────────
@@ -149,6 +231,80 @@ async fn a_refresh_token_is_single_use() {
     assert_eq!(first, StatusCode::OK);
     let (replay, _) = common::send(app, post_json("/api/v1/auth/refresh", &body)).await;
     assert_eq!(replay, StatusCode::UNAUTHORIZED);
+}
+
+/// The `exp - iat` of a token, in seconds.
+fn lifetime(token: &serde_json::Value) -> u64 {
+    use base64::Engine;
+    let payload = token.as_str().unwrap().split('.').nth(1).unwrap();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    let claims = json(&claims);
+    claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn a_remembered_session_stays_remembered_when_it_is_refreshed() {
+    const DAY: u64 = 86_400;
+    let app = common::test_app();
+    let mut remembered = common::test_refresh_token_lasting("admin", 30 * DAY);
+    let mut plain = common::test_refresh_token_for("u-1", "admin");
+    for _ in 0..2 {
+        let refresh = async |token: &str| {
+            let body = format!(r#"{{"refreshToken":"{token}"}}"#);
+            let (status, body) =
+                common::send(app.clone(), post_json("/api/v1/auth/refresh", &body)).await;
+            assert_eq!(status, StatusCode::OK);
+            json(&body)
+        };
+        let next = refresh(&remembered).await;
+        assert_eq!(lifetime(&next["refreshToken"]), 30 * DAY);
+        assert_eq!(lifetime(&next["accessToken"]), 3600);
+        assert_eq!(next["expiresIn"], 3600);
+        remembered = next["refreshToken"].as_str().unwrap().to_string();
+
+        let next = refresh(&plain).await;
+        assert_eq!(lifetime(&next["refreshToken"]), 7 * DAY);
+        assert_eq!(next["expiresIn"], 900);
+        plain = next["refreshToken"].as_str().unwrap().to_string();
+    }
+}
+
+/// With a database configured but absent, a token may have been revoked.
+#[tokio::test]
+async fn no_token_is_trusted_while_the_configured_database_is_missing() {
+    let config = sy_core::types::CoreConfig {
+        database_url: Some("postgres://nowhere/sy".into()),
+        ..Default::default()
+    };
+    let app = build_router(
+        sy_core::state::AppState::new(config)
+            .with_allow_remote_access(true)
+            .with_jwt_secret(common::TEST_JWT_SECRET),
+    );
+    let me = common::authed_get("/api/v1/auth/me", &common::test_token("admin"));
+    let (status, _) = common::send(app.clone(), me).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let refresh = common::test_refresh_token_for("u-1", "admin");
+    let body = format!(r#"{{"refreshToken":"{refresh}"}}"#);
+    let (status, body) = common::send(app, post_json("/api/v1/auth/refresh", &body)).await;
+    // Not a 401: the client would take that for the end of the session.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(json(&body).get("accessToken").is_none());
+}
+
+/// "All actions are audited" cannot be promised without an audit log.
+#[tokio::test]
+async fn there_is_no_break_glass_token_without_an_audit_log() {
+    let (status, body) = common::send(
+        common::test_app(),
+        // Without credentials: nobody can sign in when this is needed.
+        post_json("/api/v1/auth/break-glass", r#"{"recoveryKey":"k"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(json(&body).get("token").is_none());
 }
 
 #[tokio::test]
@@ -292,6 +448,24 @@ async fn verify_accepts_only_live_access_tokens() {
 }
 
 #[tokio::test]
+async fn verify_accepts_an_api_key_too() {
+    const KEY: &str = "mcp-key-0123456789abcdef0123456789abcdef";
+    let app = build_router(common::test_state().with_mcp_api_key(KEY));
+    let admin = common::test_token("admin");
+    let ask = |key: &str| format!(r#"{{"token":"{key}","resource":"mcp","action":"execute"}}"#);
+    let (status, out) = verify(app.clone(), &admin, &ask(KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["valid"], true);
+    assert_eq!(out["userId"], "mcp-service");
+    assert_eq!(out["role"], "service");
+    assert_eq!(out["tokenType"], "api_key");
+    assert_eq!(out["authorized"], true);
+    let (status, out) = verify(app, &admin, &ask("sck_unknown")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(out["valid"], false);
+}
+
+#[tokio::test]
 async fn verify_answers_whether_the_principal_holds_a_permission() {
     let app = build_router(common::test_state());
     let service = common::test_token_for("mcp-service", "service");
@@ -320,6 +494,64 @@ async fn verify_answers_whether_the_principal_holds_a_permission() {
 }
 
 // ── API keys ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_scoped_token_cannot_be_traded_for_more() {
+    let scoped = common::test_token_scoped("admin", &["auth:read,write"]);
+    let federation = "/api/v1/auth/federation/token";
+    for (path, body, want) in [
+        // A key would carry the role without the scope.
+        (
+            "/api/v1/auth/api-keys",
+            r#"{"name":"ci","role":"admin"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/v1/auth/roles",
+            r#"{"name":"r","permissions":[]}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            federation,
+            r#"{"instanceId":"i","scopes":["*:*"]}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            federation,
+            r#"{"instanceId":"i","scopes":["auth:read,delete"]}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            federation,
+            r#"{"instanceId":"i","scopes":["auth:read"]}"#,
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, _) =
+            common::send(common::test_app(), common::authed_post(path, &scoped, body)).await;
+        assert_eq!(status, want, "{path} {body}");
+    }
+    // The recovery key opens a session without a scope.
+    let scoped = common::test_token_scoped("admin", &["admin:read,write"]);
+    let rotate = "/api/v1/admin/break-glass/rotate";
+    let (status, _) = common::send(
+        common::test_app(),
+        common::authed_post(rotate, &scoped, "{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Who has no scope chooses one freely.
+    let (status, _) = common::send(
+        common::test_app(),
+        common::authed_post(
+            federation,
+            &common::test_token("admin"),
+            r#"{"instanceId":"i","scopes":["federation:read,write"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
 
 #[tokio::test]
 async fn api_key_creation_validates_before_touching_storage() {

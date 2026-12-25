@@ -2,10 +2,15 @@
  * Training Tools — unit tests
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import Fastify from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { registerBatchInferenceRoutes } from '../../../core/src/ai/batch-inference-routes.js';
+import { registerContinualLearningRoutes } from '../../../core/src/training/continual-learning-routes.js';
+import { registerTrainingRoutes } from '../../../core/src/training/training-routes.js';
 import { registerTrainingTools } from './training-tools.js';
-import type { CoreApiClient } from '../core-client.js';
+import { CoreApiClient } from '../core-client.js';
+import { connect, passThrough, type TestClient } from '../test-support/fake-core.js';
 import type { ToolMiddleware } from './index.js';
 
 function mockClient(overrides: Partial<CoreApiClient> = {}): CoreApiClient {
@@ -221,21 +226,116 @@ describe('training-tools', () => {
       );
     });
   });
+});
 
-  describe('training_online_update', () => {
-    it('calls POST /api/v1/training/online-updates', async () => {
-      const client = mockClient();
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerTrainingTools(server, client, noopMiddleware());
+describe('jobs on the TypeScript gateway', () => {
+  /** What the managers behind the gateway's own routes were asked for, in this order. */
+  let asked: [string, unknown][];
+  let tools: TestClient;
 
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('training_online_update')!;
-      await handler({ personalityId: 'p-1', adapterName: 'online-adapter' });
+  beforeEach(async () => {
+    asked = [];
+    const manager = (what: string) => {
+      const create = async (job: object) => {
+        asked.push([`create ${what}`, job]);
+        return { id: `${what}-1`, status: 'pending' };
+      };
+      const start = async (id: string) => {
+        asked.push([`start ${what}`, id]);
+      };
+      return () => ({
+        create,
+        createJob: create,
+        startSearch: start,
+        startJob: start,
+        executeJob: start,
+      });
+    };
+    const secureYeoman = {
+      getLicenseManager: () => ({ isFeatureAllowed: () => true }),
+      getBatchInferenceManager: manager('batch'),
+      getHyperparamSearchManager: manager('search'),
+      getOnlineUpdateManager: manager('update'),
+    } as never;
+    const gateway = Fastify();
+    registerBatchInferenceRoutes(gateway, { secureYeoman });
+    registerTrainingRoutes(gateway, { secureYeoman });
+    registerContinualLearningRoutes(gateway, { secureYeoman });
 
-      expect(client.post).toHaveBeenCalledWith(
-        '/api/v1/training/online-updates',
-        expect.objectContaining({ personalityId: 'p-1', adapterName: 'online-adapter' })
-      );
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const answer = await gateway.inject({
+        method: init.method as 'POST',
+        url: new URL(url).pathname,
+        headers: init.headers as Record<string, string>,
+        payload: init.body as string | undefined,
+      });
+      return new Response(answer.body, {
+        status: answer.statusCode,
+        headers: { 'content-type': String(answer.headers['content-type']) },
+      });
     });
+    const core = new CoreApiClient({ coreUrl: 'http://core.test', apiKey: 'key' });
+    tools = await connect((server) => {
+      registerTrainingTools(server, core, passThrough());
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('ai_batch_inference runs the prompts', async () => {
+    const batch = {
+      name: 'b',
+      prompts: [{ id: 'one', prompt: 'Hello', systemPrompt: 'Be brief.' }],
+      concurrency: 2,
+    };
+    const result = await tools.call('ai_batch_inference', batch);
+    expect(result.text).toContain('batch-1');
+    expect(asked).toEqual([
+      ['create batch', batch],
+      ['start batch', 'batch-1'],
+    ]);
+    expect((await tools.call('ai_batch_inference', { name: 'b' })).isError).toBe(true);
+  });
+
+  it('training_hyperparam_search creates the search and starts it', async () => {
+    const search = {
+      name: 's',
+      baseConfig: { baseModel: 'llama3', datasetPath: '/data/train.jsonl', epochs: 1 },
+      paramSpace: { learningRate: [0.0001, 0.0002], loraRank: [8, 16] },
+      searchStrategy: 'grid',
+      maxTrials: 4,
+    };
+    const result = await tools.call('training_hyperparam_search', search);
+    expect(result.json()).toEqual({ id: 'search-1', status: 'running' });
+    expect(asked).toEqual([
+      ['create search', search],
+      ['start search', 'search-1'],
+    ]);
+  });
+
+  it.each([
+    ['varies nothing', {}],
+    ['varies what no trial takes', { dropout: [0.1] }],
+  ])('training_hyperparam_search refuses a search that %s', async (_what, paramSpace) => {
+    const result = await tools.call('training_hyperparam_search', {
+      name: 's',
+      baseConfig: { baseModel: 'llama3', datasetPath: '/data/train.jsonl' },
+      paramSpace,
+      searchStrategy: 'random',
+    });
+    expect(result.isError).toBe(true);
+    expect(asked).toEqual([]);
+  });
+
+  it('training_online_update learns from the given conversations', async () => {
+    const update = { personalityId: 'p-1', adapterName: 'a', conversationIds: ['c-1', 'c-2'] };
+    const result = await tools.call('training_online_update', update);
+    expect(result.text).toContain('update-1');
+    expect(asked).toEqual([
+      ['create update', update],
+      ['start update', 'update-1'],
+    ]);
   });
 });

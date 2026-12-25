@@ -1,113 +1,48 @@
-/**
- * Skill Resources — unit tests
- *
- * Verifies that skill-markdown resource handler works correctly
- * by capturing and invoking it.
- */
-
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { connect, fakeCore, type SeenRequest } from '../test-support/fake-core.js';
 import { registerSkillResources } from './skill-resources.js';
-import type { CoreApiClient } from '../core-client.js';
 
-type ResourceHandler = (uri: URL) => Promise<{
-  contents: { uri: string; mimeType: string; text: string }[];
-}>;
+const REVIEW = {
+  id: 's3',
+  name: 'code-review',
+  description: 'Reviews code',
+  instructions: 'Look for bugs.',
+  source: 'builtin',
+  useWhen: 'User asks for a review',
+};
+const SKILLS = [{ id: 's1' }, { id: 's2' }, REVIEW, { id: 's4', name: 'bare' }];
 
-function mockClient(): CoreApiClient {
-  return {
-    get: vi.fn().mockResolvedValue({
-      name: 'code-review',
-      description: 'Reviews code for quality and security',
-      instructions: 'Review the code carefully for bugs and security issues.',
-      source: 'built-in',
-      status: 'active',
-      routing: 'fuzzy',
-      useWhen: 'User asks for code review',
-      doNotUseWhen: 'User is just chatting',
-      successCriteria: 'Identified at least one issue or confirmed no issues',
-    }),
-    post: vi.fn().mockResolvedValue({}),
-    delete: vi.fn().mockResolvedValue({}),
-    put: vi.fn().mockResolvedValue({}),
-    healthCheck: vi.fn().mockResolvedValue(true),
-  } as unknown as CoreApiClient;
-}
+/** Core hands out at most two skills at a time. */
+const listSkills = ({ query }: SeenRequest) => {
+  const offset = Number(query.offset);
+  return { skills: SKILLS.slice(offset, offset + 2), total: SKILLS.length };
+};
 
-function captureResourceHandlers(client: CoreApiClient): Record<string, ResourceHandler> {
-  const server = new McpServer({ name: 'test', version: '1.0.0' });
-  const handlers: Record<string, ResourceHandler> = {};
+const read = async (uri: string) => {
+  const { client: core } = fakeCore({ 'GET /api/v1/soul/skills': listSkills });
+  const { client } = await connect((server) => registerSkillResources(server, core));
+  const { contents } = await client.readResource({ uri });
+  return contents[0] as { mimeType: string; text: string };
+};
 
-  vi.spyOn(server, 'resource').mockImplementation(
-    (name: string, _uri: unknown, _meta: unknown, handler: unknown) => {
-      handlers[name] = handler as ResourceHandler;
-      return server as any;
-    }
-  );
+describe('skill resource', () => {
+  afterEach(() => void vi.unstubAllGlobals());
 
-  registerSkillResources(server, client);
-  return handlers;
-}
-
-describe('skill-resources', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  it('finds a skill on a later page and returns it as markdown', async () => {
+    const content = await read('yeoman://skills/s3');
+    expect(content.mimeType).toBe('text/markdown');
+    expect(content.text).toContain('name: code-review');
+    expect(content.text).toContain('source: builtin');
+    expect(content.text).toMatch(/\n\nLook for bugs\.$/);
   });
 
-  it('registers skill-markdown resource without error', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerSkillResources(server, mockClient())).not.toThrow();
+  it('fills in what a skill does not say', async () => {
+    const { text } = await read('yeoman://skills/s4');
+    expect(text).toContain('status: active');
+    expect(text).toContain('routing: fuzzy');
   });
 
-  describe('skill-markdown handler', () => {
-    it('calls GET /api/v1/soul/skills/:id and returns markdown', async () => {
-      const client = mockClient();
-      const handlers = captureResourceHandlers(client);
-
-      const result = await handlers['skill-markdown'](new URL('yeoman://skills/code-review'));
-
-      expect(client.get).toHaveBeenCalledWith('/api/v1/soul/skills/code-review');
-      expect(result.contents).toHaveLength(1);
-      expect(result.contents[0].mimeType).toBe('text/markdown');
-      expect(result.contents[0].text).toContain('---');
-      expect(result.contents[0].text).toContain('code-review');
-      expect(result.contents[0].text).toContain('Review the code carefully');
-    });
-
-    it('includes all front matter fields', async () => {
-      const client = mockClient();
-      const handlers = captureResourceHandlers(client);
-
-      const result = await handlers['skill-markdown'](new URL('yeoman://skills/code-review'));
-
-      const text = result.contents[0].text;
-      expect(text).toContain('source:');
-      expect(text).toContain('status:');
-      expect(text).toContain('routing:');
-      expect(text).toContain('tokens:');
-    });
-
-    it('handles skill with minimal fields', async () => {
-      const client = mockClient();
-      (client.get as ReturnType<typeof vi.fn>).mockResolvedValue({
-        name: 'minimal',
-      });
-      const handlers = captureResourceHandlers(client);
-
-      const result = await handlers['skill-markdown'](new URL('yeoman://skills/minimal'));
-
-      expect(result.contents[0].text).toContain('minimal');
-      expect(result.contents[0].text).toContain('---');
-    });
-
-    it('throws when skill is null', async () => {
-      const client = mockClient();
-      (client.get as ReturnType<typeof vi.fn>).mockResolvedValue(null);
-      const handlers = captureResourceHandlers(client);
-
-      await expect(
-        handlers['skill-markdown'](new URL('yeoman://skills/nonexistent'))
-      ).rejects.toThrow('not found');
-    });
+  it('says that a skill does not exist', async () => {
+    await expect(read('yeoman://skills/s9')).rejects.toThrow('Skill s9 not found');
   });
 });

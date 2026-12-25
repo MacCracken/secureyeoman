@@ -13,9 +13,16 @@
 import { createHmac } from 'node:crypto';
 import * as majra from '../native/majra.js';
 import type { EventSubscriptionStore } from './event-subscription-store.js';
-import type { EventPayload, EventSubscription, EventDelivery } from './types.js';
+import type { EventPayload, EventSubscription, EventDelivery, PublishEvent } from './types.js';
 import type { SecureLogger } from '../logging/logger.js';
 import { errorToString } from '../utils/errors.js';
+import { uuidv7 } from '../utils/crypto.js';
+import { assertPublicUrl } from '../utils/ssrf-guard.js';
+
+/** Requests to webhooks that run at a time. */
+const MAX_CONCURRENT = 10;
+/** Events that wait for their turn. A server that has more of them has other things to do. */
+const MAX_WAITING = 1000;
 
 export interface EventDispatcherDeps {
   store: EventSubscriptionStore;
@@ -34,11 +41,33 @@ export class EventDispatcher {
   private readonly store: EventSubscriptionStore;
   private readonly logger: SecureLogger;
   private retryTimer: ReturnType<typeof setInterval> | null = null;
+  private running = 0;
+  private readonly turns: (() => void)[] = [];
+  private waiting = 0;
+  private queue: Promise<void> = Promise.resolve();
 
   constructor(deps: EventDispatcherDeps) {
     this.store = deps.store;
     this.logger = deps.logger;
   }
+
+  /**
+   * Report an event from the code in which it happens, which neither waits for the webhooks nor
+   * fails with them. The events are looked up one after the other, so that many at once, as with
+   * an import, leave the database to others.
+   */
+  readonly publish: PublishEvent = (type, data, tenantId = 'default') => {
+    if (this.waiting >= MAX_WAITING) {
+      this.logger.warn({ type }, 'EventDispatcher: too many events waiting, one was left out');
+      return;
+    }
+    const event: EventPayload = { id: uuidv7(), type, timestamp: Date.now(), tenantId, data };
+    this.waiting++;
+    this.queue = this.queue.then(async () => {
+      this.waiting--;
+      for (const attempt of await this.createDeliveries(event)) void attempt();
+    });
+  };
 
   /**
    * Emit an event — publishes to majra pub/sub for internal fan-out
@@ -60,6 +89,11 @@ export class EventDispatcher {
    * Deliver an event to all matching webhook subscriptions.
    */
   private async deliverWebhooks(event: EventPayload): Promise<void> {
+    await Promise.all((await this.createDeliveries(event)).map((attempt) => attempt()));
+  }
+
+  /** Put the event down for each subscription to it, and return the first attempts to deliver. */
+  private async createDeliveries(event: EventPayload): Promise<(() => Promise<void>)[]> {
     let subscriptions: EventSubscription[];
     try {
       subscriptions = await this.store.getSubscriptionsForEvent(event.type, event.tenantId);
@@ -70,23 +104,13 @@ export class EventDispatcher {
         },
         'EventDispatcher: failed to fetch subscriptions'
       );
-      return;
+      return [];
     }
 
-    if (subscriptions.length === 0) return;
-
+    const attempts: (() => Promise<void>)[] = [];
     for (const sub of subscriptions) {
       try {
-        const maxAttempts = 1 + (sub.retryPolicy.maxRetries ?? 3);
-        const deliveryId = await this.store.createDelivery({
-          subscriptionId: sub.id,
-          eventType: event.type,
-          payload: event,
-          maxAttempts,
-          tenantId: event.tenantId,
-        });
-
-        await this.attemptDelivery(deliveryId, sub, event);
+        attempts.push(await this.createDelivery(sub, event));
       } catch (err) {
         this.logger.error(
           {
@@ -97,18 +121,62 @@ export class EventDispatcher {
         );
       }
     }
+    return attempts;
+  }
+
+  private async createDelivery(
+    sub: EventSubscription,
+    event: EventPayload
+  ): Promise<() => Promise<void>> {
+    const deliveryId = await this.store.createDelivery({
+      subscriptionId: sub.id,
+      eventType: event.type,
+      payload: event,
+      maxAttempts: 1 + (sub.retryPolicy.maxRetries ?? 3),
+      tenantId: event.tenantId,
+    });
+    return async () => {
+      try {
+        await this.inTurn(() => this.attemptDelivery(deliveryId, sub, event));
+      } catch (err) {
+        this.logger.error(
+          { deliveryId, error: errorToString(err) },
+          'EventDispatcher: delivery failed'
+        );
+      }
+    };
+  }
+
+  /** Deliver an event to one subscription, whether it is subscribed to such events or not. */
+  async deliverTo(sub: EventSubscription, event: EventPayload): Promise<void> {
+    await (
+      await this.createDelivery(sub, event)
+    )();
+  }
+
+  /** Run `work` as soon as fewer than MAX_CONCURRENT others run. */
+  private async inTurn(work: () => Promise<void>): Promise<void> {
+    if (this.running >= MAX_CONCURRENT) await new Promise<void>((go) => this.turns.push(go));
+    else this.running++;
+    try {
+      await work();
+    } finally {
+      const next = this.turns.shift();
+      if (next) next();
+      else this.running--;
+    }
   }
 
   /**
-   * Process pending retries — finds deliveries with status='retrying'
-   * and next_retry_at <= now, then re-attempts delivery.
+   * Process pending retries — claims the deliveries whose next attempt is due,
+   * then re-attempts delivery.
    * Returns the count of processed retries.
    */
   async processRetries(): Promise<number> {
     const now = Date.now();
     let deliveries: EventDelivery[];
     try {
-      deliveries = await this.store.getPendingRetries(now);
+      deliveries = await this.store.claimPendingRetries(now);
     } catch (err) {
       this.logger.error(
         {
@@ -120,7 +188,7 @@ export class EventDispatcher {
     }
 
     let count = 0;
-    for (const delivery of deliveries) {
+    const retry = async (delivery: EventDelivery) => {
       try {
         const sub = await this.store.getSubscription(delivery.subscriptionId);
         if (!sub?.enabled) {
@@ -129,7 +197,7 @@ export class EventDispatcher {
             error: 'Subscription disabled or deleted',
           });
           count++;
-          continue;
+          return;
         }
 
         await this.attemptDelivery(delivery.id, sub, delivery.payload);
@@ -143,7 +211,8 @@ export class EventDispatcher {
           'EventDispatcher: retry processing failed'
         );
       }
-    }
+    };
+    await Promise.all(deliveries.map((delivery) => this.inTurn(() => retry(delivery))));
 
     return count;
   }
@@ -157,6 +226,7 @@ export class EventDispatcher {
     this.retryTimer = setInterval(() => {
       void this.processRetries();
     }, intervalMs);
+    this.retryTimer.unref();
     this.logger.info({ intervalMs }, 'EventDispatcher: retry processor started');
   }
 
@@ -191,10 +261,13 @@ export class EventDispatcher {
     const now = Date.now();
 
     try {
+      assertPublicUrl(sub.webhookUrl, 'Webhook URL');
       const response = await fetch(sub.webhookUrl, {
         method: 'POST',
         headers,
         body,
+        // A redirect could lead to an internal address, whose answer the delivery log would show
+        redirect: 'manual',
         signal: AbortSignal.timeout(10_000),
       });
 

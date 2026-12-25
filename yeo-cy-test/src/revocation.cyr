@@ -1,0 +1,85 @@
+# revocation.cyr — logged-out and redeemed tokens, by their `jti`.
+#
+# Port of the revocation half of crates/sy-core/src/state.rs and db/auth.rs onto patra. patra has no
+# UNIQUE constraint, so "insert unless present" is a lookup and an insert under one lock: atomic
+# within this process, the only one that opens the database.
+#
+# A `jti` over 255 bytes cannot be looked up in patra, so its token is refused as during a fault; sy-core
+# and this server issue UUIDs. Faults are printed here: the client only learns that it was refused.
+
+var g_revoke_lock = 0;
+
+fn revocation_init(): i64 {
+    g_revoke_lock = mutex_new();
+    return 1;
+}
+
+# 1 revoked, 0 not, -1 when the database cannot say. Callers refuse the token on -1: a logged-out
+# token would otherwise pass during a fault.
+fn token_is_revoked(d, jti: Str): i64 {
+    var rs = 0;
+    if (d != 0) {
+        var stmt = patra_prepare(d, "SELECT expires_at FROM revoked_tokens WHERE jti = ?");
+        if (stmt != 0) {
+            patra_bind_text(stmt, 0, str_data(jti), str_len(jti));
+            rs = patra_query_prepared(d, stmt);
+            patra_finalize(stmt);
+        }
+    }
+    if (rs == 0) { println("error: token revocation lookup failed; refusing the token"); return 0 - 1; }
+    var n = patra_result_count(rs);
+    patra_result_free(rs);
+    return n > 0;
+}
+
+# Records `jti` unless it already is. 1 when this call did, 0 when it was there, -1 on a fault.
+fn _revoke_once(d, jti: Str, user_id: Str, exp): i64 {
+    mutex_lock(g_revoke_lock);
+    var seen = token_is_revoked(d, jti);
+    if (seen != 0) {
+        mutex_unlock(g_revoke_lock);
+        if (seen < 0) { return 0 - 1; }
+        return 0;
+    }
+    # In ms, held at the largest: a wrapped product would be pruned at once.
+    var until = 0x7FFFFFFFFFFFFFFF;
+    if (exp <= until / 1000) { until = exp * 1000; }
+    var rc = 0 - 1;
+    var stmt = patra_prepare(d,
+      "INSERT INTO revoked_tokens (jti, user_id, revoked_at, expires_at) VALUES (?, ?, ?, ?)");
+    if (stmt != 0) {
+        patra_bind_text(stmt, 0, str_data(jti), str_len(jti));
+        patra_bind_text(stmt, 1, str_data(user_id), str_len(user_id));
+        patra_bind_int(stmt, 2, clock_epoch_ns() / 1000000);
+        patra_bind_int(stmt, 3, until);
+        if (patra_exec_prepared(d, stmt) == PATRA_OK) { rc = 1; }
+        patra_finalize(stmt);
+    }
+    mutex_unlock(g_revoke_lock);
+    if (rc < 0) { println("error: could not persist a token revocation"); }
+    return rc;
+}
+
+# Drops revocations of tokens that can no longer validate. Rust drops them at `exp`, but a token
+# validates for JWT_LEEWAY_SECS longer, so here they stay until that has passed too.
+fn revocation_prune(d): i64 {
+    var stmt = patra_prepare(d, "DELETE FROM revoked_tokens WHERE expires_at < ?");
+    if (stmt == 0) { return 0; }
+    patra_bind_int(stmt, 0, (clock_epoch_secs() - JWT_LEEWAY_SECS) * 1000);
+    patra_exec_prepared(d, stmt);
+    patra_finalize(stmt);
+    return 1;
+}
+
+# Revokes a token until its own expiry `exp` (Unix seconds). 0 when that could not be saved.
+fn token_revoke(d, jti: Str, user_id: Str, exp): i64 {
+    if (_revoke_once(d, jti, user_id, exp) < 0) { return 0; }
+    revocation_prune(d);
+    return 1;
+}
+
+# Redeems a single-use token: 1 only for the call that revoked it. A fault answers 0 and leaves the
+# token unspent, so a retry can succeed.
+fn token_consume(d, jti: Str, user_id: Str, exp): i64 {
+    return _revoke_once(d, jti, user_id, exp) == 1;
+}

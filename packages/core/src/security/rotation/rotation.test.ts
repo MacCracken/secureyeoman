@@ -85,30 +85,18 @@ describe('RotationStorage', () => {
     expect(result!.autoRotate).toBe(true);
   });
 
-  it('updateRotation changes rotatedAt and expiresAt', async () => {
-    await storage.upsert(makeMeta({ name: 'R' }));
-    const now = Date.now();
-    await storage.updateRotation('R', now, now + 86400000);
-    const result = await storage.get('R');
-    expect(result!.rotatedAt).toBe(now);
-    expect(result!.expiresAt).toBe(now + 86400000);
-  });
-
-  it('storePreviousValue and getPreviousValue', async () => {
-    await storage.storePreviousValue('S', 'old-value', 60000);
-    expect(await storage.getPreviousValue('S')).toBe('old-value');
-  });
-
-  it('getPreviousValue returns null for expired values', async () => {
-    // Store with 0ms grace period (already expired)
-    await storage.storePreviousValue('S', 'old-value', -1);
-    expect(await storage.getPreviousValue('S')).toBeNull();
-  });
-
-  it('clearPreviousValue removes the stored value', async () => {
-    await storage.storePreviousValue('S', 'old-value', 60000);
-    await storage.clearPreviousValue('S');
-    expect(await storage.getPreviousValue('S')).toBeNull();
+  it('updateSchedule changes how a secret is rotated and not its age', async () => {
+    await storage.upsert(makeMeta({ name: 'R', createdAt: 1000, rotatedAt: 5000 }));
+    const schedule = { rotationIntervalDays: 2, autoRotate: true, source: 'internal' as const };
+    await storage.updateSchedule('R', schedule);
+    expect(await storage.get('R')).toMatchObject({
+      ...schedule,
+      createdAt: 1000,
+      rotatedAt: 5000,
+      expiresAt: 5000 + 2 * 86400000,
+    });
+    await storage.updateSchedule('R', { ...schedule, rotationIntervalDays: null });
+    expect((await storage.get('R'))!.expiresAt).toBeNull();
   });
 
   it('get returns null for non-existent key', async () => {
@@ -184,57 +172,93 @@ describe('SecretRotationManager', () => {
     expect(statuses[0].status).toBe('rotation_due');
   });
 
-  it('rotateSecret generates new value and stores previous', async () => {
-    const envKey = '__ROTATE_TEST__';
-    process.env[envKey] = 'old-secret';
+  describe('rotating', () => {
+    const name = '__ROTATE_TEST__';
+    const days = 86400000;
+    const track = (overrides: Partial<SecretMetadata> = {}) =>
+      manager.trackSecret(
+        makeMeta({
+          name,
+          autoRotate: true,
+          rotationIntervalDays: 30,
+          source: 'internal',
+          createdAt: Date.now() - 31 * days,
+          // As the gateway sets it: a secret expires when it is due
+          expiresAt: Date.now() - days,
+          ...overrides,
+        })
+      );
 
-    await manager.trackSecret(
-      makeMeta({
-        name: envKey,
-        autoRotate: true,
-        rotationIntervalDays: 1,
-        category: 'encryption',
-      })
-    );
+    beforeEach(() => (process.env[name] = 'old-secret'));
+    afterEach(() => delete process.env[name]);
 
-    const newValue = await manager.rotateSecret(envKey);
-    expect(newValue).toBeDefined();
+    it('happens when a secret is as old as it may get', async () => {
+      await track();
+      expect((await manager.getStatus())[0].status).toBe('rotation_due');
+      const onStore = vi.fn().mockResolvedValue(undefined);
+      manager.setCallbacks({ onStore });
 
-    // Previous value should be stored
-    expect(await manager.getPreviousValue(envKey)).toBe('old-secret');
+      await manager.checkAndRotate();
+      expect(process.env[name]).toMatch(/^[\w-]{43}$/);
+      expect(onStore).toHaveBeenCalledWith(name, process.env[name], expect.anything());
+      const [status] = await manager.getStatus();
+      expect(status).toMatchObject({ status: 'ok', daysUntilExpiry: 30 });
 
-    // Env should have new value
-    expect(process.env[envKey]).not.toBe('old-secret');
+      await manager.checkAndRotate();
+      expect(onStore).toHaveBeenCalledOnce();
+    });
 
-    delete process.env[envKey];
+    it('happens once when several gateways find that it is time', async () => {
+      await track();
+      const stored: string[] = [];
+      const onStore = async (_name: string, value: string) => {
+        stored.push(value);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      };
+      const gateways = [1, 2, 3].map(() => {
+        const gateway = new SecretRotationManager(storage, {
+          checkIntervalMs: 60000,
+          warningDaysBeforeExpiry: 7,
+        });
+        gateway.setCallbacks({ onStore });
+        return gateway;
+      });
+      await Promise.all(gateways.map((gateway) => gateway.checkAndRotate()));
+      expect(stored).toHaveLength(1);
+    });
+
+    it('leaves everything as it was when the new value cannot be stored', async () => {
+      await track();
+      const before = await storage.get(name);
+      const onError = vi.fn();
+      const error = new Error('Vault is away');
+      manager.setCallbacks({ onStore: () => Promise.reject(error), onError });
+      await manager.checkAndRotate();
+      expect(onError).toHaveBeenCalledWith(error, name);
+      expect(process.env[name]).toBe('old-secret');
+      expect(await storage.get(name)).toEqual(before);
+    });
+
+    it('of one secret goes on when another one fails', async () => {
+      const onStore = vi.fn().mockImplementation(async (n: string) => {
+        if (n === '__A__') throw new Error('no');
+      });
+      manager.setCallbacks({ onStore });
+      await track();
+      await track({ name: '__A__' });
+      await manager.checkAndRotate();
+      expect(process.env[name]).not.toBe('old-secret');
+    });
+
+    it('is not for the password of the administrator', async () => {
+      await track({ category: 'admin', autoRotate: false });
+      await expect(manager.rotateSecret(name)).rejects.toThrow('is set by the operator');
+      expect(process.env[name]).toBe('old-secret');
+    });
   });
 
   it('rotateSecret throws for untracked secret', async () => {
     await expect(manager.rotateSecret('UNKNOWN')).rejects.toThrow('Secret not tracked');
-  });
-
-  it('checkAndRotate auto-rotates due secrets', async () => {
-    const envKey = '__AUTO_ROTATE_TEST__';
-    process.env[envKey] = 'auto-old';
-
-    const onRotate = vi.fn();
-    manager.setCallbacks({ onRotate });
-
-    await manager.trackSecret(
-      makeMeta({
-        name: envKey,
-        autoRotate: true,
-        rotationIntervalDays: 1,
-        createdAt: Date.now() - 2 * 86400000,
-        expiresAt: Date.now() + 86400000,
-      })
-    );
-
-    await manager.checkAndRotate();
-    expect(onRotate).toHaveBeenCalledOnce();
-    expect(onRotate.mock.calls[0][0]).toBe(envKey);
-
-    delete process.env[envKey];
   });
 
   it('checkAndRotate fires onWarning for expiring external secrets', async () => {
@@ -311,6 +335,18 @@ describe('JWT dual-key verification (grace period)', () => {
     authService.clearPreviousSecret();
 
     await expect(authService.validateToken(token)).rejects.toThrow('Invalid or expired token');
+  });
+
+  it('tokens of the old key are refused when no session of it can be left', async () => {
+    const { accessToken } = await authService.login(ADMIN_PASSWORD_RAW, '127.0.0.1');
+    const rotated = 'brand-new-secret-that-is-32-chars!!';
+    authService.updateTokenSecret(rotated);
+    // Also after a restart
+    const day = 86400000;
+    authService.keepPreviousSecret(TOKEN_SECRET, Date.now() - day + 60000);
+    await authService.validateToken(accessToken);
+    authService.keepPreviousSecret(TOKEN_SECRET, Date.now() - day);
+    await expect(authService.validateToken(accessToken)).rejects.toThrow('Invalid or expired');
   });
 
   it('new tokens work after rotation', async () => {

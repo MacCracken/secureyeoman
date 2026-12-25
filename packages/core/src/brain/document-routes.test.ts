@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import Fastify from 'fastify';
 import fastifyMultipart from '@fastify/multipart';
+import { PDFDocument } from 'pdf-lib';
 import { registerDocumentRoutes } from './document-routes.js';
 import type { DocumentManager } from './document-manager.js';
 import type { BrainManager } from './manager.js';
@@ -86,7 +87,7 @@ function makeMockDocManager(overrides?: Partial<DocumentManager>): DocumentManag
 }
 
 function makeMockBrain(): BrainManager {
-  return {} as BrainManager;
+  return {} as unknown as BrainManager;
 }
 
 function makeMockBrainStorage(overrides?: Partial<BrainStorage>): BrainStorage {
@@ -1165,6 +1166,54 @@ describe('Document Routes', () => {
         body: JSON.stringify({ pdfBase64: 'bm90YXBkZg==' }),
       });
       expect(res.statusCode).toBe(422);
+    });
+  });
+
+  describe('page by page', () => {
+    async function post(route: string, body: Record<string, unknown>) {
+      const pdf = await PDFDocument.create();
+      for (const text of ['alpha one', '', 'gamma three']) {
+        const page = pdf.addPage([600, 800]);
+        if (text) page.drawText(text, { x: 50, y: 700, size: 12 });
+      }
+      const pdfBase64 = Buffer.from(await pdf.save()).toString('base64');
+      const app = await buildApp();
+      const res = await app.inject({
+        method: 'POST',
+        url: `/api/v1/brain/documents/${route}`,
+        payload: { pdfBase64, ...body },
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json();
+    }
+
+    it('extract-pages returns every page with its own text', async () => {
+      expect(await post('extract-pages', {})).toEqual({
+        pages: [
+          { pageNumber: 1, text: 'alpha one', wordCount: 2 },
+          { pageNumber: 2, text: '', wordCount: 0 },
+          { pageNumber: 3, text: 'gamma three', wordCount: 2 },
+        ],
+        totalPages: 3,
+        returnedPages: 3,
+      });
+    });
+
+    it('extract-pages returns the asked range', async () => {
+      const body = await post('extract-pages', { pageRange: '3' });
+      expect(body.pages).toEqual([{ pageNumber: 3, text: 'gamma three', wordCount: 2 }]);
+      expect(body.totalPages).toBe(3);
+    });
+
+    it('extract-tables returns a prompt for each asked page', async () => {
+      const body = await post('extract-tables', { pageRange: '1,3' });
+      expect(body.totalPages).toBe(3);
+      expect(body.pages.map((p: any) => [p.pageNumber, p.rawText])).toEqual([
+        [1, 'alpha one'],
+        [3, 'gamma three'],
+      ]);
+      expect(body.pages[1].prompt).toContain('gamma three');
+      expect(body.pages[1].prompt).not.toContain('alpha one');
     });
   });
 

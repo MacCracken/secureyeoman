@@ -1,8 +1,10 @@
-import React, { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useState } from 'react';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { RefreshCw, GitBranch, Search, AlertCircle, CheckCircle, X } from 'lucide-react';
-import { fetchCommunityStatus, fetchPersonalities } from '../../api/client';
-import type { CatalogSkill } from '../../types';
+import { deletePersonality, fetchCommunityStatus, fetchPersonalities } from '../../api/client';
+import type { CatalogSkill, Personality } from '../../types';
+import { ConfirmDialog } from '../common/ConfirmDialog';
+import { FailureNote, lastError } from '../personality/shared';
 import {
   SkillPreviewModal,
   ContentTypeSelector,
@@ -11,7 +13,13 @@ import {
   LazySwarmTemplatesTab,
   type ContentType,
 } from './shared';
-import { useCatalogInstall, usePersonalityInit, useCommunitySync } from './hooks';
+import {
+  isCommunityPersonality,
+  isFromCommunity,
+  useCatalogInstall,
+  usePersonalityInit,
+  useCommunitySync,
+} from './hooks';
 import type { SyncResult } from './hooks';
 import { CommunityThemesSection } from './CommunityThemesSection';
 import { CommunityPersonalitiesSection } from './CommunityPersonalitiesSection';
@@ -19,6 +27,10 @@ import { CommunitySkillsSection } from './CommunitySkillsSection';
 
 const COMMUNITY_INVALIDATE_KEYS = [
   ['marketplace-community'],
+  ['marketplace-community-counts'],
+  ['marketplace-community-themes'],
+  ['marketplace-themes'],
+  ['marketplace-system-items'],
   ['community-status'],
   ['skills'],
   ['community-workflows'],
@@ -62,10 +74,43 @@ export function CommunityTab({
     ? new Date(statusData.lastSyncedAt).toLocaleString()
     : null;
 
-  const canInstall = !!selectedPersonalityId;
+  const [removeTarget, setRemoveTarget] = useState<Personality | null>(null);
+  const removeMut = useMutation({
+    mutationFn: (personality: Personality) => deletePersonality(personality.id),
+    onSuccess: catalog.invalidate,
+  });
+
+  /** The personality a community one was installed as. */
+  const installedAs = (skill: CatalogSkill) =>
+    personalities.find((p) => p.name === skill.name && isFromCommunity(p));
+
+  const install = (skill: CatalogSkill) => {
+    // Only a skill needs a personality to go to: a theme belongs to none, and a
+    // community personality becomes one of its own.
+    if (contentType === 'skills' && !selectedPersonalityId) return;
+    catalog.install(skill, selectedPersonalityId || undefined);
+  };
+  const uninstall = (skill: CatalogSkill) => {
+    if (isCommunityPersonality(skill)) setRemoveTarget(installedAs(skill) ?? null);
+    else catalog.uninstall(skill, selectedPersonalityId || undefined);
+  };
 
   return (
     <>
+      <ConfirmDialog
+        open={!!removeTarget}
+        title="Delete Personality"
+        message={`Uninstalling deletes the personality "${removeTarget?.name}" with every change made to it. This cannot be undone.`}
+        confirmLabel="Delete"
+        destructive
+        onConfirm={() => {
+          if (removeTarget) removeMut.mutate(removeTarget);
+          setRemoveTarget(null);
+        }}
+        onCancel={() => {
+          setRemoveTarget(null);
+        }}
+      />
       {previewSkill && (
         <SkillPreviewModal
           skill={previewSkill}
@@ -75,20 +120,11 @@ export function CommunityTab({
           installing={catalog.isInstalling(previewSkill.id)}
           uninstalling={catalog.isUninstalling(previewSkill.id)}
           onInstall={() => {
-            if (!canInstall) return;
-            catalog.setInstallingId(previewSkill.id);
-            catalog.installMut.mutate({
-              id: previewSkill.id,
-              personalityId: selectedPersonalityId,
-            });
+            install(previewSkill);
             setPreviewSkill(null);
           }}
           onUninstall={() => {
-            catalog.setUninstallingId(previewSkill.id);
-            catalog.uninstallMut.mutate({
-              id: previewSkill.id,
-              personalityId: selectedPersonalityId || undefined,
-            });
+            uninstall(previewSkill);
             setPreviewSkill(null);
           }}
         />
@@ -102,6 +138,8 @@ export function CommunityTab({
           }}
           hiddenTypes={hiddenTypes}
         />
+
+        <FailureNote errors={[catalog.error, lastError(removeMut, sync.syncMut)]} />
 
         {/* Sync result banner — visible on all tabs until dismissed */}
         <SyncResultBanner
@@ -199,19 +237,22 @@ export function CommunityTab({
 
         {contentType === 'themes' && (
           <CommunityThemesSection
-            selectedPersonalityId={selectedPersonalityId}
             catalog={catalog}
             sync={sync}
             onPreview={setPreviewSkill}
+            onInstall={install}
+            onUninstall={uninstall}
           />
         )}
 
         {contentType === 'personalities' && (
           <CommunityPersonalitiesSection
-            selectedPersonalityId={selectedPersonalityId}
+            isInstalled={(skill) => !!installedAs(skill)}
             catalog={catalog}
             sync={sync}
             onPreview={setPreviewSkill}
+            onInstall={install}
+            onUninstall={uninstall}
           />
         )}
 
@@ -224,6 +265,8 @@ export function CommunityTab({
             selectedPersonalityId={selectedPersonalityId}
             setSelectedPersonalityId={setSelectedPersonalityId}
             onPreview={setPreviewSkill}
+            onInstall={install}
+            onUninstall={uninstall}
           />
         )}
       </div>

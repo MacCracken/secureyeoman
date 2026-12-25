@@ -1,5 +1,6 @@
 {{- if .Values.networkPolicy.enabled }}
-# Core: allow ingress from dashboard, mcp, and ingress controller; egress to DB and external APIs
+# Core: allow ingress from mcp, the ingress controller, Prometheus and the Helm test;
+# egress to DB, mcp and external APIs
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -15,19 +16,13 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # From dashboard
+    # From MCP and the pod of `helm test`
     - from:
+        {{- range list "mcp" "test" }}
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: dashboard
-      ports:
-        - port: {{ .Values.core.port }}
-          protocol: TCP
-    # From MCP
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: mcp
+              {{- include "secureyeoman.selectorLabels" (dict "context" $ "component" .) | nindent 14 }}
+        {{- end }}
       ports:
         - port: {{ .Values.core.port }}
           protocol: TCP
@@ -35,19 +30,43 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: ingress-nginx
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressNamespace }}
       ports:
         - port: {{ .Values.core.port }}
           protocol: TCP
+    {{- if .Values.monitoring.enabled }}
+    # From Prometheus, for /metrics
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.monitoringNamespace }}
+      ports:
+        - port: {{ .Values.core.port }}
+          protocol: TCP
+    {{- end }}
   egress:
-    # To managed database
+    # To the database. It is not part of this chart, and a policy cannot name a
+    # host: without networkPolicy.databaseCIDRs the port is open to any address.
+    - ports:
+        - port: {{ .Values.database.port }}
+          protocol: TCP
+      {{- with .Values.networkPolicy.databaseCIDRs }}
+      to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+    {{- if .Values.mcp.enabled }}
+    # To MCP, whose tools the core calls
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: database
+              {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "mcp") | nindent 14 }}
       ports:
-        - port: {{ .Values.database.port }}
+        - port: {{ .Values.mcp.port }}
           protocol: TCP
+    {{- end }}
     # To external AI provider APIs (HTTPS)
     - to:
         - ipBlock:
@@ -64,7 +83,7 @@ spec:
         - port: 53
           protocol: TCP
 ---
-# MCP: allow ingress from ingress controller; egress to core only
+# MCP: allow ingress from core and the ingress controller; egress to core only
 {{- if .Values.mcp.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -82,9 +101,12 @@ spec:
     - Egress
   ingress:
     - from:
+        - podSelector:
+            matchLabels:
+              {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "core") | nindent 14 }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: ingress-nginx
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressNamespace }}
       ports:
         - port: {{ .Values.mcp.port }}
           protocol: TCP
@@ -93,50 +115,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/component: core
-      ports:
-        - port: {{ .Values.core.port }}
-          protocol: TCP
-    # DNS resolution
-    - to:
-        - namespaceSelector: {}
-      ports:
-        - port: 53
-          protocol: UDP
-        - port: 53
-          protocol: TCP
-{{- end }}
----
-# Dashboard: allow ingress from ingress controller; egress to core only
-{{- if .Values.dashboard.enabled }}
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ include "secureyeoman.fullname" . }}-dashboard
-  namespace: {{ include "secureyeoman.namespace" . }}
-  labels:
-    {{- include "secureyeoman.componentLabels" (dict "context" . "component" "dashboard") | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "dashboard") | nindent 6 }}
-  policyTypes:
-    - Ingress
-    - Egress
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: ingress-nginx
-      ports:
-        - port: {{ .Values.dashboard.port }}
-          protocol: TCP
-  egress:
-    # Dashboard nginx proxies to core
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/component: core
+              {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "core") | nindent 14 }}
       ports:
         - port: {{ .Values.core.port }}
           protocol: TCP

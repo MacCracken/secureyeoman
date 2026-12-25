@@ -20,6 +20,7 @@ import type {
 } from './types.js';
 import type { AuditQueryOptions, AuditQueryResult } from '../logging/sqlite-storage.js';
 import type { Skill, SkillCreate, SkillUpdate, Tool, BrainConfig } from '@secureyeoman/shared';
+import type { VectorMemoryManager } from './vector/manager.js';
 import type { VectorResult } from './vector/types.js';
 import type { SalienceScores } from './salience.js';
 import { applySkillTrustFilter } from '../soul/skill-trust.js';
@@ -34,6 +35,8 @@ const MS_PER_DAY = 86_400_000;
 const CHUNK_CONTENT_THRESHOLD = 200;
 /** RRF (Reciprocal Rank Fusion) smoothing constant — standard value from the original RRF paper. */
 const RRF_CONSTANT = 60;
+/** How many rows a reindex holds in memory at a time. */
+const REINDEX_PAGE_SIZE = 500;
 
 export class BrainManager {
   private readonly storage: BrainStorage;
@@ -41,11 +44,17 @@ export class BrainManager {
   private readonly deps: BrainManagerDeps;
   private activePersonalityId: string | null = null;
   private activePersonalityOmnipresent = false;
+  private vectorMemory: VectorMemoryManager | null;
+  /** Why semantic search does not work now, on a server that has it switched on. */
+  private vectorTrouble: string | null = null;
+  /** The reindex that is running, if one is. */
+  private reindexRun: Promise<{ memories: number; knowledge: number }> | null = null;
 
   constructor(storage: BrainStorage, config: BrainConfig, deps: BrainManagerDeps) {
     this.storage = storage;
     this.config = config;
     this.deps = deps;
+    this.vectorMemory = deps.vectorMemoryManager ?? null;
   }
 
   /**
@@ -71,8 +80,24 @@ export class BrainManager {
     return override ?? this.activePersonalityId ?? undefined;
   }
 
-  private get vectorEnabled(): boolean {
-    return this.deps.vectorMemoryManager != null && (this.config.vector?.enabled ?? false);
+  /** Whether there is a vector index: it is configured, and works at the moment. */
+  get vectorEnabled(): boolean {
+    return (
+      this.vectorMemory != null &&
+      this.vectorTrouble === null &&
+      (this.config.vector?.enabled ?? false)
+    );
+  }
+
+  /** Why there is no semantic search although it is switched on, or null. */
+  get vectorProblem(): string | null {
+    return this.config.vector?.enabled ? this.vectorTrouble : null;
+  }
+
+  /** The vector index that `VectorIndexKeeper` runs; with a `problem`, it is left alone. */
+  setVectorMemory(vectorMemory: VectorMemoryManager | null, problem: string | null = null): void {
+    this.vectorMemory = vectorMemory;
+    this.vectorTrouble = problem;
   }
 
   private get contextRetrievalEnabled(): boolean {
@@ -136,7 +161,7 @@ export class BrainManager {
         await this.storage.deleteMemory(lowest[0].id);
         if (this.vectorEnabled) {
           try {
-            await this.deps.vectorMemoryManager!.removeMemory(lowest[0].id);
+            await this.vectorMemory!.removeMemory(lowest[0].id);
           } catch {
             /* best-effort vector cleanup */
           }
@@ -162,7 +187,7 @@ export class BrainManager {
     // Index via vector memory when enabled
     if (this.vectorEnabled) {
       try {
-        await this.deps.vectorMemoryManager!.indexMemory(memory);
+        await this.vectorMemory!.indexMemory(memory);
       } catch (err) {
         this.deps.logger.warn({ error: String(err) }, 'Failed to index memory in vector store');
       }
@@ -248,13 +273,17 @@ export class BrainManager {
     const resolvedPersonalityId = this.resolvePersonalityId(query.personalityId);
 
     // Hybrid RRF: combine vector search (primary) with FTS (supplementary).
-    // The vector manager computes the embedding; the FTS path uses `search_vec`
-    // tsvector columns added by migration 029. Results from both paths are
-    // merged via application-level RRF scoring.
+    // The vector manager computes the embedding; the FTS path reads the text
+    // indexes of migration 004. Results from both paths are merged via
+    // application-level RRF scoring.
     // Both paths respect the resolved personality scope.
     if (this.vectorEnabled && query.search) {
       try {
         const limit = query.limit ?? 10;
+        // Neither search knows the other filters of the query. They are applied to
+        // what the searches find, so with filters these have to find more.
+        const filters = [query.type, query.source, query.minImportance, query.context];
+        const candidates = filters.some(Boolean) ? Math.max(limit * 10, 200) : limit;
         const threshold = this.config.vector.similarityThreshold;
 
         // Context-dependent retrieval: fuse query + context embeddings, run RRF merge
@@ -264,16 +293,16 @@ export class BrainManager {
             // getSearchVector embeds the query once and fuses with context centroid
             const fusedVector = await this.deps.contextRetriever!.getSearchVector(query.search);
             // Search with fused vector (context-biased)
-            const fusedResults = await this.deps.vectorMemoryManager!.searchMemoriesByVector(
+            const fusedResults = await this.vectorMemory!.searchMemoriesByVector(
               fusedVector,
-              limit,
+              candidates,
               threshold,
               resolvedPersonalityId
             );
             // Also search with raw query for diversity (reuse the query embedding from getSearchVector)
-            const rawResults = await this.deps.vectorMemoryManager!.searchMemories(
+            const rawResults = await this.vectorMemory!.searchMemories(
               query.search,
-              limit,
+              candidates,
               threshold,
               resolvedPersonalityId
             );
@@ -285,23 +314,23 @@ export class BrainManager {
             });
             const sortedIds = [...merged.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
             const resultMap = new Map([...fusedResults, ...rawResults].map((r) => [r.id, r]));
-            vectorResults = sortedIds.slice(0, limit).map((id) => {
+            vectorResults = sortedIds.slice(0, candidates).map((id) => {
               const orig = resultMap.get(id);
               return { id, score: orig?.score ?? 0, metadata: orig?.metadata };
             });
           } catch {
-            vectorResults = await this.deps.vectorMemoryManager!.searchMemories(
+            vectorResults = await this.vectorMemory!.searchMemories(
               query.search,
-              limit,
+              candidates,
               threshold,
               resolvedPersonalityId
             );
           }
         } else {
           // Standard vector search — scoped
-          vectorResults = await this.deps.vectorMemoryManager!.searchMemories(
+          vectorResults = await this.vectorMemory!.searchMemories(
             query.search,
-            limit,
+            candidates,
             threshold,
             resolvedPersonalityId // undefined = omnipresent, string = scoped
           );
@@ -313,7 +342,7 @@ export class BrainManager {
           const ftsResults = await this.storage.queryMemoriesByRRF(
             query.search,
             null, // embedding not needed for FTS-only contribution
-            limit,
+            candidates,
             1.0,
             1.0,
             resolvedPersonalityId
@@ -321,8 +350,12 @@ export class BrainManager {
           ftsResults.forEach((r, i) => {
             ftsRrfScores.set(r.id, 1 / (RRF_CONSTANT + i + 1));
           });
-        } catch {
-          // FTS columns not yet migrated — skip FTS contribution
+        } catch (err) {
+          // The vector results are still good; but say that the text part is missing
+          this.deps.logger.warn(
+            { error: String(err) },
+            'Text part of the hybrid memory search failed'
+          );
         }
 
         // Merge via RRF
@@ -335,7 +368,7 @@ export class BrainManager {
         }
 
         if (combined.size > 0) {
-          const sorted = [...combined.entries()].sort((a, b) => b[1] - a[1]).slice(0, limit);
+          const sorted = [...combined.entries()].sort((a, b) => b[1] - a[1]);
           const sortedIds = sorted.map(([id]) => id);
           const fetched = await this.storage.getMemoryBatch(sortedIds);
           // Preserve RRF rank order; post-filter as safety net for legacy vector entries
@@ -347,7 +380,15 @@ export class BrainManager {
             .filter((m) => {
               if (resolvedPersonalityId === undefined) return true; // omnipresent
               return m.personalityId === null || m.personalityId === resolvedPersonalityId;
-            });
+            })
+            .filter(
+              (m) =>
+                (!query.type || m.type === query.type) &&
+                (!query.source || m.source === query.source) &&
+                m.importance >= (query.minImportance ?? 0) &&
+                Object.entries(query.context ?? {}).every(([k, v]) => m.context[k] === v)
+            )
+            .slice(0, limit);
           if (memories.length > 0) {
             await this.storage.touchMemories(memories.map((m) => m.id));
             const ranked = this.applyCognitiveRanking(memories, Date.now());
@@ -411,7 +452,7 @@ export class BrainManager {
     }
     if (this.vectorEnabled) {
       try {
-        await this.deps.vectorMemoryManager!.removeMemory(id);
+        await this.vectorMemory!.removeMemory(id);
       } catch (err) {
         this.deps.logger.warn({ error: String(err) }, 'Failed to remove memory from vector store');
       }
@@ -456,7 +497,7 @@ export class BrainManager {
 
     if (this.vectorEnabled) {
       try {
-        await this.deps.vectorMemoryManager!.indexKnowledge(entry);
+        await this.vectorMemory!.indexKnowledge(entry);
       } catch (err) {
         this.deps.logger.warn({ error: String(err) }, 'Failed to index knowledge in vector store');
       }
@@ -513,8 +554,8 @@ export class BrainManager {
     // Re-index vector store when content changes
     if (data.content && this.vectorEnabled) {
       try {
-        await this.deps.vectorMemoryManager!.removeKnowledge(id);
-        await this.deps.vectorMemoryManager!.indexKnowledge(entry);
+        await this.vectorMemory!.removeKnowledge(id);
+        await this.vectorMemory!.indexKnowledge(entry);
       } catch (err) {
         this.deps.logger.warn(
           {
@@ -537,7 +578,7 @@ export class BrainManager {
     }
     if (this.vectorEnabled) {
       try {
-        await this.deps.vectorMemoryManager!.removeKnowledge(id);
+        await this.vectorMemory!.removeKnowledge(id);
       } catch (err) {
         this.deps.logger.warn(
           {
@@ -564,13 +605,13 @@ export class BrainManager {
     if (this.vectorEnabled) {
       try {
         const threshold = this.config.vector.similarityThreshold;
-        const memResults = await this.deps.vectorMemoryManager!.searchMemories(
+        const memResults = await this.vectorMemory!.searchMemories(
           input,
           Math.ceil(maxItems / 2),
           threshold,
           resolvedPid // undefined = omnipresent, string = scoped
         );
-        const knowResults = await this.deps.vectorMemoryManager!.searchKnowledge(
+        const knowResults = await this.vectorMemory!.searchKnowledge(
           input,
           Math.floor(maxItems / 2) || 1,
           threshold,
@@ -706,7 +747,11 @@ export class BrainManager {
     }
   ): Promise<VectorResult[]> {
     if (!this.vectorEnabled) {
-      throw new Error('Vector memory is not enabled');
+      throw new Error(
+        this.vectorProblem === null
+          ? 'Vector memory is not enabled'
+          : `Semantic search is not available: ${this.vectorProblem}`
+      );
     }
 
     const limit = opts?.limit ?? this.config.vector.maxResults;
@@ -715,19 +760,67 @@ export class BrainManager {
     const resolvedPid = this.resolvePersonalityId(opts?.personalityId);
 
     if (type === 'memories') {
-      return this.deps.vectorMemoryManager!.searchMemories(query, limit, threshold, resolvedPid);
+      return this.vectorMemory!.searchMemories(query, limit, threshold, resolvedPid);
     }
     if (type === 'knowledge') {
-      return this.deps.vectorMemoryManager!.searchKnowledge(query, limit, threshold, resolvedPid);
+      return this.vectorMemory!.searchKnowledge(query, limit, threshold, resolvedPid);
     }
 
     // Search both
     const [memResults, knowResults] = await Promise.all([
-      this.deps.vectorMemoryManager!.searchMemories(query, limit, threshold, resolvedPid),
-      this.deps.vectorMemoryManager!.searchKnowledge(query, limit, threshold, resolvedPid),
+      this.vectorMemory!.searchMemories(query, limit, threshold, resolvedPid),
+      this.vectorMemory!.searchKnowledge(query, limit, threshold, resolvedPid),
     ]);
 
     return [...memResults, ...knowResults].sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /**
+   * Write all memories and knowledge to the vector index again, for one that was
+   * lost or that another embedding model filled. Answers how many it wrote. A
+   * call during a reindex waits for that one.
+   */
+  async reindex(): Promise<{ memories: number; knowledge: number }> {
+    if (!this.vectorEnabled) {
+      throw new Error(
+        this.vectorProblem === null
+          ? 'Vector memory is not enabled'
+          : `Semantic search is not available: ${this.vectorProblem}`
+      );
+    }
+    this.reindexRun ??= this.reindexAll().finally(() => {
+      this.reindexRun = null;
+    });
+    return this.reindexRun;
+  }
+
+  private async reindexAll(): Promise<{ memories: number; knowledge: number }> {
+    const vector = this.vectorMemory!;
+    const done = { memories: 0, knowledge: 0 };
+    let read = 0;
+
+    let memories = await this.storage.listMemoriesAfter('', REINDEX_PAGE_SIZE);
+    while (memories.length > 0) {
+      done.memories += (await vector.reindexAll(memories, [])).indexed;
+      read += memories.length;
+      memories = await this.storage.listMemoriesAfter(memories.at(-1)!.id, REINDEX_PAGE_SIZE);
+    }
+    let knowledge = await this.storage.listKnowledgeAfter('', REINDEX_PAGE_SIZE);
+    while (knowledge.length > 0) {
+      done.knowledge += (await vector.reindexAll([], knowledge)).indexed;
+      read += knowledge.length;
+      knowledge = await this.storage.listKnowledgeAfter(knowledge.at(-1)!.id, REINDEX_PAGE_SIZE);
+    }
+
+    const refused = read - done.memories - done.knowledge;
+    if (refused > 0) {
+      this.deps.logger.warn(
+        { refused },
+        'Entries that cannot be indexed are found by their words only'
+      );
+    }
+    this.deps.logger.info(done, 'Vector index rebuilt');
+    return done;
   }
 
   // ── Consolidation ──────────────────────────────────────────
@@ -796,6 +889,10 @@ export class BrainManager {
       throw new Error(`Skill is not pending approval (status: ${skill.status})`);
     }
     await this.storage.deleteSkill(id);
+  }
+
+  async incrementSkillInvoked(skillId: string): Promise<void> {
+    await this.storage.incrementInvoked(skillId);
   }
 
   async incrementSkillUsage(skillId: string): Promise<void> {
@@ -983,7 +1080,7 @@ export class BrainManager {
     if (this.vectorEnabled && allPrunedIds.length > 0) {
       for (const id of allPrunedIds) {
         try {
-          await this.deps.vectorMemoryManager!.removeMemory(id);
+          await this.vectorMemory!.removeMemory(id);
           vectorSynced++;
         } catch {
           /* best-effort vector cleanup */
@@ -1065,8 +1162,8 @@ export class BrainManager {
   }
 
   /**
-   * Fire-and-forget: record access + co-activation for retrieved items.
-   * Uses Promise.allSettled to never throw into the caller.
+   * Fire-and-forget: link the items that were found together. Their accesses are
+   * counted by touchMemories. Uses Promise.allSettled to never throw into the caller.
    */
   recordRetrieval(ids: string[]): void {
     if (!this.cognitiveEnabled || ids.length === 0) return;
@@ -1076,19 +1173,21 @@ export class BrainManager {
 
     const promises: Promise<unknown>[] = [];
 
-    // Record individual accesses
-    for (const id of ids) {
-      promises.push(storage.recordMemoryAccess(id));
-    }
-
-    // Record pairwise co-activations
     for (let i = 0; i < ids.length; i++) {
       for (let j = i + 1; j < ids.length; j++) {
         promises.push(storage.recordCoActivation(ids[i]!, ids[j]!, delta));
       }
     }
 
-    void Promise.allSettled(promises);
+    void Promise.allSettled(promises).then((results) => {
+      const failed = results.filter((r) => r.status === 'rejected');
+      if (failed.length > 0) {
+        this.deps.logger.warn(
+          { failed: failed.length, error: String(failed[0]!.reason) },
+          'Associations of recalled memories were not recorded'
+        );
+      }
+    });
   }
 
   // ── Skill Activation ────────────────────────────────────────

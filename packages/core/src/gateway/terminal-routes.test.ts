@@ -1,4 +1,7 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, afterEach, beforeAll, beforeEach, vi } from 'vitest';
 import Fastify from 'fastify';
 import { initializeLogger } from '../logging/logger.js';
 import { registerTerminalRoutes } from './terminal-routes.js';
@@ -12,9 +15,9 @@ beforeAll(() => {
   }
 });
 
-function buildApp() {
+function buildApp(isExecutionAllowed = () => true) {
   const app = Fastify();
-  registerTerminalRoutes(app);
+  registerTerminalRoutes(app, { isExecutionAllowed });
   return app;
 }
 
@@ -329,5 +332,73 @@ describe('POST /api/v1/terminal/execute — override removal', () => {
     });
     expect(res.statusCode).toBe(403);
     expect(res.json().message).toContain('not in allowed set');
+  });
+});
+
+describe('the switch for code execution', () => {
+  const run = (app: ReturnType<typeof buildApp>) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/v1/terminal/execute',
+      payload: { command: 'echo ran', cwd: '/tmp' },
+    });
+
+  it('is asked for every command', async () => {
+    let isAllowed = true;
+    const app = buildApp(() => isAllowed);
+    expect((await run(app)).json().output).toBe('ran\n');
+
+    isAllowed = false;
+    const res = await run(app);
+    expect(res.statusCode).toBe(403);
+    expect(res.json().message).toContain('allowExecution');
+  });
+});
+
+describe('working directory', () => {
+  let folder: string;
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), 'sy-terminal-'));
+    symlinkSync('/etc', join(folder, 'link'));
+    writeFileSync(join(folder, 'package.json'), '{}');
+  });
+  afterEach(() => {
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  const execute = (command: string, cwd: string) =>
+    buildApp().inject({
+      method: 'POST',
+      url: '/api/v1/terminal/execute',
+      payload: { command, cwd },
+    });
+
+  it('cannot be left with dots or a link', async () => {
+    expect((await execute('ls', '/tmp/../etc')).statusCode).toBe(403);
+    expect((await execute('ls', join(folder, 'link'))).statusCode).toBe(403);
+    expect((await execute('ls', folder)).json().output).toContain('package.json');
+
+    const cd = (await execute('cd link', folder)).json<{ cwd: string; error: string }>();
+    expect(cd).toMatchObject({ cwd: folder, error: expect.stringContaining('Permission denied') });
+  });
+
+  // The working folder of a systemd service that names none
+  it('is only the root folder itself when the server was started there', async () => {
+    vi.spyOn(process, 'cwd').mockReturnValue('/');
+    try {
+      expect((await execute('ls', '/')).statusCode).toBe(200);
+      expect((await execute('ls', '/usr')).statusCode).toBe(403);
+      expect((await execute('ls', '/var/lib')).statusCode).toBe(403);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('is checked for the tech stack too', async () => {
+    const stacks = async (cwd: string) =>
+      (await buildApp().inject({ url: '/api/v1/terminal/tech-stack', query: { cwd } })).json()
+        .stacks;
+    expect(await stacks(folder)).toEqual(['node', 'common']);
+    expect(await stacks('/tmp/../usr')).toEqual([]);
   });
 });

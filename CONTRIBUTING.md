@@ -35,7 +35,7 @@ For questions about the CLA or commercial licensing, open an issue or contact th
 
 ### Prerequisites
 
-- Node.js 22 LTS or later (24 LTS is the default — see `.nvmrc`)
+- Node.js 24 LTS or later (26 LTS is the default — see `.nvmrc`)
 - npm (project uses npm workspaces)
 - Docker & Docker Compose (for PostgreSQL; or use a local Postgres installation)
 - Git
@@ -51,33 +51,37 @@ cd secureyeoman
 npm install
 
 # Copy the developer environment template and fill in your AI provider key(s)
-cp .env.dev.example .env
-# Edit .env — at minimum set ANTHROPIC_API_KEY (or another provider key)
+cp .env.dev.example .env.dev
+# Edit .env.dev — at minimum set ANTHROPIC_API_KEY (or another provider key)
 
-# Start PostgreSQL via Docker Compose
-docker compose up -d
-
-# Start development server (builds and watches all packages)
-npm run dev
+# Build and start the core, the MCP service and the dashboard with hot reload
+docker compose --env-file .env.dev --profile dev up -d --build
 ```
+
+The core and its dashboard are at http://localhost:18789, the hot-reload dashboard at http://localhost:3000. The core uses the PostgreSQL inside its container; nothing outside can reach it.
 
 ### Rebuilding After Code Changes (Docker dev workflow)
 
-When running via Docker Compose (`--profile dev`), the core container bakes the compiled source into the image at build time — source files are **not** volume-mounted into it. After changing anything in `packages/core` or `packages/dashboard`, you must rebuild the image and restart the container:
+When running via Docker Compose (`--profile dev`), the images contain the compiled source — source files are **not** volume-mounted into them, except for the hot-reload dashboard. Rebuild and restart the service you changed:
 
 ```bash
-# Rebuild the core image (bypasses Docker layer cache) and restart
-docker compose --env-file .env.dev --profile dev build --no-cache core
-docker compose --env-file .env.dev --profile dev up -d core
+# crates/, packages/shared or packages/dashboard
+docker compose --env-file .env.dev --profile dev up -d --build sy-core
+
+# packages/mcp or packages/shared
+docker compose --env-file .env.dev --profile dev up -d --build sy-mcp
 ```
 
-> The `--no-cache` flag is required because Docker's content-based cache can serve stale layers when only `.ts` source files change inside `packages/`.
+The TypeScript gateway in `packages/core` is not part of these images.
 
 ### Setting Up the Test Database
 
 The test suite uses a dedicated `secureyeoman_test` database that is separate from the development database. Create it once before running tests:
 
 ```bash
+# PostgreSQL on localhost:5432, if you have none
+docker compose --env-file .env.dev --profile external-db up -d sy-pg
+
 # Option A — using createdb (if PostgreSQL client tools are installed)
 createdb -U secureyeoman -h localhost secureyeoman_test
 
@@ -357,7 +361,7 @@ To bump the version across all packages and the Rust workspace:
 npm run version:set -- 0.5.1
 ```
 
-The Rust workspace version in `crates/Cargo.toml` is the source of truth; the script also syncs it into the seven `package.json` files (root + six `packages/*`).
+The script writes the version to `VERSION`, the seven `package.json` files (root + six `packages/*`), `package-lock.json`, `crates/Cargo.toml`, `crates/Cargo.lock`, the desktop crate and the Helm chart's `appVersion`. The release tag is the bare version, without a `v`: the release workflow does not start on `v0.5.1`.
 
 ## Documentation
 

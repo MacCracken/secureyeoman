@@ -7,6 +7,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { ChromaVectorStore } from './chroma-store.js';
+import { startChroma } from './test-services.js';
 
 // ── Helpers ────────────────────────────────────────────────────────
 
@@ -34,14 +35,14 @@ function mockResponse(body: unknown, status = 200): Response {
 
 /**
  * Returns a fetch mock that:
- *   - Answers POST /api/v1/collections (ensureCollection) with the collection UUID
+ *   - Answers POST /default_database/collections (ensureCollection) with the collection UUID
  *   - Delegates all subsequent calls to `handler`
  */
 function withCollectionSetup(
   handler: (url: string, init?: RequestInit) => Response | Promise<Response>
 ) {
   return vi.fn().mockImplementation((url: string, init?: RequestInit) => {
-    if (url.endsWith('/api/v1/collections') && (init?.method ?? 'GET') === 'POST') {
+    if (url.endsWith('/default_database/collections') && (init?.method ?? 'GET') === 'POST') {
       return Promise.resolve(mockResponse({ id: COLLECTION_ID }));
     }
     return Promise.resolve(handler(url, init));
@@ -64,8 +65,8 @@ afterEach(() => {
 // ── ensureCollection ───────────────────────────────────────────────
 
 describe('ensureCollection', () => {
-  it('calls POST /api/v1/collections with get_or_create=true and cosine metadata', async () => {
-    mockFetch = withCollectionSetup(() => mockResponse(null));
+  it('gets or creates the collection for cosine distances', async () => {
+    mockFetch = withCollectionSetup(() => mockResponse(0));
     vi.stubGlobal('fetch', mockFetch);
 
     const store = makeStore();
@@ -73,7 +74,7 @@ describe('ensureCollection', () => {
 
     const collectionCall = mockFetch.mock.calls.find(
       ([url, init]: [string, RequestInit]) =>
-        url.endsWith('/api/v1/collections') && init?.method === 'POST'
+        url.endsWith('/default_database/collections') && init?.method === 'POST'
     );
     expect(collectionCall).toBeDefined();
     const body = JSON.parse(collectionCall![1].body as string);
@@ -90,10 +91,10 @@ describe('ensureCollection', () => {
     await store.count();
     await store.count();
 
-    // ensureCollection (POST /api/v1/collections) should be called only once
+    // ensureCollection (POST /default_database/collections) should be called only once
     const setupCalls = mockFetch.mock.calls.filter(
       ([url, init]: [string, RequestInit]) =>
-        url.endsWith('/api/v1/collections') && init?.method === 'POST'
+        url.endsWith('/default_database/collections') && init?.method === 'POST'
     );
     expect(setupCalls).toHaveLength(1);
   });
@@ -102,7 +103,6 @@ describe('ensureCollection', () => {
     mockFetch.mockResolvedValue(mockResponse({ error: 'Internal Server Error' }, 500));
 
     const store = makeStore();
-    // search() propagates ensureCollection errors (unlike count/delete which are fault-tolerant)
     await expect(store.search([1, 0, 0], 5)).rejects.toThrow(
       /ChromaDB.*get\/create collection.*500/
     );
@@ -298,22 +298,13 @@ describe('delete', () => {
     expect(body.ids).toEqual(['target-id']);
   });
 
-  it('returns false when the server returns an error', async () => {
+  it('throws when the server returns an error, or none at all', async () => {
     mockFetch = withCollectionSetup(() => mockResponse(null, 500));
     vi.stubGlobal('fetch', mockFetch);
+    await expect(makeStore().delete('any-id')).rejects.toThrow('ChromaDB delete failed: 500');
 
-    const store = makeStore();
-    const result = await store.delete('any-id');
-    expect(result).toBe(false);
-  });
-
-  it('returns false when fetch throws (server unreachable)', async () => {
-    mockFetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
-    vi.stubGlobal('fetch', mockFetch);
-
-    const store = makeStore();
-    const result = await store.delete('any-id');
-    expect(result).toBe(false);
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('ECONNREFUSED')));
+    await expect(makeStore().delete('any-id')).rejects.toThrow('ECONNREFUSED');
   });
 });
 
@@ -331,20 +322,11 @@ describe('count', () => {
     expect(await store.count()).toBe(42);
   });
 
-  it('returns 0 when the count endpoint fails', async () => {
+  it('does not take a server that fails for an empty one', async () => {
     mockFetch = withCollectionSetup(() => mockResponse(null, 500));
     vi.stubGlobal('fetch', mockFetch);
-
-    const store = makeStore();
-    expect(await store.count()).toBe(0);
-  });
-
-  it('returns 0 when fetch throws', async () => {
-    mockFetch = vi.fn().mockRejectedValue(new Error('Network error'));
-    vi.stubGlobal('fetch', mockFetch);
-
-    const store = makeStore();
-    expect(await store.count()).toBe(0);
+    await expect(makeStore().count()).rejects.toThrow('ChromaDB count failed: 500');
+    await expect(makeStore().search([1, 0, 0], 5)).rejects.toThrow('ChromaDB count failed: 500');
   });
 });
 
@@ -358,7 +340,7 @@ describe('healthCheck', () => {
     expect(await store.healthCheck()).toBe(true);
 
     expect(mockFetch).toHaveBeenCalledWith(
-      `${BASE_URL}/api/v1/heartbeat`,
+      `${BASE_URL}/api/v2/heartbeat`,
       expect.objectContaining({ headers: expect.any(Object) })
     );
   });
@@ -397,7 +379,7 @@ describe('close', () => {
 
     const setupCalls = mockFetch.mock.calls.filter(
       ([url, init]: [string, RequestInit]) =>
-        url.endsWith('/api/v1/collections') && init?.method === 'POST'
+        url.endsWith('/default_database/collections') && init?.method === 'POST'
     );
     expect(setupCalls).toHaveLength(2); // once before close, once after
   });
@@ -411,7 +393,7 @@ describe('reconnect on transient failure', () => {
 
     mockFetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
       // Always answer ensureCollection
-      if (url.endsWith('/api/v1/collections') && init?.method === 'POST') {
+      if (url.endsWith('/default_database/collections') && init?.method === 'POST') {
         return Promise.resolve(mockResponse({ id: COLLECTION_ID }));
       }
       // Fail the first upsert, succeed the second
@@ -428,5 +410,40 @@ describe('reconnect on transient failure', () => {
     // Should not throw — withReconnect retries once
     await expect(store.insert('id-1', [1, 0, 0])).resolves.toBeUndefined();
     expect(callCount).toBe(2);
+  });
+});
+
+// ── a whole server ─────────────────────────────────────────────────
+
+describe('with a Chroma 1.x', () => {
+  let chroma: Awaited<ReturnType<typeof startChroma>>;
+  const open = (dimensions = 3) =>
+    new ChromaVectorStore({ url: chroma.url, collection: 'c', dimensions });
+
+  beforeEach(async () => {
+    vi.unstubAllGlobals();
+    chroma = await startChroma();
+  });
+  afterEach(() => chroma.close());
+
+  it('stores, finds, replaces and deletes', async () => {
+    const store = open();
+    expect(await store.healthCheck()).toBe(true);
+    await store.insert('memory:a', [1, 0, 0], { type: 'memory', personalityId: null });
+    await store.insert('memory:b', [0, 1, 0], { type: 'memory', personalityId: 'p1' });
+    expect(await store.search([1, 0, 0], 10, 0.5)).toEqual([
+      { id: 'memory:a', score: expect.closeTo(1, 5), metadata: { type: 'memory' } },
+    ]);
+
+    await store.insert('memory:a', [0, 0, 1]);
+    expect(await store.search([1, 0, 0], 10, 0.5)).toEqual([]);
+    expect(await store.delete('memory:a')).toBe(true);
+    expect(await open().count()).toBe(1);
+  });
+
+  it('leaves a collection of another width alone, and says what to do', async () => {
+    await open().insert('a', [1, 0, 0]);
+    await expect(open(4).count()).rejects.toThrow('brain.vector.chroma.collection');
+    expect(await open().count()).toBe(1);
   });
 });

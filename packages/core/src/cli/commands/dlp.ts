@@ -5,22 +5,33 @@
  */
 
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, apiCall, colorContext } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  extractFlag,
+  apiCall,
+  apiErrorMessage,
+  colorContext,
+  formatCount,
+} from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman dlp <subcommand> [options]
 
 Subcommands:
-  classifications          List content classifications
-  scan <file|->            Scan content for sensitive data
+  classifications          List classified content, newest first
+  scan <file|-> [--destination NAME]
+                           Check plain text against the policies for a destination
+                           (email, slack, webhook, api, ...; default: api).
+                           The server records the check as an egress event.
   policies                 List DLP policies
-  egress                   Show egress statistics
-  anomalies                Show detected anomalies
+  egress                   Show egress statistics of the last 24 hours
+  anomalies                Show egress anomalies of the last 7 days
   watermark <file|->       Detect watermark in content
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
@@ -80,21 +91,26 @@ async function runClassifications(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/security/dlp/classifications', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch classifications\n');
+  const res = await apiCall(baseUrl, '/api/v1/security/dlp/classifications?limit=100', {
+    token,
+  });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch classifications: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const classifications = (res.data as any)?.classifications ?? [];
+  const { records, total } = res.data as any;
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Content Classifications')} (${classifications.length})\n\n`);
-  for (const cl of classifications) {
-    const levelColor = cl.level === 'public' ? c.green : cl.level === 'internal' ? c.yellow : c.red;
-    ctx.stdout.write(`  ${levelColor(cl.level)}  ${cl.name ?? cl.id ?? ''}\n`);
+  ctx.stdout.write(
+    `\n  ${c.bold('Content Classifications')} (${formatCount(records.length, total)})\n\n`
+  );
+  for (const r of records) {
+    const level = r.classificationLevel;
+    const levelColor = level === 'public' ? c.green : level === 'internal' ? c.yellow : c.red;
+    ctx.stdout.write(`  ${levelColor(level)}  ${r.contentType}  ${r.contentId}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -109,7 +125,8 @@ async function runScan(
   jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
-  const fileArg = args[0];
+  const { value: destination = 'api', rest } = extractFlag(args, 'destination');
+  const fileArg = rest[0];
   let content: string;
 
   if (fileArg === '-') {
@@ -129,18 +146,23 @@ async function runScan(
       return 1;
     }
   } else {
-    ctx.stderr.write('Usage: secureyeoman dlp scan <file|->\n');
+    ctx.stderr.write('Usage: secureyeoman dlp scan <file|-> [--destination NAME]\n');
     return 1;
+  }
+
+  // The policies look for words and patterns, which a PDF or an office file hides from them.
+  if (content.includes('\uFFFD')) {
+    ctx.stderr.write('Warning: this is not plain text, so the check can miss what it contains.\n');
   }
 
   const res = await apiCall(baseUrl, '/api/v1/security/dlp/scan', {
     method: 'POST',
     token,
-    body: { content },
+    body: { content, destination },
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write(`Scan failed: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Scan failed: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -149,13 +171,15 @@ async function runScan(
     return 0;
   }
 
-  const result = (res.data as any)?.result;
+  const result = (res.data as any).scan;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('DLP Scan Result')}\n\n`);
-  ctx.stdout.write(`  Findings:  ${result?.findings ?? 0}\n`);
-  ctx.stdout.write(`  Blocked:   ${result?.blocked ? c.red('yes') : c.green('no')}\n`);
-  if (result?.detectedTypes?.length) {
-    ctx.stdout.write(`  Types:     ${result.detectedTypes.join(', ')}\n`);
+  ctx.stdout.write(`  Destination:  ${destination}\n`);
+  ctx.stdout.write(`  Level:        ${result.classificationLevel}\n`);
+  ctx.stdout.write(`  Blocked:      ${result.allowed ? c.green('no') : c.red('yes')}\n`);
+  if (result.policyName) ctx.stdout.write(`  Policy:       ${result.policyName}\n`);
+  for (const finding of result.findings) {
+    ctx.stdout.write(`  - ${finding.description}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -169,21 +193,21 @@ async function runPolicies(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/security/dlp/policies', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch DLP policies\n');
+  const res = await apiCall(baseUrl, '/api/v1/security/dlp/policies?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch DLP policies: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const policies = (res.data as any)?.policies ?? [];
+  const { policies, total } = res.data as any;
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('DLP Policies')} (${policies.length})\n\n`);
+  ctx.stdout.write(`\n  ${c.bold('DLP Policies')} (${formatCount(policies.length, total)})\n\n`);
   for (const p of policies) {
     const status = p.enabled ? c.green('enabled') : c.dim('disabled');
-    ctx.stdout.write(`  ${c.cyan(p.id ?? '')}  ${p.name ?? ''}  ${status}\n`);
+    ctx.stdout.write(`  ${c.cyan(p.id)}  ${p.name}  ${p.action}  ${status}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -198,20 +222,24 @@ async function runEgress(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/dlp/egress/stats', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch egress statistics\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch egress statistics: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const stats = (res.data as any)?.stats;
+  const stats = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Egress Statistics')}\n\n`);
-  ctx.stdout.write(`  Total Requests:  ${stats?.totalRequests ?? 0}\n`);
-  ctx.stdout.write(`  Blocked:         ${stats?.blocked ?? 0}\n`);
-  ctx.stdout.write(`  Allowed:         ${stats?.allowed ?? 0}\n`);
+  ctx.stdout.write(`  Total Events:  ${stats.totalEvents}\n`);
+  ctx.stdout.write(`  Blocked:       ${stats.byAction.blocked ?? 0}\n`);
+  ctx.stdout.write(`  Warned:        ${stats.byAction.warned ?? 0}\n`);
+  ctx.stdout.write(`  Allowed:       ${stats.byAction.allowed ?? 0}\n`);
+  for (const [destination, count] of Object.entries(stats.byDestination)) {
+    ctx.stdout.write(`  To ${destination}: ${count}\n`);
+  }
   ctx.stdout.write('\n');
   return 0;
 }
@@ -225,20 +253,20 @@ async function runAnomalies(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/dlp/egress/anomalies', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch anomalies\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch anomalies: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const anomalies = (res.data as any)?.anomalies ?? [];
+  const { anomalies } = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Detected Anomalies')} (${anomalies.length})\n\n`);
   for (const a of anomalies) {
-    const sevColor = a.severity === 'critical' ? c.red : a.severity === 'high' ? c.yellow : c.dim;
-    ctx.stdout.write(`  ${sevColor(`[${a.severity}]`)} ${a.type ?? ''}: ${a.description ?? ''}\n`);
+    const detail = a.type === 'volume_spike' ? `: ${a.volume} events, ${a.mean} on average` : '';
+    ctx.stdout.write(`  ${a.hour}  ${c.yellow(a.type)}${detail}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -280,11 +308,11 @@ async function runWatermark(
   const res = await apiCall(baseUrl, '/api/v1/security/dlp/watermark/detect', {
     method: 'POST',
     token,
-    body: { content },
+    body: { text: content },
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write(`Watermark detection failed: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Watermark detection failed: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -293,16 +321,10 @@ async function runWatermark(
     return 0;
   }
 
-  const result = (res.data as any)?.watermark;
+  const { detected } = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Watermark Detection')}\n\n`);
-  ctx.stdout.write(`  Detected:  ${result?.detected ? c.green('yes') : c.dim('no')}\n`);
-  if (result?.owner) {
-    ctx.stdout.write(`  Owner:     ${result.owner}\n`);
-  }
-  if (result?.timestamp) {
-    ctx.stdout.write(`  Timestamp: ${result.timestamp}\n`);
-  }
+  ctx.stdout.write(`  Detected:  ${detected ? c.green('yes') : c.dim('no')}\n`);
   ctx.stdout.write('\n');
   return 0;
 }

@@ -16,8 +16,8 @@ export const TaskMetricsSchema = z.object({
   // Counters
   total: z.number().int().nonnegative(),
   tasksToday: z.number().int().nonnegative().optional(),
-  byStatus: z.record(TaskStatusSchema, z.number().int().nonnegative()),
-  byType: z.record(TaskTypeSchema, z.number().int().nonnegative()),
+  byStatus: z.partialRecord(TaskStatusSchema, z.number().int().nonnegative()),
+  byType: z.partialRecord(TaskTypeSchema, z.number().int().nonnegative()),
 
   // Rates
   successRate: z.number().min(0).max(1),
@@ -92,8 +92,8 @@ export const SecurityMetricsSchema = z.object({
   injectionAttemptsTotal: z.number().int().nonnegative(),
 
   // Events by severity
-  eventsBySeverity: z.record(SeveritySchema, z.number().int().nonnegative()),
-  eventsByType: z.record(SecurityEventTypeSchema, z.number().int().nonnegative()),
+  eventsBySeverity: z.partialRecord(SeveritySchema, z.number().int().nonnegative()),
+  eventsByType: z.partialRecord(SecurityEventTypeSchema, z.number().int().nonnegative()),
 
   // Audit
   auditEntriesTotal: z.number().int().nonnegative(),

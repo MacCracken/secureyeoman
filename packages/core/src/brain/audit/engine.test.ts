@@ -102,9 +102,10 @@ function makeHealthMetrics(overrides: Partial<MemoryHealthMetrics> = {}): Memory
 
 function makeMocks() {
   const brainStorage = {
-    queryMemories: vi.fn().mockResolvedValue([]),
-    getMeta: vi.fn().mockResolvedValue('0.5'),
-    setMeta: vi.fn().mockResolvedValue(undefined),
+    getStats: vi.fn().mockResolvedValue({
+      memories: { total: 100, byType: { episodic: 80, semantic: 20 } },
+      knowledge: { total: 20 },
+    }),
   };
 
   const auditStorage = {
@@ -115,6 +116,9 @@ function makeMocks() {
         Promise.resolve(makeReport(updates))
       ),
     getHealthMetrics: vi.fn().mockResolvedValue(makeHealthMetrics()),
+    getMemoryFigures: vi
+      .fn()
+      .mockResolvedValue({ avgImportance: 0.6, oldestMemoryAge: 1000, expiringCount: 3 }),
   };
 
   const policy = {
@@ -132,10 +136,6 @@ function makeMocks() {
   };
 
   const brainManager = {
-    getStats: vi.fn().mockResolvedValue({
-      memories: { total: 100, byType: { episodic: 80, semantic: 20 } },
-      knowledge: { total: 20 },
-    }),
     runMaintenance: vi.fn().mockResolvedValue({ pruned: 2, decayed: 5, vectorSynced: 0 }),
   };
 
@@ -219,8 +219,8 @@ describe('MemoryAuditEngine', () => {
     const engine = makeEngine(mocks);
     await engine.runAudit('daily');
 
-    // brainManager.getStats called twice (pre + post)
-    expect(mocks.brainManager.getStats).toHaveBeenCalledTimes(2);
+    // brainStorage.getStats called twice (pre + post)
+    expect(mocks.brainStorage.getStats).toHaveBeenCalledTimes(2);
     // updateReport called with preSnapshot and postSnapshot
     const calls = mocks.auditStorage.updateReport.mock.calls;
     const preCall = calls.find(
@@ -233,18 +233,18 @@ describe('MemoryAuditEngine', () => {
     expect(postCall).toBeDefined();
   });
 
-  it('queries oldest memory for snapshot', async () => {
+  it('measures the memories of the personality for a snapshot', async () => {
     const engine = makeEngine(mocks);
-    await engine.runAudit('daily');
-    expect(mocks.brainStorage.queryMemories).toHaveBeenCalledWith(
-      expect.objectContaining({ limit: 1, sortDirection: 'asc' })
-    );
-  });
-
-  it('reads avg importance from meta cache', async () => {
-    const engine = makeEngine(mocks);
-    await engine.runAudit('daily');
-    expect(mocks.brainStorage.getMeta).toHaveBeenCalledWith('__avg_importance_cache');
+    await engine.runAudit('daily', 'soul-42');
+    expect(mocks.auditStorage.getMemoryFigures).toHaveBeenCalledWith('soul-42');
+    expect(mocks.auditStorage.updateReport).toHaveBeenCalledWith('report-1', {
+      preSnapshot: expect.objectContaining({
+        totalMemories: 100,
+        avgImportance: 0.6,
+        oldestMemoryAge: 1000,
+        expiringCount: 3,
+      }),
+    });
   });
 
   // ── Compression pass ───────────────────────────────────────
@@ -467,7 +467,7 @@ describe('MemoryAuditEngine', () => {
   it('emits audit_failed alert on error', async () => {
     mocks.auditStorage.createReport.mockResolvedValue(makeReport());
     // Force takeSnapshot to throw
-    mocks.brainManager.getStats.mockRejectedValue(new Error('snapshot fail'));
+    mocks.brainStorage.getStats.mockRejectedValue(new Error('snapshot fail'));
     const engine = makeEngine(mocks);
     await engine.runAudit('daily');
 
@@ -500,7 +500,7 @@ describe('MemoryAuditEngine', () => {
   });
 
   it('does not check health when totalMemories is 0', async () => {
-    mocks.brainManager.getStats.mockResolvedValue({
+    mocks.brainStorage.getStats.mockResolvedValue({
       memories: { total: 0, byType: {} },
       knowledge: { total: 0 },
     });
@@ -527,7 +527,7 @@ describe('MemoryAuditEngine', () => {
   // ── Error handling ─────────────────────────────────────────
 
   it('returns failed report when top-level error is thrown', async () => {
-    mocks.brainManager.getStats.mockRejectedValue(new Error('fatal failure'));
+    mocks.brainStorage.getStats.mockRejectedValue(new Error('fatal failure'));
     const engine = makeEngine(mocks);
     const report = await engine.runAudit('daily');
 
@@ -536,7 +536,7 @@ describe('MemoryAuditEngine', () => {
   });
 
   it('logs error when audit fails', async () => {
-    mocks.brainManager.getStats.mockRejectedValue(new Error('bad stats'));
+    mocks.brainStorage.getStats.mockRejectedValue(new Error('bad stats'));
     const engine = makeEngine(mocks);
     await engine.runAudit('daily');
 
@@ -547,7 +547,7 @@ describe('MemoryAuditEngine', () => {
   });
 
   it('handles non-Error thrown values', async () => {
-    mocks.brainManager.getStats.mockRejectedValue('string error');
+    mocks.brainStorage.getStats.mockRejectedValue('string error');
     const engine = makeEngine(mocks);
     const report = await engine.runAudit('daily');
 
@@ -575,7 +575,7 @@ describe('MemoryAuditEngine', () => {
     expect(mocks.brainManager.runMaintenance).toHaveBeenCalledTimes(1);
 
     // Pre+post snapshots (2 getStats calls)
-    expect(mocks.brainManager.getStats).toHaveBeenCalledTimes(2);
+    expect(mocks.brainStorage.getStats).toHaveBeenCalledTimes(2);
 
     // Report is completed
     expect(report.status).toBe('completed');

@@ -28,6 +28,54 @@ import {
 } from '../errors.js';
 import type { SecureLogger } from '../../logging/logger.js';
 
+/**
+ * API version sent with every Messages request.
+ *
+ * SDK 1.x defaults to `2026-10-21`, which rejects any request that carries
+ * `temperature`, on every model. Temperature is a user-facing setting here
+ * (model config, personality, per request), so stay on the version that
+ * accepts it until that setting is dropped for this provider.
+ */
+const ANTHROPIC_API_VERSION = '2023-06-01';
+
+/**
+ * Version and credentials for every request.
+ *
+ * SDK 1.x sends one credential, the key, as a bearer token. A gateway behind
+ * ANTHROPIC_BASE_URL reads the key from `X-Api-Key` and its own token, if it has
+ * one, from `Authorization`, so keep sending those.
+ */
+function anthropicHeaders(configuredKey: string | undefined): Record<string, string | null> {
+  const headers: Record<string, string | null> = { 'anthropic-version': ANTHROPIC_API_VERSION };
+  const apiKey = configuredKey ?? (process.env.ANTHROPIC_API_KEY?.trim() || undefined);
+  // Without a key the SDK looks for another credential, or reports that there is none.
+  if (apiKey !== undefined) {
+    const gatewayToken = process.env.ANTHROPIC_AUTH_TOKEN?.trim();
+    headers['X-Api-Key'] = apiKey;
+    headers.Authorization = gatewayToken ? `Bearer ${gatewayToken}` : null;
+  }
+  // The SDK adds the headers of this variable itself, but lets ours replace them.
+  const custom = new Set(
+    process.env.ANTHROPIC_CUSTOM_HEADERS?.split('\n').map((line) =>
+      line.split(':', 1)[0]?.trim().toLowerCase()
+    )
+  );
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !custom.has(name.toLowerCase()))
+  );
+}
+
+/** SDK 1.x types no longer list `temperature`; the API version above still takes it. */
+type WithTemperature<T> = T & { temperature?: number };
+
+/**
+ * Models that take `temperature` and a thinking budget: up to Opus 4.6, Sonnet 4.6
+ * and Haiku 4.5. Every later model answers 400 to both, so the old ones are listed
+ * and an id we do not know counts as a current model.
+ */
+const TAKES_TEMPERATURE_AND_BUDGET =
+  /^claude-(?:instant|2|3|(?:opus|sonnet|haiku)-4(?:-[0-6])?(?:-\d{8})?$)/;
+
 export interface AnthropicModelInfo {
   id: string;
   displayName: string;
@@ -42,6 +90,10 @@ export class AnthropicProvider extends BaseProvider {
     this.client = new Anthropic({
       apiKey: this.apiKey,
       timeout: this.modelConfig.requestTimeoutMs,
+      defaultHeaders: anthropicHeaders(this.apiKey),
+      // AIClient already traces each call. The SDK's own tracing would add a
+      // second span and send our trace ids to the API.
+      openTelemetry: false,
     });
   }
 
@@ -71,10 +123,19 @@ export class AnthropicProvider extends BaseProvider {
     }
   }
 
-  protected override resolveTemperature(request: AIRequest): number {
-    // Anthropic requires temperature === 1 when extended thinking is enabled
-    if (request.thinkingBudgetTokens) return 1;
-    return request.temperature ?? this.modelConfig.temperature;
+  /** The sampling and thinking parameters that the model accepts. */
+  private samplingAndThinking(
+    request: AIRequest,
+    model: string
+  ): { temperature?: number; thinking?: Anthropic.ThinkingConfigParam } {
+    const budget = request.thinkingBudgetTokens;
+    if (!TAKES_TEMPERATURE_AND_BUDGET.test(model)) {
+      // The model decides how much to think. Its thinking text is empty unless asked for.
+      return budget ? { thinking: { type: 'adaptive', display: 'summarized' } } : {};
+    }
+    // Anthropic requires temperature === 1 when a thinking budget is set
+    if (budget) return { temperature: 1, thinking: { type: 'enabled', budget_tokens: budget } };
+    return { temperature: this.resolveTemperature(request) };
   }
 
   protected async doChat(request: AIRequest): Promise<AIResponse> {
@@ -83,17 +144,14 @@ export class AnthropicProvider extends BaseProvider {
       const model = this.resolveModel(request);
       const cachedSystem = this.buildCachedSystem(system);
 
-      const params: Anthropic.MessageCreateParams = {
+      const params: WithTemperature<Anthropic.MessageCreateParamsNonStreaming> = {
         model,
         max_tokens: this.resolveMaxTokens(request),
-        temperature: this.resolveTemperature(request),
+        ...this.samplingAndThinking(request, model),
         messages,
         ...(cachedSystem ? { system: cachedSystem } : {}),
         ...(request.tools?.length ? { tools: this.mapToolsCached(request.tools) } : {}),
         ...(request.stopSequences?.length ? { stop_sequences: request.stopSequences } : {}),
-        ...(request.thinkingBudgetTokens
-          ? { thinking: { type: 'enabled' as const, budget_tokens: request.thinkingBudgetTokens } }
-          : {}),
       };
 
       const response = await this.client.messages.create(params);
@@ -109,18 +167,15 @@ export class AnthropicProvider extends BaseProvider {
     const model = this.resolveModel(request);
     const cachedSystem = this.buildCachedSystem(system);
 
-    const params: Anthropic.MessageCreateParams = {
+    const params: WithTemperature<Anthropic.MessageCreateParamsStreaming> = {
       model,
       max_tokens: this.resolveMaxTokens(request),
-      temperature: this.resolveTemperature(request),
+      ...this.samplingAndThinking(request, model),
       messages,
       stream: true,
       ...(cachedSystem ? { system: cachedSystem } : {}),
       ...(request.tools?.length ? { tools: this.mapToolsCached(request.tools) } : {}),
       ...(request.stopSequences?.length ? { stop_sequences: request.stopSequences } : {}),
-      ...(request.thinkingBudgetTokens
-        ? { thinking: { type: 'enabled' as const, budget_tokens: request.thinkingBudgetTokens } }
-        : {}),
     };
 
     try {
@@ -176,16 +231,16 @@ export class AnthropicProvider extends BaseProvider {
                   name: fb.name as string,
                   arguments: fb.input as Record<string, unknown>,
                 });
-              } else if (fb.type === 'thinking') {
-                const thinking = fb.thinking as string;
-                const signature = (fb.signature as string | undefined) ?? '';
-                doneThinkingBlocks.push({ thinking, signature });
+              } else {
+                const thinkingBlock = this.mapThinkingBlock(rawFinalBlock);
+                if (thinkingBlock) doneThinkingBlocks.push(thinkingBlock);
               }
             }
 
             yield {
               type: 'done',
               stopReason: this.mapStopReason(finalMessage.stop_reason),
+              ...this.refusalReason(finalMessage),
               usage,
               ...(doneToolCalls.length > 0 ? { toolCalls: doneToolCalls } : {}),
               ...(doneThinkingBlocks.length > 0 ? { thinkingBlocks: doneThinkingBlocks } : {}),
@@ -227,6 +282,7 @@ export class AnthropicProvider extends BaseProvider {
   } {
     let system: string | undefined;
     const mapped: Anthropic.MessageParam[] = [];
+    let results: Anthropic.ToolResultBlockParam[] | undefined;
 
     for (const msg of messages) {
       if (msg.role === 'system') {
@@ -235,30 +291,29 @@ export class AnthropicProvider extends BaseProvider {
       }
 
       if (msg.role === 'tool' && msg.toolResult) {
-        mapped.push({
-          role: 'user',
-          content: [
-            {
-              type: 'tool_result',
-              tool_use_id: msg.toolResult.toolCallId,
-              content: msg.toolResult.content,
-              is_error: msg.toolResult.isError,
-            },
-          ],
+        // One message for the results of calls made together: Claude learns from separate
+        // ones to stop making calls together
+        if (!results) {
+          results = [];
+          mapped.push({ role: 'user', content: results });
+        }
+        results.push({
+          type: 'tool_result',
+          tool_use_id: msg.toolResult.toolCallId,
+          content: msg.toolResult.content,
+          is_error: msg.toolResult.isError,
         });
         continue;
       }
+      results = undefined;
 
       if (msg.role === 'assistant' && (msg.toolCalls?.length || msg.thinkingBlocks?.length)) {
         // Anthropic requires thinking blocks BEFORE text and tool_use blocks
         const content: Anthropic.ContentBlock[] = [
-          ...(msg.thinkingBlocks ?? []).map(
-            (tb) =>
-              ({
-                type: 'thinking',
-                thinking: tb.thinking,
-                signature: tb.signature,
-              }) as unknown as Anthropic.ContentBlock
+          ...(msg.thinkingBlocks ?? []).map((tb): Anthropic.ContentBlock =>
+            tb.redactedData === undefined
+              ? { type: 'thinking', thinking: tb.thinking, signature: tb.signature }
+              : { type: 'redacted_thinking', data: tb.redactedData }
           ),
           ...(msg.content
             ? [{ type: 'text' as const, text: msg.content } as unknown as Anthropic.ContentBlock]
@@ -327,11 +382,12 @@ export class AnthropicProvider extends BaseProvider {
           name: block.name as string,
           arguments: block.input as Record<string, unknown>,
         });
-      } else if (block.type === 'thinking') {
-        const thinking = block.thinking as string;
-        const signature = (block.signature as string | undefined) ?? '';
-        thinkingText += thinking;
-        thinkingBlocks.push({ thinking, signature });
+      } else {
+        const thinkingBlock = this.mapThinkingBlock(rawBlock);
+        if (thinkingBlock) {
+          thinkingText += thinkingBlock.thinking;
+          thinkingBlocks.push(thinkingBlock);
+        }
       }
     }
 
@@ -341,6 +397,7 @@ export class AnthropicProvider extends BaseProvider {
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
       usage: this.mapUsage(response.usage),
       stopReason: this.mapStopReason(response.stop_reason),
+      ...this.refusalReason(response),
       model,
       provider: 'anthropic',
       ...(thinkingText ? { thinkingContent: thinkingText } : {}),
@@ -348,15 +405,31 @@ export class AnthropicProvider extends BaseProvider {
     };
   }
 
+  /** Redacted blocks too: a tool turn that comes back with only some of its blocks is a 400. */
+  private mapThinkingBlock(block: Anthropic.ContentBlock): ThinkingBlock | undefined {
+    if (block.type === 'thinking') {
+      return { thinking: block.thinking, signature: block.signature ?? '' };
+    }
+    if (block.type === 'redacted_thinking') {
+      return { thinking: '', signature: '', redactedData: block.data };
+    }
+    return undefined;
+  }
+
   private mapUsage(usage: Anthropic.Usage): TokenUsage {
     const usageRecord = usage as unknown as Record<string, unknown>;
     const cached = usageRecord.cache_read_input_tokens as number | undefined;
     const thinking = usageRecord.thinking_input_tokens as number | undefined;
+    // input_tokens is only what follows the last cache breakpoint. Our count is the whole
+    // prompt, cached tokens included: the price tier and the daily limit depend on it.
+    const cacheWriteTokens = usage.cache_creation_input_tokens ?? 0;
+    const inputTokens = usage.input_tokens + (cached ?? 0) + cacheWriteTokens;
     return {
-      inputTokens: usage.input_tokens,
+      inputTokens,
       outputTokens: usage.output_tokens,
       cachedTokens: cached ?? 0,
-      totalTokens: usage.input_tokens + usage.output_tokens,
+      ...(cacheWriteTokens > 0 && { cacheWriteTokens }),
+      totalTokens: inputTokens + usage.output_tokens,
       thinkingTokens: thinking ?? 0,
     };
   }
@@ -371,20 +444,24 @@ export class AnthropicProvider extends BaseProvider {
         return 'max_tokens';
       case 'stop_sequence':
         return 'stop_sequence';
+      case 'refusal':
+        return 'refusal';
       default:
         return 'end_turn';
     }
   }
 
+  /** Why the API declined, when it says so. The details can be missing on a refusal. */
+  private refusalReason(message: Anthropic.Message): { refusalReason?: string } {
+    const reason = message.stop_details?.explanation ?? message.stop_details?.category;
+    return reason ? { refusalReason: reason } : {};
+  }
+
   private mapError(error: unknown): Error {
     if (error instanceof Anthropic.APIError) {
       if (error.status === 429) {
-        const retryAfter = (error.headers as Record<string, string> | undefined)?.['retry-after'];
-        return new RateLimitError(
-          'anthropic',
-          retryAfter ? parseInt(retryAfter, 10) : undefined,
-          error
-        );
+        const seconds = parseInt(error.headers?.get('retry-after') ?? '', 10);
+        return new RateLimitError('anthropic', Number.isNaN(seconds) ? undefined : seconds, error);
       }
       if (error.status === 401) {
         return new AuthenticationError('anthropic', error);

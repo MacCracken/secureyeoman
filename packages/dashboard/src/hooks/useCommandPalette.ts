@@ -1,5 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import { matchesShortcut } from './useKeybindings';
 
 export interface CommandItem {
   id: string;
@@ -11,7 +12,7 @@ export interface CommandItem {
   action: () => void;
 }
 
-export function useCommandPalette(commands: CommandItem[]) {
+export function useCommandPalette(commands: CommandItem[], shortcut = 'Ctrl+K') {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -58,10 +59,10 @@ export function useCommandPalette(commands: CommandItem[]) {
     [filtered, selectedIndex, close]
   );
 
-  // Global Cmd/Ctrl+K listener
+  // Global listener for the shortcut
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      if (matchesShortcut(e, shortcut)) {
         e.preventDefault();
         toggle();
       }
@@ -70,7 +71,7 @@ export function useCommandPalette(commands: CommandItem[]) {
     return () => {
       window.removeEventListener('keydown', handler);
     };
-  }, [toggle]);
+  }, [toggle, shortcut]);
 
   return {
     open,

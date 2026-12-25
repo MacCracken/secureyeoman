@@ -6,7 +6,7 @@
  */
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { getAccessToken } from '../api/client';
+import { authorizedFetch } from '../api/client';
 
 interface TeeHardware {
   sgxAvailable: boolean;
@@ -31,12 +31,10 @@ interface ProvidersResponse {
 }
 
 async function fetchApi<T>(path: string, opts?: RequestInit): Promise<T> {
-  const token = getAccessToken();
-  const res = await fetch(path, {
+  const res = await authorizedFetch(path, {
     ...opts,
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...opts?.headers,
     },
   });

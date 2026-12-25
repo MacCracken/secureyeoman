@@ -135,7 +135,7 @@ describe('jenkins-tools', () => {
       const { globalToolRegistry } = await import('./tool-utils.js');
       const result = await globalToolRegistry.get('jenkins_list_jobs')!({});
       expect(result.isError).toBe(true);
-      expect((result.content[0] as { text: string }).text).toContain('exposeJenkins=true');
+      expect((result.content[0] as { text: string }).text).toContain('MCP_EXPOSE_JENKINS=true');
     });
   });
 

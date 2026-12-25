@@ -47,6 +47,18 @@ describe('SoulStorage', () => {
   });
 
   describe('personalities', () => {
+    it('changes the picture with an update, with and without a version', async () => {
+      const picture = 'data:image/webp;base64,AAAA';
+      const { id, version } = await storage.createPersonality(TEST_PERSONALITY);
+
+      expect((await storage.updatePersonality(id, { avatarUrl: picture })).avatarUrl).toBe(picture);
+      // An update that does not name the picture keeps it
+      expect((await storage.updatePersonality(id, { name: 'Renamed' })).avatarUrl).toBe(picture);
+
+      const withVersion = { avatarUrl: null, version: version + 2 };
+      expect((await storage.updatePersonality(id, withVersion)).avatarUrl).toBeNull();
+    });
+
     it('should create and retrieve a personality', async () => {
       const p = await storage.createPersonality(TEST_PERSONALITY);
       expect(p.id).toBeDefined();

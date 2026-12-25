@@ -18,6 +18,7 @@ vi.mock('./chunker.js', () => ({ chunk: mockChunk }));
 
 // ── Imports ───────────────────────────────────────────────────────────────────
 
+import { PDFDocument } from 'pdf-lib';
 import { DocumentManager, type DocumentManagerDeps } from './document-manager.js';
 import type { KbDocument, ProvenanceScores } from './types.js';
 
@@ -178,16 +179,24 @@ describe('DocumentManager', () => {
       expect(deps.brainManager.learn).toHaveBeenCalled();
     });
 
-    it('handles pdf format via dynamic import', async () => {
-      // Mock pdf-parse module
-      vi.doMock('pdf-parse', () => ({
-        default: vi.fn().mockResolvedValue({ text: 'PDF content here' }),
-      }));
-
-      const buf = Buffer.from('fake-pdf-data');
+    it('extracts the text of a pdf', async () => {
+      const pdf = await PDFDocument.create();
+      pdf.addPage().drawText('PDF content here');
+      const buf = Buffer.from(await pdf.save());
       await dm.ingestBuffer(buf, 'doc.pdf', 'pdf', null, 'private');
 
+      expect(mockChunk.mock.lastCall?.[0]).toContain('PDF content here');
       expect(deps.brainManager.learn).toHaveBeenCalled();
+    });
+
+    it('marks a pdf that cannot be read as failed', async () => {
+      await dm.ingestBuffer(Buffer.from('fake-pdf-data'), 'doc.pdf', 'pdf', null, 'private');
+
+      expect(deps.brainManager.learn).not.toHaveBeenCalled();
+      expect(deps.storage.updateDocument).toHaveBeenLastCalledWith(
+        'doc-1',
+        expect.objectContaining({ status: 'error' })
+      );
     });
 
     it('falls back to utf-8 for unknown format', async () => {

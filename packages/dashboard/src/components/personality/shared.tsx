@@ -2,6 +2,7 @@
 /* eslint-disable react-hooks/refs */
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { Bot, ChevronDown, ChevronRight, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { ErrorNote } from '../common/ErrorNote';
 import type { Personality } from '../../types';
 
 export const LOCAL_MCP_NAME = 'YEOMAN MCP';
@@ -18,7 +19,8 @@ export const API_BASE = '/api/v1';
 
 /**
  * Resolve an avatarUrl to an absolute src string.
- * - Static public assets (e.g. '/avatars/friday.png') are used as-is.
+ * - Static public assets (e.g. '/avatars/friday.png') and uploaded pictures
+ *   (stored as data URLs) are used as-is.
  * - API-relative paths get the API_BASE prefix + cache-buster appended.
  * - null/undefined → null (show Bot icon fallback).
  */
@@ -27,9 +29,21 @@ export function resolveAvatarSrc(
   updatedAt?: number
 ): string | null {
   if (!avatarUrl) return null;
-  if (avatarUrl.startsWith('/avatars/')) return avatarUrl;
+  if (avatarUrl.startsWith('/avatars/') || avatarUrl.startsWith('data:')) return avatarUrl;
   const bust = updatedAt ? `?v=${updatedAt}` : '';
   return `${API_BASE}${avatarUrl}${bust}`;
+}
+
+/** The first failure among these requests, in the server's words. */
+export function FailureNote({ errors }: { errors: (Error | null | undefined)[] }) {
+  return <ErrorNote error={errors.find(Boolean)} />;
+}
+
+/** Why the latest of these changes failed: a later one that went well makes an old failure moot. */
+export function lastError(
+  ...changes: { error: Error | null; submittedAt: number }[]
+): Error | null {
+  return changes.reduce((a, b) => (b.submittedAt >= a.submittedAt ? b : a)).error;
 }
 
 /** Full-screen lightbox with zoom + pan for a personality avatar image. */
@@ -331,9 +345,15 @@ export function AvatarCropModal({
     ctx.arc(EXPORT_SIZE / 2, EXPORT_SIZE / 2, EXPORT_SIZE / 2, 0, Math.PI * 2);
     ctx.clip();
     ctx.drawImage(img, cx - r, cy - r, r * 2, r * 2, 0, 0, EXPORT_SIZE, EXPORT_SIZE);
-    canvas.toBlob((blob) => {
-      if (blob) onConfirm(blob);
-    }, 'image/png');
+    // WebP keeps the transparency and a tenth of the bytes of a PNG; the
+    // picture is part of every personality answer.
+    canvas.toBlob(
+      (blob) => {
+        if (blob) onConfirm(blob);
+      },
+      'image/webp',
+      0.85
+    );
   };
 
   const imgW = naturalSize.w ? naturalSize.w * scale : 0;
@@ -514,8 +534,10 @@ export function AvatarUpload({
   // SVG is vector — upload directly (canvas can't rasterise cross-origin SVGs reliably).
   const RASTER_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
   const ACCEPTED_TYPES = [...RASTER_TYPES, 'image/svg+xml'];
-  // Pre-crop size limit is generous; the exported 512×512 PNG will always be under 2 MB.
+  // Generous, because the picture is cropped to 512×512 before it is sent.
   const MAX_PRE_CROP = 10 * 1024 * 1024;
+  // An SVG is stored as it is, inside the personality.
+  const MAX_SVG = 256 * 1024;
 
   function handleFileSelect(file: File) {
     setError(null);
@@ -529,6 +551,8 @@ export function AvatarUpload({
     }
     if (RASTER_TYPES.includes(file.type)) {
       setCropFile(file); // open crop modal
+    } else if (file.size > MAX_SVG) {
+      setError('File too large (max 256 KB for SVG).');
     } else {
       void handleDirectUpload(file); // SVG: upload as-is
     }
@@ -550,7 +574,8 @@ export function AvatarUpload({
 
   async function handleCropConfirm(blob: Blob) {
     setCropFile(null);
-    await handleDirectUpload(new File([blob], 'avatar.png', { type: 'image/png' }));
+    // A browser without a WebP encoder answers with a PNG.
+    await handleDirectUpload(new File([blob], 'avatar', { type: blob.type }));
   }
 
   async function handleRemove() {
@@ -636,9 +661,13 @@ export function AvatarUpload({
               Remove
             </button>
           )}
-          {error && <p className="text-xs text-destructive">{error}</p>}
+          {error && (
+            <p role="alert" className="text-xs text-destructive">
+              {error}
+            </p>
+          )}
           <p className="text-[10px] text-muted-foreground">
-            JPEG · PNG · WebP · GIF · SVG · max 10 MB
+            JPEG · PNG · WebP · GIF, max 10 MB · SVG, max 256 KB
           </p>
         </div>
       </div>

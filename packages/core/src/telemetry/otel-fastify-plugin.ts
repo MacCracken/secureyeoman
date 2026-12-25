@@ -11,10 +11,10 @@
 
 import type { FastifyInstance } from 'fastify';
 import { getTracer } from './otel.js';
-import { SpanStatusCode, SpanKind } from '@opentelemetry/api';
+import { SpanStatusCode, SpanKind, isValidTraceId } from '@opentelemetry/api';
 
 export async function otelFastifyPlugin(app: FastifyInstance): Promise<void> {
-  app.addHook('onRequest', async (request, _reply) => {
+  app.addHook('onRequest', async (request, reply) => {
     const tracer = getTracer('http');
     const spanName = `${request.method} ${request.routeOptions?.url ?? request.url.split('?')[0]}`;
 
@@ -22,7 +22,8 @@ export async function otelFastifyPlugin(app: FastifyInstance): Promise<void> {
       kind: SpanKind.SERVER,
       attributes: {
         'http.method': request.method,
-        'http.target': request.url,
+        // Without the query, which can hold a token or the code of a login
+        'http.target': request.url.split('?')[0],
         'http.route': request.routeOptions?.url ?? request.url.split('?')[0],
         'http.host': request.hostname,
       },
@@ -30,6 +31,10 @@ export async function otelFastifyPlugin(app: FastifyInstance): Promise<void> {
 
     // Store span reference for cleanup in onResponse / onError hooks
     (request as any)._otelSpan = span;
+
+    // Here, because the headers are gone by the time of onResponse
+    const { traceId } = span.spanContext();
+    if (isValidTraceId(traceId)) void reply.header('X-Trace-Id', traceId);
   });
 
   app.addHook('onResponse', async (request, reply) => {
@@ -43,11 +48,6 @@ export async function otelFastifyPlugin(app: FastifyInstance): Promise<void> {
       span.setStatus({ code: SpanStatusCode.OK });
     }
 
-    const traceId = span.spanContext().traceId;
-    if (traceId && traceId !== '00000000000000000000000000000000') {
-      void reply.header('X-Trace-Id', traceId);
-    }
-
     span.end();
   });
 
@@ -59,3 +59,6 @@ export async function otelFastifyPlugin(app: FastifyInstance): Promise<void> {
     span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
   });
 }
+
+// Fastify keeps the hooks of a plugin to the routes inside it, unless the plugin says otherwise.
+Object.assign(otelFastifyPlugin, { [Symbol.for('skip-override')]: true });

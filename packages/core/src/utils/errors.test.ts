@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { toErrorMessage, httpStatusName, sendError } from './errors.js';
+import { errorToString, toErrorMessage, httpStatusName, sendError } from './errors.js';
 
 describe('toErrorMessage', () => {
   it('returns message from Error instance', () => {
@@ -11,6 +11,21 @@ describe('toErrorMessage', () => {
     expect(toErrorMessage(42)).toBe('Unknown error');
     expect(toErrorMessage(null)).toBe('Unknown error');
     expect(toErrorMessage(undefined)).toBe('Unknown error');
+  });
+});
+
+describe('a connection that every address refused', () => {
+  it('has the reason of each address as its message', () => {
+    const refused = new AggregateError([
+      new Error('connect ECONNREFUSED ::1:5432'),
+      new Error('connect ECONNREFUSED 127.0.0.1:5432'),
+    ]);
+    const reasons = 'connect ECONNREFUSED ::1:5432; connect ECONNREFUSED 127.0.0.1:5432';
+    expect(toErrorMessage(refused)).toBe(reasons);
+    expect(errorToString(refused)).toBe(reasons);
+    expect(errorToString(new AggregateError([], 'All providers failed'))).toBe(
+      'All providers failed'
+    );
   });
 });
 

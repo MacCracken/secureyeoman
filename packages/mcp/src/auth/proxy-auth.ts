@@ -16,14 +16,24 @@ export interface AuthResult {
   userId?: string;
   role?: string;
   permissions?: string[];
+  /** Core did not say: it is down, limits this service, or refuses its key. */
+  unanswered?: true;
 }
 
 /** The permission tool execution requires. */
 export const TOOL_EXECUTE_PERMISSION = { resource: 'mcp', action: 'execute' } as const;
 
-/** Whether a verification result permits running tools. */
-export function canExecuteTools(result: AuthResult): boolean {
-  return result.valid && result.authorized === true;
+/** Why the principal may not run tools, for the answer to it; undefined when it may. */
+export function toolRefusal(result: AuthResult): { status: number; error: string } | undefined {
+  // Not a 401: it would make the caller throw away a good token.
+  if (result.unanswered) {
+    return { status: 503, error: 'The token could not be checked with core. Try again later' };
+  }
+  if (!result.valid) return { status: 401, error: 'Invalid or expired token' };
+  if (result.authorized !== true) {
+    return { status: 403, error: 'Running MCP tools requires the mcp:execute permission' };
+  }
+  return undefined;
 }
 
 export class ProxyAuth {
@@ -67,8 +77,11 @@ export class ProxyAuth {
       }
 
       return result;
-    } catch {
-      return { valid: false };
+    } catch (err) {
+      // To stderr: with the stdio transport, stdout carries the protocol.
+      const reason = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[secureyeoman-mcp] A token could not be checked: ${reason}\n`);
+      return { valid: false, unanswered: true };
     }
   }
 

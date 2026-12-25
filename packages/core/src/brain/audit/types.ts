@@ -39,6 +39,7 @@ export interface AuditReportRow {
 /** Row type for brain.memory_archive table. */
 export interface MemoryArchiveRow {
   id: string;
+  personality_id: string | null;
   original_memory_id: string;
   original_content: string;
   original_importance: number;
@@ -59,6 +60,8 @@ export interface CreateAuditReportOpts {
 /** Options for archiving a memory. */
 export interface ArchiveMemoryOpts {
   originalMemoryId: string;
+  /** Whose memory it was; null for one that all personalities share. */
+  personalityId: string | null;
   originalContent: string;
   originalImportance: number;
   originalContext?: Record<string, unknown>;

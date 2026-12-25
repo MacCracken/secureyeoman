@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react';
-import Editor from '@monaco-editor/react';
+import { CodeEditor } from '../../editor/CodeEditor';
 import { useTheme } from '../../../hooks/useTheme';
 import { FolderOpen } from 'lucide-react';
 
@@ -35,7 +35,6 @@ interface Props {
 
 export function EditorWidget({ filePath: initialPath, onConfigChange }: Props) {
   const [filePath, setFilePath] = useState(initialPath ?? '');
-  const [content, setContent] = useState('');
   const [isDirty, setIsDirty] = useState(false);
   const { theme } = useTheme();
 
@@ -62,13 +61,11 @@ export function EditorWidget({ filePath: initialPath, onConfigChange }: Props) {
         {isDirty && <span className="text-yellow-500 text-[10px]">●</span>}
       </div>
       <div className="flex-1">
-        <Editor
+        <CodeEditor
           height="100%"
           language={detectLang(filePath)}
-          value={content}
           theme={theme === 'dark' ? 'vs-dark' : 'light'}
-          onChange={(v) => {
-            setContent(v ?? '');
+          onChange={() => {
             setIsDirty(true);
           }}
           options={{

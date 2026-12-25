@@ -15,6 +15,7 @@ import {
   fetchForgePipelines,
 } from '../api/client';
 import type { ForgeConnection, ForgeRepo, ForgePullRequest, ForgePipeline } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 const PROVIDER_LABELS: Record<string, string> = {
   delta: 'Delta',
@@ -64,11 +65,12 @@ export function ForgePanel() {
   });
 
   const removeMut = useMutation({
-    mutationFn: removeForgeConnection,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['forgeConnections'] });
-      if (selectedForge) setSelectedForge(null);
+    mutationFn: (key: string) => removeForgeConnection(key),
+    onSuccess: (_, key) => {
+      if (selectedForge === key) setSelectedForge(null);
     },
+    // Also after a failure: a 404 means that someone else has removed it
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: ['forgeConnections'] }),
   });
 
   const reposQuery = useQuery({
@@ -154,12 +156,18 @@ export function ForgePanel() {
           >
             {addMut.isPending ? 'Adding...' : 'Add Connection'}
           </button>
-          {addMut.error && <p className="text-xs text-red-500">{addMut.error.message}</p>}
+          <ErrorNote error={addMut.error} className="text-xs" />
         </div>
       )}
 
       {/* Connection cards */}
-      {connections.length === 0 && !showAddForm && (
+      <ErrorNote
+        prefix="Could not load the forges"
+        error={connectionsQuery.error}
+        className="text-xs"
+      />
+      <ErrorNote prefix="Could not remove the forge" error={removeMut.error} className="text-xs" />
+      {connectionsQuery.data?.length === 0 && !showAddForm && (
         <p className="text-xs text-muted-foreground">No forge connections configured</p>
       )}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -202,7 +210,7 @@ export function ForgePanel() {
           {reposQuery.isLoading && (
             <p className="text-xs text-muted-foreground">Loading repos...</p>
           )}
-          {reposQuery.error && <p className="text-xs text-red-500">{reposQuery.error.message}</p>}
+          <ErrorNote error={reposQuery.error} className="text-xs" />
           {reposQuery.data?.length === 0 && (
             <p className="text-xs text-muted-foreground">No repositories found</p>
           )}
@@ -296,7 +304,7 @@ function PullsList({
   error: Error | null;
 }) {
   if (isLoading) return <p className="text-xs text-muted-foreground">Loading PRs...</p>;
-  if (error) return <p className="text-xs text-red-500">{error.message}</p>;
+  if (error) return <ErrorNote error={error} className="text-xs" />;
   if (!pulls || pulls.length === 0)
     return <p className="text-xs text-muted-foreground">No pull requests</p>;
 
@@ -335,7 +343,7 @@ function PipelinesList({
   error: Error | null;
 }) {
   if (isLoading) return <p className="text-xs text-muted-foreground">Loading pipelines...</p>;
-  if (error) return <p className="text-xs text-red-500">{error.message}</p>;
+  if (error) return <ErrorNote error={error} className="text-xs" />;
   if (!pipelines || pipelines.length === 0)
     return <p className="text-xs text-muted-foreground">No pipelines</p>;
 
@@ -354,7 +362,7 @@ function PipelinesList({
             <span className="text-muted-foreground/60">{pl.status}</span>
           </div>
           <p className="text-muted-foreground mt-0.5">
-            {pl.ref} @ {pl.sha.slice(0, 7)}
+            {[pl.ref, pl.sha?.slice(0, 7)].filter(Boolean).join(' @ ')}
           </p>
         </div>
       ))}

@@ -14,10 +14,6 @@ const mockManager: Partial<ResponsibleAiManager> = {
   computeShapExplanation: vi.fn(),
   getShapExplanation: vi.fn(),
   listShapExplanations: vi.fn(),
-  queryProvenance: vi.fn(),
-  getProvenanceSummary: vi.fn(),
-  findUserProvenance: vi.fn(),
-  redactUserData: vi.fn(),
   generateModelCard: vi.fn(),
   getModelCard: vi.fn(),
   getModelCardByPersonality: vi.fn(),
@@ -125,54 +121,16 @@ describe('Responsible AI Routes', () => {
 
   // ── Provenance ──────────────────────────────────────────────
 
-  it('GET /provenance returns entries', async () => {
-    (mockManager.queryProvenance as any).mockResolvedValue([{ id: 'p-1' }]);
+  it.each([
+    ['GET', '?datasetId=ds-1'],
+    ['GET', '/summary/ds-1'],
+    ['GET', '/user/user-1'],
+    ['POST', '/redact/user-1'],
+  ] as const)('%s /provenance%s says that provenance is not recorded', async (method, path) => {
+    const res = await app.inject({ method, url: `/api/v1/responsible-ai/provenance${path}` });
 
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/responsible-ai/provenance?datasetId=ds-1',
-    });
-
-    expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.payload).items).toHaveLength(1);
-  });
-
-  it('GET /provenance/summary/:datasetId returns summary', async () => {
-    (mockManager.getProvenanceSummary as any).mockResolvedValue({
-      datasetId: 'ds-1',
-      totalEntries: 100,
-    });
-
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/responsible-ai/provenance/summary/ds-1',
-    });
-
-    expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.payload).totalEntries).toBe(100);
-  });
-
-  it('GET /provenance/user/:userId returns user entries', async () => {
-    (mockManager.findUserProvenance as any).mockResolvedValue([{ id: 'p-1', userId: 'user-1' }]);
-
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/responsible-ai/provenance/user/user-1',
-    });
-
-    expect(res.statusCode).toBe(200);
-  });
-
-  it('POST /provenance/redact/:userId redacts data', async () => {
-    (mockManager.redactUserData as any).mockResolvedValue(5);
-
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/responsible-ai/provenance/redact/user-1',
-    });
-
-    expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.payload).redacted).toBe(5);
+    expect(res.statusCode).toBe(501);
+    expect(JSON.parse(res.payload).message).toContain('does not record');
   });
 
   // ── Model Cards ─────────────────────────────────────────────

@@ -58,16 +58,13 @@ describe('config-resources', () => {
       expect(parsed.appName).toBe('secureyeoman');
     });
 
-    it('returns error message when config API fails', async () => {
+    it('fails with the reason when config API fails', async () => {
       const client = mockClient({
         get: vi.fn().mockRejectedValue(new Error('Not found')),
       });
       const handlers = captureResourceHandlers(client);
 
-      const result = await handlers['config-current']();
-
-      const parsed = JSON.parse(result.contents[0].text);
-      expect(parsed.error).toBe('Config unavailable');
+      await expect(handlers['config-current']()).rejects.toThrow('Not found');
     });
   });
 });

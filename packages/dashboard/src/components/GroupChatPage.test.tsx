@@ -7,18 +7,17 @@ import { GroupChatPage } from './GroupChatPage';
 
 // ── Mock API client ──────────────────────────────────────────────
 vi.mock('../api/client', () => ({
+  fetchAvailablePlatforms: vi.fn(),
   fetchGroupChatChannels: vi.fn(),
+  fetchGroupChatDrafts: vi.fn(),
   fetchGroupChatMessages: vi.fn(),
   sendGroupChatMessage: vi.fn(),
-  fetchPersonalities: vi.fn(),
 }));
 
 import * as api from '../api/client';
 
 const mockFetchChannels = vi.mocked(api.fetchGroupChatChannels);
 const mockFetchMessages = vi.mocked(api.fetchGroupChatMessages);
-const mockSendMessage = vi.mocked(api.sendGroupChatMessage);
-const mockFetchPersonalities = vi.mocked(api.fetchPersonalities);
 
 // ── Helpers ──────────────────────────────────────────────────────
 
@@ -71,8 +70,9 @@ const MOCK_MESSAGE: api.GroupChatMessage = {
 describe('GroupChatPage', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(api.fetchAvailablePlatforms).mockResolvedValue({ platforms: ['github', 'gmail'] });
+    vi.mocked(api.fetchGroupChatDrafts).mockResolvedValue({ drafts: [], total: 0 });
     window.HTMLElement.prototype.scrollIntoView = vi.fn();
-    mockFetchPersonalities.mockResolvedValue({ personalities: [] } as never);
   });
 
   it('shows empty state when no channels', async () => {
@@ -83,6 +83,20 @@ describe('GroupChatPage', () => {
     await waitFor(() => {
       expect(screen.getByText(/No active conversations/i)).toBeTruthy();
     });
+  });
+
+  it('does not show failed requests as no conversations and no messages', async () => {
+    mockFetchChannels.mockRejectedValueOnce(new Error('Database not available'));
+    renderPage();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(screen.queryByText(/No active conversations/i)).not.toBeInTheDocument();
+
+    mockFetchChannels.mockResolvedValue({ channels: [MOCK_CHANNEL], total: 1 });
+    mockFetchMessages.mockRejectedValue(new Error('Integration not found: int-1'));
+    await userEvent.click(screen.getByLabelText('Refresh channels'));
+    await userEvent.click(await screen.findByText('Slack Workspace'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Integration not found: int-1');
+    expect(screen.queryByText('No messages yet.')).not.toBeInTheDocument();
   });
 
   it('renders channel list', async () => {
@@ -135,29 +149,15 @@ describe('GroupChatPage', () => {
     });
   });
 
-  it('sends a message', async () => {
+  it('offers no reply to a platform that this server cannot send to', async () => {
     mockFetchChannels.mockResolvedValue({ channels: [MOCK_CHANNEL], total: 1 });
-    mockFetchMessages.mockResolvedValue({ messages: [], total: 0 });
-    mockSendMessage.mockResolvedValue({
-      success: true,
-      integrationId: 'int-1',
-      chatId: 'chat-abc',
-      text: 'Hi!',
-    });
-
+    mockFetchMessages.mockResolvedValue({ messages: [MOCK_MESSAGE], total: 1 });
     renderPage();
-
-    await waitFor(() => screen.getByText('Slack Workspace'));
-    await userEvent.click(screen.getByText('Slack Workspace'));
-
-    await waitFor(() => screen.getByPlaceholderText(/Type a reply/i));
-
-    await userEvent.type(screen.getByPlaceholderText(/Type a reply/i), 'Hi!');
-    await userEvent.click(screen.getByText('Send'));
-
-    await waitFor(() => {
-      expect(mockSendMessage).toHaveBeenCalledWith('int-1', 'chat-abc', 'Hi!');
-    });
+    await userEvent.click(await screen.findByText('Slack Workspace'));
+    expect(await screen.findByText('Hello there!')).toBeInTheDocument();
+    expect(await screen.findByText(/cannot send messages to slack yet/)).toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByText('Send')).not.toBeInTheDocument();
   });
 
   it('shows prompt to select a channel', async () => {
@@ -268,39 +268,6 @@ describe('GroupChatPage', () => {
     expect(screen.getByText('Telegram Group')).toBeInTheDocument();
   });
 
-  it('disables send button when reply is empty', async () => {
-    mockFetchChannels.mockResolvedValue({ channels: [MOCK_CHANNEL], total: 1 });
-    mockFetchMessages.mockResolvedValue({ messages: [], total: 0 });
-
-    renderPage();
-    await waitFor(() => screen.getByText('Slack Workspace'));
-    await userEvent.click(screen.getByText('Slack Workspace'));
-
-    await waitFor(() => screen.getByText('Send'));
-
-    const sendBtn = screen.getByText('Send').closest('button')!;
-    expect(sendBtn).toBeDisabled();
-  });
-
-  it('shows error when message send fails', async () => {
-    mockFetchChannels.mockResolvedValue({ channels: [MOCK_CHANNEL], total: 1 });
-    mockFetchMessages.mockResolvedValue({ messages: [], total: 0 });
-    mockSendMessage.mockRejectedValue(new Error('Network error'));
-
-    renderPage();
-    await waitFor(() => screen.getByText('Slack Workspace'));
-    await userEvent.click(screen.getByText('Slack Workspace'));
-
-    await waitFor(() => screen.getByPlaceholderText(/Type a reply/i));
-
-    await userEvent.type(screen.getByPlaceholderText(/Type a reply/i), 'Msg');
-    await userEvent.click(screen.getByText('Send'));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Failed to send/)).toBeInTheDocument();
-    });
-  });
-
   it('shows message count in the header when a channel is selected', async () => {
     mockFetchChannels.mockResolvedValue({ channels: [MOCK_CHANNEL], total: 1 });
     mockFetchMessages.mockResolvedValue({ messages: [], total: 0 });
@@ -314,22 +281,6 @@ describe('GroupChatPage', () => {
     });
   });
 
-  it('shows personality info in reply box when personalities exist', async () => {
-    mockFetchChannels.mockResolvedValue({ channels: [MOCK_CHANNEL], total: 1 });
-    mockFetchMessages.mockResolvedValue({ messages: [], total: 0 });
-    mockFetchPersonalities.mockResolvedValue({
-      personalities: [{ id: 'p-1', name: 'Friday', isDefault: true } as never],
-    } as never);
-
-    renderPage();
-    await waitFor(() => screen.getByText('Slack Workspace'));
-    await userEvent.click(screen.getByText('Slack Workspace'));
-
-    await waitFor(() => {
-      expect(screen.getByText(/Replying as:/)).toBeInTheDocument();
-    });
-  });
-
   it('shows empty conversations help text', async () => {
     mockFetchChannels.mockResolvedValue({ channels: [], total: 0 });
 
@@ -338,6 +289,6 @@ describe('GroupChatPage', () => {
     await waitFor(() => {
       expect(screen.getByText(/No active conversations/)).toBeInTheDocument();
     });
-    expect(screen.getByText(/Group Chat shows real-time conversations/)).toBeInTheDocument();
+    expect(screen.getByText(/once a message was received or sent/)).toBeInTheDocument();
   });
 });

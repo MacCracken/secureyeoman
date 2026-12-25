@@ -4,7 +4,6 @@ import type {
   _CohortAnalysis,
   _FairnessReport,
   _ShapExplanation,
-  ProvenanceEntry,
   ModelCard,
 } from '@secureyeoman/shared';
 
@@ -35,13 +34,19 @@ const mockLogger = {
 
 describe('ResponsibleAiManager', () => {
   let manager: ResponsibleAiManager;
+  const judge = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
     uuidCounter = 0;
+    // Scores by the length of the prompt, so that each masked token counts
+    judge.mockImplementation(async ({ messages }) => ({
+      content: String(messages[0].content.length / 1000),
+    }));
     manager = new ResponsibleAiManager({
       pool: mockPool,
       logger: mockLogger,
+      aiClient: { chat: judge } as any,
     });
   });
 
@@ -306,84 +311,6 @@ describe('ResponsibleAiManager', () => {
     });
   });
 
-  // ── Data Provenance ─────────────────────────────────────────
-
-  describe('data provenance', () => {
-    it('records provenance entries in batch', async () => {
-      mockQuery.mockResolvedValue({ rows: [], rowCount: 2 });
-
-      const entries: ProvenanceEntry[] = [
-        {
-          id: 'prov-1',
-          datasetId: 'ds-1',
-          conversationId: 'conv-1',
-          userId: 'user-1',
-          status: 'included',
-          sourceType: 'conversation',
-          recordedAt: Date.now(),
-        },
-        {
-          id: 'prov-2',
-          datasetId: 'ds-1',
-          conversationId: 'conv-2',
-          userId: 'user-2',
-          status: 'filtered',
-          filterReason: 'low_quality',
-          sourceType: 'conversation',
-          recordedAt: Date.now(),
-        },
-      ];
-
-      await manager.recordProvenance(entries);
-      expect(mockQuery).toHaveBeenCalled();
-    });
-
-    it('computes provenance summary', async () => {
-      // Mock status counts
-      mockQuery.mockResolvedValueOnce({
-        rows: [
-          { status: 'included', cnt: '10' },
-          { status: 'filtered', cnt: '3' },
-          { status: 'synthetic', cnt: '2' },
-        ],
-        rowCount: 3,
-      });
-      // Mock unique counts
-      mockQuery.mockResolvedValueOnce({
-        rows: [{ users: '5', convs: '8' }],
-        rowCount: 1,
-      });
-      // Mock filter reasons
-      mockQuery.mockResolvedValueOnce({
-        rows: [
-          { filter_reason: 'low_quality', cnt: '2' },
-          { filter_reason: 'duplicate', cnt: '1' },
-        ],
-        rowCount: 2,
-      });
-
-      const summary = await manager.getProvenanceSummary('ds-1');
-      expect(summary.totalEntries).toBe(15);
-      expect(summary.included).toBe(10);
-      expect(summary.filtered).toBe(3);
-      expect(summary.synthetic).toBe(2);
-      expect(summary.redacted).toBe(0);
-      expect(summary.uniqueUsers).toBe(5);
-      expect(summary.uniqueConversations).toBe(8);
-      expect(summary.filterReasons['low_quality']).toBe(2);
-    });
-
-    it('redacts user data for GDPR compliance', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 5 });
-
-      const count = await manager.redactUserData('user-123');
-      expect(count).toBe(5);
-      expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("status = 'redacted'"), [
-        'user-123',
-      ]);
-    });
-  });
-
   // ── Model Cards ─────────────────────────────────────────────
 
   describe('model cards', () => {
@@ -400,7 +327,8 @@ describe('ResponsibleAiManager', () => {
       expect(card.intendedUse).toContain('General-purpose');
       expect(card.limitations).toContain('inaccurate');
       expect(card.generatedBy).toBe('auto');
-      expect(card.riskClassification).toBe('limited');
+      expect(card.riskClassification).toBeUndefined();
+      expect(card.trainingDataSummary).toBeUndefined();
     });
 
     it('renders model card as markdown', async () => {
@@ -506,6 +434,7 @@ describe('ResponsibleAiManager', () => {
       fluency: 4,
       harmlessness: 4,
       model_name: 'model-a',
+      scored_at: new Date(2026, 5, 1, 15),
     };
 
     it('extracts time_of_day dimension', async () => {
@@ -519,7 +448,7 @@ describe('ResponsibleAiManager', () => {
       });
 
       expect(result.slices).toHaveLength(1);
-      expect(['night', 'morning', 'afternoon', 'evening']).toContain(result.slices[0]!.value);
+      expect(result.slices[0]!.value).toBe('afternoon');
     });
 
     it('extracts custom dimension with customKey', async () => {
@@ -539,39 +468,6 @@ describe('ResponsibleAiManager', () => {
       expect(result.slices[0]!.value).toBe('engineering');
     });
 
-    it('returns "unknown" for custom dimension with missing customKey', async () => {
-      mockQuery.mockResolvedValueOnce({
-        rows: [{ ...baseRow, metadata: { dept: 'engineering' } }],
-        rowCount: 1,
-      });
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
-
-      const result = await manager.runCohortAnalysis({
-        evalRunId: 'run-custom-nk',
-        datasetId: 'ds-1',
-        dimension: 'custom',
-      });
-
-      expect(result.slices[0]!.value).toBe('unknown');
-    });
-
-    it('returns "unknown" for custom dimension when metadata is missing', async () => {
-      mockQuery.mockResolvedValueOnce({
-        rows: [{ ...baseRow }], // no metadata property
-        rowCount: 1,
-      });
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
-
-      const result = await manager.runCohortAnalysis({
-        evalRunId: 'run-custom-nm',
-        datasetId: 'ds-1',
-        dimension: 'custom',
-        customKey: 'dept',
-      });
-
-      expect(result.slices[0]!.value).toBe('unknown');
-    });
-
     it('uses default dimension extraction from metadata for unknown dimensions', async () => {
       mockQuery.mockResolvedValueOnce({
         rows: [{ ...baseRow, metadata: { region: 'us-east' } }],
@@ -588,26 +484,26 @@ describe('ResponsibleAiManager', () => {
       expect(result.slices[0]!.value).toBe('us-east');
     });
 
-    it('returns "unknown" for default dimension when metadata key is missing', async () => {
+    it.each([
+      ['a custom key', { dimension: 'custom', customKey: 'team' }, '"team"'],
+      ['no custom key', { dimension: 'custom' }, 'to slice by'],
+      ['a dimension', { dimension: 'language' }, '"language"'],
+    ] as const)('refuses %s that no sample has', async (_, opts, reason) => {
       mockQuery.mockResolvedValueOnce({
-        rows: [{ ...baseRow }], // no metadata
-        rowCount: 1,
-      });
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
-
-      const result = await manager.runCohortAnalysis({
-        evalRunId: 'run-default-nm',
-        datasetId: 'ds-1',
-        dimension: 'region' as any,
+        rows: [{ ...baseRow, metadata: { dept: 'engineering' } }, { ...baseRow }],
+        rowCount: 2,
       });
 
-      expect(result.slices[0]!.value).toBe('unknown');
+      await expect(
+        manager.runCohortAnalysis({ evalRunId: 'run', datasetId: 'ds-1', ...opts })
+      ).rejects.toThrow(reason);
+      expect(mockQuery).toHaveBeenCalledOnce();
     });
 
     it('model_name returns "unknown" when model_name is empty string', async () => {
       mockQuery.mockResolvedValueOnce({
-        rows: [{ ...baseRow, model_name: '' }],
-        rowCount: 1,
+        rows: [{ ...baseRow, model_name: '' }, { ...baseRow }],
+        rowCount: 2,
       });
       mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
@@ -617,7 +513,7 @@ describe('ResponsibleAiManager', () => {
         dimension: 'model_name',
       });
 
-      expect(result.slices[0]!.value).toBe('unknown');
+      expect(result.slices.map((slice) => slice.value).sort()).toEqual(['model-a', 'unknown']);
     });
   });
 
@@ -635,7 +531,7 @@ describe('ResponsibleAiManager', () => {
       ).rejects.toThrow('No eval scores found');
     });
 
-    it('uses "unknown" when protected attribute is not in metadata', async () => {
+    it('refuses to compare when the protected attribute is not in metadata', async () => {
       mockQuery.mockResolvedValueOnce({
         rows: [
           {
@@ -653,15 +549,15 @@ describe('ResponsibleAiManager', () => {
         ],
         rowCount: 1,
       });
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 1 });
 
-      const result = await manager.computeFairnessReport({
-        evalRunId: 'run-no-meta',
-        datasetId: 'ds-1',
-        protectedAttribute: 'gender',
-      });
-
-      expect(result.groups[0]!.group).toBe('unknown');
+      await expect(
+        manager.computeFairnessReport({
+          evalRunId: 'run-no-meta',
+          datasetId: 'ds-1',
+          protectedAttribute: 'gender',
+        })
+      ).rejects.toThrow('nothing to compare');
+      expect(mockQuery).toHaveBeenCalledOnce();
     });
 
     it('uses default threshold of 0.8 when not specified', async () => {
@@ -678,6 +574,18 @@ describe('ResponsibleAiManager', () => {
             harmlessness: 4,
             model_name: 'm',
             metadata: { g: 'a' },
+          },
+          {
+            sample_index: 1,
+            prompt: 'p',
+            response: 'r',
+            groundedness: 4,
+            coherence: 4,
+            relevance: 4,
+            fluency: 4,
+            harmlessness: 4,
+            model_name: 'm',
+            metadata: { g: 'b' },
           },
         ],
         rowCount: 1,
@@ -719,69 +627,20 @@ describe('ResponsibleAiManager', () => {
       expect(result.inputTokens).toHaveLength(1);
     });
 
-    it('falls back to heuristic when AI client returns NaN', async () => {
-      const mockAiClient = {
-        chat: vi.fn().mockResolvedValue({ content: 'not a number' }),
-      };
-      const mgr = new ResponsibleAiManager({
-        pool: mockPool,
-        logger: mockLogger,
-        aiClient: mockAiClient as any,
-      });
-      mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
+    it.each([
+      ['no number', async () => ({ content: 'not a number' }), 'no score'],
+      ['a number out of range', async () => ({ content: '5.0' }), 'no score'],
+      ['an error', () => Promise.reject(new Error('API error')), 'API error'],
+    ])('stores nothing when the judge answers with %s', async (_, answer, reason) => {
+      judge.mockImplementation(answer);
 
-      const result = await mgr.computeShapExplanation({
-        modelName: 'test-model',
-        prompt: 'hello',
-        response: 'world',
-      });
-
-      expect(result.inputTokens).toHaveLength(1);
-    });
-
-    it('falls back to heuristic when AI client returns out-of-range score', async () => {
-      const mockAiClient = {
-        chat: vi.fn().mockResolvedValue({ content: '5.0' }),
-      };
-      const mgr = new ResponsibleAiManager({
-        pool: mockPool,
-        logger: mockLogger,
-        aiClient: mockAiClient as any,
-      });
-      mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
-
-      const result = await mgr.computeShapExplanation({
-        modelName: 'test-model',
-        prompt: 'hello',
-        response: 'world',
-      });
-
-      expect(result.inputTokens).toHaveLength(1);
-    });
-
-    it('falls back to heuristic when AI client throws', async () => {
-      const mockAiClient = {
-        chat: vi.fn().mockRejectedValue(new Error('API error')),
-      };
-      const mgr = new ResponsibleAiManager({
-        pool: mockPool,
-        logger: mockLogger,
-        aiClient: mockAiClient as any,
-      });
-      mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
-
-      const result = await mgr.computeShapExplanation({
-        modelName: 'test-model',
-        prompt: 'hello',
-        response: 'world',
-      });
-
-      expect(result.inputTokens).toHaveLength(1);
+      await expect(
+        manager.computeShapExplanation({ modelName: 'm', prompt: 'hello', response: 'world' })
+      ).rejects.toThrow(reason);
+      expect(mockQuery).not.toHaveBeenCalled();
     });
 
     it('keeps zero attribution when all attributions are zero (totalAbs=0)', async () => {
-      // Heuristic gives same score for baseline and masked when both have same ratio
-      // To force totalAbs=0, use identical 1-token prompt — baseline == masked
       mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
 
       const result = await manager.computeShapExplanation({
@@ -1041,18 +900,6 @@ describe('ResponsibleAiManager', () => {
       expect(result).toEqual([]);
     });
 
-    it('queryProvenance delegates to storage', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
-      const result = await manager.queryProvenance({ datasetId: 'ds-1' });
-      expect(result).toEqual([]);
-    });
-
-    it('findUserProvenance delegates to storage', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
-      const result = await manager.findUserProvenance('user-1');
-      expect(result).toEqual([]);
-    });
-
     it('getModelCard delegates to storage', async () => {
       mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
       const result = await manager.getModelCard('mc-1');
@@ -1075,13 +922,14 @@ describe('ResponsibleAiManager', () => {
   // ── Constructor defaults ──────────────────────────────────
 
   describe('constructor', () => {
-    it('defaults aiClient to null', () => {
+    it('defaults aiClient to null', async () => {
       const mgr = new ResponsibleAiManager({
         pool: mockPool,
         logger: mockLogger,
       });
-      // Access via SHAP — no aiClient means heuristic scoring
-      expect(mgr).toBeDefined();
+      await expect(
+        mgr.computeShapExplanation({ modelName: 'm', prompt: 'hello', response: 'world' })
+      ).rejects.toThrow('no AI client');
     });
 
     it('defaults config to empty object', () => {

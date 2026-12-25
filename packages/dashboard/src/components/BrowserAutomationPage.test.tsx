@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserAutomationPage } from './BrowserAutomationPage';
 
@@ -101,5 +102,46 @@ describe('BrowserAutomationPage', () => {
     await waitFor(() => {
       expect(screen.getByDisplayValue('All Statuses')).toBeInTheDocument();
     });
+  });
+
+  it('does not show sessions that could not be loaded as none', async () => {
+    mockFetchMcpConfig.mockResolvedValue({ exposeBrowser: true } as any);
+    mockFetchBrowserSessions.mockRejectedValue(new Error('Database not available'));
+    renderPage();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The sessions could not be loaded: Database not available'
+    );
+    expect(screen.queryByText(/No browser sessions/)).not.toBeInTheDocument();
+    expect(screen.getByText('Total Sessions').nextElementSibling).toHaveTextContent('-');
+  });
+
+  it('says why a session was not closed', async () => {
+    mockFetchMcpConfig.mockResolvedValue({ exposeBrowser: true } as any);
+    mockFetchBrowserSessions.mockResolvedValue({
+      sessions: [
+        {
+          id: 's1',
+          status: 'active',
+          toolName: 'browser_click',
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+    });
+    vi.mocked(api.closeBrowserSession).mockRejectedValue(new Error('Session not found'));
+    renderPage();
+    await userEvent.click(await screen.findByText('s1'));
+    await userEvent.click(screen.getByText('Close Session'));
+    expect(
+      await screen.findByText('The session was not closed: Session not found')
+    ).toBeInTheDocument();
+  });
+
+  it('does not call browser automation disabled when that is not known', async () => {
+    mockFetchMcpConfig.mockRejectedValue(new Error('HTTP 503'));
+    mockFetchBrowserSessions.mockResolvedValue({ sessions: [], total: 0 } as any);
+    renderPage();
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 503');
+    expect(screen.queryByText(/currently disabled/)).not.toBeInTheDocument();
   });
 });

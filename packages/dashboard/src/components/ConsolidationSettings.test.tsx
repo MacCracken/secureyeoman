@@ -61,7 +61,7 @@ describe('ConsolidationSettings', () => {
     mockFetchSchedule.mockResolvedValue({ schedule: '0 2 * * *' } as any);
     mockFetchHistory.mockResolvedValue({ history: [] } as any);
     mockFetchMemories.mockResolvedValue({ memories: [] } as any);
-    mockRunConsolidation.mockResolvedValue({} as any);
+    mockRunConsolidation.mockResolvedValue({ report: { totalCandidates: 3 } });
     mockUpdateSchedule.mockResolvedValue({} as any);
   });
 
@@ -309,8 +309,20 @@ describe('ConsolidationSettings', () => {
     });
   });
 
+  it('does not call a history that could not be loaded empty', async () => {
+    mockFetchHistory.mockRejectedValue(new Error('Not Found'));
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The history could not be loaded: Not Found'
+    );
+    expect(screen.queryByText('No consolidation runs yet.')).not.toBeInTheDocument();
+  });
+
   it('shows error message after failed run', async () => {
-    mockRunConsolidation.mockRejectedValue(new Error('Server error'));
+    // The 501 of sy-core
+    mockRunConsolidation.mockRejectedValue(
+      new Error('sy-core cannot consolidate memories yet; nothing was merged or removed.')
+    );
     const user = userEvent.setup();
     renderComponent();
     await waitFor(() => {
@@ -320,7 +332,11 @@ describe('ConsolidationSettings', () => {
     await user.click(screen.getByText('Run Now'));
 
     await waitFor(() => {
-      expect(screen.getByText('Consolidation failed. Check logs for details.')).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          'Consolidation failed: sy-core cannot consolidate memories yet; nothing was merged or removed.'
+        )
+      ).toBeInTheDocument();
     });
   });
 

@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { gatewayError, runCommand } from '../__tests__/run-command.js';
 import { sandboxCommand } from './sandbox.js';
 import type { CommandContext } from '../router.js';
 
@@ -11,8 +12,24 @@ vi.mock('../utils.js', async (importOriginal) => {
   };
 });
 
+// Mock readFileSync via dynamic import
+vi.mock('node:fs', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...mod,
+    readFileSync: vi.fn().mockReturnValue('test content'),
+  };
+});
+
 import { apiCall } from '../utils.js';
 const mockApiCall = vi.mocked(apiCall);
+
+/** The answer to PATCH /api/v1/sandbox/config. */
+const switched = (status: object) => ({
+  ok: true,
+  message: 'Sandbox technology switched. Active immediately.',
+  status: { enabled: true, credentialProxyUrl: null, strength: 40, ...status },
+});
 
 function makeCtx(argv: string[]): CommandContext & { out: string; err: string } {
   const ctx = {
@@ -68,6 +85,120 @@ describe('sandbox CLI command', () => {
     const ctx = makeCtx([]);
     const code = await sandboxCommand.run(ctx);
     expect(code).toBe(1);
+  });
+
+  describe('requests and answers', () => {
+    const id = '0198c1de-7b1a-7000-8000-1234567890ab';
+
+    beforeEach(async () => {
+      const { apiCall: send } = await vi.importActual<typeof import('../utils.js')>('../utils.js');
+      mockApiCall.mockImplementation(send);
+    });
+
+    it('lists the whole ID, which approve and delete need', async () => {
+      const { out } = await runCommand(sandboxCommand, ['quarantine', 'list'], () => ({
+        items: [{ id, status: 'quarantined', sourceContext: 'code-execution' }],
+      }));
+      expect(out).toContain(id);
+    });
+
+    it('approves and deletes, also as JSON', async () => {
+      const approved = { message: 'Quarantine entry approved', id };
+      const approve = await runCommand(
+        sandboxCommand,
+        ['quarantine', 'approve', id, '--json'],
+        () => approved
+      );
+      expect(approve.requests).toMatchObject([
+        { method: 'POST', path: `/api/v1/sandbox/quarantine/${id}/approve` },
+      ]);
+      expect(JSON.parse(approve.out)).toEqual(approved);
+
+      const remove = await runCommand(
+        sandboxCommand,
+        ['quarantine', 'delete', id, '--json'],
+        () => new Response(null, { status: 204 })
+      );
+      expect(remove.requests).toMatchObject([
+        { method: 'DELETE', path: `/api/v1/sandbox/quarantine/${id}` },
+      ]);
+      expect(JSON.parse(remove.out)).toEqual({ deleted: id });
+    });
+
+    it('encodes the ID', async () => {
+      const { requests } = await runCommand(sandboxCommand, ['quarantine', 'delete', '../scan']);
+      expect(requests[0]!.path).toBe('/api/v1/sandbox/quarantine/..%2Fscan');
+    });
+
+    it.each([
+      [['quarantine']],
+      [['quarantine', 'approve', id]],
+      [['quarantine', 'delete', id]],
+      [['policy']],
+      [['threats']],
+      [['stats']],
+      [['config']],
+      [['config', 'set', 'technology', 'landlock']],
+    ])('prints why the server refused %j', async (argv) => {
+      const { code, err } = await runCommand(sandboxCommand, argv, () =>
+        gatewayError(503, 'Service Unavailable', 'Quarantine storage not available')
+      );
+      expect(code).toBe(1);
+      expect(err).toContain('Quarantine storage not available (HTTP 503)');
+    });
+
+    it('switches the technology', async () => {
+      const { code, out, requests } = await runCommand(
+        sandboxCommand,
+        ['config', 'set', 'technology', 'wasm'],
+        () => switched({ technology: 'wasm', sandboxType: 'WasmSandbox' })
+      );
+      expect(code).toBe(0);
+      expect(requests).toMatchObject([
+        { method: 'PATCH', path: '/api/v1/sandbox/config', body: { technology: 'wasm' } },
+      ]);
+      expect(out).toContain('active immediately');
+      expect(out).toContain('security.sandbox.technology');
+    });
+
+    it.each([
+      [true, 'gvisor is not available there'],
+      [false, 'security.sandbox.enabled is off in its config file'],
+    ])('fails when the server has no sandbox after it (enabled: %s)', async (enabled, reason) => {
+      const set = ['config', 'set', 'technology', 'gvisor'];
+      const answer = switched({ enabled, technology: 'gvisor', sandboxType: 'NoopSandbox' });
+      const { code, out, err } = await runCommand(sandboxCommand, set, () => answer);
+      expect(code).toBe(1);
+      expect(out).toBe('');
+      expect(err).toContain(`without a sandbox: ${reason}`);
+
+      const json = await runCommand(sandboxCommand, [...set, '--json'], () => answer);
+      expect(json.code).toBe(1);
+      expect(JSON.parse(json.out)).toEqual(answer);
+    });
+
+    it('takes no sandbox for a success when that was asked for', async () => {
+      const { code } = await runCommand(
+        sandboxCommand,
+        ['config', 'set', 'technology', 'none'],
+        () => switched({ enabled: false, technology: 'none', sandboxType: 'NoopSandbox' })
+      );
+      expect(code).toBe(0);
+    });
+
+    it.each(['maxMemoryMb', 'networkAllowed'])(
+      'does not pretend to set %s, which the server only reads at the start',
+      async (key) => {
+        const { code, err, requests } = await runCommand(
+          sandboxCommand,
+          ['config', 'set', key, '1'],
+          () => ({ ok: true })
+        );
+        expect(code).toBe(1);
+        expect(requests).toEqual([]);
+        expect(err).toContain('security.sandbox of the config file');
+      }
+    );
   });
 
   // ── stats ─────────────────────────────────────────────────────────────
@@ -257,14 +388,6 @@ describe('sandbox CLI command', () => {
     });
 
     it('scans a file and displays results', async () => {
-      // Mock readFileSync via dynamic import
-      vi.mock('node:fs', async (importOriginal) => {
-        const mod = await importOriginal<typeof import('node:fs')>();
-        return {
-          ...mod,
-          readFileSync: vi.fn().mockReturnValue('test content'),
-        };
-      });
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {

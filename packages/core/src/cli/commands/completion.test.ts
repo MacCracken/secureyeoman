@@ -1,5 +1,12 @@
+import { globSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { describe, it, expect } from 'vitest';
-import { completionCommand } from './completion.js';
+import { runCommand } from '../__tests__/run-command.js';
+import type { Command } from '../router.js';
+import { defaultBaseUrl } from '../utils.js';
+import { COMMAND_NAMES, completionCommand } from './completion.js';
+
+const cliSource = readFileSync(new URL('../../cli.ts', import.meta.url), 'utf-8');
 
 function createStreams() {
   let stdoutBuf = '';
@@ -20,6 +27,58 @@ function createStreams() {
 }
 
 describe('completion command', () => {
+  it('knows the names and short names of all commands of the CLI, and no others', () => {
+    const names = [...cliSource.matchAll(/^ {2}name: '([^']+)'/gm)].map((m) => m[1]!);
+    const aliases = [...cliSource.matchAll(/^ {2}aliases: \[([^\]]*)\]/gm)].flatMap((m) =>
+      [...m[1]!.matchAll(/'([^']+)'/g)].map((a) => a[1]!)
+    );
+    expect(names.length).toBeGreaterThan(50);
+    expect([...COMMAND_NAMES].sort()).toEqual([...names, ...aliases].sort());
+  });
+
+  it.each([
+    ['role', ['revoke', 'assignments'], ['unassign']],
+    ['extension', ['hooks', 'webhooks', 'discover', 'remove'], ['enable', 'disable']],
+    ['config', ['validate', 'get', 'set'], []],
+    ['start', ['--log-level', '--tls', '--dashboard-dist'], []],
+  ])('offers the arguments of %s in bash', async (name, offered, unknown) => {
+    const { out } = await runCommand(completionCommand, ['bash']);
+    const block = new RegExp(`^    ${name}(\\|\\w+)*\\)\\n([^;]*);;`, 'm').exec(out)![2]!;
+    const words = block.split(/[\s"=]+/);
+    expect(words).toEqual(expect.arrayContaining(offered));
+    for (const word of unknown) expect(words).not.toContain(word);
+  });
+
+  it('offers the flags of the help of each command, which name the real default server', async () => {
+    const { out } = await runCommand(completionCommand, ['bash']);
+    const offered = [...out.matchAll(/^ {4}([\w-]+)[^\n]*\)\n.*\n {6}flags="([^"]*)"/gm)].map(
+      ([, name, flags]) => [name!, flags!.split(' ').sort()] as const
+    );
+    const helped = new Map<string, string[]>();
+    for (const file of globSync('!(*.test).ts', { cwd: import.meta.dirname })) {
+      const module = (await import(`../commands/${basename(file, '.ts')}.ts`)) as object;
+      for (const command of Object.values(module) as Command[]) {
+        if (typeof command?.run !== 'function') continue;
+        const help = (await runCommand(command, ['--help'])).out;
+        // An example of an alias has flags of another command in quotes.
+        const flags = help.replaceAll(/"[^"]*"/g, '').match(/(?<![\w-])--[a-z][a-z-]*/g) ?? [];
+        helped.set(command.name, [...new Set([...flags, '--help'])].sort());
+        for (const [, url] of help.matchAll(/Server URL.*(http[^)\s]*)/g)) {
+          expect(`${command.name} ${url!}`).toBe(`${command.name} ${defaultBaseUrl()}`);
+        }
+      }
+    }
+    expect(Object.fromEntries(offered.filter(([name]) => name !== 'help'))).toEqual(
+      Object.fromEntries(helped)
+    );
+  });
+
+  it('registers the zsh function when the script is sourced', async () => {
+    const { out } = await runCommand(completionCommand, ['zsh']);
+    // Called outside of a completion, _arguments only prints an error.
+    expect(out).toContain('else\n  compdef _secureyeoman secureyeoman\nfi\n');
+  });
+
   it('should print help with --help', async () => {
     const { stdout, stderr, getStdout } = createStreams();
     const code = await completionCommand.run({ argv: ['--help'], stdout, stderr });
@@ -42,7 +101,7 @@ describe('completion command', () => {
     expect(code).toBe(0);
     const out = getStdout();
     expect(out).toContain('_secureyeoman_completions');
-    expect(out).toContain('complete -F _secureyeoman_completions secureyeoman');
+    expect(out).toContain('-F _secureyeoman_completions secureyeoman');
     expect(out).toContain('health');
     expect(out).toContain('config');
     expect(out).toContain('plugin');

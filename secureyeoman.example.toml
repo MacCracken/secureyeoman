@@ -13,7 +13,7 @@ host = "127.0.0.1"
 port = 18789
 
 # PostgreSQL connection string. Env: DATABASE_URL
-# When unset, sy-core composes a URL from DATABASE_HOST/USER/NAME/POSTGRES_PASSWORD.
+# When unset, sy-core composes a URL from DATABASE_HOST/PORT/USER/NAME and POSTGRES_PASSWORD.
 # database_url = "postgres://secureyeoman:secret@localhost:5432/secureyeoman"
 
 # Deployment environment — affects logging, cookie flags, dev-only endpoints.
@@ -21,11 +21,10 @@ port = 18789
 environment = "development"
 
 [tls]
-# When true, sy-core serves HTTPS directly (otherwise TLS is terminated by Caddy).
+# sy-core has no TLS of its own yet and refuses to start when this is true. Put a reverse
+# proxy in front of it; the Docker image runs Caddy when TLS_ENABLED=true is in its
+# environment. See docs/guides/security/tls-certificates.md.
 enabled = false
-# cert_path = "/etc/secureyeoman/tls/fullchain.pem"
-# key_path  = "/etc/secureyeoman/tls/privkey.pem"
-# ca_path   = "/etc/secureyeoman/tls/ca.pem"
 
 [cors]
 enabled = true

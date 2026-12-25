@@ -11,7 +11,7 @@
  *       cd packages/core && npx vitest bench
  */
 
-import { bench, describe } from 'vitest';
+import { test } from 'vitest';
 import { WorkflowEngine, type WorkflowEngineContext } from './workflow-engine.js';
 import type { WorkflowStep } from '@secureyeoman/shared';
 
@@ -116,88 +116,84 @@ const CTX_DEEP: WorkflowEngineContext = {
 
 // ── Benchmarks: topological sort ─────────────────────────────────────────────
 
-describe('WorkflowEngine.topologicalSort', () => {
-  bench('linear 5 steps', () => {
-    (engine as any).topologicalSort(LINEAR_5);
-  });
-
-  bench('linear 20 steps', () => {
-    (engine as any).topologicalSort(LINEAR_20);
-  });
-
-  bench('linear 50 steps', () => {
-    (engine as any).topologicalSort(LINEAR_50);
-  });
-
-  bench('diamond 10 steps (fan-out/fan-in)', () => {
-    (engine as any).topologicalSort(DIAMOND_10);
-  });
-
-  bench('diamond 30 steps (fan-out/fan-in)', () => {
-    (engine as any).topologicalSort(DIAMOND_30);
-  });
+test('WorkflowEngine.topologicalSort', async ({ bench }) => {
+  await bench.compare(
+    bench('linear 5 steps', () => {
+      (engine as any).topologicalSort(LINEAR_5);
+    }),
+    bench('linear 20 steps', () => {
+      (engine as any).topologicalSort(LINEAR_20);
+    }),
+    bench('linear 50 steps', () => {
+      (engine as any).topologicalSort(LINEAR_50);
+    }),
+    bench('diamond 10 steps (fan-out/fan-in)', () => {
+      (engine as any).topologicalSort(DIAMOND_10);
+    }),
+    bench('diamond 30 steps (fan-out/fan-in)', () => {
+      (engine as any).topologicalSort(DIAMOND_30);
+    })
+  );
 });
 
 // ── Benchmarks: template resolution ──────────────────────────────────────────
 
-describe('WorkflowEngine.resolveTemplate', () => {
-  bench('no placeholders', () => {
-    engine.resolveTemplate(
-      'Hello, this is a static string with no interpolation needed.',
-      CTX_SIMPLE
-    );
-  });
-
-  bench('single shallow placeholder', () => {
-    engine.resolveTemplate('Topic: {{input.topic}}', CTX_SIMPLE);
-  });
-
-  bench('multiple shallow placeholders', () => {
-    engine.resolveTemplate(
-      'Repo: {{input.repo}} @ {{input.ref}} — webhook: {{input.webhookUrl}}',
-      CTX_DEEP
-    );
-  });
-
-  bench('deep nested placeholder', () => {
-    engine.resolveTemplate('Score: {{steps.validate.output.score}}', CTX_DEEP);
-  });
-
-  bench('complex webhook body template', () => {
-    engine.resolveTemplate(
-      '{"status":"completed","repo":"{{input.repo}}","ref":"{{input.ref}}","count":"{{steps.transform.output.count}}","valid":"{{steps.validate.output.valid}}"}',
-      CTX_DEEP
-    );
-  });
-
-  bench('missing key (graceful empty)', () => {
-    engine.resolveTemplate('Value: {{steps.nonexistent.output.field}}', CTX_SIMPLE);
-  });
-
-  bench('object value (JSON.stringify path)', () => {
-    engine.resolveTemplate('Data: {{steps.fetch.output}}', CTX_DEEP);
-  });
+test('WorkflowEngine.resolveTemplate', async ({ bench }) => {
+  await bench.compare(
+    bench('no placeholders', () => {
+      engine.resolveTemplate(
+        'Hello, this is a static string with no interpolation needed.',
+        CTX_SIMPLE
+      );
+    }),
+    bench('single shallow placeholder', () => {
+      engine.resolveTemplate('Topic: {{input.topic}}', CTX_SIMPLE);
+    }),
+    bench('multiple shallow placeholders', () => {
+      engine.resolveTemplate(
+        'Repo: {{input.repo}} @ {{input.ref}} — webhook: {{input.webhookUrl}}',
+        CTX_DEEP
+      );
+    }),
+    bench('deep nested placeholder', () => {
+      engine.resolveTemplate('Score: {{steps.validate.output.score}}', CTX_DEEP);
+    }),
+    bench('complex webhook body template', () => {
+      engine.resolveTemplate(
+        '{"status":"completed","repo":"{{input.repo}}","ref":"{{input.ref}}","count":"{{steps.transform.output.count}}","valid":"{{steps.validate.output.valid}}"}',
+        CTX_DEEP
+      );
+    }),
+    bench('missing key (graceful empty)', () => {
+      engine.resolveTemplate('Value: {{steps.nonexistent.output.field}}', CTX_SIMPLE);
+    }),
+    bench('object value (JSON.stringify path)', () => {
+      engine.resolveTemplate('Data: {{steps.fetch.output}}', CTX_DEEP);
+    })
+  );
 });
 
 // ── Benchmarks: condition evaluation ─────────────────────────────────────────
 
-describe('WorkflowEngine.evaluateCondition', () => {
-  bench('simple truthy', () => {
-    engine.evaluateCondition('steps.transform && steps.transform.status === "completed"', CTX_DEEP);
-  });
-
-  bench('comparison with threshold', () => {
-    engine.evaluateCondition('steps.validate.output.score >= 0.9', CTX_DEEP);
-  });
-
-  bench('complex AND/OR expression', () => {
-    engine.evaluateCondition(
-      'steps.fetch.status === "completed" && steps.transform.status === "completed" && steps.validate.output.valid',
-      CTX_DEEP
-    );
-  });
-
-  bench('malformed (error fast-path)', () => {
-    engine.evaluateCondition('this is not valid javascript %%%', CTX_SIMPLE);
-  });
+test('WorkflowEngine.evaluateCondition', async ({ bench }) => {
+  await bench.compare(
+    bench('simple truthy', () => {
+      engine.evaluateCondition(
+        'steps.transform && steps.transform.status === "completed"',
+        CTX_DEEP
+      );
+    }),
+    bench('comparison with threshold', () => {
+      engine.evaluateCondition('steps.validate.output.score >= 0.9', CTX_DEEP);
+    }),
+    bench('complex AND/OR expression', () => {
+      engine.evaluateCondition(
+        'steps.fetch.status === "completed" && steps.transform.status === "completed" && steps.validate.output.valid',
+        CTX_DEEP
+      );
+    }),
+    bench('malformed (error fast-path)', () => {
+      engine.evaluateCondition('this is not valid javascript %%%', CTX_SIMPLE);
+    })
+  );
 });

@@ -1,10 +1,18 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
 import { DistillationManager } from './distillation-manager.js';
 
 // Mock training-stream to avoid side effects
 vi.mock('./training-stream.js', () => ({
   trainingStream: { broadcast: vi.fn() },
 }));
+
+// The jobs write real files, each test its own
+const dir = mkdtempSync('/tmp/sy-distillation-');
+const outputPath = join(dir, 'test.jsonl');
+afterEach(() => rmSync(outputPath, { force: true }));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 // ── Pool mock ────────────────────────────────────────────────────────────────
 
@@ -56,7 +64,7 @@ function makeJobRow(overrides: Partial<Record<string, unknown>> = {}): Record<st
     export_format: 'sharegpt',
     max_samples: 10,
     personality_ids: [],
-    output_path: '/tmp/test.jsonl',
+    output_path: outputPath,
     status: 'pending',
     samples_generated: 0,
     error_message: null,
@@ -82,7 +90,7 @@ describe('DistillationManager', () => {
     vi.clearAllMocks();
     pool = makePool();
     logger = makeLogger();
-    manager = new DistillationManager(pool, logger);
+    manager = new DistillationManager(pool, logger, '/tmp');
   });
 
   // ── createJob ───────────────────────────────────────────────────────────────
@@ -96,10 +104,13 @@ describe('DistillationManager', () => {
         name: 'Test job',
         teacherProvider: 'anthropic',
         teacherModel: 'claude-opus-4-6',
-        outputPath: '/tmp/test.jsonl',
+        outputPath,
       });
 
-      expect(pool.query).toHaveBeenCalledOnce();
+      expect(pool.query).toHaveBeenLastCalledWith(
+        expect.stringContaining('INSERT INTO training.distillation_jobs'),
+        expect.arrayContaining([outputPath])
+      );
       expect(job.name).toBe('Test job');
       expect(job.status).toBe('pending');
       expect(job.exportFormat).toBe('sharegpt');
@@ -114,7 +125,7 @@ describe('DistillationManager', () => {
         name: 'job',
         teacherProvider: 'openai',
         teacherModel: 'gpt-4o',
-        outputPath: '/tmp/out.jsonl',
+        outputPath,
       });
 
       expect(job.maxSamples).toBe(500);
@@ -129,12 +140,12 @@ describe('DistillationManager', () => {
         name: 'job',
         teacherProvider: 'anthropic',
         teacherModel: 'claude-haiku-4-5-20251001',
-        outputPath: '/tmp/out.jsonl',
+        outputPath,
         personalityIds: ['p1', 'p2'],
       });
 
       expect(job.personalityIds).toEqual(['p1', 'p2']);
-      const insertArgs = (pool.query as ReturnType<typeof vi.fn>).mock.calls[0]![1] as unknown[];
+      const insertArgs = pool.query.mock.lastCall![1] as unknown[];
       // personality_ids is passed as an array; find it in the args
       const pidArg = insertArgs.find((a) => Array.isArray(a) && (a as string[]).includes('p1'));
       expect(pidArg).toBeDefined();
@@ -304,11 +315,6 @@ describe('DistillationManager', () => {
       });
 
       const teacher = makeTeacher('Great answer');
-      // Avoid writing real files — mock appendFileSync
-      vi.mock('node:fs', async (importOriginal) => {
-        const actual = await importOriginal<typeof import('node:fs')>();
-        return { ...actual, appendFileSync: vi.fn(), mkdirSync: vi.fn() };
-      });
 
       // Just verify it doesn't throw and completes
       await expect(manager.runJob('job-1', convStorage, teacher)).resolves.not.toThrow();
@@ -327,43 +333,38 @@ describe('DistillationManager — Phase 92 extensions', () => {
     vi.clearAllMocks();
     pool = makePool();
     logger = makeLogger();
-    manager = new DistillationManager(pool, logger);
+    manager = new DistillationManager(pool, logger, '/tmp');
   });
 
   describe('createJob() — new fields persisted', () => {
     it('persists priorityMode in INSERT query', async () => {
       const row = makeJobRow({ priority_mode: 'failure-first' });
-      pool.query = vi.fn(async (_sql: string, params: unknown[]) => {
-        // priorityMode should be in the params
-        expect(params).toContain('failure-first');
-        return { rows: [row], rowCount: 1 };
-      });
+      pool.query = vi.fn(async () => ({ rows: [row], rowCount: 1 }));
 
       const job = await manager.createJob({
         name: 'j',
         teacherProvider: 'anthropic',
         teacherModel: 'claude-opus-4-6',
-        outputPath: '/tmp/x.jsonl',
+        outputPath,
         priorityMode: 'failure-first',
       });
 
+      expect(pool.query.mock.lastCall![1]).toContain('failure-first');
       expect(job.priorityMode).toBe('failure-first');
     });
 
     it('persists curriculumMode = true', async () => {
       const row = makeJobRow({ curriculum_mode: true });
-      pool.query = vi.fn(async (_sql: string, params: unknown[]) => {
-        expect(params).toContain(true);
-        return { rows: [row], rowCount: 1 };
-      });
+      pool.query = vi.fn(async () => ({ rows: [row], rowCount: 1 }));
 
       const job = await manager.createJob({
         name: 'j',
         teacherProvider: 'a',
         teacherModel: 'm',
-        outputPath: '/tmp/x.jsonl',
+        outputPath,
         curriculumMode: true,
       });
+      expect(pool.query.mock.lastCall![1]).toContain(true);
       expect(job.curriculumMode).toBe(true);
     });
 
@@ -375,7 +376,7 @@ describe('DistillationManager — Phase 92 extensions', () => {
         name: 'j',
         teacherProvider: 'a',
         teacherModel: 'm',
-        outputPath: '/tmp/x.jsonl',
+        outputPath,
         counterfactualMode: true,
         maxCounterfactualSamples: 25,
       });
@@ -391,7 +392,7 @@ describe('DistillationManager — Phase 92 extensions', () => {
         name: 'j',
         teacherProvider: 'a',
         teacherModel: 'm',
-        outputPath: '/tmp/x.jsonl',
+        outputPath,
       });
       expect(job.priorityMode).toBe('uniform');
       expect(job.curriculumMode).toBe(false);
@@ -642,7 +643,7 @@ describe('DistillationManager — Phase 92 extensions', () => {
   // ── Phase 94: counterfactual generation ─────────────────────────────────────
 
   describe('runJob() — counterfactual mode', () => {
-    it('generates counterfactuals from failed pipeline conversations', async () => {
+    it('generates counterfactuals from badly scored conversations', async () => {
       let qc = 0;
       pool.query = vi.fn(async (sql: string) => {
         qc++;
@@ -660,11 +661,11 @@ describe('DistillationManager — Phase 92 extensions', () => {
         if (qc === 2) return { rows: [], rowCount: 1 };
         // Conversations query — return empty so main loop completes quickly
         if (qc === 3) return { rows: [], rowCount: 0 };
-        // Pipeline lineage query for counterfactuals
-        if (sql.includes('pipeline_lineage')) {
+        // Badly scored conversations for counterfactuals
+        if (sql.includes('quality_score < 0.5')) {
           return {
-            rows: [{ conversation_ids: ['failed-c1', 'failed-c2'] }],
-            rowCount: 1,
+            rows: [{ conversation_id: 'failed-c1' }, { conversation_id: 'failed-c2' }],
+            rowCount: 2,
           };
         }
         // Final UPDATE to complete
@@ -709,8 +710,8 @@ describe('DistillationManager — Phase 92 extensions', () => {
           };
         if (qc === 2) return { rows: [], rowCount: 1 };
         if (qc === 3) return { rows: [], rowCount: 0 };
-        // Pipeline lineage — no failed conversations
-        if (sql.includes('pipeline_lineage')) {
+        // No badly scored conversations
+        if (sql.includes('quality_score < 0.5')) {
           return { rows: [], rowCount: 0 };
         }
         return { rows: [], rowCount: 1 };
@@ -816,14 +817,14 @@ describe('DistillationManager alert events', () => {
   it('accepts optional getAlertManager in constructor', () => {
     const pool = makePool();
     const logger = makeLogger();
-    const mgr = new DistillationManager(pool, logger, () => null);
+    const mgr = new DistillationManager(pool, logger, '/tmp', () => null);
     expect(mgr).toBeInstanceOf(DistillationManager);
   });
 
   it('works without getAlertManager (backward compatible)', () => {
     const pool = makePool();
     const logger = makeLogger();
-    const mgr = new DistillationManager(pool, logger);
+    const mgr = new DistillationManager(pool, logger, '/tmp');
     expect(mgr).toBeInstanceOf(DistillationManager);
   });
 });
@@ -854,7 +855,7 @@ describe('DistillationManager — rowToJob fallback branches (Phase 105)', () =>
     };
     const pool = makePool([nullishRow]);
     const logger = makeLogger();
-    const manager = new DistillationManager(pool, logger);
+    const manager = new DistillationManager(pool, logger, '/tmp');
 
     const job = await manager.getJob('job-null');
     expect(job).toBeDefined();
@@ -873,7 +874,7 @@ describe('DistillationManager — rowToJob fallback branches (Phase 105)', () =>
     const row = makeJobRow({ completed_at: new Date('2026-03-01T12:00:00Z') });
     const pool = makePool([row]);
     const logger = makeLogger();
-    const manager = new DistillationManager(pool, logger);
+    const manager = new DistillationManager(pool, logger, '/tmp');
 
     const job = await manager.getJob('job-1');
     expect(job!.completedAt).toBe(new Date('2026-03-01T12:00:00Z').getTime());

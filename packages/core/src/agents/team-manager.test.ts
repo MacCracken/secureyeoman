@@ -73,8 +73,9 @@ function makeStorage(overrides: Partial<TeamStorage> = {}): TeamStorage {
 function makeSubAgentManager(): SubAgentManager {
   return {
     delegate: vi.fn().mockResolvedValue({
+      status: 'completed',
       result: 'AI trends analysis done',
-      tokensUsed: 500,
+      tokenUsage: { prompt: 400, completion: 100, total: 500 },
     }),
   } as unknown as SubAgentManager;
 }
@@ -205,6 +206,24 @@ describe('TeamManager.run', () => {
     expect(subAgentManager.delegate).toHaveBeenCalledWith(
       expect.objectContaining({ profile: 'researcher', task: 'research AI' })
     );
+  });
+
+  it.each([
+    ['ends as failed', async () => ({ status: 'failed', error: 'no model' })],
+    ['cannot be started', () => Promise.reject(new Error('no model'))],
+  ])('fails when the only member %s', async (_name, delegate) => {
+    const storage = makeStorage();
+    const manager = makeManager({ storage, subAgentManager: { delegate } as never });
+    await manager.run('team-1', { task: 'research AI', tokenBudget: 10000 });
+    await vi.waitFor(() => {
+      expect(storage.updateRun).toHaveBeenLastCalledWith(
+        'run-1',
+        expect.objectContaining({
+          status: 'failed',
+          error: 'every member failed: researcher: no model',
+        })
+      );
+    });
   });
 
   it('getRun returns run from storage', async () => {

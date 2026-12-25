@@ -30,7 +30,7 @@ export const SandboxProfileSchema = z.object({
       allowedWritePaths: z.array(z.string()).default([]),
       allowedExecPaths: z.array(z.string()).default([]),
     })
-    .default({}),
+    .prefault({}),
   resources: z
     .object({
       maxMemoryMb: z.number().int().positive().max(16384).default(1024),
@@ -38,26 +38,26 @@ export const SandboxProfileSchema = z.object({
       maxFileSizeMb: z.number().int().positive().max(10240).default(100),
       timeoutMs: z.number().int().positive().max(600000).default(30000),
     })
-    .default({}),
+    .prefault({}),
   network: z
     .object({
       allowed: z.boolean().default(true),
       allowedHosts: z.array(z.string()).default([]),
       allowedPorts: z.array(z.number().int().min(1).max(65535)).default([]),
     })
-    .default({}),
+    .prefault({}),
   credentialProxy: z
     .object({
       required: z.boolean().default(false),
       allowedHosts: z.array(z.string()).default([]),
     })
-    .default({}),
+    .prefault({}),
   toolRestrictions: z
     .object({
       allowlist: z.array(z.string()).default([]),
       blocklist: z.array(z.string()).default([]),
     })
-    .default({}),
+    .prefault({}),
   isBuiltin: z.boolean().default(false),
   createdAt: z.number().default(0),
   updatedAt: z.number().default(0),

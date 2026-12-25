@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 /* eslint-disable react-hooks/purity */
-import { useState, useCallback, useEffect } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useState, useEffect } from 'react';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import {
   Layers,
   Filter,
@@ -21,13 +21,16 @@ import {
 } from 'lucide-react';
 import {
   fetchTasks,
+  fetchAllTasks,
   fetchWorkflows,
   fetchWorkflowRuns,
   fetchPersonalities,
 } from '../../api/client';
 import type { WorkflowDefinition, WorkflowRun } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import { HeartbeatsView } from '../HeartbeatsView';
 import type { Task } from '../../types';
+import { endOfDay, localDay, startOfDay } from '../../utils/dates';
 
 const TASK_STATUS_ICONS: Record<string, React.ReactNode> = {
   completed: <CheckCircle className="w-3.5 h-3.5 text-success" />,
@@ -106,7 +109,11 @@ function AutomationsTasksView() {
   const [page, setPage] = useState(0);
   const PAGE_SIZE = 10;
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: tasksError,
+  } = useQuery({
     queryKey: ['security-automations-tasks', statusFilter, typeFilter, dateFrom, dateTo, page],
     queryFn: () =>
       fetchTasks({
@@ -157,27 +164,25 @@ function AutomationsTasksView() {
   };
 
   const handleCustomDate = (field: 'from' | 'to', value: string) => {
-    if (field === 'from') setDateFrom(value ? new Date(value).toISOString() : '');
-    else setDateTo(value ? new Date(value).toISOString() : '');
+    if (field === 'from') setDateFrom(value ? startOfDay(value) : '');
+    else setDateTo(value ? endOfDay(value) : '');
     setDatePreset('');
     setPage(0);
   };
 
-  const exportTasks = useCallback(
-    async (format: 'csv' | 'json') => {
-      const allData = await fetchTasks({
+  const exportMut = useMutation({
+    mutationFn: async (format: 'csv' | 'json') => {
+      const allTasks = await fetchAllTasks({
         status: statusFilter || undefined,
         type: typeFilter || undefined,
         from: dateFrom || undefined,
         to: dateTo || undefined,
-        limit: 10000,
-        offset: 0,
       });
       let content: string;
       let mimeType: string;
       let ext: string;
       if (format === 'json') {
-        content = JSON.stringify(allData.tasks, null, 2);
+        content = JSON.stringify(allTasks, null, 2);
         mimeType = 'application/json';
         ext = 'json';
       } else {
@@ -191,7 +196,7 @@ function AutomationsTasksView() {
           'Duration (ms)',
           'Created At',
         ];
-        const rows = allData.tasks.map((t: Task) => [
+        const rows = allTasks.map((t: Task) => [
           t.id,
           t.securityContext?.personalityName ?? '',
           `"${t.name.replace(/"/g, '""')}"`,
@@ -215,8 +220,7 @@ function AutomationsTasksView() {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     },
-    [statusFilter, typeFilter, dateFrom, dateTo]
-  );
+  });
 
   return (
     <div className="space-y-3">
@@ -273,17 +277,23 @@ function AutomationsTasksView() {
         )}
         <div className="ml-auto flex items-center gap-2">
           <span className="text-xs text-muted-foreground">
-            {total} task{total !== 1 ? 's' : ''}
+            {data && `${total} task${total !== 1 ? 's' : ''}`}
           </span>
           <button
-            onClick={() => void exportTasks('csv')}
+            onClick={() => {
+              exportMut.mutate('csv');
+            }}
+            disabled={exportMut.isPending}
             className="btn-ghost px-2 py-1 text-xs flex items-center gap-1"
             aria-label="Export CSV"
           >
             <Download className="w-3 h-3" /> CSV
           </button>
           <button
-            onClick={() => void exportTasks('json')}
+            onClick={() => {
+              exportMut.mutate('json');
+            }}
+            disabled={exportMut.isPending}
             className="btn-ghost px-2 py-1 text-xs flex items-center gap-1"
             aria-label="Export JSON"
           >
@@ -313,7 +323,7 @@ function AutomationsTasksView() {
         <span className="text-muted-foreground text-xs">or</span>
         <input
           type="date"
-          value={dateFrom ? dateFrom.slice(0, 10) : ''}
+          value={dateFrom ? localDay(dateFrom) : ''}
           onChange={(e) => {
             handleCustomDate('from', e.target.value);
           }}
@@ -323,7 +333,7 @@ function AutomationsTasksView() {
         <span className="text-muted-foreground text-xs">–</span>
         <input
           type="date"
-          value={dateTo ? dateTo.slice(0, 10) : ''}
+          value={dateTo ? localDay(dateTo) : ''}
           onChange={(e) => {
             handleCustomDate('to', e.target.value);
           }}
@@ -332,10 +342,14 @@ function AutomationsTasksView() {
         />
       </div>
 
+      <ErrorNote error={exportMut.error} prefix="Could not export the tasks" />
+
       {isLoading ? (
         <div className="flex justify-center py-8">
           <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
         </div>
+      ) : tasksError ? (
+        <ErrorNote error={tasksError} prefix="Could not load the tasks" />
       ) : tasks.length === 0 ? (
         <p className="text-sm text-muted-foreground text-center py-8">No tasks found</p>
       ) : (
@@ -491,12 +505,20 @@ function AutomationsWorkflowsView() {
   const [dateTo, setDateTo] = useState('');
   const [datePreset, setDatePreset] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: workflowsError,
+  } = useQuery({
     queryKey: ['security-automations-workflows'],
     queryFn: () => fetchWorkflows({ limit: 50 }),
   });
 
-  const { data: runsData, isLoading: runsLoading } = useQuery({
+  const {
+    data: runsData,
+    isLoading: runsLoading,
+    error: runsError,
+  } = useQuery({
     queryKey: ['security-automations-runs', expanded],
     queryFn: () =>
       expanded
@@ -521,8 +543,8 @@ function AutomationsWorkflowsView() {
   };
 
   const handleCustomDate = (field: 'from' | 'to', value: string) => {
-    if (field === 'from') setDateFrom(value ? new Date(value).toISOString() : '');
-    else setDateTo(value ? new Date(value).toISOString() : '');
+    if (field === 'from') setDateFrom(value ? startOfDay(value) : '');
+    else setDateTo(value ? endOfDay(value) : '');
     setDatePreset('');
   };
 
@@ -549,7 +571,7 @@ function AutomationsWorkflowsView() {
         <span className="text-muted-foreground text-xs">or</span>
         <input
           type="date"
-          value={dateFrom ? dateFrom.slice(0, 10) : ''}
+          value={dateFrom ? localDay(dateFrom) : ''}
           onChange={(e) => {
             handleCustomDate('from', e.target.value);
           }}
@@ -559,7 +581,7 @@ function AutomationsWorkflowsView() {
         <span className="text-muted-foreground text-xs">–</span>
         <input
           type="date"
-          value={dateTo ? dateTo.slice(0, 10) : ''}
+          value={dateTo ? localDay(dateTo) : ''}
           onChange={(e) => {
             handleCustomDate('to', e.target.value);
           }}
@@ -579,9 +601,10 @@ function AutomationsWorkflowsView() {
           </button>
         )}
         <span className="ml-auto text-xs text-muted-foreground">
-          {definitions.length === allDefinitions.length
-            ? `${allDefinitions.length} workflow${allDefinitions.length !== 1 ? 's' : ''}`
-            : `${definitions.length} of ${allDefinitions.length}`}
+          {data &&
+            (definitions.length === allDefinitions.length
+              ? `${allDefinitions.length} workflow${allDefinitions.length !== 1 ? 's' : ''}`
+              : `${definitions.length} of ${allDefinitions.length}`)}
         </span>
       </div>
 
@@ -589,6 +612,8 @@ function AutomationsWorkflowsView() {
         <div className="flex justify-center py-8">
           <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
         </div>
+      ) : workflowsError && !data ? (
+        <ErrorNote error={workflowsError} prefix="Could not load the workflows" />
       ) : definitions.length === 0 ? (
         <p className="text-sm text-muted-foreground text-center py-8">No workflows found</p>
       ) : (
@@ -658,6 +683,8 @@ function AutomationsWorkflowsView() {
                     </p>
                     {runsLoading ? (
                       <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
+                    ) : runsError && !runsData ? (
+                      <ErrorNote error={runsError} prefix="Could not load the runs" />
                     ) : (runsData?.runs ?? []).length === 0 ? (
                       <p className="text-xs text-muted-foreground">No runs recorded</p>
                     ) : (

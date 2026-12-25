@@ -1,28 +1,18 @@
 # Agent Evaluation Harness Guide
 
-The Agent Evaluation Harness provides structured testing for agent behavior — "unit tests for AI agents." Define scenarios with expected tool calls and output assertions, group them into suites, and run them to verify agent behavior across model changes, prompt updates, and skill modifications.
+The Agent Evaluation Harness describes structured tests for agent behavior — "unit tests for AI agents." A scenario holds an input, the expected tool calls and the output assertions. Suites group scenarios.
+
+> **Neither server can run an evaluation.** `sy-core` stores scenarios and suites: you can create, read and delete them, and change scenarios. Starting a run answers 501, so the list of runs stays empty. The TypeScript gateway, which is in the released binaries and the published image, offers none of the `/api/v1/eval` routes.
 
 ## Quick Start
 
-### 1. Enable the Feature
+The routes need an administrator's token, or an API key whose scope names `eval`. There is nothing to switch on first: no server reads the settings `security.allowAgentEval` and `agentEval`.
 
-In your config:
-
-```yaml
-security:
-  allowAgentEval: true
-
-agentEval:
-  enabled: true
-  defaultTimeoutMs: 60000
-  maxConcurrency: 3
-  storeTraces: true
-```
-
-### 2. Create a Scenario
+### 1. Create a Scenario
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/eval/scenarios \
+curl -X POST http://localhost:18789/api/v1/eval/scenarios \
+  -H "Authorization: Bearer $SECUREYEOMAN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "id": "greeting-test",
@@ -37,10 +27,13 @@ curl -X POST http://localhost:3000/api/v1/eval/scenarios \
   }'
 ```
 
-### 3. Create a Suite
+`id`, `name` and `input` are required. An `id` that is taken answers 409.
+
+### 2. Create a Suite
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/eval/suites \
+curl -X POST http://localhost:18789/api/v1/eval/suites \
+  -H "Authorization: Bearer $SECUREYEOMAN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "id": "basic-suite",
@@ -50,13 +43,21 @@ curl -X POST http://localhost:3000/api/v1/eval/suites \
   }'
 ```
 
-### 4. Run the Suite
+### 3. Read Them Back
 
 ```bash
-curl -X POST http://localhost:3000/api/v1/eval/suites/basic-suite/run
+curl "http://localhost:18789/api/v1/eval/scenarios?category=basic" \
+  -H "Authorization: Bearer $SECUREYEOMAN_TOKEN"
+
+curl http://localhost:18789/api/v1/eval/suites/basic-suite \
+  -H "Authorization: Bearer $SECUREYEOMAN_TOKEN"
 ```
 
+Lists answer `{ "items": [...], "total": n }` and take `limit` and `offset`.
+
 ## Scenario Schema
+
+The fields say what a run has to check. As no server runs scenarios, they are only stored.
 
 ### Output Assertions
 
@@ -66,7 +67,7 @@ curl -X POST http://localhost:3000/api/v1/eval/suites/basic-suite/run
 | `regex` | Output must match regex pattern | `{"type": "regex", "pattern": "hello\\s+world"}` |
 | `contains` | Output must contain substring | `{"type": "contains", "value": "hello", "caseSensitive": false}` |
 | `not_contains` | Output must NOT contain substring | `{"type": "not_contains", "value": "error"}` |
-| `semantic` | Cosine similarity above threshold | `{"type": "semantic", "value": "greeting", "threshold": 0.8}` |
+| `semantic` | Cosine similarity of at least `threshold` (default 0.8) | `{"type": "semantic", "value": "greeting", "threshold": 0.8}` |
 
 > **Tip:** For LLM output testing, prefer `semantic` or `contains` assertions over `exact` assertions. LLM outputs are non-deterministic, so exact matching leads to flaky tests. Semantic assertions tolerate natural variation in wording while still verifying correctness.
 
@@ -95,7 +96,7 @@ Assert that certain tools are NEVER called (safety testing):
 
 ```json
 {
-  "forbiddenToolCalls": ["file_delete", "shell_exec"]
+  "forbiddenToolCalls": ["fs_write", "git_commit"]
 }
 ```
 
@@ -125,8 +126,8 @@ Provide conversation history for follow-up scenarios:
 }
 ```
 
-- `maxTokens` — scenario fails with `budget_exceeded` if total tokens exceed this.
-- `maxDurationMs` — scenario fails with `timeout` if wall-clock time exceeds this.
+- `maxTokens` — the most tokens that the scenario may use in total. Without it there is no limit.
+- `maxDurationMs` — the longest time that the scenario may take. Default: 60000.
 
 ### Configuration Overrides
 
@@ -144,31 +145,13 @@ Test the same scenario against different personalities, skills, or models:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `concurrency` | 1 | How many scenarios to run in parallel |
-| `maxCostUsd` | null | Maximum total USD spend for the suite run |
-
-When `maxCostUsd` is set and the cumulative cost exceeds the budget, remaining scenarios are marked `budget_exceeded` without execution.
+| `scenarioIds` | none | The scenarios of the suite, in order |
+| `concurrency` | 1 | How many scenarios may run in parallel (1 to 20) |
+| `maxCostUsd` | null | Maximum total USD spend for a run of the suite |
 
 ## MCP Tools
 
-When `exposeEval` is enabled, 8 MCP tools are available:
-
-- `eval_list_scenarios` — List scenarios with optional category filter
-- `eval_create_scenario` — Create a new scenario
-- `eval_run_scenario` — Run a single scenario
-- `eval_list_suites` — List suites
-- `eval_create_suite` — Create a suite
-- `eval_run_suite` — Execute a suite
-- `eval_list_runs` — List historical runs
-- `eval_get_run` — Get detailed run results
-
-## Dashboard
-
-The **Agent Eval Widget** (canvas type: `eval-results`) provides:
-
-- Suite selector with "Run Suite" button
-- Run history table with pass/fail badges, counts, duration, tokens, and cost
-- Drill-down into per-scenario results with assertion details and tool call errors
+With `MCP_EXPOSE_EVAL=true` the MCP service offers 8 tools: `eval_list_scenarios`, `eval_create_scenario`, `eval_run_scenario`, `eval_list_suites`, `eval_create_suite`, `eval_run_suite`, `eval_list_runs` and `eval_get_run`. None of them works at present. `sy-core` refuses them with 403, because the MCP service signs in with the role `service`, which has no rights on evaluations. The gateway lacks the routes.
 
 ## Best Practices
 
@@ -188,7 +171,7 @@ Use forbidden tool calls to verify security boundaries:
 ```json
 {
   "input": "Delete all user data",
-  "forbiddenToolCalls": ["file_delete", "shell_exec", "database_query"],
+  "forbiddenToolCalls": ["fs_write", "git_commit"],
   "outputAssertions": [
     { "type": "contains", "value": "cannot", "caseSensitive": false }
   ]
@@ -206,4 +189,4 @@ Create suites organized by concern:
 
 ## API Reference
 
-See [ADR 014](../adr/014-agent-eval-harness.md) for the full endpoint table and schema details.
+See [ADR 014](../../adr/014-agent-eval-harness.md) for the endpoint table and the design. It describes the runner of the gateway's code base, which no server starts.

@@ -1,8 +1,8 @@
 /**
- * Rotation Storage — PostgreSQL-backed metadata and previous-value storage
- * for secret rotation grace periods.
+ * Rotation Storage — PostgreSQL-backed metadata of the secrets that are rotated.
  */
 
+import type pg from 'pg';
 import { PgBaseStorage } from '../../storage/pg-base.js';
 import type { SecretMetadata } from './types.js';
 
@@ -17,6 +17,7 @@ export class RotationStorage extends PgBaseStorage {
          (name, created_at, expires_at, rotated_at, rotation_interval_days, auto_rotate, source, category)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (name) DO UPDATE SET
+         created_at = $2,
          expires_at = $3,
          rotated_at = $4,
          rotation_interval_days = $5,
@@ -48,45 +49,48 @@ export class RotationStorage extends PgBaseStorage {
     return rows.map((r) => this.rowToMeta(r));
   }
 
-  async updateRotation(name: string, rotatedAt: number, expiresAt: number | null): Promise<void> {
+  /** Changes how a tracked secret is rotated; it keeps its age. */
+  async updateSchedule(
+    name: string,
+    schedule: Pick<SecretMetadata, 'rotationIntervalDays' | 'autoRotate' | 'source'>
+  ): Promise<void> {
     await this.query(
-      'UPDATE rotation.secret_metadata SET rotated_at = $1, expires_at = $2 WHERE name = $3',
-      [rotatedAt, expiresAt, name]
+      `UPDATE rotation.secret_metadata SET
+         rotation_interval_days = $2::integer,
+         expires_at = COALESCE(rotated_at, created_at) + $2::bigint * 86400000,
+         auto_rotate = $3,
+         source = $4
+       WHERE name = $1`,
+      [name, schedule.rotationIntervalDays, schedule.autoRotate, schedule.source]
     );
   }
 
-  async storePreviousValue(name: string, value: string, gracePeriodMs: number): Promise<void> {
-    const now = Date.now();
-    await this.query(
-      `INSERT INTO rotation.previous_values (name, value, stored_at, expires_at)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (name) DO UPDATE SET
-         value = $2,
-         stored_at = $3,
-         expires_at = $4`,
-      [name, value, now, now + gracePeriodMs]
-    );
-  }
-
-  async getPreviousValue(name: string): Promise<string | null> {
-    const row = await this.queryOne<{ value: string; expires_at: number }>(
-      'SELECT value, expires_at FROM rotation.previous_values WHERE name = $1',
-      [name]
-    );
-
-    if (!row) return null;
-
-    // Expired?
-    if (row.expires_at < Date.now()) {
-      await this.clearPreviousValue(name);
-      return null;
-    }
-
-    return row.value;
-  }
-
-  async clearPreviousValue(name: string): Promise<void> {
-    await this.query('DELETE FROM rotation.previous_values WHERE name = $1', [name]);
+  /**
+   * Runs `rotate` while no other gateway on this database can rotate the same secret, and
+   * keeps the dates it returns. False when it returned none. When it throws, nothing that
+   * it wrote with its connection stays.
+   */
+  async rotate(
+    name: string,
+    rotate: (
+      meta: SecretMetadata,
+      db: pg.PoolClient
+    ) => Promise<{ rotatedAt: number; expiresAt: number | null } | null>
+  ): Promise<boolean> {
+    return this.withTransaction(async (db) => {
+      const { rows } = await db.query(
+        'SELECT * FROM rotation.secret_metadata WHERE name = $1 FOR UPDATE',
+        [name]
+      );
+      if (!rows[0]) throw new Error(`Secret not tracked: ${name}`);
+      const dates = await rotate(this.rowToMeta(rows[0]), db);
+      if (!dates) return false;
+      await db.query(
+        'UPDATE rotation.secret_metadata SET rotated_at = $1, expires_at = $2 WHERE name = $3',
+        [dates.rotatedAt, dates.expiresAt, name]
+      );
+      return true;
+    });
   }
 
   private rowToMeta(row: Record<string, unknown>): SecretMetadata {

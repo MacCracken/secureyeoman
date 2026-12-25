@@ -133,7 +133,7 @@ describe('northflank-tools', () => {
       const { globalToolRegistry } = await import('./tool-utils.js');
       const result = await globalToolRegistry.get('northflank_list_services')!({ projectId: 'p1' });
       expect(result.isError).toBe(true);
-      expect((result.content[0] as { text: string }).text).toContain('exposeNorthflank=true');
+      expect((result.content[0] as { text: string }).text).toContain('MCP_EXPOSE_NORTHFLANK=true');
     });
   });
 

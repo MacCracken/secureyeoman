@@ -1,7 +1,7 @@
 /**
  * Vector Store Types
  *
- * Interface for vector storage backends (FAISS, Qdrant).
+ * Interface for vector storage backends.
  */
 
 export interface VectorResult {
@@ -10,11 +10,12 @@ export interface VectorResult {
   metadata?: Record<string, unknown>;
 }
 
+/** What fails throws, so that the index knows what it does not hold. */
 export interface VectorStore {
-  /** Insert a single vector with associated ID and optional metadata. */
+  /** Insert a single vector, or replace the one that the ID has. */
   insert(id: string, vector: number[], metadata?: Record<string, unknown>): Promise<void>;
 
-  /** Insert multiple vectors in batch. */
+  /** Insert or replace multiple vectors in batch. */
   insertBatch(
     items: { id: string; vector: number[]; metadata?: Record<string, unknown> }[]
   ): Promise<void>;
@@ -22,14 +23,11 @@ export interface VectorStore {
   /** Search for nearest neighbors. Returns results sorted by descending similarity. */
   search(vector: number[], limit: number, threshold?: number): Promise<VectorResult[]>;
 
-  /** Delete a vector by ID. */
+  /** Delete a vector by ID; false if it is not there, as far as the store can tell. */
   delete(id: string): Promise<boolean>;
 
   /** Get the number of stored vectors. */
   count(): Promise<number>;
-
-  /** Optional: compact the index by rebuilding without deleted entries. */
-  compact?(): Promise<void>;
 
   /** Shut down and release resources. */
   close(): Promise<void>;

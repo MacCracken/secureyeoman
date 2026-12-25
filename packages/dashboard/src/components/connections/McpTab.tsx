@@ -35,7 +35,8 @@ export function McpTab({
   onToggleToolsExpanded,
   onToggleToolVisibility,
 }: {
-  servers: McpServerConfig[];
+  /** Undefined while they are not known. */
+  servers: McpServerConfig[] | undefined;
   externalServers: McpServerConfig[];
   localServer?: McpServerConfig;
   tools: McpToolDef[];
@@ -68,7 +69,8 @@ export function McpTab({
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <span className="text-xs sm:text-sm text-muted-foreground whitespace-nowrap">
-          {servers.filter((s) => s.enabled).length} enabled / {servers.length} configured
+          {servers &&
+            `${servers.filter((s) => s.enabled).length} enabled / ${servers.length} configured`}
         </span>
         <button
           className="btn btn-ghost text-sm px-3 py-1.5 flex items-center gap-1 whitespace-nowrap"
@@ -252,42 +254,8 @@ export function McpTab({
       {localServer && (
         <LocalServerCard
           server={localServer}
-          toolCount={
-            tools
-              .filter((t) => t.serverName === LOCAL_MCP_NAME)
-              .filter((t) => {
-                const NETWORK_PREFIXES = [
-                  'network_',
-                  'netbox_',
-                  'nvd_',
-                  'subnet_',
-                  'wildcard_',
-                  'pcap_',
-                ];
-                if (
-                  NETWORK_PREFIXES.some((p) => t.name.startsWith(p)) &&
-                  !featureConfig?.exposeNetworkTools
-                )
-                  return false;
-                if (t.name.startsWith('netbox_') && !securityPolicy?.allowNetBoxWrite) return false;
-                if (t.name.startsWith('twingate_') && !featureConfig?.exposeTwingateTools)
-                  return false;
-                if (t.name.startsWith('gmail_') && !featureConfig?.exposeGmail) return false;
-                if (t.name.startsWith('twitter_') && !featureConfig?.exposeTwitter) return false;
-                if (t.name.startsWith('github_') && !featureConfig?.exposeGithub) return false;
-                if (t.name.startsWith('intent_') && !featureConfig?.exposeOrgIntentTools)
-                  return false;
-                if (t.name.startsWith('kb_') && !featureConfig?.exposeKnowledgeBase) return false;
-                if (t.name.startsWith('docker_') && !featureConfig?.exposeDockerTools) return false;
-                if (t.name.startsWith('terminal_') && !featureConfig?.exposeTerminal) return false;
-                if (t.name.startsWith('gha_') && !featureConfig?.exposeGithubActions) return false;
-                if (t.name.startsWith('jenkins_') && !featureConfig?.exposeJenkins) return false;
-                if (t.name.startsWith('gitlab_') && !featureConfig?.exposeGitlabCi) return false;
-                if (t.name.startsWith('northflank_') && !featureConfig?.exposeNorthflank)
-                  return false;
-                return true;
-              }).length
-          }
+          // The server lists only the tools that are switched on.
+          toolCount={tools.filter((t) => t.serverName === LOCAL_MCP_NAME).length}
           onDelete={() => {
             onDelete(localServer.id);
           }}
@@ -327,7 +295,7 @@ export function McpTab({
         </div>
       )}
 
-      {!localServer && externalServers.length === 0 && (
+      {servers?.length === 0 && (
         <div className="card p-6 text-center text-sm text-muted-foreground">
           No MCP servers configured yet. Click &quot;Add Server&quot; to connect one.
         </div>

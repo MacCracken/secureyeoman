@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { fetchHeartbeatStatus, fetchHeartbeatLog, fetchPersonalities } from '../api/client';
 import type { HeartbeatTask, HeartbeatLogEntry } from '../types';
+import { ErrorNote } from './common/ErrorNote';
 
 // ── Status display helpers ────────────────────────────────────────────────────
 
@@ -72,7 +73,11 @@ export function HeartbeatsView() {
   const [dateTo, setDateTo] = useState('');
   const [datePreset, setDatePreset] = useState('');
 
-  const { data: heartbeatData, isLoading: heartbeatLoading } = useQuery({
+  const {
+    data: heartbeatData,
+    isLoading: heartbeatLoading,
+    error: heartbeatError,
+  } = useQuery({
     queryKey: ['heartbeat-status'],
     queryFn: fetchHeartbeatStatus,
     staleTime: 0,
@@ -136,6 +141,10 @@ export function HeartbeatsView() {
         <p className="text-sm">Loading heartbeat monitors…</p>
       </div>
     );
+  }
+
+  if (heartbeatError) {
+    return <ErrorNote error={heartbeatError} prefix="Could not load the heartbeat monitors" />;
   }
 
   if (allTasks.length === 0) {
@@ -295,14 +304,18 @@ function HeartbeatCard({
   const [logPage, setLogPage] = useState(0);
   const logPageSize = 10;
 
-  const { data: latestData } = useQuery({
+  const { data: latestData, error: latestError } = useQuery({
     queryKey: ['heartbeat-log-latest', task.name],
     queryFn: () => fetchHeartbeatLog({ checkName: task.name, limit: 20 }),
     staleTime: 30_000,
     refetchInterval: 30_000,
   });
 
-  const { data: logData, isLoading: logLoading } = useQuery({
+  const {
+    data: logData,
+    isLoading: logLoading,
+    error: logError,
+  } = useQuery({
     queryKey: ['heartbeat-log', task.name, logPage],
     queryFn: () =>
       fetchHeartbeatLog({
@@ -456,6 +469,12 @@ function HeartbeatCard({
         </div>
       </div>
 
+      <ErrorNote
+        error={latestError}
+        prefix="Could not load the latest result"
+        className="px-4 pb-3"
+      />
+
       {/* Execution history — expanded */}
       {expanded && (
         <div className="px-4 pb-4 border-t border-border">
@@ -471,6 +490,8 @@ function HeartbeatCard({
             <div className="flex items-center gap-2 text-xs text-muted-foreground py-2">
               <Loader2 className="w-3 h-3 animate-spin" /> Loading…
             </div>
+          ) : logError ? (
+            <ErrorNote error={logError} prefix="Could not load the log" />
           ) : !logData?.entries.length ? (
             <p className="text-xs text-muted-foreground py-1">No executions recorded yet.</p>
           ) : (

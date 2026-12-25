@@ -1,69 +1,85 @@
-//! Policy-as-code storage — bundles, deployments via PostgreSQL.
+//! Policy-as-code storage — the bundles and deployments the TS gateway
+//! compiled, in the shapes of its `PolicyBundleStore`.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 use sqlx::PgPool;
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct PolicyBundleRow {
+pub struct BundleRow {
     pub id: String,
-    pub tenant_id: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub version: String,
-    pub status: String,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub metadata: Value,
+    pub files: Value,
+    pub commit_sha: String,
+    #[serde(rename = "ref")]
+    #[sqlx(rename = "ref")]
+    pub git_ref: String,
+    pub compiled_at: i64,
+    pub valid: bool,
+    pub validation_errors: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
-pub struct PolicyDeploymentRow {
+pub struct DeploymentRow {
     pub id: String,
-    pub tenant_id: String,
     pub bundle_id: String,
     pub bundle_name: String,
+    pub bundle_version: String,
     pub status: String,
-    pub config: serde_json::Value,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub deployed_by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    pub commit_sha: String,
+    pub policy_count: i32,
+    pub error_count: i32,
+    pub errors: Value,
+    pub deployed_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_deployment_id: Option<String>,
+    pub tenant_id: String,
 }
 
-// ── Bundles ──────────────────────────────────────────────────
-
+/// Newest bundles first, optionally of one name, with their files left out,
+/// and the total.
 pub async fn list_bundles(
     pool: &PgPool,
-    tenant_id: &str,
+    name: Option<&str>,
     limit: i64,
     offset: i64,
-) -> Result<Vec<PolicyBundleRow>, sqlx::Error> {
-    sqlx::query_as::<_, PolicyBundleRow>(
-        "SELECT * FROM policy_as_code.bundles WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+) -> Result<(Vec<BundleRow>, i64), sqlx::Error> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM policy_as_code.bundles
+         WHERE ($1::text IS NULL OR metadata->>'name' = $1)",
     )
-    .bind(tenant_id)
+    .bind(name)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as::<_, BundleRow>(
+        "SELECT id, metadata, '[]'::jsonb AS files, commit_sha, ref, compiled_at, valid,
+                validation_errors
+         FROM policy_as_code.bundles
+         WHERE ($1::text IS NULL OR metadata->>'name' = $1)
+         ORDER BY compiled_at DESC, id DESC
+         LIMIT $2 OFFSET $3",
+    )
+    .bind(name)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok((rows, total))
 }
 
-pub async fn get_bundle(pool: &PgPool, id: &str) -> Result<Option<PolicyBundleRow>, sqlx::Error> {
-    sqlx::query_as::<_, PolicyBundleRow>("SELECT * FROM policy_as_code.bundles WHERE id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-}
-
-pub async fn get_bundle_by_name(
-    pool: &PgPool,
-    tenant_id: &str,
-    name: &str,
-) -> Result<Option<PolicyBundleRow>, sqlx::Error> {
-    sqlx::query_as::<_, PolicyBundleRow>(
-        "SELECT * FROM policy_as_code.bundles WHERE tenant_id = $1 AND name = $2",
+pub async fn get_bundle(pool: &PgPool, id: &str) -> Result<Option<BundleRow>, sqlx::Error> {
+    sqlx::query_as::<_, BundleRow>(
+        "SELECT id, metadata, files, commit_sha, ref, compiled_at, valid, validation_errors
+         FROM policy_as_code.bundles WHERE id = $1",
     )
-    .bind(tenant_id)
-    .bind(name)
+    .bind(id)
     .fetch_optional(pool)
     .await
 }
@@ -76,67 +92,22 @@ pub async fn delete_bundle(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error>
     Ok(result.rows_affected() > 0)
 }
 
-// ── Deployments ──────────────────────────────────────────────
-
 pub async fn list_deployments(
     pool: &PgPool,
-    tenant_id: &str,
+    bundle_name: Option<&str>,
     limit: i64,
-    offset: i64,
-) -> Result<Vec<PolicyDeploymentRow>, sqlx::Error> {
-    sqlx::query_as::<_, PolicyDeploymentRow>(
-        "SELECT * FROM policy_as_code.deployments WHERE tenant_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+) -> Result<Vec<DeploymentRow>, sqlx::Error> {
+    sqlx::query_as::<_, DeploymentRow>(
+        "SELECT id, bundle_id, bundle_name, bundle_version, status, deployed_by, pr_number,
+                pr_url, commit_sha, policy_count, error_count, errors, deployed_at,
+                previous_deployment_id, tenant_id
+         FROM policy_as_code.deployments
+         WHERE ($1::text IS NULL OR bundle_name = $1)
+         ORDER BY deployed_at DESC, id DESC
+         LIMIT $2",
     )
-    .bind(tenant_id)
+    .bind(bundle_name)
     .bind(limit)
-    .bind(offset)
     .fetch_all(pool)
     .await
-}
-
-pub async fn create_deployment(
-    pool: &PgPool,
-    id: &str,
-    tenant_id: &str,
-    bundle_id: &str,
-    bundle_name: &str,
-    config: &serde_json::Value,
-) -> Result<PolicyDeploymentRow, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, PolicyDeploymentRow>(
-        "INSERT INTO policy_as_code.deployments (id, tenant_id, bundle_id, bundle_name, status, config, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $6) RETURNING *",
-    )
-    .bind(id)
-    .bind(tenant_id)
-    .bind(bundle_id)
-    .bind(bundle_name)
-    .bind(config)
-    .bind(now)
-    .fetch_one(pool)
-    .await
-}
-
-pub async fn rollback_latest_deployment(
-    pool: &PgPool,
-    tenant_id: &str,
-) -> Result<Option<PolicyDeploymentRow>, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, PolicyDeploymentRow>(
-        "UPDATE policy_as_code.deployments SET status = 'rolled_back', updated_at = $2
-         WHERE tenant_id = $1 AND status = 'deployed'
-         AND created_at = (SELECT MAX(created_at) FROM policy_as_code.deployments WHERE tenant_id = $1 AND status = 'deployed')
-         RETURNING *",
-    )
-    .bind(tenant_id)
-    .bind(now)
-    .fetch_optional(pool)
-    .await
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }

@@ -51,12 +51,7 @@ vi.mock('react-router-dom', async () => {
 let capturedOnNodeClick: ((nodeId: string) => void) | undefined;
 
 vi.mock('./MetricsGraph', () => ({
-  MetricsGraph: ({
-    onNodeClick,
-  }: {
-    onNodeClick?: (nodeId: string) => void;
-    [key: string]: unknown;
-  }) => {
+  MetricsGraph: ({ onNodeClick }: { onNodeClick?: (nodeId: string) => void }) => {
     capturedOnNodeClick = onNodeClick;
     return <div data-testid="metrics-graph">MetricsGraph</div>;
   },
@@ -167,7 +162,7 @@ function createQueryClient() {
 function renderMetricsPage(
   props: { metrics?: ReturnType<typeof createMetricsSnapshot>; health?: HealthStatus } = {}
 ) {
-  const { metrics = createMetricsSnapshot(), health = HEALTH } = props;
+  const { metrics, health } = { metrics: createMetricsSnapshot(), health: HEALTH, ...props };
   const qc = createQueryClient();
   return render(
     <MemoryRouter>
@@ -426,11 +421,20 @@ describe('MetricsPage — Mission Control node click routing', () => {
     expect(mockNavigate).toHaveBeenCalledWith('/security?tab=audit');
   });
 
-  it('navigates to /security?tab=tasks when tasks node is clicked', async () => {
+  it('navigates to the task list when the tasks node is clicked', async () => {
     renderMetricsPage();
     await screen.findByTestId('metrics-graph');
     capturedOnNodeClick!('tasks');
-    expect(mockNavigate).toHaveBeenCalledWith('/security?tab=tasks');
+    expect(mockNavigate).toHaveBeenCalledWith('/automation');
+  });
+
+  it('opens the heartbeats from the Heartbeat card, and the events from "All"', () => {
+    renderMetricsPage();
+    fireEvent.click(screen.getByText('Heartbeat'));
+    expect(mockNavigate).toHaveBeenLastCalledWith('/security?tab=automations');
+    const events = screen.getByRole('heading', { name: 'Security Events' }).closest('.card')!;
+    fireEvent.click(within(events as HTMLElement).getByRole('button', { name: /All/ }));
+    expect(mockNavigate).toHaveBeenLastCalledWith('/security?tab=overview');
   });
 
   it('navigates to /mcp when mcp node is clicked', async () => {
@@ -518,6 +522,21 @@ describe('MetricsPage — Full Metrics data display', () => {
     renderMetricsPage({ metrics });
     fireEvent.click(screen.getByRole('tab', { name: /full metrics/i }));
     expect(screen.getByText('Chain Integrity Verified')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['without metrics', undefined],
+    [
+      'that was not verified',
+      createMetricsSnapshot({
+        security: { ...createMetricsSnapshot().security, auditChainValid: null },
+      }),
+    ],
+  ])('does not judge the audit chain %s', (_case, metrics) => {
+    renderMetricsPage({ metrics });
+    expect(screen.getByText('Chain Unknown')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: /full metrics/i }));
+    expect(screen.getByText('Chain Integrity Unknown')).toBeInTheDocument();
   });
 
   it('displays Chain Integrity Compromised when auditChainValid is false', () => {
@@ -694,7 +713,7 @@ describe('MetricsPage — Agent World card', () => {
     expect(screen.queryByText('Agent World')).not.toBeInTheDocument();
   });
 
-  it('clicking an agent card navigates to /soul/personalities?focus=<id>', async () => {
+  it('clicking an agent card opens the personality', async () => {
     mockFetchPersonalities.mockResolvedValue({
       personalities: [
         {
@@ -709,7 +728,7 @@ describe('MetricsPage — Agent World card', () => {
     renderMetricsPage();
     await screen.findByText('NavAgent');
     fireEvent.click(screen.getByTitle(/NavAgent/i));
-    expect(mockNavigate).toHaveBeenCalledWith('/soul/personalities?focus=p-nav-1');
+    expect(mockNavigate).toHaveBeenCalledWith('/personality/p-nav-1/edit');
   });
 
   it('zoom buttons appear in the Agent World card header', async () => {
@@ -1264,6 +1283,13 @@ describe('MetricsPage — Mission Control data display', () => {
     expect(runningTexts.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('does not call the heartbeat stopped when its state cannot be loaded', async () => {
+    mockFetchHeartbeatStatus.mockRejectedValue(new Error('Database not available'));
+    renderMetricsPage();
+    expect((await screen.findAllByText('Unknown')).length).toBeGreaterThan(0);
+    expect(screen.queryByText('Stopped')).not.toBeInTheDocument();
+  });
+
   it('shows heartbeat Stopped indicator when not running', async () => {
     mockFetchHeartbeatStatus.mockResolvedValue({
       running: false,
@@ -1317,6 +1343,13 @@ describe('MetricsPage — Mission Control data display', () => {
     expect(await screen.findByText('Chain Valid')).toBeInTheDocument();
   });
 
+  it('opens what a figure is about from the keyboard too', async () => {
+    renderMetricsPage();
+    const card = await screen.findByRole('button', { name: /^Audit Entries/ });
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(mockNavigate).toHaveBeenCalledWith('/security?tab=audit');
+  });
+
   it('renders "Chain Invalid" trend in Audit Entries KPI when chain is invalid', async () => {
     const metrics = createMetricsSnapshot({
       security: { ...createMetricsSnapshot().security, auditChainValid: false },
@@ -1362,6 +1395,20 @@ describe('MetricsPage — Mission Control data display', () => {
     mockFetchMcpServers.mockResolvedValue({ servers: [], total: 0 });
     renderMetricsPage();
     expect(await screen.findByText('No MCP servers configured')).toBeInTheDocument();
+  });
+
+  it('does not call agents and MCP servers that could not be loaded missing', async () => {
+    mockFetchPersonalities.mockRejectedValue(new Error('The agents are out'));
+    mockFetchMcpServers.mockRejectedValue(new Error('The servers are out'));
+    renderMetricsPage();
+    expect(await screen.findByText('The agents are out')).toBeInTheDocument();
+    expect(await screen.findByText('The servers are out')).toBeInTheDocument();
+    expect(screen.queryByText('No active agents')).not.toBeInTheDocument();
+    expect(screen.queryByText('No MCP servers configured')).not.toBeInTheDocument();
+    expect(screen.queryByText(/0\/0/)).not.toBeInTheDocument();
+    expect(screen.getByText('Active Agents').parentElement).toHaveTextContent('Active Agents-');
+    // Neither working nor broken
+    expect(screen.getByText('unknown')).toHaveClass('text-muted-foreground');
   });
 });
 

@@ -1,14 +1,12 @@
 import {
   Brain,
   Zap,
-  ListTodo,
   FlaskConical,
   Bot,
   Puzzle,
   ShieldCheck,
   MessageSquare,
   Database,
-  Bell,
   Package,
   UserPlus,
   Building2,
@@ -22,10 +20,11 @@ import {
 import type { ConfigItem, NavItem } from './types';
 
 // ── Create & Configure — 3-column, 4 rows ─────────────────────────────────
+// Tasks and proactive triggers are missing on purpose: the server cannot run them, and answers
+// every request to create one with 501.
 export const CONFIG_ITEMS: ConfigItem[] = [
   // Row 1 — core building blocks
   { kind: 'form', step: 'skill', icon: Zap, label: 'Skill', desc: 'New skill definition' },
-  { kind: 'form', step: 'task', icon: ListTodo, label: 'Task', desc: 'Schedule a task' },
   {
     kind: 'form',
     step: 'memory',
@@ -50,13 +49,6 @@ export const CONFIG_ITEMS: ConfigItem[] = [
   },
   { kind: 'form', step: 'intent', icon: Crosshair, label: 'Intent', desc: 'Define org intent' },
   // Row 3 — automation & research
-  {
-    kind: 'form',
-    step: 'proactive',
-    icon: Bell,
-    label: 'Proactive Trigger',
-    desc: 'Proactive assistance rule',
-  },
   { kind: 'form', step: 'extension', icon: Package, label: 'Extension', desc: 'Add an extension' },
   {
     kind: 'form',
@@ -87,7 +79,7 @@ export const CONFIG_ITEMS: ConfigItem[] = [
 export const NAV_ITEMS: NavItem[] = [
   { path: '/chat', icon: MessageSquare, label: 'Conversation', desc: 'Start a new chat' },
   { path: '/connections', icon: Puzzle, label: 'MCP Server', desc: 'Connect a server' },
-  { path: '/agents', icon: Network, label: 'A2A Peer', desc: 'Agent-to-agent link' },
+  { path: '/agents?tab=a2a', icon: Network, label: 'A2A Peer', desc: 'Agent-to-agent link' },
   { path: '/reports', icon: FileText, label: 'Report', desc: 'Generate a report' },
   {
     path: '/connections?tab=routing',
@@ -95,7 +87,12 @@ export const NAV_ITEMS: NavItem[] = [
     label: 'Routing Rule',
     desc: 'Route AI responses',
   },
-  { path: '/connections', icon: Plug, label: 'Integration', desc: 'Add an integration' },
+  {
+    path: '/connections?tab=integrations',
+    icon: Plug,
+    label: 'Integration',
+    desc: 'Add an integration',
+  },
   {
     path: '/automation?tab=workflows',
     icon: GitMerge,

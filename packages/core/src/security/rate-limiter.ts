@@ -302,83 +302,106 @@ export class RateLimiter {
       totalChecks: this.totalChecks,
     };
   }
+}
 
-  /**
-   * Create a Fastify onRequest hook that enforces rate limits globally.
-   */
-  createFastifyHook(): (
-    request: { url: string; ip: string; headers: Record<string, string | string[] | undefined> },
-    reply: {
-      code: (n: number) => RateLimitReply;
-      header: (k: string, v: string) => RateLimitReply;
-      send: (body: unknown) => void;
-    },
-    done: (err?: Error) => void
-  ) => void {
-    // Ensure hook-specific rules exist
-    const hookRules: RateLimitRule[] = [
-      { name: 'global_api', windowMs: 60_000, maxRequests: 100, keyType: 'ip', onExceed: 'reject' },
-      {
-        name: 'global_terminal',
-        windowMs: 60_000,
-        maxRequests: 10,
-        keyType: 'ip',
-        onExceed: 'reject',
-      },
-      {
-        name: 'global_workflow_exec',
-        windowMs: 60_000,
-        maxRequests: 10,
-        keyType: 'ip',
-        onExceed: 'reject',
-      },
-      { name: 'global_auth', windowMs: 60_000, maxRequests: 5, keyType: 'ip', onExceed: 'reject' },
-    ];
-    for (const rule of hookRules) {
-      if (!this.rules.has(rule.name)) this.addRule(rule);
+/** The limits per client address of the API routes. */
+const HOOK_RULES: RateLimitRule[] = [
+  { name: 'global_api', windowMs: 60_000, maxRequests: 100, keyType: 'ip', onExceed: 'reject' },
+  { name: 'global_terminal', windowMs: 60_000, maxRequests: 10, keyType: 'ip', onExceed: 'reject' },
+  {
+    name: 'global_workflow_exec',
+    windowMs: 60_000,
+    maxRequests: 10,
+    keyType: 'ip',
+    onExceed: 'reject',
+  },
+  { name: 'global_auth', windowMs: 60_000, maxRequests: 5, keyType: 'ip', onExceed: 'reject' },
+  {
+    name: 'global_auth_verify',
+    windowMs: 60_000,
+    maxRequests: 600,
+    keyType: 'ip',
+    onExceed: 'reject',
+  },
+];
+
+/**
+ * What a user who is signed in manages under /api/v1/auth: ordinary requests, of which
+ * one page of the dashboard makes several. The rest takes or gives out credentials.
+ */
+const AUTH_ADMINISTRATION =
+  /^\/api\/v1\/auth\/(api-keys|assignments|roles|logout|oauth\/(config|tokens|reload|disconnect)|sso\/providers|webauthn\/(credentials|register))(\/|$)/;
+
+/**
+ * Create a Fastify onRequest hook that enforces HOOK_RULES with any limiter. The
+ * in-memory one answers at once, the one on Redis with a promise.
+ */
+export function createRateLimitHook(limiter: Pick<RateLimiterLike, 'addRule' | 'check'>): (
+  request: {
+    url: string;
+    ip: string;
+    /** The route that Fastify found for the URL. */
+    routeOptions?: { url?: string };
+    /** Set by @fastify/websocket on a real upgrade. */
+    ws?: boolean;
+  },
+  reply: RateLimitReply,
+  done: (err?: Error) => void
+) => void {
+  for (const rule of HOOK_RULES) limiter.addRule(rule);
+
+  return (request, reply, done) => {
+    // The route, not the URL as sent: "/%61pi/v1/auth/login" is a login too. A path that
+    // only the route for the files of the dashboard takes says itself what it is after.
+    const route = request.routeOptions?.url;
+    const url = route && route !== '/*' ? route : request.url.split('?')[0]!;
+
+    // Skip health checks and non-API routes
+    if (url === '/api/v1/terminal/health' || url === '/health' || !url.startsWith('/api/')) {
+      done();
+      return;
     }
 
-    return (request, reply, done) => {
-      const url = request.url;
-
-      // Skip health checks and non-API routes
-      if (url === '/api/v1/terminal/health' || url === '/health' || !url.startsWith('/api/')) {
-        done();
-        return;
-      }
-
-      // Skip WebSocket upgrade requests
-      if (request.headers.upgrade === 'websocket') {
-        done();
-        return;
-      }
-
-      // Determine which rule to apply
-      let ruleName = 'global_api';
-      if (url.startsWith('/api/v1/terminal/')) {
-        ruleName = 'global_terminal';
-      } else if (url.includes('/execute') && url.startsWith('/api/v1/workflow/')) {
-        ruleName = 'global_workflow_exec';
-      } else if (url.startsWith('/api/v1/auth/')) {
-        ruleName = 'global_auth';
-      }
-
-      const result = this.check(ruleName, request.ip, { ipAddress: request.ip });
-
-      if (!result.allowed) {
-        sendError(reply as any, 429, 'Rate limit exceeded', {
-          headers: {
-            'Retry-After': String(result.retryAfter ?? 60),
-            'X-RateLimit-Remaining': '0',
-            'X-RateLimit-Reset': String(result.resetAt),
-          },
-        });
-        return;
-      }
-
+    // Skip WebSocket upgrades. The header alone proves none: any request can carry it.
+    if (request.ws) {
       done();
+      return;
+    }
+
+    // Determine which rule to apply
+    let ruleName = 'global_api';
+    if (url.startsWith('/api/v1/terminal/')) {
+      ruleName = 'global_terminal';
+    } else if (/^\/api\/v1\/workflows\/[^/]+\/run$/.test(url)) {
+      ruleName = 'global_workflow_exec';
+    } else if (url === '/api/v1/auth/verify') {
+      // The MCP service and the agents ask this about the tokens of all their users,
+      // from one address. There is little to guess: it takes no password, and a caller
+      // needs a key or token of its own with auth:read, which no limit has to protect
+      // as they are 256 random bits.
+      ruleName = 'global_auth_verify';
+    } else if (url.startsWith('/api/v1/auth/') && !AUTH_ADMINISTRATION.test(url)) {
+      ruleName = 'global_auth';
+    }
+
+    const answer = (result: RateLimitResult): void => {
+      if (result.allowed) {
+        done();
+        return;
+      }
+      sendError(reply as any, 429, 'Rate limit exceeded', {
+        headers: {
+          'Retry-After': String(result.retryAfter ?? 60),
+          'X-RateLimit-Remaining': '0',
+          'X-RateLimit-Reset': String(result.resetAt),
+        },
+      });
     };
-  }
+
+    const result = limiter.check(ruleName, request.ip, { ipAddress: request.ip });
+    if (result instanceof Promise) result.then(answer, done);
+    else answer(result);
+  };
 }
 
 /** Common rate limit rules added to any limiter instance. */
@@ -400,7 +423,8 @@ const STATIC_RULES: RateLimitRule[] = [
  * Create a rate limiter with common rules.
  *
  * When `config.rateLimiting.redisUrl` is set, returns a Redis-backed
- * `RedisRateLimiter`; otherwise returns the in-memory `RateLimiter`.
+ * `RedisRateLimiter`, which counts in memory while Redis cannot be reached;
+ * otherwise returns the in-memory `RateLimiter`.
  */
 export function createRateLimiter(config: SecurityConfig): RateLimiterLike {
   const rl = config.rateLimiting;
@@ -432,7 +456,12 @@ export function createRateLimiter(config: SecurityConfig): RateLimiterLike {
   const rules = [...STATIC_RULES, authRule, authRefreshRule, authResetRule];
 
   if (rl.redisUrl) {
-    const limiter = new RedisRateLimiter(rl, rl.redisUrl, rl.redisPrefix ?? 'secureyeoman:rl');
+    const limiter = new RedisRateLimiter(
+      rl,
+      rl.redisUrl,
+      rl.redisPrefix ?? 'secureyeoman:rl',
+      new RateLimiter(rl)
+    );
     for (const rule of rules) limiter.addRule(rule);
     return limiter;
   }

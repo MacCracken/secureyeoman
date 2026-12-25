@@ -104,51 +104,6 @@ describe('ProxyManager', () => {
     });
   });
 
-  describe('buildFetchOptions', () => {
-    it('returns null when no providers available', () => {
-      const pm = new ProxyManager(makeConfig({ proxyProviders: [] }));
-      expect(pm.buildFetchOptions('https://example.com')).toBeNull();
-    });
-
-    it('returns rewritten URL for API-rewrite provider', () => {
-      const pm = new ProxyManager(
-        makeConfig({
-          proxyProviders: ['scrapingbee'],
-          proxyScrapingbeeKey: 'test-key',
-        })
-      );
-      const result = pm.buildFetchOptions('https://example.com');
-      expect(result).not.toBeNull();
-      expect(result!.url).toContain('app.scrapingbee.com');
-      expect(result!.url).toContain('api_key=test-key');
-      expect(result!.url).toContain(encodeURIComponent('https://example.com'));
-    });
-
-    it('includes country for API-rewrite provider', () => {
-      const pm = new ProxyManager(
-        makeConfig({
-          proxyProviders: ['scrapingbee'],
-          proxyScrapingbeeKey: 'test-key',
-        })
-      );
-      const result = pm.buildFetchOptions('https://example.com', { country: 'US' });
-      expect(result!.url).toContain('country_code=US');
-    });
-
-    it('returns original URL + proxy header for HTTP proxy provider', () => {
-      const pm = new ProxyManager(
-        makeConfig({
-          proxyProviders: ['brightdata'],
-          proxyBrightdataUrl: 'http://user:pass@brd.superproxy.io:22225',
-        })
-      );
-      const result = pm.buildFetchOptions('https://example.com');
-      expect(result).not.toBeNull();
-      expect(result!.url).toBe('https://example.com');
-      expect(result!.headers['X-Proxy-Server']).toContain('brd.superproxy.io');
-    });
-  });
-
   describe('getPlaywrightProxyConfig', () => {
     it('returns null when no HTTP-proxy providers', () => {
       const pm = new ProxyManager(
@@ -187,8 +142,8 @@ describe('Provider URL formatting', () => {
           proxyBrightdataUrl: 'http://user:pass@brd.superproxy.io:22225',
         })
       );
-      const result = pm.buildFetchOptions('https://example.com');
-      expect(result!.headers['X-Proxy-Server']).toBe('http://user:pass@brd.superproxy.io:22225');
+      const result = pm.getNextProvider()!.formatUrl('https://example.com', {});
+      expect(result).toBe('http://user:pass@brd.superproxy.io:22225');
     });
 
     it('formats proxy URL with country', () => {
@@ -198,8 +153,8 @@ describe('Provider URL formatting', () => {
           proxyBrightdataUrl: 'http://user:pass@brd.superproxy.io:22225',
         })
       );
-      const result = pm.buildFetchOptions('https://example.com', { country: 'DE' });
-      expect(result!.headers['X-Proxy-Server']).toContain('-country-de');
+      const result = pm.getNextProvider()!.formatUrl('https://example.com', { country: 'DE' });
+      expect(result).toContain('-country-de');
     });
   });
 
@@ -211,9 +166,9 @@ describe('Provider URL formatting', () => {
           proxyScrapingbeeKey: 'mykey',
         })
       );
-      const result = pm.buildFetchOptions('https://example.com/page');
-      expect(result!.url).toContain('api_key=mykey');
-      expect(result!.url).toContain(encodeURIComponent('https://example.com/page'));
+      const result = pm.getNextProvider()!.formatUrl('https://example.com/page', {});
+      expect(result).toContain('api_key=mykey');
+      expect(result).toContain(encodeURIComponent('https://example.com/page'));
     });
 
     it('includes country_code when provided', () => {
@@ -223,8 +178,8 @@ describe('Provider URL formatting', () => {
           proxyScrapingbeeKey: 'mykey',
         })
       );
-      const result = pm.buildFetchOptions('https://example.com', { country: 'gb' });
-      expect(result!.url).toContain('country_code=GB');
+      const result = pm.getNextProvider()!.formatUrl('https://example.com', { country: 'gb' });
+      expect(result).toContain('country_code=GB');
     });
   });
 
@@ -236,10 +191,10 @@ describe('Provider URL formatting', () => {
           proxyScraperapiKey: 'sakey',
         })
       );
-      const result = pm.buildFetchOptions('https://example.com/data');
-      expect(result!.url).toContain('api.scraperapi.com');
-      expect(result!.url).toContain('api_key=sakey');
-      expect(result!.url).toContain(encodeURIComponent('https://example.com/data'));
+      const result = pm.getNextProvider()!.formatUrl('https://example.com/data', {});
+      expect(result).toContain('api.scraperapi.com');
+      expect(result).toContain('api_key=sakey');
+      expect(result).toContain(encodeURIComponent('https://example.com/data'));
     });
 
     it('includes country_code when provided', () => {
@@ -249,8 +204,8 @@ describe('Provider URL formatting', () => {
           proxyScraperapiKey: 'sakey',
         })
       );
-      const result = pm.buildFetchOptions('https://example.com', { country: 'JP' });
-      expect(result!.url).toContain('country_code=JP');
+      const result = pm.getNextProvider()!.formatUrl('https://example.com', { country: 'JP' });
+      expect(result).toContain('country_code=JP');
     });
   });
 });

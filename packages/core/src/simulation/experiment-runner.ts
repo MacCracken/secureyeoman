@@ -125,6 +125,14 @@ export interface ExperimentRunnerStore {
 
 // ── Experiment Runner ───────────────────────────────────────────────
 
+/** A session makes one run at a time: each is compared with the best one before it. */
+export class ExperimentRunningError extends Error {
+  constructor() {
+    super('A run of this session is still going on');
+    this.name = 'ExperimentRunningError';
+  }
+}
+
 export interface ExperimentRunnerOpts {
   store: ExperimentRunnerStore;
   logger: SecureLogger;
@@ -255,18 +263,27 @@ export class ExperimentRunner {
   ): Promise<ExperimentRun | null> {
     const session = await this.store.getSession(sessionId);
     if (session?.status !== 'active') return null;
+    if (this.running.has(sessionId)) throw new ExperimentRunningError();
 
     const validated = this.validateModifications(session, hypothesis.modifications);
     const params = { ...session.baselineParams, ...validated };
 
-    return this.runExperiment(session, hypothesis, params);
+    this.running.add(sessionId);
+    try {
+      return await this.runExperiment(session, hypothesis, params);
+    } finally {
+      this.running.delete(sessionId);
+    }
   }
 
   // ── Tick Handler ──────────────────────────────────────────────────
 
   createTickHandler(): (event: TickEvent) => Promise<void> {
     return async (event: TickEvent) => {
-      await this.onTick(event);
+      // Not awaited: a training takes minutes, and the clock goes on meanwhile
+      void this.onTick(event).catch((err: unknown) => {
+        this.logger.error({ err }, 'experiments of a tick failed');
+      });
     };
   }
 
@@ -289,16 +306,15 @@ export class ExperimentRunner {
         this.running.add(session.id);
         const history = await this.store.listRuns(session.id, { limit: 20 });
         const hypothesis = await this.proposeExperiment(session, history);
-        if (!hypothesis) {
-          this.running.delete(session.id);
-          continue;
-        }
+        if (!hypothesis) continue;
 
         const validated = this.validateModifications(session, hypothesis.modifications);
         const params = { ...session.baselineParams, ...validated };
-        await this.runExperiment(session, hypothesis, params, tick);
+        const run = await this.runExperiment(session, hypothesis, params, tick);
+        if (run.status === 'failed') await this.pauseIfActive(session);
       } catch (err) {
         this.logger.error({ err, sessionId: session.id }, 'autonomous experiment cycle failed');
+        await this.pauseIfActive(session);
       } finally {
         this.running.delete(session.id);
       }
@@ -308,7 +324,7 @@ export class ExperimentRunner {
   // ── Core Experiment Execution ─────────────────────────────────────
 
   private async runExperiment(
-    session: ExperimentSession,
+    started: ExperimentSession,
     hypothesis: ExperimentHypothesis,
     params: Record<string, unknown>,
     tick = 0
@@ -316,11 +332,11 @@ export class ExperimentRunner {
     const now = Date.now();
     const run: ExperimentRun = {
       id: uuidv7(),
-      personalityId: session.personalityId,
-      sessionId: session.id,
-      runNumber: session.totalRuns + 1,
+      personalityId: started.personalityId,
+      sessionId: started.id,
+      runNumber: started.totalRuns + 1,
       hypothesis,
-      baselineParams: session.baselineParams,
+      baselineParams: started.baselineParams,
       modifiedParams: params,
       status: 'running',
       result: null,
@@ -334,11 +350,13 @@ export class ExperimentRunner {
 
     await this.store.saveRun(run);
 
+    let session = started;
     if (this.executeExperiment) {
       try {
         run.status = 'evaluating';
-        const result = await this.executeExperiment(session, params, session.budget);
+        const result = await this.executeExperiment(started, params, started.budget);
         run.result = result;
+        session = await this.current(started);
         run.completedAt = Date.now();
         run.durationMs = run.completedAt - run.startedAt;
 
@@ -364,6 +382,7 @@ export class ExperimentRunner {
         run.completedAt = Date.now();
         run.durationMs = run.completedAt - run.startedAt;
         run.errorMessage = err instanceof Error ? err.message : String(err);
+        session = await this.current(started);
         session.totalRuns++;
       }
     } else {
@@ -394,6 +413,16 @@ export class ExperimentRunner {
 
   // ── Helpers ───────────────────────────────────────────────────────
 
+  /** The session as it is now: it may have been paused or completed while the run went on. */
+  private async current(session: ExperimentSession): Promise<ExperimentSession> {
+    return (await this.store.getSession(session.id)) ?? session;
+  }
+
+  /** The next tick is only a moment away, and would repeat what went wrong. */
+  private async pauseIfActive(session: ExperimentSession): Promise<void> {
+    if ((await this.current(session)).status === 'active') await this.pauseSession(session.id);
+  }
+
   private isBetterResult(session: ExperimentSession, metric: number): boolean {
     if (session.bestMetric == null) return true;
     return session.lowerIsBetter ? metric < session.bestMetric : metric > session.bestMetric;
@@ -415,7 +444,9 @@ export class ExperimentRunner {
 
       // Numeric bounds check
       const bound = constraints.bounds[key];
-      if (bound && typeof value === 'number') {
+      if (bound) {
+        // Anything else, such as "64", would get past the limits
+        if (typeof value !== 'number') continue;
         let clamped = value;
         if (bound.min != null) clamped = Math.max(bound.min, clamped);
         if (bound.max != null) clamped = Math.min(bound.max, clamped);

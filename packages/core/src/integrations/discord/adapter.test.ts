@@ -747,7 +747,7 @@ describe('DiscordIntegration', () => {
       await integration.init(makeConfig(), makeDeps(onMessage));
 
       const handler = getInteractionHandler();
-      const deferReply = vi.fn().mockResolvedValue(undefined);
+      const reply = vi.fn().mockResolvedValue(undefined);
       handler({
         isModalSubmit: () => false,
         isCommand: () => true,
@@ -758,14 +758,17 @@ describe('DiscordIntegration', () => {
         guildId: 'guild-1',
         createdTimestamp: 1700000000000,
         options: { getString: vi.fn().mockReturnValue('What is AI?') },
-        deferReply,
-        reply: vi.fn(),
+        reply,
         showModal: vi.fn(),
       });
 
       await new Promise((r) => setTimeout(r, 0));
 
-      expect(deferReply).toHaveBeenCalledOnce();
+      // A deferred reply that nobody edits shows "thinking" for ever
+      expect(reply).toHaveBeenCalledExactlyOnceWith({
+        content: 'Your question was received.',
+        ephemeral: true,
+      });
       expect(onMessage).toHaveBeenCalledOnce();
       const unified: UnifiedMessage = onMessage.mock.calls[0][0];
       expect(unified.text).toBe('What is AI?');

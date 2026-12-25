@@ -1,418 +1,236 @@
+import Fastify from 'fastify';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
+import type { BundleManager } from '../../policy-as-code/bundle-manager.js';
+import { registerPolicyAsCodeRoutes } from '../../policy-as-code/policy-as-code-routes.js';
 import { pacCommand } from './pac.js';
-import type { CommandContext } from '../router.js';
 
-// Mock apiCall
-vi.mock('../utils.js', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../utils.js')>();
-  return {
-    ...mod,
-    apiCall: vi.fn(),
-  };
+const bundle = {
+  id: 'security-baseline@1.2.0/abc',
+  metadata: { name: 'security-baseline', version: '1.2.0', enforcement: 'block' },
+  files: [{ path: 'access/require-mfa.rego', language: 'rego', source: 'x', sha256: 'y' }],
+  valid: true,
+  validationErrors: [] as string[],
+};
+const broken = {
+  ...bundle,
+  id: 'broken@0.1.0',
+  metadata: { name: 'broken', version: '0.1.0' },
+  valid: false,
+  validationErrors: ['a.rego: missing package declaration'],
+};
+const deployment = {
+  id: 'deploy-1767312000000-0a1b2c3d',
+  bundleId: bundle.id,
+  bundleName: 'security-baseline',
+  bundleVersion: '1.2.0',
+  status: 'deployed',
+  policyCount: 1,
+  errorCount: 0,
+  deployedAt: Date.UTC(2026, 0, 2),
+};
+
+const manager = {
+  listBundles: vi.fn(async () => ({ items: [bundle, broken], total: 320 })),
+  getBundle: vi.fn(async (id: string) => [bundle, broken].find((b) => b.id === id) ?? null),
+  syncFromGit: vi.fn(async () => ({ bundles: [bundle], deployments: [deployment] })),
+  compileAndDeploy: vi.fn(async (name: string) =>
+    name === 'broken' ? { bundle: broken, deployment: null } : { bundle, deployment }
+  ),
+  listDeployments: vi.fn(async () => [deployment]),
+  rollback: vi.fn(async () => deployment),
+  evaluate: vi.fn(async ({ policyId }: { policyId: string }) => ({
+    policyId,
+    allowed: false,
+    enforcement: 'warn',
+    reason: 'Policy denies action',
+    durationMs: 3,
+    engine: 'opa',
+    evaluatedAt: 1,
+  })),
+};
+
+let server: Answer;
+beforeEach(async () => {
+  // Back to the answers above.
+  vi.resetAllMocks();
+  const app = Fastify();
+  registerPolicyAsCodeRoutes(app, { bundleManager: manager as unknown as BundleManager });
+  await app.ready();
+  server = servedBy(app);
 });
 
-import { apiCall } from '../utils.js';
-const mockApiCall = vi.mocked(apiCall);
+const pac = (...argv: string[]) => runCommand(pacCommand, argv, server);
 
-function makeCtx(argv: string[]): CommandContext & { out: string; err: string } {
-  const ctx = {
-    argv,
-    out: '',
-    err: '',
-    stdout: {
-      write: (s: string) => {
-        ctx.out += s;
-        return true;
-      },
-      isTTY: true,
-    } as any,
-    stderr: {
-      write: (s: string) => {
-        ctx.err += s;
-        return true;
-      },
-    } as any,
-  };
-  return ctx;
-}
+/** One call of every subcommand. */
+const CALLS = [
+  ['bundles'],
+  ['show', bundle.id],
+  ['sync'],
+  ['deploy', 'security-baseline'],
+  ['deployments'],
+  ['rollback', 'security-baseline', deployment.id],
+  ['evaluate', 'security.mfa/allow'],
+];
 
-describe('pac CLI command', () => {
-  beforeEach(() => {
-    mockApiCall.mockReset();
-  });
-
-  it('shows help with -h', async () => {
-    const ctx = makeCtx(['-h']);
-    const code = await pacCommand.run(ctx);
+describe('pac', () => {
+  it.each(['-h', '--help'])('shows help with %s', async (flag) => {
+    const { code, out } = await pac(flag);
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
-    expect(ctx.out).toContain('bundles');
-    expect(ctx.out).toContain('evaluate');
+    expect(out).toContain('rollback <bundleName> <deploymentId>');
   });
 
-  it('shows help with --help', async () => {
-    const ctx = makeCtx(['--help']);
-    const code = await pacCommand.run(ctx);
+  it.each([[[]], [['unknown']]])('refuses the subcommand of %j', async (argv: string[]) => {
+    const { code, err } = await pac(...argv);
+    expect(code).toBe(1);
+    expect(err).toContain('Unknown subcommand');
+  });
+
+  it.each(CALLS)('sends the token and prints the answer as JSON: %s', async (...argv) => {
+    const { code, out, requests } = await pac(...argv, '--token', 'jwt', '--json');
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
+    expect(requests[0]!.headers.Authorization).toBe('Bearer jwt');
+    expect(() => JSON.parse(out)).not.toThrow();
   });
 
-  it('returns error for unknown subcommand', async () => {
-    const ctx = makeCtx(['unknown']);
-    const code = await pacCommand.run(ctx);
+  it.each(CALLS)('prints why the server refused: %s', async (...argv) => {
+    const { code, err } = await runCommand(pacCommand, argv, () =>
+      gatewayError(500, 'Internal Server Error', 'Git pull failed: no remote')
+    );
     expect(code).toBe(1);
-    expect(ctx.err).toContain('Unknown subcommand');
+    expect(err).toContain('Git pull failed: no remote (HTTP 500)');
   });
 
-  it('returns error for no subcommand', async () => {
-    const ctx = makeCtx([]);
-    const code = await pacCommand.run(ctx);
+  it('lists the bundles, and says that there are more', async () => {
+    const { out } = await pac('bundles');
+    expect(out).toContain('Policy Bundles (2 of 320)');
+    expect(out).toContain(`security-baseline  1.2.0  valid  ${bundle.id}`);
+    expect(out).toContain('broken  0.1.0  invalid');
+    expect(manager.listBundles).toHaveBeenCalledWith(expect.objectContaining({ limit: 200 }));
+  });
+
+  it('says that there are no bundles', async () => {
+    manager.listBundles.mockResolvedValueOnce({ items: [], total: 0 });
+    expect((await pac('bundles')).out).toContain('No policy bundles found');
+  });
+
+  it('shows a bundle with its policies and errors', async () => {
+    const shown = await pac('show', bundle.id);
+    expect(shown.code).toBe(0);
+    expect(shown.out).toMatch(/Name: +security-baseline/);
+    expect(shown.out).toMatch(/Policies: 1\n +- access\/require-mfa\.rego/);
+    expect((await pac('show', broken.id)).out).toContain('missing package declaration');
+  });
+
+  it('counts what a sync brought', async () => {
+    const { code, out, err } = await pac('sync');
+    expect(code).toBe(0);
+    expect(out).toContain('1 bundle(s) synced, 1 deployed');
+    expect(err).toBe('');
+  });
+
+  it('fails when a sync did not deploy every bundle, and names them', async () => {
+    const partly = { ...deployment, status: 'invalid', errorCount: 1 };
+    manager.syncFromGit.mockResolvedValue({ bundles: [bundle, broken], deployments: [partly] });
+    const { code, out, err } = await pac('sync');
     expect(code).toBe(1);
+    expect(out).toContain('2 bundle(s) synced, 0 deployed');
+    expect(err).toContain('it is invalid: broken (broken@0.1.0)');
+    expect(err).toContain('some policies of security-baseline could not be loaded');
+    expect((await pac('sync', '--json')).code).toBe(1);
   });
 
-  // ── bundles ─────────────────────────────────────────────────────────────
-
-  describe('bundles', () => {
-    it('displays bundles', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          bundles: [{ id: 'b1', name: 'security-baseline', version: '1.0.0', status: 'active' }],
-        },
-      } as any);
-      const ctx = makeCtx(['bundles']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Policy Bundles');
-      expect(ctx.out).toContain('security-baseline');
-    });
-
-    it('shows empty message when no bundles', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { bundles: [] },
-      } as any);
-      const ctx = makeCtx(['bundles']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('No policy bundles found');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { bundles: [{ id: 'b1', name: 'test' }] },
-      } as any);
-      const ctx = makeCtx(['--json', 'bundles']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ bundles: [{ id: 'b1', name: 'test' }] });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['bundles']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch bundles');
-    });
+  it('says that sync needs a license', async () => {
+    const { code, err } = await runCommand(pacCommand, ['sync'], () =>
+      Response.json({ error: 'x', feature: 'compliance_governance' }, { status: 402 })
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('requires an Enterprise license (feature: compliance_governance)');
   });
 
-  // ── show ────────────────────────────────────────────────────────────────
-
-  describe('show', () => {
-    it('displays bundle details', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          bundle: {
-            name: 'security-baseline',
-            version: '1.0.0',
-            status: 'active',
-            policies: [{ id: 'p1' }, { id: 'p2' }],
-          },
-        },
-      } as any);
-      const ctx = makeCtx(['show', 'bundle-123']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Bundle Details');
-      expect(ctx.out).toContain('security-baseline');
-      expect(ctx.out).toContain('2');
-    });
-
-    it('requires bundleId', async () => {
-      const ctx = makeCtx(['show']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'not found' } } as any);
-      const ctx = makeCtx(['show', 'bad-id']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch bundle');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { bundle: { name: 'test' } },
-      } as any);
-      const ctx = makeCtx(['--json', 'show', 'bundle-123']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ bundle: { name: 'test' } });
-    });
+  it('deploys a bundle', async () => {
+    const { code, out } = await pac('deploy', 'security-baseline');
+    expect(code).toBe(0);
+    expect(out).toContain(`Deployed security-baseline (deployment: ${deployment.id})`);
   });
 
-  // ── sync ────────────────────────────────────────────────────────────────
-
-  describe('sync', () => {
-    it('syncs bundles', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { synced: 3 },
-      } as any);
-      const ctx = makeCtx(['sync']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Sync complete');
-      expect(ctx.out).toContain('3');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { synced: 3 },
-      } as any);
-      const ctx = makeCtx(['--json', 'sync']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ synced: 3 });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['sync']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to sync bundles');
-    });
+  it.each([[[]], [['--json']]])('fails when the bundle is invalid %j', async (flags: string[]) => {
+    const { code, out, err } = await pac('deploy', 'broken', ...flags);
+    expect(code).toBe(1);
+    expect(out + err).toContain('missing package declaration');
   });
 
-  // ── deploy ──────────────────────────────────────────────────────────────
-
-  describe('deploy', () => {
-    it('deploys a bundle', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { deploymentId: 'dep-456' },
-      } as any);
-      const ctx = makeCtx(['deploy', 'security-baseline']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Deployed security-baseline');
-      expect(ctx.out).toContain('dep-456');
+  it('fails when the server could not load all policies', async () => {
+    manager.compileAndDeploy.mockResolvedValueOnce({
+      bundle,
+      deployment: { ...deployment, status: 'invalid', errorCount: 1 },
     });
-
-    it('requires bundleName', async () => {
-      const ctx = makeCtx(['deploy']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'conflict' } } as any);
-      const ctx = makeCtx(['deploy', 'bad-bundle']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to deploy bundle');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { deploymentId: 'dep-789' },
-      } as any);
-      const ctx = makeCtx(['--json', 'deploy', 'my-bundle']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ deploymentId: 'dep-789' });
-    });
+    const { code, out, err } = await pac('deploy', 'security-baseline');
+    expect(code).toBe(1);
+    expect(err).toContain('1 policies could not be loaded');
+    expect(out).toBe('');
   });
 
-  // ── deployments ─────────────────────────────────────────────────────────
-
-  describe('deployments', () => {
-    it('lists deployments', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          deployments: [
-            {
-              id: 'abc12345-1234-1234-1234-1234567890ab',
-              bundleName: 'baseline',
-              status: 'active',
-            },
-          ],
-        },
-      } as any);
-      const ctx = makeCtx(['deployments']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Deployments');
-      expect(ctx.out).toContain('baseline');
-    });
-
-    it('shows empty message when no deployments', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { deployments: [] },
-      } as any);
-      const ctx = makeCtx(['deployments']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('No deployments found');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { deployments: [{ id: 'd1' }] },
-      } as any);
-      const ctx = makeCtx(['--json', 'deployments']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ deployments: [{ id: 'd1' }] });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['deployments']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch deployments');
-    });
+  it('lists the whole ID of a deployment, which rollback needs', async () => {
+    const { out } = await pac('deployments');
+    expect(out).toContain(
+      `${deployment.id}  security-baseline 1.2.0  deployed  2026-01-02 00:00:00`
+    );
   });
 
-  // ── rollback ────────────────────────────────────────────────────────────
-
-  describe('rollback', () => {
-    it('rolls back deployment', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { restoredDeploymentId: 'dep-old' },
-      } as any);
-      const ctx = makeCtx(['rollback']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Rollback complete');
-      expect(ctx.out).toContain('dep-old');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { restoredDeploymentId: 'dep-old' },
-      } as any);
-      const ctx = makeCtx(['--json', 'rollback']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ restoredDeploymentId: 'dep-old' });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['rollback']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to rollback deployment');
-    });
+  it('says that there are no deployments', async () => {
+    manager.listDeployments.mockResolvedValueOnce([]);
+    expect((await pac('deployments')).out).toContain('No deployments found');
   });
 
-  // ── evaluate ────────────────────────────────────────────────────────────
-
-  describe('evaluate', () => {
-    it('evaluates policy', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          verdict: 'allow',
-          violations: [],
-        },
-      } as any);
-      const ctx = makeCtx(['evaluate', '--input', '{"action":"read"}']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Policy Evaluation');
-      expect(ctx.out).toContain('allow');
-      expect(ctx.out).toContain('Violations: 0');
+  it('rolls back to a deployment', async () => {
+    const { code, out, requests } = await pac('rollback', 'security-baseline', deployment.id);
+    expect(code).toBe(0);
+    expect(requests[0]!.body).toEqual({
+      bundleName: 'security-baseline',
+      targetDeploymentId: deployment.id,
     });
-
-    it('evaluates with violations', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          verdict: 'deny',
-          violations: [{ rule: 'no-admin-access' }, { rule: 'require-mfa' }],
-        },
-      } as any);
-      const ctx = makeCtx(['evaluate']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('deny');
-      expect(ctx.out).toContain('no-admin-access');
-      expect(ctx.out).toContain('require-mfa');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { verdict: 'allow', violations: [] },
-      } as any);
-      const ctx = makeCtx(['--json', 'evaluate']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ verdict: 'allow', violations: [] });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['evaluate']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to evaluate policy');
-    });
-
-    it('handles invalid JSON input', async () => {
-      const ctx = makeCtx(['evaluate', '--input', '{bad json}']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Invalid JSON');
-    });
+    expect(out).toContain(`Rolled back to ${deployment.id}`);
   });
 
-  // ── error catch block ─────────────────────────────────────────────────
-
-  describe('error handling', () => {
-    it('catches thrown errors', async () => {
-      mockApiCall.mockRejectedValue(new Error('Network error'));
-      const ctx = makeCtx(['bundles']);
-      const code = await pacCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Network error');
+  it('evaluates a policy', async () => {
+    const { code, out, requests } = await pac(
+      'evaluate',
+      'security.mfa/allow',
+      '--input',
+      '{"action":"write"}'
+    );
+    expect(code).toBe(0);
+    expect(requests[0]!.body).toEqual({
+      policyId: 'security.mfa/allow',
+      input: { action: 'write' },
     });
+    expect(out).toMatch(/Verdict: +deny/);
+    expect(out).toContain('Policy denies action');
+  });
 
-    it('catches non-Error thrown values', async () => {
-      mockApiCall.mockRejectedValue('string error');
-      const ctx = makeCtx(['bundles']);
-      const code = await pacCommand.run(ctx);
+  it('refuses input that is not JSON', async () => {
+    const { code, err, requests } = await pac('evaluate', 'x', '--input', '{bad json}');
+    expect(code).toBe(1);
+    expect(err).toContain('Invalid JSON');
+    expect(requests).toEqual([]);
+  });
+
+  it.each([['show'], ['deploy'], ['rollback'], ['rollback', 'security-baseline'], ['evaluate']])(
+    'asks for the missing argument of %s %s',
+    async (...argv) => {
+      const { code, err, requests } = await pac(...argv.filter(Boolean));
       expect(code).toBe(1);
-      expect(ctx.err).toContain('string error');
+      expect(err).toContain('Usage: secureyeoman pac');
+      expect(requests).toEqual([]);
+    }
+  );
+
+  it('reports a server that is not there', async () => {
+    const { code, err } = await runCommand(pacCommand, ['bundles'], () => {
+      throw new Error('Network error');
     });
+    expect(code).toBe(1);
+    expect(err).toContain('Network error');
   });
 });

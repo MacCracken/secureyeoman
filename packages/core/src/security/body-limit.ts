@@ -10,6 +10,7 @@
  *   - /api/v1/chat/*         -> chatBytes    (512 KB default)
  *   - /api/v1/inline-complete/* -> chatBytes (512 KB default)
  *   - multipart requests     -> uploadBytes  (10 MB default)
+ *   - import of a personality bundle -> uploadBytes
  *   - everything else        -> defaultBytes (1 MB default)
  *
  * Requests without a Content-Length header are allowed through; Fastify's
@@ -39,8 +40,11 @@ function resolveLimit(
     return config.chatBytes;
   }
 
-  // Multipart (file uploads) — largest limit
-  if (contentType?.includes('multipart')) {
+  // File uploads, also the one that comes as base64 in JSON — largest limit
+  if (
+    contentType?.includes('multipart') ||
+    url.startsWith('/api/v1/federation/personalities/import')
+  ) {
     return config.uploadBytes;
   }
 

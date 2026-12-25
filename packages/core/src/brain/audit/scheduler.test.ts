@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { MemoryAuditScheduler } from './scheduler.js';
+import { AuditRunningError, MemoryAuditScheduler } from './scheduler.js';
 import type { MemoryAuditReport } from '@secureyeoman/shared';
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -40,6 +40,9 @@ function makeMocks() {
   const brainStorage = {
     getMeta: vi.fn().mockResolvedValue(null),
     setMeta: vi.fn().mockResolvedValue(undefined),
+    acquireLock: vi.fn().mockResolvedValue(true),
+    renewLock: vi.fn().mockResolvedValue(undefined),
+    releaseLock: vi.fn().mockResolvedValue(undefined),
   };
 
   const engine = {
@@ -268,8 +271,6 @@ describe('MemoryAuditScheduler', () => {
       if (scope === 'daily') return '0 3 * * *';
       return '0 0 31 12 6'; // won't match
     });
-    // Lock acquisition returns true (no lock held)
-    mocks.brainStorage.getMeta.mockResolvedValue(null);
 
     // Set time to 02:59:00 so that after 60s advance, it's 03:00:00
     vi.setSystemTime(new Date(2026, 2, 3, 2, 59, 0));
@@ -316,92 +317,81 @@ describe('MemoryAuditScheduler', () => {
   });
 
   // ── Lock management ────────────────────────────────────────
+  // That the lock excludes other audits is shown in audit-db.test.ts.
 
-  it('acquires lock before running scheduled audit', async () => {
-    mocks.policy.getSchedule.mockImplementation((scope: string) => {
-      if (scope === 'daily') return '* * * * *';
-      return '0 0 31 12 6';
-    });
-    mocks.brainStorage.getMeta.mockResolvedValue(null);
-
+  /** Let the daily schedule fire once. */
+  async function runDaily(): Promise<void> {
+    mocks.policy.getSchedule.mockImplementation((scope: string) =>
+      scope === 'daily' ? '* * * * *' : '0 0 31 12 6'
+    );
     const scheduler = makeScheduler(mocks);
     scheduler.start();
-
     vi.setSystemTime(new Date(2026, 2, 3, 10, 15, 0));
     await vi.advanceTimersByTimeAsync(60_000);
-
-    // Should have tried to read lock
-    expect(mocks.brainStorage.getMeta).toHaveBeenCalledWith('audit:lock');
-    // Should have set the lock
-    expect(mocks.brainStorage.setMeta).toHaveBeenCalledWith('audit:lock', expect.any(String));
     scheduler.stop();
+  }
+
+  it('holds the lock during a scheduled audit', async () => {
+    await runDaily();
+    const order = (fn: { mock: { invocationCallOrder: number[] } }) =>
+      fn.mock.invocationCallOrder[0]!;
+    expect(mocks.brainStorage.acquireLock).toHaveBeenCalledWith('audit:lock', 600_000);
+    expect(mocks.brainStorage.releaseLock).toHaveBeenCalledWith('audit:lock');
+    expect(order(mocks.brainStorage.acquireLock)).toBeLessThan(order(mocks.engine.runAudit));
+    expect(order(mocks.engine.runAudit)).toBeLessThan(order(mocks.brainStorage.releaseLock));
   });
 
-  it('releases lock after scheduled audit completes', async () => {
-    mocks.policy.getSchedule.mockImplementation((scope: string) => {
-      if (scope === 'daily') return '* * * * *';
-      return '0 0 31 12 6';
-    });
-    mocks.brainStorage.getMeta.mockResolvedValue(null);
-
-    const scheduler = makeScheduler(mocks);
-    scheduler.start();
-
-    vi.setSystemTime(new Date(2026, 2, 3, 10, 15, 0));
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    // Lock release sets to '0'
-    expect(mocks.brainStorage.setMeta).toHaveBeenCalledWith('audit:lock', '0');
-    scheduler.stop();
+  it('renews the lock for as long as the audit takes', async () => {
+    let finish = () => {};
+    mocks.engine.runAudit.mockReturnValue(
+      new Promise((resolve) => (finish = () => resolve(makeReport())))
+    );
+    const audit = makeScheduler(mocks).runManualAudit('daily');
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(mocks.brainStorage.renewLock).toHaveBeenCalledTimes(4);
+    finish();
+    await audit;
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(mocks.brainStorage.renewLock).toHaveBeenCalledTimes(4);
   });
 
-  it('skips audit if lock is held by another process', async () => {
-    mocks.policy.getSchedule.mockImplementation((scope: string) => {
-      if (scope === 'daily') return '* * * * *';
-      return '0 0 31 12 6';
-    });
+  it('releases the lock when the audit fails', async () => {
+    mocks.engine.runAudit.mockRejectedValue(new Error('boom'));
+    await runDaily();
+    expect(mocks.brainStorage.releaseLock).toHaveBeenCalledTimes(1);
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      { error: 'Error: boom', scope: 'daily' },
+      'Scheduled audit failed'
+    );
+  });
 
-    // Set fake time first, then create a lock timestamp within TTL
-    vi.setSystemTime(new Date(2026, 2, 3, 10, 15, 0));
-    const recentLockTime = String(Date.now());
-    // Return lock value only for the lock key, null for schedule keys
-    mocks.brainStorage.getMeta.mockImplementation(async (key: string) => {
-      if (key === 'audit:lock') return recentLockTime;
-      return null;
-    });
-
-    const scheduler = makeScheduler(mocks);
-    scheduler.start();
-
-    await vi.advanceTimersByTimeAsync(60_000);
-
+  it('skips a scheduled audit while another one runs', async () => {
+    mocks.brainStorage.acquireLock.mockResolvedValue(false);
+    await runDaily();
     expect(mocks.engine.runAudit).not.toHaveBeenCalled();
-    expect(mockLogger.debug).toHaveBeenCalledWith('Audit lock held by another process, skipping');
-    scheduler.stop();
+    expect(mocks.brainStorage.releaseLock).not.toHaveBeenCalled();
+    expect(mockLogger.info).toHaveBeenCalledWith(
+      { scope: 'daily' },
+      'Scheduled audit skipped: another one is running'
+    );
   });
 
-  it('acquires lock when existing lock is expired (past TTL)', async () => {
-    mocks.policy.getSchedule.mockImplementation((scope: string) => {
-      if (scope === 'daily') return '* * * * *';
-      return '0 0 31 12 6';
-    });
+  it('says so when the lock cannot be read', async () => {
+    mocks.brainStorage.acquireLock.mockRejectedValue(new Error('no database'));
+    await runDaily();
+    expect(mocks.engine.runAudit).not.toHaveBeenCalled();
+    expect(mockLogger.error).toHaveBeenCalledWith(
+      { error: 'Error: no database', scope: 'daily' },
+      'Scheduled audit failed'
+    );
+  });
 
-    // Set fake time first, then create an expired lock (15 min ago, TTL is 10 min)
-    vi.setSystemTime(new Date(2026, 2, 3, 10, 15, 0));
-    const expiredLock = String(Date.now() - 15 * 60 * 1000);
-    // Return expired lock only for the lock key, null for schedule keys
-    mocks.brainStorage.getMeta.mockImplementation(async (key: string) => {
-      if (key === 'audit:lock') return expiredLock;
-      return null;
-    });
-
+  it('refuses a manual audit while another one runs', async () => {
+    mocks.brainStorage.acquireLock.mockResolvedValue(false);
     const scheduler = makeScheduler(mocks);
-    scheduler.start();
-
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    expect(mocks.engine.runAudit).toHaveBeenCalled();
-    scheduler.stop();
+    await expect(scheduler.runManualAudit('daily')).rejects.toThrow(AuditRunningError);
+    expect(mocks.engine.runAudit).not.toHaveBeenCalled();
+    expect(scheduler.getHistory()).toEqual([]);
   });
 
   // ── Load persisted schedules ───────────────────────────────

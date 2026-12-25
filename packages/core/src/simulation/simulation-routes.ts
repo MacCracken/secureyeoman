@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { TickDriver } from './tick-driver.js';
 import type { MoodEngine } from './mood-engine.js';
 import type { SpatialEngine } from './spatial-engine.js';
-import type { ExperimentRunner } from './experiment-runner.js';
+import { ExperimentRunningError, type ExperimentRunner } from './experiment-runner.js';
 import type { RelationshipGraph } from './relationship-graph.js';
 import type { SimulationStore } from './simulation-store.js';
 import { licenseGuard } from '../licensing/license-guard.js';
@@ -466,11 +466,17 @@ export function registerSimulationRoutes(app: FastifyInstance, opts: SimulationR
       if (!body.description || !body.modifications) {
         return sendError(reply, 400, 'Missing required fields: description, modifications');
       }
-      const run = await experimentRunner.submitExperiment(request.params.sessionId, {
-        description: body.description as string,
-        modifications: body.modifications as Record<string, unknown>,
-        expectedOutcome: (body.expectedOutcome as string) ?? '',
-      });
+      let run;
+      try {
+        run = await experimentRunner.submitExperiment(request.params.sessionId, {
+          description: body.description as string,
+          modifications: body.modifications as Record<string, unknown>,
+          expectedOutcome: (body.expectedOutcome as string) ?? '',
+        });
+      } catch (err) {
+        if (err instanceof ExperimentRunningError) return sendError(reply, 409, err.message);
+        throw err;
+      }
       if (!run) return sendError(reply, 404, 'Session not found or not active');
       return reply.send(run);
     }

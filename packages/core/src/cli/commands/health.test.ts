@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { runCommand } from '../__tests__/run-command.js';
 import { healthCommand } from './health.js';
 
 function createStreams() {
@@ -98,5 +99,26 @@ describe('health command', () => {
     const { stdout, stderr } = createStreams();
     const code = await healthCommand.run({ argv: [], stdout, stderr });
     expect(code).toBe(1);
+  });
+
+  it('shows the checks of a server that answers 503', async () => {
+    const answer = () =>
+      Response.json(
+        { status: 'error', version: '1.5.1', uptime: 0, checks: { database: false } },
+        { status: 503 }
+      );
+    const text = await runCommand(healthCommand, [], answer);
+    expect(text.code).toBe(1);
+    expect(text.out).toMatch(/database\s+FAIL/);
+
+    const json = await runCommand(healthCommand, ['--json'], answer);
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out).checks.database).toBe(false);
+  });
+
+  it('says what else answered', async () => {
+    const { code, err } = await runCommand(healthCommand, []);
+    expect(code).toBe(1);
+    expect(err).toContain('Not found (HTTP 404)');
   });
 });

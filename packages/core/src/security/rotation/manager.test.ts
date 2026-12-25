@@ -4,11 +4,7 @@ import { SecretRotationManager } from './manager.js';
 function makeStorage(overrides: any = {}) {
   return {
     upsert: vi.fn().mockResolvedValue(undefined),
-    get: vi.fn().mockResolvedValue(null),
     getAll: vi.fn().mockResolvedValue([]),
-    updateRotation: vi.fn().mockResolvedValue(undefined),
-    storePreviousValue: vi.fn().mockResolvedValue(undefined),
-    getPreviousValue: vi.fn().mockResolvedValue(null),
     ...overrides,
   };
 }
@@ -89,6 +85,12 @@ describe('SecretRotationManager', () => {
       expect(statuses[0].status).toBe('rotation_due');
     });
 
+    it('returns rotation_due, not expired, for one that expires as it is due', async () => {
+      const meta = { ...META_INTERNAL, expiresAt: Date.now() - 86_400_000 };
+      const { manager } = makeManager({ getAll: vi.fn().mockResolvedValue([meta]) });
+      expect((await manager.getStatus())[0].status).toBe('rotation_due');
+    });
+
     it('returns expiring_soon for external secret within warning window', async () => {
       const { manager } = makeManager({ getAll: vi.fn().mockResolvedValue([META_EXTERNAL]) });
       const statuses = await manager.getStatus();
@@ -105,15 +107,6 @@ describe('SecretRotationManager', () => {
   });
 
   describe('checkAndRotate', () => {
-    it('rotates secrets that are rotation_due', async () => {
-      const { manager, storage } = makeManager({
-        getAll: vi.fn().mockResolvedValue([META_INTERNAL]),
-        get: vi.fn().mockResolvedValue(META_INTERNAL),
-      });
-      await manager.checkAndRotate();
-      expect(storage.updateRotation).toHaveBeenCalled();
-    });
-
     it('calls onWarning for expiring_soon secrets', async () => {
       const { manager } = makeManager({ getAll: vi.fn().mockResolvedValue([META_EXTERNAL]) });
       const onWarning = vi.fn();
@@ -123,67 +116,26 @@ describe('SecretRotationManager', () => {
     });
   });
 
-  describe('rotateSecret', () => {
-    it('throws when secret not tracked', async () => {
-      const { manager } = makeManager({ get: vi.fn().mockResolvedValue(null) });
-      await expect(manager.rotateSecret('UNKNOWN_SECRET')).rejects.toThrow('Secret not tracked');
-    });
-
-    it('generates new value and updates metadata', async () => {
-      const { manager, storage } = makeManager({ get: vi.fn().mockResolvedValue(META_INTERNAL) });
-      const newValue = await manager.rotateSecret('JWT_SECRET');
-      expect(typeof newValue).toBe('string');
-      expect(newValue.length).toBeGreaterThan(0);
-      expect(storage.updateRotation).toHaveBeenCalledWith(
-        'JWT_SECRET',
-        expect.any(Number),
-        expect.any(Number)
-      );
-    });
-
-    it('stores previous value when env var exists', async () => {
-      process.env.JWT_SECRET = 'old-value';
-      const { manager, storage } = makeManager({ get: vi.fn().mockResolvedValue(META_INTERNAL) });
-      await manager.rotateSecret('JWT_SECRET');
-      expect(storage.storePreviousValue).toHaveBeenCalledWith(
-        'JWT_SECRET',
-        'old-value',
-        expect.any(Number)
-      );
-      delete process.env.JWT_SECRET;
-    });
-
-    it('uses longer grace period for jwt category', async () => {
-      process.env.JWT_SECRET = 'old-jwt';
-      const { manager, storage } = makeManager({ get: vi.fn().mockResolvedValue(META_INTERNAL) });
-      await manager.rotateSecret('JWT_SECRET');
-      const [, , graceMs] = storage.storePreviousValue.mock.calls[0];
-      expect(graceMs).toBe(3600_000); // 1 hour for JWT
-      delete process.env.JWT_SECRET;
-    });
-
-    it('calls onRotate callback', async () => {
-      const { manager } = makeManager({ get: vi.fn().mockResolvedValue(META_INTERNAL) });
-      const onRotate = vi.fn();
-      manager.setCallbacks({ onRotate });
-      const newValue = await manager.rotateSecret('JWT_SECRET');
-      expect(onRotate).toHaveBeenCalledWith('JWT_SECRET', newValue);
-    });
-  });
-
-  describe('getPreviousValue', () => {
-    it('delegates to storage', async () => {
-      const { manager } = makeManager({ getPreviousValue: vi.fn().mockResolvedValue('old-value') });
-      expect(await manager.getPreviousValue('JWT_SECRET')).toBe('old-value');
-    });
-  });
-
   describe('start / stop', () => {
     it('start/stop does not throw', () => {
       vi.useFakeTimers();
       const { manager } = makeManager();
       expect(() => manager.start()).not.toThrow();
       expect(() => manager.stop()).not.toThrow();
+    });
+
+    it('tells of a check that fails, and checks again', async () => {
+      vi.useFakeTimers();
+      const { manager, storage } = makeManager({
+        getAll: vi.fn().mockRejectedValue(new Error('no database')),
+      });
+      const onError = vi.fn();
+      manager.setCallbacks({ onError });
+      manager.start();
+      await vi.advanceTimersByTimeAsync(120_000);
+      manager.stop();
+      expect(onError).toHaveBeenCalledWith(new Error('no database'));
+      expect(storage.getAll).toHaveBeenCalledTimes(2);
     });
 
     it('start is idempotent', () => {

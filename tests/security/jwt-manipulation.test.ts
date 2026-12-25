@@ -11,6 +11,9 @@ import {
   createTestStack,
   createTestGateway,
   loginAndGetToken,
+  setupTestDb,
+  teardownTestDb,
+  truncateAllTables,
   type TestStack,
 } from './helpers.js';
 
@@ -18,7 +21,9 @@ let stack: TestStack;
 let app: FastifyInstance;
 
 beforeAll(async () => {
-  stack = createTestStack();
+  await setupTestDb();
+  await truncateAllTables();
+  stack = await createTestStack();
   await stack.auditChain.initialize();
   app = await createTestGateway(stack);
 });
@@ -26,6 +31,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   stack.cleanup();
+  await teardownTestDb();
 });
 
 describe('JWT Security', () => {
@@ -36,7 +42,10 @@ describe('JWT Security', () => {
     const res = await app.inject({
       method: 'GET',
       url: '/api/v1/metrics',
-      headers: { Authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0IiwiZXhwIjoxfQ.invalid' },
+      headers: {
+        Authorization:
+          'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0IiwiZXhwIjoxfQ.invalid',
+      },
     });
     expect(res.statusCode).toBe(401);
   });
@@ -59,7 +68,9 @@ describe('JWT Security', () => {
   it('should reject alg:none tokens', async () => {
     // Craft a token with alg: none
     const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
-    const payload = Buffer.from(JSON.stringify({ sub: 'admin', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url');
+    const payload = Buffer.from(
+      JSON.stringify({ sub: 'admin', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 })
+    ).toString('base64url');
     const noneToken = `${header}.${payload}.`;
 
     const res = await app.inject({

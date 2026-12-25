@@ -1,7 +1,16 @@
-import { describe, it, expect, afterEach, afterAll, beforeAll } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { get as httpsGet } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, vi, afterEach, afterAll, beforeAll, beforeEach } from 'vitest';
 import { GatewayServer } from './server.js';
+import { isOpenSSLAvailable } from '../security/cert-gen.js';
+import { TlsManager } from '../security/tls-manager.js';
+import { SandboxManager } from '../sandbox/manager.js';
 import { WebSocket } from 'ws';
 import { initializeLogger } from '../logging/logger.js';
+import { TaskRefusedError } from '../task/executor.js';
+import { RBAC } from '../security/rbac.js';
 
 /**
  * Minimal stub of SecureYeoman for testing broadcast logic.
@@ -49,7 +58,10 @@ function createMockSecureYeoman(overrides?: Record<string, unknown>) {
       checkPermission: () => ({ granted: true }),
     }),
     getAuditChain: () => ({}),
-    getRateLimiter: () => ({}),
+    getRateLimiter: () => ({
+      addRule: () => undefined,
+      check: () => ({ allowed: true, remaining: 1, resetAt: 0 }),
+    }),
     getSoulManager: () => {
       throw new Error('not available');
     },
@@ -132,6 +144,33 @@ describe('GatewayServer', () => {
       expect(server.hasSubscribers('metrics')).toBe(false);
     });
 
+    it('checks the alert rules although nobody looks at the dashboard', async () => {
+      const evaluate = vi.fn().mockResolvedValue(undefined);
+      const watchesMetrics = vi.fn().mockResolvedValue(true);
+      const getMetrics = vi.fn().mockResolvedValue({ cpu: 99 });
+      server = new GatewayServer({
+        config: createMinimalConfig() as any,
+        secureYeoman: createMockSecureYeoman({
+          getMetrics,
+          getAlertManager: () => ({ evaluate, watchesMetrics }),
+        }) as any,
+      });
+      vi.useFakeTimers();
+      try {
+        server['startMetricsBroadcast']();
+        // The same values twice: a rule can come to an end of its cooldown in between
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(evaluate.mock.calls).toEqual([[{ cpu: 99 }], [{ cpu: 99 }]]);
+
+        // Without a rule for them, the metrics are not even collected
+        watchesMetrics.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(getMetrics).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('broadcast should be no-op with no connected clients', () => {
       server = new GatewayServer({
         config: createMinimalConfig() as any,
@@ -168,11 +207,24 @@ describe('GatewayServer', () => {
       expect(res.headers.get('x-xss-protection')).toBe('0');
       expect(res.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
       expect(res.headers.get('permissions-policy')).toBe(
-        'camera=(), microphone=(), geolocation=()'
+        'camera=(), microphone=(self), geolocation=()'
       );
       // HSTS should NOT be set when TLS is disabled
       expect(res.headers.get('strict-transport-security')).toBeNull();
     });
+  });
+
+  it('refuses a request on behalf of a personality that core did not name itself', async () => {
+    server = new GatewayServer({
+      config: createMinimalConfig() as any,
+      secureYeoman: createMockSecureYeoman() as any,
+    });
+    await server.start();
+    const { port } = (server as any).app.server.address();
+    const res = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { 'x-acting-personality': 'p1' },
+    });
+    expect(res.status).toBe(403);
   });
 
   describe('CORS', () => {
@@ -350,8 +402,115 @@ describe('GatewayServer', () => {
     });
   });
 
+  describe('WebSocket permissions of the built-in roles', () => {
+    const doc = `personality:${'0'.repeat(8)}-0000-0000-0000-${'0'.repeat(12)}`;
+    let port: number;
+
+    beforeEach(async () => {
+      const rbac = new RBAC();
+      server = new GatewayServer({
+        config: createMinimalConfig() as any,
+        secureYeoman: createMockSecureYeoman({
+          getRBAC: () => rbac,
+          getVideoStreamManager: () => null,
+        }) as any,
+        authService: {
+          // The token is the name of the role. The real one asks the database, which takes a while.
+          validateToken: async (token: string) => {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            return { userId: `a-${token}`, role: token };
+          },
+        } as any,
+      });
+      await server.start();
+      port = (server as any).app.server.address().port;
+    });
+
+    /** The first message of the server, or how it closed the connection. */
+    async function open(path: string, role: string, message?: object) {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, [`token.${role}`]);
+      try {
+        return await new Promise<any>((resolve, reject) => {
+          ws.on('open', () => {
+            if (message) ws.send(JSON.stringify(message));
+          });
+          ws.on('message', (data: Buffer) => resolve({ data }));
+          ws.on('close', (code: number, reason: Buffer) => {
+            resolve({ code, reason: reason.toString() });
+          });
+          ws.on('error', reject);
+          setTimeout(() => reject(new Error('timeout')), 5000);
+        });
+      } finally {
+        ws.close();
+      }
+    }
+
+    async function subscribed(role: string, channels: string[]): Promise<string[]> {
+      const { data } = await open('/ws/metrics', role, {
+        type: 'subscribe',
+        payload: { channels },
+      });
+      return JSON.parse(data.toString()).payload.subscribed;
+    }
+
+    it('ends a connection whose user has lost their rights', async () => {
+      let isUnchanged: () => Promise<boolean> = () => Promise.reject(new Error('database is down'));
+      (server as any).authService.isUnchanged = () => isUnchanged();
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/metrics`, ['token.auditor']);
+      const closed = new Promise<number>((resolve) => ws.on('close', resolve));
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'subscribe', payload: { channels: ['audit'] } }));
+      });
+      await new Promise((resolve) => ws.once('message', resolve));
+      const [client] = [...(server as any).clients.values()];
+
+      await (server as any).closeIfAccessLost(client);
+      isUnchanged = () => Promise.resolve(true);
+      await (server as any).closeIfAccessLost(client);
+      expect(ws.readyState).toBe(WebSocket.OPEN);
+
+      isUnchanged = () => Promise.resolve(false);
+      await (server as any).closeIfAccessLost(client);
+      expect(await closed).toBe(4401);
+    });
+
+    it('lets only those edit a personality together who may save it', async () => {
+      const path = `/ws/collab/${encodeURIComponent(doc)}`;
+      for (const role of ['viewer', 'auditor']) {
+        expect(await open(path, role)).toEqual({ code: 4403, reason: 'Insufficient permissions' });
+      }
+      // Past the permission, and stopped by the name of the document
+      expect(await open('/ws/collab/nonsense', 'operator')).toEqual({
+        code: 4400,
+        reason: 'Invalid docId format',
+      });
+    });
+
+    it('shows the screen only to those who may capture it', async () => {
+      const path = '/ws/video/session-1';
+      expect(await open(path, 'viewer')).toEqual({
+        code: 4403,
+        reason: 'Insufficient permissions',
+      });
+      // Past the permission, and stopped by the setting
+      expect(await open(path, 'operator')).toEqual({
+        code: 4403,
+        reason: 'Video streaming is disabled',
+      });
+    });
+
+    it('subscribes to a channel as the REST route with the same data allows', async () => {
+      const channels = ['metrics', 'soul', 'audit', 'video_stream', 'gpu', 'nonsense'];
+      expect(await subscribed('viewer', channels)).toEqual(['metrics', 'soul']);
+      expect(await subscribed('operator', channels)).toEqual(['metrics', 'soul', 'video_stream']);
+      expect(await subscribed('admin', channels)).toEqual(channels.slice(0, -1));
+    });
+  });
+
   describe('inline API routes', () => {
     let apiServer: GatewayServer | null = null;
+    const auditQueries: object[] = [];
     const apiPort = 19550;
     const apiBase = `http://127.0.0.1:${apiPort}`;
 
@@ -359,6 +518,10 @@ describe('GatewayServer', () => {
       apiServer = new GatewayServer({
         config: createMinimalConfig({ port: apiPort }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -379,6 +542,7 @@ describe('GatewayServer', () => {
               allowDesktopControl: false,
               allowCamera: false,
               allowAnomalyDetection: false,
+              allowSimulation: false,
               allowCodeEditor: true,
               allowAdvancedEditor: false,
               abuseDetection: { enabled: false },
@@ -413,6 +577,17 @@ describe('GatewayServer', () => {
       expect(res.status).toBe(200);
       const ct = res.headers.get('content-type') ?? '';
       expect(ct).toContain('text/plain');
+    });
+
+    it('refuses to hand metrics to a client behind a proxy', async () => {
+      for (const path of ['/metrics', '/prom/metrics']) {
+        const direct = await fetch(`${apiBase}${path}`);
+        expect(direct.status).toBe(200);
+        const proxied = await fetch(`${apiBase}${path}`, {
+          headers: { 'X-Forwarded-For': '203.0.113.9' },
+        });
+        expect(proxied.status).toBe(403);
+      }
     });
 
     it('GET /api/v1/metrics returns metrics object', async () => {
@@ -455,11 +630,32 @@ describe('GatewayServer', () => {
       expect(res.status).toBe(200);
     });
 
+    it('GET /api/v1/security/events with only unknown types is empty, not the audit log', async () => {
+      for (const type of ['nonsense', 'user_login, task_created', '', ',']) {
+        auditQueries.length = 0;
+        const res = await fetch(
+          `${apiBase}/api/v1/security/events?limit=10&type=${encodeURIComponent(type)}`
+        );
+        expect(await res.json()).toEqual({ events: [], total: 0, limit: 10, offset: 0 });
+        expect(auditQueries).toEqual([]);
+      }
+      // A list as people write it, with one that is known
+      await fetch(`${apiBase}/api/v1/security/events?type=${encodeURIComponent('x, rate_limit')}`);
+      expect(auditQueries).toMatchObject([{ event: ['rate_limit'] }]);
+    });
+
     it('GET /api/v1/security/policy returns policy fields', async () => {
       const res = await fetch(`${apiBase}/api/v1/security/policy`);
       expect(res.status).toBe(200);
       const json = (await res.json()) as Record<string, unknown>;
       expect(json).toHaveProperty('allowSubAgents', false);
+    });
+
+    it('GET /api/v1/security/policy names the settings that have no effect', async () => {
+      const res = await fetch(`${apiBase}/api/v1/security/policy`);
+      const { notEnforced } = (await res.json()) as { notEnforced: string[] };
+      expect(notEnforced).toContain('sandboxDynamicTools');
+      expect(notEnforced).not.toContain('allowExecution');
     });
 
     it('PATCH /api/v1/security/policy with valid field returns 200', async () => {
@@ -488,6 +684,18 @@ describe('GatewayServer', () => {
       expect(res.status).toBe(200);
       const json = (await res.json()) as Record<string, unknown>;
       expect(json).toHaveProperty('allowCodeEditor');
+    });
+
+    it('GET and PATCH /api/v1/security/policy know allowSimulation', async () => {
+      const read = await fetch(`${apiBase}/api/v1/security/policy`);
+      expect(await read.json()).toHaveProperty('allowSimulation', false);
+      const changed = await fetch(`${apiBase}/api/v1/security/policy`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowSimulation: true }),
+      });
+      expect(changed.status).toBe(200);
+      expect(await changed.json()).toHaveProperty('allowSimulation');
     });
 
     it('PATCH /api/v1/security/policy with empty body returns 400', async () => {
@@ -1525,6 +1733,7 @@ describe('GatewayServer', () => {
       };
       const mockExecutor = {
         submit: async (taskDef: any) => ({ ...taskDef, id: 'exec-task-1', status: 'running' }),
+        registerHandler: () => {},
       };
       execServer = new GatewayServer({
         config: createMinimalConfig({ port: execPort }) as any,
@@ -1581,12 +1790,14 @@ describe('GatewayServer', () => {
   });
 
   describe('task routes with failing executor', () => {
-    it('POST /api/v1/tasks returns 500 when executor throws', async () => {
+    it('POST /api/v1/tasks says why a task was not taken, and 500 when executor throws', async () => {
       const failPort = 19971;
       const failExecutor = {
-        submit: async () => {
+        submit: async ({ name }: { name: string }) => {
+          if (name === 'No handler') throw new TaskRefusedError(501, 'No handler for this type');
           throw new Error('executor crashed');
         },
+        registerHandler: () => {},
       };
       const srv = new GatewayServer({
         config: createMinimalConfig({ port: failPort }) as any,
@@ -1627,12 +1838,17 @@ describe('GatewayServer', () => {
       });
       await srv.start();
       try {
-        const res = await fetch(`http://127.0.0.1:${failPort}/api/v1/tasks`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: 'Fail Task' }),
-        });
-        expect(res.status).toBe(500);
+        const create = (body: Record<string, unknown>) =>
+          fetch(`http://127.0.0.1:${failPort}/api/v1/tasks`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+        expect((await create({ name: 'Fail Task' })).status).toBe(500);
+        expect((await create({ name: 'Task', type: 'dance' })).status).toBe(400);
+        const refused = await create({ name: 'No handler', type: 'file' });
+        expect(refused.status).toBe(501);
+        expect(await refused.json()).toMatchObject({ message: 'No handler for this type' });
       } finally {
         await srv.stop();
       }
@@ -1801,6 +2017,30 @@ describe('GatewayServer', () => {
 
   // ── Phase 94: Health Deep Check ────────────────────────────────────────────
 
+  describe('a feature that is switched off, asked for with an escaped path', () => {
+    it.each([
+      ['/%61pi/v1/browser/config', 'Forbidden: Browser automation is disabled'],
+      ['/api/v1/%6dultimodal/config', 'Forbidden: Multimodal I/O is disabled by security policy'],
+    ])('is off under %s', async (path, message) => {
+      const port = 19974;
+      const srv = new GatewayServer({
+        config: createMinimalConfig({ port }) as any,
+        secureYeoman: createMockSecureYeoman({
+          getBrowserSessionStorage: () => ({}),
+          getMultimodalManager: () => ({}),
+        }) as any,
+      });
+      await srv.start();
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}${path}`);
+        expect(res.status).toBe(403);
+        expect(await res.json()).toMatchObject({ message });
+      } finally {
+        await srv.stop();
+      }
+    });
+  });
+
   describe('health deep check', () => {
     it('GET /health/deep returns component status', async () => {
       const deepPort = 19975;
@@ -1836,8 +2076,8 @@ describe('GatewayServer', () => {
       const srv = new GatewayServer({
         config: createMinimalConfig({ port: retPort }) as any,
         secureYeoman: createMockSecureYeoman({
-          enforceAuditRetention: () => 5,
-          getAuditStats: () => Promise.resolve({ total: 100 }),
+          enforceAuditRetention: async () => 5,
+          getAuditStats: () => Promise.resolve({ totalEntries: 100, chainValid: true }),
           getConfig: () => ({
             core: { environment: 'development' },
             security: {
@@ -1872,8 +2112,13 @@ describe('GatewayServer', () => {
           body: JSON.stringify({ maxAgeDays: 90, maxEntries: 5000 }),
         });
         expect(res.status).toBe(200);
-        const json = (await res.json()) as Record<string, unknown>;
-        expect(json.deleted).toBe(5);
+        // The first two are what sy-core answers and the dashboard shows
+        expect(await res.json()).toEqual({
+          deletedCount: 5,
+          remainingCount: 100,
+          totalEntries: 100,
+          chainValid: true,
+        });
       } finally {
         await srv.stop();
       }
@@ -2242,6 +2487,10 @@ describe('GatewayServer', () => {
       const srv = new GatewayServer({
         config: createMinimalConfig({ port }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -2576,7 +2825,9 @@ describe('GatewayServer', () => {
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
-          enforceAuditRetention: () => {
+          // As the database says no: later, and not before the answer is on its way
+          enforceAuditRetention: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 20));
             throw new Error('retention fail');
           },
           exportAuditLog: async () => [],
@@ -2775,6 +3026,10 @@ describe('GatewayServer', () => {
       const srv = new GatewayServer({
         config: createMinimalConfig({ port }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -2837,6 +3092,10 @@ describe('GatewayServer', () => {
       const srv = new GatewayServer({
         config: createMinimalConfig({ port }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -2925,7 +3184,7 @@ describe('GatewayServer', () => {
           getConfig: () => {
             callCount++;
             // First few calls are for setupRoutes (security policy etc.), let those work
-            if (callCount <= 10) {
+            if (callCount <= 11) {
               return {
                 core: { environment: 'development' },
                 security: {
@@ -3528,6 +3787,10 @@ describe('GatewayServer', () => {
       patchServer = new GatewayServer({
         config: createMinimalConfig({ port: patchPort }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -3966,6 +4229,77 @@ describe('GatewayServer', () => {
     });
   });
 
+  // ── Sandbox config ───────────────────────────────────────────────────
+
+  describe('PATCH /api/v1/sandbox/config', () => {
+    let srv: GatewayServer;
+    let sandbox: SandboxManager;
+    const port = 20199;
+
+    beforeEach(async () => {
+      sandbox = new SandboxManager({
+        enabled: true,
+        technology: 'auto',
+        allowedReadPaths: [],
+        allowedWritePaths: [],
+        maxMemoryMb: 1024,
+        maxCpuPercent: 50,
+        maxFileSizeMb: 100,
+        networkAllowed: true,
+      });
+      srv = new GatewayServer({
+        config: createMinimalConfig({ port }) as any,
+        secureYeoman: createMockSecureYeoman({ getSandboxManager: () => sandbox }) as any,
+      });
+      await srv.start();
+    });
+
+    afterEach(async () => {
+      await srv.stop();
+    });
+
+    async function patch(body: unknown) {
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/sandbox/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, body: (await res.json()) as Record<string, any> };
+    }
+
+    it('switches the technology', async () => {
+      const { status, body } = await patch({ technology: 'none' });
+      expect(status).toBe(200);
+      expect(body.status).toMatchObject({ technology: 'none', sandboxType: 'NoopSandbox' });
+      expect(body.message).toContain('until the server restarts');
+    });
+
+    it.each([
+      { maxMemoryMb: 64, networkAllowed: false },
+      { technology: 'none', maxMemoryMb: 64, networkAllowed: false },
+    ])('says that it cannot change limits, and changes nothing: %j', async (request) => {
+      const { status, body } = await patch(request);
+      expect(status).toBe(400);
+      expect(body.message).toContain('Nothing was changed');
+      expect(body.message).toContain('Set maxMemoryMb, networkAllowed in security.sandbox');
+      expect(sandbox.getConfig()).toMatchObject({
+        technology: 'auto',
+        maxMemoryMb: 1024,
+        networkAllowed: true,
+      });
+    });
+
+    it.each([{}, null, { technology: 'gvisr' }, { technology: 5 }])(
+      'refuses what is no technology: %j',
+      async (request) => {
+        const { status, body } = await patch(request);
+        expect(status).toBe(400);
+        expect(body.message).toContain('technology must be one of: auto,');
+        expect(sandbox.getConfig().technology).toBe('auto');
+      }
+    );
+  });
+
   // ── Audit retention — maxAgeDays > 3650 ────────────────────────────────
 
   describe('audit retention — maxAgeDays boundary values', () => {
@@ -4168,19 +4502,19 @@ describe('GatewayServer', () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             name: 'Full Task',
-            type: 'analyze',
+            type: 'query',
             description: 'A task with all fields',
             input: { key: 'value' },
             timeoutMs: 60000,
-            correlationId: 'corr-123',
-            parentTaskId: 'parent-456',
+            correlationId: '01890a5d-ac96-774b-bcce-b302099a8057',
+            parentTaskId: '01890a5d-ac96-774b-bcce-b302099a8058',
           }),
         });
         expect(res.status).toBe(201);
         const json = (await res.json()) as Record<string, unknown>;
         expect(json.name).toBe('Full Task');
-        expect(json.correlationId).toBe('corr-123');
-        expect(json.parentTaskId).toBe('parent-456');
+        expect(json.correlationId).toBe('01890a5d-ac96-774b-bcce-b302099a8057');
+        expect(json.parentTaskId).toBe('01890a5d-ac96-774b-bcce-b302099a8058');
         expect(json.timeoutMs).toBe(60000);
       } finally {
         await srv.stop();
@@ -4304,6 +4638,25 @@ describe('GatewayServer', () => {
 
     afterAll(() => {
       rmSync(tmpDist, { recursive: true, force: true });
+    });
+
+    it('finds the dashboard beside a released binary', async () => {
+      const { mkdtempSync } = require('node:fs');
+      const install = mkdtempSync(join('/tmp', 'sy-install-'));
+      mkdirSync(join(install, 'secureyeoman-dashboard'));
+      writeFileSync(join(install, 'secureyeoman-dashboard', 'index.html'), 'x');
+      const execPath = process.execPath;
+      try {
+        process.execPath = join(install, 'secureyeoman');
+        const found = (GatewayServer.prototype as any).resolveDashboardDist.call({ config: {} });
+        // In a checkout with a built dashboard, that one comes first
+        if (!found.endsWith('dashboard/dist')) {
+          expect(found).toBe(join(install, 'secureyeoman-dashboard'));
+        }
+      } finally {
+        process.execPath = execPath;
+        rmSync(install, { recursive: true, force: true });
+      }
     });
 
     it('serves index.html for SPA routes when dashboard dist is provided', async () => {
@@ -4679,6 +5032,10 @@ describe('GatewayServer', () => {
       const srv = new GatewayServer({
         config: createMinimalConfig({ port }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -4845,6 +5202,10 @@ describe('GatewayServer', () => {
       const srv = new GatewayServer({
         config: createMinimalConfig({ port }) as any,
         secureYeoman: createMockSecureYeoman({
+          queryAuditLog: async (query: object) => {
+            auditQueries.push(query);
+            return { entries: [], total: 0, limit: 50, offset: 0 };
+          },
           getAiUsageStats: () => null,
           getUsageStorage: () => null,
           updateSecurityPolicy: () => {},
@@ -5195,7 +5556,7 @@ describe('GatewayServer', () => {
       });
       await srv.start();
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/multimodal/something`);
+        const res = await fetch(`http://127.0.0.1:${port}/api/v1/multimodal/config`);
         expect(res.status).toBe(403);
       } finally {
         await srv.stop();
@@ -5476,6 +5837,57 @@ describe('GatewayServer', () => {
       } finally {
         await srv.stop();
       }
+    });
+  });
+
+  describe.skipIf(!isOpenSSLAvailable())('HTTPS with a generated certificate', () => {
+    const certDir = mkdtempSync(join(tmpdir(), 'sy-tls-'));
+    afterAll(() => {
+      rmSync(certDir, { recursive: true, force: true });
+    });
+
+    /** The status of /health/live, asked for as a browser does. */
+    async function statusOf(tls: { caPath?: string }, port: number): Promise<number | string> {
+      const certs = new TlsManager({ enabled: true, autoGenerate: true, certDir, ...tls });
+      const srv = new GatewayServer({
+        config: createMinimalConfig({
+          port,
+          tls: { enabled: true, ...(await certs.ensureCerts()) },
+        }) as any,
+        secureYeoman: createMockSecureYeoman() as any,
+      });
+      await srv.start();
+      try {
+        return await new Promise((resolve) => {
+          httpsGet(
+            {
+              port,
+              path: '/health/live',
+              servername: 'localhost',
+              ca: readFileSync(join(certDir, 'ca-cert.pem')),
+              agent: false,
+            },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode!);
+            }
+          ).on('error', (err) => {
+            resolve(err.message);
+          });
+        });
+      } finally {
+        await srv.stop();
+      }
+    }
+
+    it('answers clients without a certificate, also after a restart', async () => {
+      expect(await statusOf({}, 20077)).toBe(200);
+      expect(await statusOf({}, 20078)).toBe(200);
+    });
+
+    it('asks for one when the config names the CA of the clients', async () => {
+      const caPath = join(certDir, 'ca-cert.pem');
+      expect(await statusOf({ caPath }, 20079)).toMatch(/certificate required|socket|ECONNRESET/i);
     });
   });
 

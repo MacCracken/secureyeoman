@@ -121,6 +121,15 @@ describe('AuthService', () => {
       expect(user.jti).toBeTruthy();
     });
 
+    it('knows whether the user of an open connection signed out or has another role', async () => {
+      const { accessToken } = await service.login(ADMIN_PASSWORD_RAW, '127.0.0.1');
+      const user = await service.validateToken(accessToken);
+      // Hours later, with a newer token in the browser
+      expect(await service.isUnchanged({ ...user, exp: 1 })).toBe(true);
+      await service.logout(user.jti!, user.userId, user.exp!);
+      expect(await service.isUnchanged(user)).toBe(false);
+    });
+
     it('should reject a refresh token when used as access', async () => {
       const { refreshToken } = await service.login(ADMIN_PASSWORD_RAW, '127.0.0.1');
       await expect(service.validateToken(refreshToken)).rejects.toThrow('Invalid token type');
@@ -288,6 +297,38 @@ describe('AuthService', () => {
       });
       await service.revokeApiKey(id, 'admin');
       await expect(service.validateApiKey(key)).rejects.toThrow('Invalid API key');
+    });
+
+    describe('MCP service key', () => {
+      const KEY = '0123456789abcdef0123456789abcdef';
+      const withKey = (mcpServiceKey: string) =>
+        new AuthService(
+          {
+            tokenSecret: TOKEN_SECRET,
+            tokenExpirySeconds: 3600,
+            refreshTokenExpirySeconds: 86400,
+            adminPassword: ADMIN_PASSWORD,
+            mcpServiceKey,
+          },
+          { storage: authStorage, auditChain, rbac, rateLimiter, logger: noopLogger() }
+        );
+
+      it('signs the MCP service in with the service role', async () => {
+        const user = await withKey(KEY).validateApiKey(KEY);
+        expect(user).toMatchObject({
+          userId: 'mcp-service',
+          role: 'service',
+          authMethod: 'api_key',
+        });
+        expect(user.permissions).not.toContain('*:*');
+      });
+
+      it('accepts no other key, and none when it is unset or guessable', async () => {
+        await expect(withKey(KEY).validateApiKey(KEY.slice(1))).rejects.toThrow('Invalid API key');
+        await expect(service.validateApiKey(KEY)).rejects.toThrow('Invalid API key');
+        await expect(withKey('').validateApiKey('')).rejects.toThrow('Invalid API key');
+        await expect(withKey('short').validateApiKey('short')).rejects.toThrow('Invalid API key');
+      });
     });
 
     it('should list keys without exposing hashes', async () => {

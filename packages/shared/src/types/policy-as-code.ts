@@ -116,7 +116,7 @@ export const PolicyEvalRequestSchema = z.object({
   /** OPA data path or CEL expression ID */
   policyId: z.string().min(1),
   /** Input context for evaluation */
-  input: z.record(z.unknown()),
+  input: z.record(z.string(), z.unknown()),
   /** Override enforcement for this evaluation */
   enforcement: PolicyEnforcementSchema.optional(),
 });
@@ -157,7 +157,7 @@ export const PolicyRepoConfigSchema = z
     /** Require PR approval before deploying (recommended) */
     requirePrApproval: z.boolean().default(true),
   })
-  .default({});
+  .prefault({});
 export type PolicyRepoConfig = z.infer<typeof PolicyRepoConfigSchema>;
 
 // ─── Policy-as-Code Config ─────────────────────────────────────────────────
@@ -175,5 +175,5 @@ export const PolicyAsCodeConfigSchema = z
     /** Retain this many deployment records per bundle */
     retainDeployments: z.number().int().min(1).default(50),
   })
-  .default({});
+  .prefault({});
 export type PolicyAsCodeConfig = z.infer<typeof PolicyAsCodeConfigSchema>;

@@ -1,38 +1,12 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CheckCircle, XCircle, Loader2, Clock, GitMerge } from 'lucide-react';
+import { fetchRecentWorkflowRuns, fetchWorkflowRun } from '../../../api/client';
 
-interface WorkflowStep {
-  id: string;
-  name: string;
-  type: string;
-  status: string;
-}
-
-interface WorkflowRun {
-  id: string;
-  workflowId: string;
-  status: string;
-  startedAt: string;
-  steps?: WorkflowStep[];
-}
-
-async function fetchRun(id: string): Promise<WorkflowRun> {
-  const token = localStorage.getItem('accessToken') ?? '';
-  const res = await fetch(`/api/v1/workflows/runs/${id}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) throw new Error('Failed to fetch run');
-  return res.json() as Promise<WorkflowRun>;
-}
-
-async function fetchRecentRuns(): Promise<{ runs: WorkflowRun[] }> {
-  const token = localStorage.getItem('accessToken') ?? '';
-  const res = await fetch('/api/v1/workflows/runs?limit=20', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) return { runs: [] };
-  return res.json() as Promise<{ runs: WorkflowRun[] }>;
+function runStatusColor(status: string): string {
+  if (status === 'completed') return 'text-green-500';
+  if (status === 'failed') return 'text-red-500';
+  return 'text-blue-500';
 }
 
 function StepIcon({ status }: { status: string }) {
@@ -50,21 +24,30 @@ interface Props {
 export function PipelineWidget({ workflowRunId, onConfigChange }: Props) {
   const [selectedRunId, setSelectedRunId] = useState(workflowRunId ?? '');
 
-  const { data: recentRuns } = useQuery({
+  const {
+    data: recentRuns,
+    isLoading: listLoading,
+    error: listError,
+  } = useQuery({
     queryKey: ['canvas-workflow-runs-list'],
-    queryFn: fetchRecentRuns,
+    queryFn: () => fetchRecentWorkflowRuns(20),
     enabled: !selectedRunId,
   });
 
-  const { data: runDetail, isLoading } = useQuery({
+  const {
+    data: runDetail,
+    isLoading,
+    error: runError,
+  } = useQuery({
     queryKey: ['canvas-workflow-run', selectedRunId],
-    queryFn: () => fetchRun(selectedRunId),
+    queryFn: () => fetchWorkflowRun(selectedRunId),
     enabled: !!selectedRunId,
     refetchInterval: (query) => {
-      const status = query.state.data?.status;
+      const status = query.state.data?.run.status;
       return status === 'running' || status === 'pending' ? 2000 : false;
     },
   });
+  const run = runDetail?.run;
 
   if (!selectedRunId) {
     return (
@@ -73,32 +56,32 @@ export function PipelineWidget({ workflowRunId, onConfigChange }: Props) {
           <GitMerge className="w-3.5 h-3.5" />
           Select a workflow run
         </div>
+        {listLoading && <Loader2 className="animate-spin w-4 h-4" />}
+        {listError && (
+          <p role="alert" className="text-destructive">
+            {listError.message}
+          </p>
+        )}
+        {recentRuns?.runs.length === 0 && (
+          <p className="text-muted-foreground">No workflow has run yet.</p>
+        )}
         <div className="flex-1 overflow-auto space-y-1">
-          {(recentRuns?.runs ?? []).map((run) => (
+          {(recentRuns?.runs ?? []).map((r) => (
             <button
-              key={run.id}
+              key={r.id}
               onClick={() => {
-                setSelectedRunId(run.id);
-                onConfigChange?.(run.id);
+                setSelectedRunId(r.id);
+                onConfigChange?.(r.id);
               }}
               className="w-full text-left p-2 rounded-sm border hover:bg-muted/50 text-[11px]"
             >
-              <div className="font-mono text-[10px] text-muted-foreground">
-                {run.id.slice(0, 8)}
-              </div>
-              <div className="flex items-center gap-1">
-                <span
-                  className={
-                    run.status === 'completed'
-                      ? 'text-green-500'
-                      : run.status === 'failed'
-                        ? 'text-red-500'
-                        : 'text-blue-500'
-                  }
-                >
-                  {run.status}
+              <div className="truncate">
+                {r.workflowName}{' '}
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {r.id.slice(0, 8)}
                 </span>
               </div>
+              <div className={runStatusColor(r.status)}>{r.status}</div>
             </button>
           ))}
         </div>
@@ -113,6 +96,7 @@ export function PipelineWidget({ workflowRunId, onConfigChange }: Props) {
         <span className="font-mono text-[10px] text-muted-foreground">
           {selectedRunId.slice(0, 8)}
         </span>
+        {run && <span className={runStatusColor(run.status)}>{run.status}</span>}
         <button
           onClick={() => {
             setSelectedRunId('');
@@ -124,15 +108,20 @@ export function PipelineWidget({ workflowRunId, onConfigChange }: Props) {
         </button>
       </div>
       {isLoading && <Loader2 className="animate-spin w-4 h-4" />}
+      {(runError ?? run?.error) && (
+        <p role="alert" className="text-destructive">
+          {runError?.message ?? run?.error}
+        </p>
+      )}
       <div className="flex-1 overflow-auto space-y-1">
-        {(runDetail?.steps ?? []).map((step) => (
+        {(run?.stepRuns ?? []).map((step) => (
           <div
             key={step.id}
             className="flex items-center gap-2 p-1.5 rounded-sm border text-[11px]"
           >
             <StepIcon status={step.status} />
-            <span className="flex-1 truncate">{step.name}</span>
-            <span className="text-[9px] text-muted-foreground">{step.type}</span>
+            <span className="flex-1 truncate">{step.stepName}</span>
+            <span className="text-[9px] text-muted-foreground">{step.stepType}</span>
           </div>
         ))}
       </div>

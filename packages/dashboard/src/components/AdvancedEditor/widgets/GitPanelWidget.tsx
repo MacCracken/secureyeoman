@@ -1,7 +1,7 @@
-import { useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { GitBranch, RefreshCw } from 'lucide-react';
-import { executeTerminalCommand } from '../../../api/client';
+import { runCommand, shellQuote } from '../../editor/shared';
 
 interface Props {
   worktreeId?: string;
@@ -11,21 +11,33 @@ export function GitPanelWidget({ worktreeId }: Props) {
   const cwd = worktreeId ? `.worktrees/${worktreeId}` : '.';
   const [commitMsg, setCommitMsg] = useState('');
   const [output, setOutput] = useState('');
+  const [failed, setFailed] = useState(false);
 
-  const runGit = useCallback(
-    async (args: string) => {
-      const result = await executeTerminalCommand(`git ${args}`, cwd);
-      setOutput(result.output || result.error);
-    },
-    [cwd]
-  );
+  /** Shows what git answers. False when the command failed. */
+  const runGit = async (args: string): Promise<boolean> => {
+    let ok = true;
+    try {
+      setOutput(await runCommand(`git ${args}`, cwd));
+    } catch (err) {
+      ok = false;
+      setOutput(err instanceof Error ? err.message : String(err));
+    }
+    setFailed(!ok);
+    void refetch();
+    return ok;
+  };
 
-  const { data: statusData, refetch } = useQuery({
+  const commit = async () => {
+    if (await runGit(`commit -m ${shellQuote(commitMsg)}`)) setCommitMsg('');
+  };
+
+  const {
+    data: statusData,
+    error: statusError,
+    refetch,
+  } = useQuery({
     queryKey: ['git-status', cwd],
-    queryFn: async () => {
-      const result = await executeTerminalCommand('git status --short', cwd);
-      return result.output;
-    },
+    queryFn: () => runCommand('git status --porcelain', cwd),
     refetchInterval: 10_000,
   });
 
@@ -42,7 +54,13 @@ export function GitPanelWidget({ worktreeId }: Props) {
         </button>
       </div>
       <div className="rounded-sm border p-1.5 bg-muted/30 font-mono text-[10px] max-h-20 overflow-auto">
-        <pre>{statusData || 'Clean working tree'}</pre>
+        {statusError ? (
+          <p role="alert" className="text-destructive">
+            {statusError.message}
+          </p>
+        ) : (
+          <pre>{statusData === '' ? 'Clean working tree' : (statusData ?? 'Loading...')}</pre>
+        )}
       </div>
       <div className="flex gap-1">
         <button
@@ -74,17 +92,18 @@ export function GitPanelWidget({ worktreeId }: Props) {
           }}
         />
         <button
-          onClick={() => {
-            if (commitMsg) void runGit(`commit -m "${commitMsg.replace(/"/g, '\\"')}"`);
-          }}
+          onClick={() => void commit()}
           className="px-2 py-1 rounded-sm border hover:bg-muted"
-          disabled={!commitMsg}
+          disabled={!commitMsg.trim()}
         >
           Commit
         </button>
       </div>
       {output && (
-        <div className="rounded-sm border p-1.5 bg-muted/30 font-mono text-[10px] max-h-24 overflow-auto">
+        <div
+          role={failed ? 'alert' : undefined}
+          className={`rounded-sm border p-1.5 bg-muted/30 font-mono text-[10px] max-h-24 overflow-auto ${failed ? 'text-destructive' : ''}`}
+        >
           <pre>{output}</pre>
         </div>
       )}

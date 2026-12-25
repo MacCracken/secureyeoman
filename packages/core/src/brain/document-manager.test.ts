@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { PDFDocument } from 'pdf-lib';
 import { BrainStorage } from './storage.js';
 import { BrainManager } from './manager.js';
 import { DocumentManager } from './document-manager.js';
@@ -111,16 +112,12 @@ describe('DocumentManager', () => {
     expect(doc.format).toBe('html');
   });
 
-  it('ingestBuffer pdf format uses pdf-parse (mocked)', async () => {
-    // Mock pdf-parse dynamic import
-    vi.doMock('pdf-parse', () => ({
-      default: async () => ({ text: 'Extracted PDF text content.' }),
-    }));
-
-    const buf = Buffer.from('%PDF-1.4 fake content');
+  it('ingestBuffer reads the text of a pdf', async () => {
+    const pdf = await PDFDocument.create();
+    pdf.addPage().drawText('Extracted PDF text content.');
+    const buf = Buffer.from(await pdf.save());
     const doc = await docManager.ingestBuffer(buf, 'doc.pdf', 'pdf', null, 'private');
-    // Even if pdf-parse mock isn't loaded, document should be created
-    expect(['ready', 'error']).toContain(doc.status);
+    expect(doc.status).toBe('ready');
   });
 
   // ── ingestUrl ────────────────────────────────────────────────────

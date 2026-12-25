@@ -1,0 +1,383 @@
+mode|Name:\x09test\x0aSeccomp:\x090\x0aSeccomp_filters:\x090\x0a|disabled
+mode|Name:\x09test\x0aSeccomp:\x091\x0a|strict
+mode|Name:\x09test\x0aSeccomp:\x092\x0a|filter
+mode|Seccomp:\x0999\x0a|unknown
+mode|Name:\x09test\x0aPid:\x091234\x0a|unsupported
+mode||unsupported
+mode|Seccomp:\x093\x0a|unknown
+mode|Seccomp:\x09-1\x0a|unknown
+mode|Seccomp:\x0900\x0a|unknown
+mode|Seccomp:\x09+1\x0a|unknown
+mode|Seccomp:\x091 2\x0a|unknown
+mode|Seccomp:\x09two\x0a|unknown
+mode|Seccomp:\x0a|unknown
+mode|Seccomp:|unknown
+mode|Seccomp:2|filter
+mode|Seccomp:   1   \x0a|strict
+mode|Seccomp:\x092\x0d\x0a|filter
+mode|Seccomp:\x092\x0d|filter
+mode|Seccomp:\x0b\x0c2\x0c\x0a|filter
+mode|Seccomp:\xc2\xa0\xe3\x80\x801\xc2\x85\x0a|strict
+mode|Seccomp:\xe2\x80\x8b1\x0a|unknown
+mode|Seccomp:\x09\xd9\xa2\x0a|unknown
+mode|Seccomp:\x092\x00\x0a|unknown
+mode|Seccomp\x092\x0a|unsupported
+mode|seccomp:\x092\x0a|unsupported
+mode| Seccomp:\x092\x0a|unsupported
+mode|Seccomp_filters:\x091\x0a|unsupported
+mode|Seccomp_filters:\x091\x0aSeccomp:\x092\x0a|filter
+mode|Seccomp:\x091\x0aSeccomp:\x092\x0a|strict
+mode|Seccomp:\x09x\x0aSeccomp:\x092\x0a|unknown
+mode|Name:\x09Seccomp:\x092\x0a|unsupported
+mode|Name:\x09n\xc3\xa9\xf0\x9f\x94\x92\x0aSeccomp:\x092\x0a|filter
+mode|\x0a\x0a\x0aSeccomp:\x090|disabled
+mode|Name:\x09a\x0dSeccomp:\x092\x0a|unsupported
+mounts|cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime 0 0\x0aproc /proc proc rw,nosuid 0 0\x0a|1
+mounts|tmpfs /sys/fs/cgroup tmpfs rw 0 0\x0acgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\x0a|0
+mounts||0
+mounts|\x0a|0
+mounts|cgroup2 /sys/fs/cgroup cgroup2 rw 0 0|1
+mounts|cgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\x0acgroup2 /sys/fs/cgroup/unified cgroup2 rw 0 0\x0a|1
+mounts|cgroup2 /mnt/cgroup cgroup2 rw 0 0\x0a|0
+mounts|cgroup2 /mnt/cgroup cgroup2 rw 0 0\x0atmpfs /sys/fs/cgroup tmpfs rw 0 0\x0a|0
+mounts|/sys/fs/cgroup cgroup2\x0a|1
+mounts|tmpfs /sys/fs/cgroup2 tmpfs rw 0 0\x0a|1
+mounts|cgroup2 /sys/fs/cgrou\x0a|0
+mounts|CGROUP2 /sys/fs/cgroup CGROUP2 rw 0 0\x0a|0
+mounts|cgroup /sys/fs/cgroup cgroup rw 0 0\x0a|0
+mounts|proc /proc proc rw 0 0\x0d\x0acgroup2 /sys/fs/cgroup cgroup2 rw 0 0\x0d\x0a|1
+mounts|cgroup2\x0d/sys/fs/cgroup\x0a|1
+mounts|tmpfs /m\xc3\xa9dia tmpfs rw 0 0\x0acgroup2 /sys/fs/cgroup cgroup2 rw 0 0\x0a|1
+memory_max|max\x0a|none
+memory_max|max|none
+memory_max|  max  |none
+memory_max|MAX|none
+memory_max|maximum|none
+memory_max|1073741824\x0a|1073741824
+memory_max|536870912|536870912
+memory_max|not_a_number|none
+memory_max||none
+memory_max|\x0a|none
+memory_max| |none
+memory_max|0|0
+memory_max|00012|12
+memory_max|+5|5
+memory_max|+|none
+memory_max|-|none
+memory_max|-1|none
+memory_max|-0|none
+memory_max|++5|none
+memory_max|+-5|none
+memory_max|1 2|none
+memory_max|1,024|none
+memory_max|1_024|none
+memory_max|0x10|none
+memory_max|1e3|none
+memory_max|1.0|none
+memory_max|12K|none
+memory_max|5\x00|none
+memory_max|\xd9\xa5|none
+memory_max|\xe2\x80\x837\xe2\x80\x83|7
+memory_max|\xef\xbb\xbf7|none
+memory_max|\x098\x0b\x0c\x0d\x0a|8
+memory_max|4294967295|4294967295
+memory_max|4294967296|4294967296
+memory_max|42949672950|42949672950
+memory_max|9223372036854775807|9223372036854775807
+memory_max|9223372036854775808|9223372036854775808
+memory_max|9999999999999999999|9999999999999999999
+memory_max|18446744073709551614|18446744073709551614
+memory_max|18446744073709551615|18446744073709551615
+memory_max|18446744073709551616|none
+memory_max|18446744073709551620|none
+memory_max|99999999999999999999|none
+memory_max|100000000000000000000|none
+memory_max|184467440737095516150|none
+memory_max|000000000000000000000000000007|7
+memory_max|\x087\x08|none
+memory_max|\x097\x09|7
+memory_max|\x0a7\x0a|7
+memory_max|\x0b7\x0b|7
+memory_max|\x0c7\x0c|7
+memory_max|\x0d7\x0d|7
+memory_max|\x0e7\x0e|none
+memory_max|\x1f7\x1f|none
+memory_max| 7 |7
+memory_max|!7!|none
+memory_max|\xc2\x847\xc2\x84|none
+memory_max|\xc2\x857\xc2\x85|7
+memory_max|\xc2\x867\xc2\x86|none
+memory_max|\xc2\x9f7\xc2\x9f|none
+memory_max|\xc2\xa07\xc2\xa0|7
+memory_max|\xc2\xa17\xc2\xa1|none
+memory_max|\xe1\x99\xbf7\xe1\x99\xbf|none
+memory_max|\xe1\x9a\x807\xe1\x9a\x80|7
+memory_max|\xe1\x9a\x817\xe1\x9a\x81|none
+memory_max|\xe1\xbf\xbf7\xe1\xbf\xbf|none
+memory_max|\xe2\x80\x807\xe2\x80\x80|7
+memory_max|\xe2\x80\x817\xe2\x80\x81|7
+memory_max|\xe2\x80\x827\xe2\x80\x82|7
+memory_max|\xe2\x80\x837\xe2\x80\x83|7
+memory_max|\xe2\x80\x847\xe2\x80\x84|7
+memory_max|\xe2\x80\x857\xe2\x80\x85|7
+memory_max|\xe2\x80\x867\xe2\x80\x86|7
+memory_max|\xe2\x80\x877\xe2\x80\x87|7
+memory_max|\xe2\x80\x887\xe2\x80\x88|7
+memory_max|\xe2\x80\x897\xe2\x80\x89|7
+memory_max|\xe2\x80\x8a7\xe2\x80\x8a|7
+memory_max|\xe2\x80\x8b7\xe2\x80\x8b|none
+memory_max|\xe2\x80\xa77\xe2\x80\xa7|none
+memory_max|\xe2\x80\xa87\xe2\x80\xa8|7
+memory_max|\xe2\x80\xa97\xe2\x80\xa9|7
+memory_max|\xe2\x80\xaa7\xe2\x80\xaa|none
+memory_max|\xe2\x80\xae7\xe2\x80\xae|none
+memory_max|\xe2\x80\xaf7\xe2\x80\xaf|7
+memory_max|\xe2\x80\xb07\xe2\x80\xb0|none
+memory_max|\xe2\x81\x9e7\xe2\x81\x9e|none
+memory_max|\xe2\x81\x9f7\xe2\x81\x9f|7
+memory_max|\xe2\x81\xa07\xe2\x81\xa0|none
+memory_max|\xe2\xbf\xbf7\xe2\xbf\xbf|none
+memory_max|\xe3\x80\x807\xe3\x80\x80|7
+memory_max|\xe3\x80\x817\xe3\x80\x81|none
+abi|1\x0a|1
+abi|3|3
+abi|  4  |4
+abi|0|none
+abi|0\x0a|none
+abi|abc|none
+abi|max\x0a|none
+abi|max|none
+abi|  max  |none
+abi|MAX|none
+abi|maximum|none
+abi|1073741824\x0a|1073741824
+abi|536870912|536870912
+abi|not_a_number|none
+abi||none
+abi|\x0a|none
+abi| |none
+abi|0|none
+abi|00012|12
+abi|+5|5
+abi|+|none
+abi|-|none
+abi|-1|none
+abi|-0|none
+abi|++5|none
+abi|+-5|none
+abi|1 2|none
+abi|1,024|none
+abi|1_024|none
+abi|0x10|none
+abi|1e3|none
+abi|1.0|none
+abi|12K|none
+abi|5\x00|none
+abi|\xd9\xa5|none
+abi|\xe2\x80\x837\xe2\x80\x83|7
+abi|\xef\xbb\xbf7|none
+abi|\x098\x0b\x0c\x0d\x0a|8
+abi|4294967295|4294967295
+abi|4294967296|none
+abi|42949672950|none
+abi|9223372036854775807|none
+abi|9223372036854775808|none
+abi|9999999999999999999|none
+abi|18446744073709551614|none
+abi|18446744073709551615|none
+abi|18446744073709551616|none
+abi|18446744073709551620|none
+abi|99999999999999999999|none
+abi|100000000000000000000|none
+abi|184467440737095516150|none
+abi|000000000000000000000000000007|7
+kernel|6.12.71-1-lts|1
+kernel|5.13.0|1
+kernel|5.15.0-generic|1
+kernel|6.0.0|1
+kernel|5.12.0|0
+kernel|4.19.0|0
+kernel||0
+kernel|invalid|0
+kernel|5.14.0|1
+kernel|4.19.0-amd64|0
+kernel|5|0
+kernel|5.13|1
+kernel|5.13\x0a|1
+kernel|  5.13  |1
+kernel|5.|0
+kernel|.13|0
+kernel|5..13|0
+kernel|5.13-rc1|1
+kernel|5.13rc1|0
+kernel|6.1rc2.0|0
+kernel|7.3.9-arch1-1\x0a|1
+kernel|4.99|0
+kernel|10.0|1
+kernel|05.013|1
+kernel|+5.+13|1
+kernel|-5.13|0
+kernel|5.-13|0
+kernel|5-1.13|1
+kernel|5 .13|0
+kernel|5. 13|0
+kernel|x.6.1|0
+kernel|6.x.1|0
+kernel|5.x.13|0
+kernel|4294967295.0|1
+kernel|4294967296.0|0
+kernel|5.4294967296|0
+kernel|0.0|0
+kernel|5.13\x0a6.1|0
+kernel|\xd9\xa5.13|0
+kernel|\xc2\xa06.1\xc2\xa0|1
+kernel|6.1\xc3\xa9|0
+kernel|6.1-\xc3\xa9|1
+allowed||0
+allowed| |0
+allowed|nonexistent_syscall|0
+allowed|read |0
+allowed| read|0
+allowed|read write|0
+allowed|READ|0
+allowed|rea|0
+allowed|reads|0
+allowed|rt_sig|0
+allowed|openat|0
+allowed|clone3|0
+allowed|seccomp|0
+allowed|pivot_root\x0a|0
+allowed|r\xc3\xa9ad|0
+allowed|read|1
+allowed|write|1
+allowed|open|1
+allowed|close|1
+allowed|stat|1
+allowed|fstat|1
+allowed|lstat|1
+allowed|poll|1
+allowed|lseek|1
+allowed|mmap|1
+allowed|mprotect|1
+allowed|munmap|1
+allowed|brk|1
+allowed|ioctl|1
+allowed|access|1
+allowed|pipe|1
+allowed|select|1
+allowed|sched_yield|1
+allowed|mremap|1
+allowed|msync|1
+allowed|mincore|1
+allowed|madvise|1
+allowed|dup|1
+allowed|dup2|1
+allowed|pause|1
+allowed|nanosleep|1
+allowed|getpid|1
+allowed|sendfile|1
+allowed|socket|1
+allowed|connect|1
+allowed|accept|1
+allowed|sendto|1
+allowed|recvfrom|1
+allowed|sendmsg|1
+allowed|recvmsg|1
+allowed|shutdown|1
+allowed|bind|1
+allowed|listen|1
+allowed|getsockname|1
+allowed|getpeername|1
+allowed|setsockopt|1
+allowed|getsockopt|1
+allowed|clone|1
+allowed|fork|1
+allowed|vfork|1
+allowed|execve|1
+allowed|exit|1
+allowed|wait4|1
+allowed|uname|1
+allowed|fcntl|1
+allowed|flock|1
+allowed|fsync|1
+allowed|fdatasync|1
+allowed|truncate|1
+allowed|ftruncate|1
+allowed|getdents|1
+allowed|getcwd|1
+allowed|chdir|1
+allowed|rename|1
+allowed|mkdir|1
+allowed|rmdir|1
+allowed|link|1
+allowed|unlink|1
+allowed|symlink|1
+allowed|readlink|1
+allowed|chmod|1
+allowed|chown|1
+allowed|umask|1
+allowed|gettimeofday|1
+allowed|getrlimit|1
+allowed|getrusage|1
+allowed|sysinfo|1
+allowed|times|1
+allowed|getuid|1
+allowed|getgid|1
+allowed|geteuid|1
+allowed|getegid|1
+allowed|getppid|1
+allowed|getpgrp|1
+allowed|setsid|1
+allowed|setpgid|1
+allowed|sigaltstack|1
+allowed|rt_sigaction|1
+allowed|rt_sigprocmask|1
+allowed|rt_sigreturn|1
+allowed|clock_gettime|1
+allowed|clock_nanosleep|1
+allowed|exit_group|1
+allowed|epoll_create|1
+allowed|epoll_ctl|1
+allowed|epoll_wait|1
+allowed|futex|1
+allowed|set_tid_address|1
+allowed|ptrace|0
+allowed|mount|0
+allowed|umount2|0
+allowed|reboot|0
+allowed|kexec_load|0
+allowed|init_module|0
+allowed|delete_module|0
+allowed|pivot_root|0
+allowed|swapon|0
+allowed|swapoff|0
+allowed|acct|0
+allowed|settimeofday|0
+allowed|sethostname|0
+allowed|setdomainname|0
+allowed_syscalls|read write open close stat fstat lstat poll lseek mmap mprotect munmap brk ioctl access pipe select sched_yield mremap msync mincore madvise dup dup2 pause nanosleep getpid sendfile socket connect accept sendto recvfrom sendmsg recvmsg shutdown bind listen getsockname getpeername setsockopt getsockopt clone fork vfork execve exit wait4 uname fcntl flock fsync fdatasync truncate ftruncate getdents getcwd chdir rename mkdir rmdir link unlink symlink readlink chmod chown umask gettimeofday getrlimit getrusage sysinfo times getuid getgid geteuid getegid getppid getpgrp setsid setpgid sigaltstack rt_sigaction rt_sigprocmask rt_sigreturn clock_gettime clock_nanosleep exit_group epoll_create epoll_ctl epoll_wait futex set_tid_address|93
+blocked_syscalls|ptrace mount umount2 reboot kexec_load init_module delete_module pivot_root swapon swapoff acct settimeofday sethostname setdomainname|14
+tree|a container on a cgroup v2 host|proc/self/status=Name:\x09x\x0aSeccomp:\x092\x0aSeccomp_filters:\x091\x0a;proc/self/ns/user=;proc/mounts=proc /proc proc rw 0 0\x0acgroup2 /sys/fs/cgroup cgroup2 rw,nosuid 0 0\x0a;proc/sys/kernel/osrelease=6.12.71-1-lts\x0a;cgroup/cgroup.controllers=memory\x0a;cgroup/memory.max=536870912\x0a;cgroup/memory.current=18446744073709551615\x0a|{"seccomp_available":true,"seccomp_mode":"filter","landlock_available":true,"landlock_abi":1,"cgroup_v2":true,"namespaces_available":true}|536870912|18446744073709551615
+tree|a cgroup v1 host with an old kernel|proc/self/status=Name:\x09x\x0aSeccomp:\x090\x0a;proc/mounts=tmpfs /sys/fs/cgroup tmpfs rw 0 0\x0acgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\x0a;proc/sys/kernel/osrelease=4.19.0-amd64\x0a|{"seccomp_available":true,"seccomp_mode":"disabled","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|no files at all||{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|an unlimited cgroup|cgroup/memory.max=max\x0a;cgroup/memory.current=4096\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|4096
+tree|a Landlock file on an old kernel|proc/sys/kernel/landlock_restrict_self=3\x0a;proc/sys/kernel/osrelease=5.12.0\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":3,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a Landlock file that says 0, on an old kernel|proc/sys/kernel/landlock_restrict_self=0\x0a;proc/sys/kernel/osrelease=5.12.0\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a Landlock file that says 0, on a new kernel|proc/sys/kernel/landlock_restrict_self=0\x0a;proc/sys/kernel/osrelease=6.1.0\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":1,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a Landlock file that is no number|proc/sys/kernel/landlock_restrict_self=yes\x0a;proc/sys/kernel/osrelease=6.1.0\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":1,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a Landlock file that cannot be read|proc/sys/kernel/landlock_restrict_self/|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a Landlock file past u32|proc/sys/kernel/landlock_restrict_self=4294967296\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a Landlock file that says the largest u32|proc/sys/kernel/landlock_restrict_self=4294967295\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":4294967295,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|links to nothing|proc/sys/kernel/landlock_restrict_self=-> nothing;proc/self/ns/user=-> nothing|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a link to a file|proc/self/ns/user=-> net;proc/self/ns/net=|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":true}|none|none
+tree|a long status file|proc/self/status=777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777777\x0aSeccomp:\x092\x0a|{"seccomp_available":true,"seccomp_mode":"filter","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|an empty mounts file, cgroup.controllers|proc/mounts=;cgroup/cgroup.controllers=|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|no mounts file, cgroup.controllers|cgroup/cgroup.controllers=|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":true,"namespaces_available":false}|none|none
+tree|a mounts file without cgroup2, cgroup.controllers|proc/mounts=tmpfs /sys/fs/cgroup tmpfs rw 0 0\x0acgroup /sys/fs/cgroup/memory cgroup rw,memory 0 0\x0a;cgroup/cgroup.controllers=|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a mounts file that is not UTF-8|proc/mounts=cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\x0atmpfs /\xff tmpfs rw 0 0\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a mounts file that is not UTF-8, cgroup.controllers|proc/mounts=tmpfs /\xff tmpfs rw 0 0\x0a;cgroup/cgroup.controllers=|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":true,"namespaces_available":false}|none|none
+tree|a status file that is not UTF-8|proc/self/status=Name:\x09\xc3(\x0aSeccomp:\x092\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|a status file with an unknown mode|proc/self/status=Seccomp:\x097\x0a|{"seccomp_available":true,"seccomp_mode":"unknown","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|an osrelease that is not UTF-8|proc/sys/kernel/osrelease=6.1.0-\xe2\x82\x0a|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|memory files that are not UTF-8|cgroup/memory.max=1\xff;cgroup/memory.current=\xff|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":false,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none
+tree|empty files|proc/self/status=;proc/mounts=;proc/sys/kernel/landlock_restrict_self=;proc/sys/kernel/osrelease=;cgroup/memory.max=;cgroup/memory.current=|{"seccomp_available":false,"seccomp_mode":"unsupported","landlock_available":true,"landlock_abi":0,"cgroup_v2":false,"namespaces_available":false}|none|none

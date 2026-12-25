@@ -9,6 +9,7 @@
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { Integration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
+import { isAutomaticMail } from '../inbound-policy.js';
 
 // ─── Config & API types ─────────────────────────────────────
 
@@ -71,6 +72,11 @@ interface GmailLabel {
 const GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const DEFAULT_POLL_INTERVAL_MS = 30_000;
+
+/** Subjects and references come from the mail of others; a line break would add headers. */
+function oneLine(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ');
+}
 
 export class GmailIntegration implements Integration {
   readonly platform: Platform = 'gmail';
@@ -196,13 +202,16 @@ export class GmailIntegration implements Integration {
 
     const headers = [
       `From: ${this.email}`,
-      `To: ${chatId}`,
-      `Subject: ${subject}`,
+      // The chat is a thread; an answer names the person it goes to
+      `To: ${oneLine((metadata?.to as string | undefined) ?? chatId)}`,
+      `Subject: ${oneLine(subject)}`,
       'Content-Type: text/plain; charset=utf-8',
     ];
 
-    if (inReplyTo) headers.push(`In-Reply-To: ${inReplyTo}`);
-    if (references) headers.push(`References: ${references}`);
+    if (inReplyTo) headers.push(`In-Reply-To: ${oneLine(inReplyTo)}`);
+    if (references) headers.push(`References: ${oneLine(references)}`);
+    // Keeps the answering programs of others from answering (RFC 3834)
+    if (metadata?.automated === true) headers.push('Auto-Submitted: auto-replied');
 
     const raw = headers.join('\r\n') + '\r\n\r\n' + text;
     const encoded = Buffer.from(raw)
@@ -328,6 +337,9 @@ export class GmailIntegration implements Integration {
     const senderName = fromMatch?.[1]?.replace(/^"|"$/g, '') ?? from;
     const senderEmail = fromMatch?.[2] ?? from;
 
+    // The user's own drafts appear in the history of the mailbox too
+    if (senderEmail.toLowerCase() === this.email.toLowerCase()) return;
+
     const unified: UnifiedMessage = {
       id: `gmail_${messageId}`,
       integrationId: this.config!.id,
@@ -344,6 +356,8 @@ export class GmailIntegration implements Integration {
         messageIdHeader,
         threadId: msg.threadId,
         labelIds: msg.labelIds,
+        references: getHeader('References'),
+        automated: isAutomaticMail(getHeader, senderEmail),
       },
       timestamp: parseInt(msg.internalDate, 10),
     };

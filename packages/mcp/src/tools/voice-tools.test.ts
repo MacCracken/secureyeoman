@@ -85,11 +85,7 @@ describe('voice-tools — registration', () => {
 
     registerVoiceTools(server, mockClient(), makeConfig(), noopMiddleware());
 
-    expect(registered).toEqual([
-      'voice_profile_create',
-      'voice_profile_list',
-      'voice_profile_switch',
-    ]);
+    expect(registered).toEqual(['voice_profile_create', 'voice_profile_list']);
   });
 });
 
@@ -193,16 +189,19 @@ describe('voice_profile_list', () => {
     const client = mockClient();
     const { handlers } = captureHandlers(undefined, client);
     await handlers.voice_profile_list({});
-    expect(client.get as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('/api/v1/voice/profiles');
+    expect(client.get as ReturnType<typeof vi.fn>).toHaveBeenCalledWith(
+      '/api/v1/voice/profiles',
+      {}
+    );
   });
 
   it('appends provider query param when filtering', async () => {
     const client = mockClient();
     const { handlers } = captureHandlers(undefined, client);
     await handlers.voice_profile_list({ provider: 'elevenlabs' });
-    expect(client.get as ReturnType<typeof vi.fn>).toHaveBeenCalledWith(
-      '/api/v1/voice/profiles?provider=elevenlabs'
-    );
+    expect(client.get as ReturnType<typeof vi.fn>).toHaveBeenCalledWith('/api/v1/voice/profiles', {
+      provider: 'elevenlabs',
+    });
   });
 
   it('returns profiles array', async () => {
@@ -215,32 +214,6 @@ describe('voice_profile_list', () => {
     const { handlers } = captureHandlers(undefined, client);
     const result = await handlers.voice_profile_list({});
     expect(parseResult(result)).toEqual(profiles);
-  });
-});
-
-// ── voice_profile_switch ─────────────────────────────────────────────────────
-
-describe('voice_profile_switch', () => {
-  it('calls POST /api/v1/voice/profiles/switch with profileId', async () => {
-    const client = mockClient();
-    const { handlers } = captureHandlers(undefined, client);
-    await handlers.voice_profile_switch({ profileId: 'vp-42' });
-    expect(client.post as ReturnType<typeof vi.fn>).toHaveBeenCalledWith(
-      '/api/v1/voice/profiles/switch',
-      { profileId: 'vp-42' }
-    );
-  });
-
-  it('returns the switch result', async () => {
-    const client = mockClient();
-    (client.post as ReturnType<typeof vi.fn>).mockResolvedValue({
-      success: true,
-      activeProfileId: 'vp-42',
-    });
-    const { handlers } = captureHandlers(undefined, client);
-    const result = await handlers.voice_profile_switch({ profileId: 'vp-42' });
-    expect(result.isError).toBeFalsy();
-    expect(parseResult(result)).toMatchObject({ success: true, activeProfileId: 'vp-42' });
   });
 });
 

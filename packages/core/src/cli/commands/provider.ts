@@ -10,68 +10,19 @@
  *   rotate <id>         Rotate an account's API key
  */
 
+import type { AccountCostSummary, ProviderAccount } from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractFlag,
   extractBoolFlag,
   extractCommonFlags,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  handleLicenseError,
+  readSecret,
 } from '../utils.js';
 import { errorToString } from '../../utils/errors.js';
-
-/** Read a secret interactively (no echo). Returns empty string when not a TTY. */
-async function readSecret(label: string): Promise<string> {
-  // Only prompt interactively when connected to a terminal
-  if (!process.stdin.isTTY) {
-    return '';
-  }
-  return new Promise((resolve) => {
-    process.stdout.write(`${label}: `);
-    const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
-    stdin.setRawMode?.(true);
-    let secret = '';
-    let resolved = false;
-
-    const cleanup = () => {
-      process.stdin.removeListener('data', onData);
-      process.stdin.removeListener('end', onEnd);
-      process.stdin.removeListener('error', onError);
-      stdin.setRawMode?.(false);
-    };
-    const finish = (value: string) => {
-      if (resolved) return;
-      resolved = true;
-      cleanup();
-      process.stdout.write('\n');
-      resolve(value);
-    };
-
-    const onData = (ch: Buffer) => {
-      const c = ch.toString();
-      if (c === '\n' || c === '\r') {
-        finish(secret);
-      } else if (c === '\u007F' || c === '\b') {
-        secret = secret.slice(0, -1);
-      } else if (c === '\u0003') {
-        // Ctrl+C
-        finish('');
-      } else {
-        secret += c;
-      }
-    };
-    const onEnd = () => {
-      finish(secret);
-    };
-    const onError = () => {
-      finish('');
-    };
-
-    process.stdin.on('data', onData);
-    process.stdin.on('end', onEnd);
-    process.stdin.on('error', onError);
-  });
-}
 
 const USAGE = `
 Usage: secureyeoman provider <subcommand> [options]
@@ -85,14 +36,15 @@ Subcommands:
   rotate <id>              Rotate an account's API key
 
 Options:
-  --url <url>              Server URL (default: http://127.0.0.1:3000)
-  --token <token>          Auth token
+  --url <url>              Server URL (default: http://127.0.0.1:18789)
+  --token <token>          Auth token (default: SECUREYEOMAN_TOKEN)
   --json                   Output raw JSON
   --provider <name>        Filter by provider (for list/costs)
-  --label <label>          Account label (for add)
-  --key <key>              API key (for add/rotate, prefer interactive prompt)
+  --label <label>          Account label (required for add)
+  --key <key>              API key (for add/rotate). Other users of this machine can read it
+                           in the process list: better enter it when asked, or pipe it in
   --default                Set as default (for add)
-  --days <n>               Cost trend period (default: 30)
+  --days <n>               Only the costs of the last n days (for costs, default: all)
   -h, --help               Show this help
 `;
 
@@ -141,6 +93,14 @@ export const providerCommand: Command = {
   },
 };
 
+/** The state of an account's key, with the reason why it is refused. */
+function keyStatus(ctx: CommandContext, account: ProviderAccount): string {
+  const c = colorContext(ctx.stdout);
+  if (account.status === 'active') return c.green(account.status);
+  const reason = account.accountInfo?.error;
+  return c.red(account.status) + (typeof reason === 'string' ? ` (${reason})` : '');
+}
+
 async function runList(
   ctx: CommandContext,
   baseUrl: string,
@@ -153,8 +113,8 @@ async function runList(
 
   try {
     const res = await apiCall(baseUrl, `/api/v1/provider-accounts${qs}`, { token });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to list provider accounts\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to list provider accounts: ${apiErrorMessage(res)}\n`);
       return 1;
     }
 
@@ -163,7 +123,7 @@ async function runList(
       return 0;
     }
 
-    const accounts = res.data as Record<string, unknown>[];
+    const accounts = res.data as ProviderAccount[];
     if (accounts.length === 0) {
       ctx.stdout.write('No provider accounts configured.\n');
       return 0;
@@ -175,10 +135,10 @@ async function runList(
       const statusColor = a.status === 'active' ? c.green : c.red;
       const defaultTag = a.isDefault ? c.yellow(' [DEFAULT]') : '';
       ctx.stdout.write(
-        `    ${c.bold(a.label as string)}${defaultTag}\n` +
-          `      ID       : ${a.id as string}\n` +
-          `      Provider : ${a.provider as string}\n` +
-          `      Status   : ${statusColor(a.status as string)}\n\n`
+        `    ${c.bold(a.label)}${defaultTag}\n` +
+          `      ID       : ${a.id}\n` +
+          `      Provider : ${a.provider}\n` +
+          `      Status   : ${statusColor(a.status)}\n\n`
       );
     }
     return 0;
@@ -216,17 +176,9 @@ async function runAdd(
     return 1;
   }
 
+  apiKey ||= await readSecret(`  API key for ${provider}`, ctx.stderr);
   if (!apiKey) {
-    try {
-      apiKey = await readSecret(`  API key for ${provider}`);
-    } catch {
-      ctx.stderr.write('Failed to read API key\n');
-      return 1;
-    }
-  }
-
-  if (!apiKey) {
-    ctx.stderr.write('API key is required (use interactive prompt or --key)\n');
+    ctx.stderr.write('API key is required (enter it when asked, pipe it in or use --key)\n');
     return 1;
   }
 
@@ -237,9 +189,9 @@ async function runAdd(
       token,
     });
 
-    if (!res?.ok) {
-      const msg = (res?.data as Record<string, unknown>)?.error ?? 'Failed to add account';
-      ctx.stderr.write(`${msg}\n`);
+    if (handleLicenseError(res, ctx.stderr)) return 1;
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to add account: ${apiErrorMessage(res)}\n`);
       return 1;
     }
 
@@ -248,8 +200,8 @@ async function runAdd(
       return 0;
     }
 
-    const d = res.data as Record<string, unknown>;
-    ctx.stdout.write(`Account created: ${d.id as string} (${d.label as string})\n`);
+    const d = res.data as ProviderAccount;
+    ctx.stdout.write(`Account created: ${d.id} (${d.label})\n`);
     return 0;
   } catch (err) {
     ctx.stderr.write(`${errorToString(err)}\n`);
@@ -279,21 +231,18 @@ async function runValidate(
       }
     );
 
-    if (!res?.ok) {
-      ctx.stderr.write('Validation failed\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Validation failed: ${apiErrorMessage(res)}\n`);
       return 1;
     }
 
+    const d = res.data as ProviderAccount;
     if (jsonOutput) {
-      ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-      return 0;
+      ctx.stdout.write(JSON.stringify(d, null, 2) + '\n');
+    } else {
+      ctx.stdout.write(`Account ${d.id}: ${keyStatus(ctx, d)}\n`);
     }
-
-    const d = res.data as Record<string, unknown>;
-    const c = colorContext(ctx.stdout);
-    const statusColor = d.status === 'active' ? c.green : c.red;
-    ctx.stdout.write(`Account ${d.id as string}: ${statusColor(d.status as string)}\n`);
-    return 0;
+    return d.status === 'active' ? 0 : 1;
   } catch (err) {
     ctx.stderr.write(`${errorToString(err)}\n`);
     return 1;
@@ -319,8 +268,8 @@ async function runSetDefault(
       { method: 'POST', token }
     );
 
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to set default\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to set default: ${apiErrorMessage(res)}\n`);
       return 1;
     }
 
@@ -329,8 +278,8 @@ async function runSetDefault(
       return 0;
     }
 
-    const d = res.data as Record<string, unknown>;
-    ctx.stdout.write(`Default set: ${d.label as string} (${d.provider as string})\n`);
+    const d = res.data as ProviderAccount;
+    ctx.stdout.write(`Default set: ${d.label} (${d.provider})\n`);
     return 0;
   } catch (err) {
     ctx.stderr.write(`${errorToString(err)}\n`);
@@ -346,21 +295,29 @@ async function runCosts(
   argv: string[]
 ): Promise<number> {
   const { value: provider } = extractFlag(argv, 'provider');
-  const qs = provider ? `?accountId=${encodeURIComponent(provider)}` : '';
+  const { value: days } = extractFlag(argv, 'days');
+  if (days !== undefined && !(Number(days) > 0)) {
+    ctx.stderr.write('--days must be a number of days\n');
+    return 1;
+  }
+  const from = days ? `?from=${Math.round(Date.now() - Number(days) * 86_400_000)}` : '';
 
   try {
-    const res = await apiCall(baseUrl, `/api/v1/provider-accounts/costs${qs}`, { token });
-    if (!res?.ok) {
-      ctx.stderr.write('Failed to fetch costs\n');
+    const res = await apiCall(baseUrl, `/api/v1/provider-accounts/costs${from}`, { token });
+    if (!res.ok) {
+      ctx.stderr.write(`Failed to fetch costs: ${apiErrorMessage(res)}\n`);
       return 1;
     }
 
+    // The servers filter by account only.
+    const summaries = (res.data as AccountCostSummary[]).filter(
+      (s) => !provider || s.provider === provider
+    );
     if (jsonOutput) {
-      ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+      ctx.stdout.write(JSON.stringify(summaries, null, 2) + '\n');
       return 0;
     }
 
-    const summaries = res.data as Record<string, unknown>[];
     if (summaries.length === 0) {
       ctx.stdout.write('No cost data available.\n');
       return 0;
@@ -379,11 +336,11 @@ async function runCosts(
     ctx.stdout.write('    ' + '─'.repeat(70) + '\n');
 
     for (const s of summaries) {
-      const cost = Number(s.totalCostUsd).toFixed(4);
+      const cost = s.totalCostUsd.toFixed(4);
       ctx.stdout.write(
         '    ' +
-          (s.provider as string).padEnd(14) +
-          (s.label as string).padEnd(30) +
+          s.provider.padEnd(14) +
+          s.label.padEnd(30) +
           c.green(`$${cost}`).padEnd(14 + c.green('').length) +
           String(s.totalRequests).padEnd(12) +
           '\n'
@@ -410,17 +367,10 @@ async function runRotate(
     return 1;
   }
 
-  let newKey = extractFlag(argv.slice(1), 'key').value;
+  const newKey =
+    extractFlag(argv.slice(1), 'key').value || (await readSecret('  New API key', ctx.stderr));
   if (!newKey) {
-    try {
-      newKey = await readSecret('  New API key');
-    } catch {
-      ctx.stderr.write('Failed to read API key\n');
-      return 1;
-    }
-  }
-  if (!newKey) {
-    ctx.stderr.write('New API key is required (use interactive prompt or --key)\n');
+    ctx.stderr.write('New API key is required (enter it when asked, pipe it in or use --key)\n');
     return 1;
   }
 
@@ -431,21 +381,19 @@ async function runRotate(
       { method: 'POST', body: { newKey }, token }
     );
 
-    if (!res?.ok) {
-      ctx.stderr.write('Key rotation failed\n');
+    if (!res.ok) {
+      ctx.stderr.write(`Key rotation failed: ${apiErrorMessage(res)}\n`);
       return 1;
     }
 
-    if (jsonOutput) {
-      ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-      return 0;
-    }
-
-    const d = res.data as Record<string, unknown>;
-    const c = colorContext(ctx.stdout);
-    const statusColor = d.status === 'active' ? c.green : c.red;
-    ctx.stdout.write(`Key rotated: ${d.label as string} → ${statusColor(d.status as string)}\n`);
-    return 0;
+    // The server has stored the key, and tried it out.
+    const d = res.data as ProviderAccount;
+    ctx.stdout.write(
+      jsonOutput
+        ? JSON.stringify(d, null, 2) + '\n'
+        : `Key rotated: ${d.label} → ${keyStatus(ctx, d)}\n`
+    );
+    return d.status === 'active' ? 0 : 1;
   } catch (err) {
     ctx.stderr.write(`${errorToString(err)}\n`);
     return 1;

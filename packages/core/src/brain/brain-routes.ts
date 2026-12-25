@@ -13,6 +13,7 @@ import type { SoulManager } from '../soul/manager.js';
 import type { CognitiveMemoryManager } from './cognitive-memory-manager.js';
 import type { CognitiveMemoryStorage } from './cognitive-memory-store.js';
 import type { MemoryType, MemoryQuery, KnowledgeQuery } from './types.js';
+import type { VectorResult } from './vector/types.js';
 import { toErrorMessage, sendError } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
 import { canAccessResource } from '../gateway/ownership-guard.js';
@@ -469,6 +470,28 @@ export function registerBrainRoutes(app: FastifyInstance, opts: BrainRoutesOptio
 
   // ── Semantic Search ───────────────────────────────────────
 
+  /** Either nobody switched it on, or a service that it needs does not answer. */
+  const sendNoSemanticSearch = (reply: FastifyReply, notSwitchedOn = '') => {
+    const problem = brainManager.vectorProblem;
+    return problem === null
+      ? sendError(reply, 501, notSwitchedOn)
+      : sendError(reply, 503, `Semantic search is not available: ${problem}`);
+  };
+
+  /** The index knows IDs only. What was deleted since it was written to is left out. */
+  const withContent = async (results: VectorResult[]) => {
+    const found = await Promise.all(
+      results.map(async (result) => {
+        const entry =
+          result.metadata?.type === 'knowledge'
+            ? await brainManager.getKnowledge(result.id)
+            : await brainManager.getMemory(result.id);
+        return entry && { ...result, content: entry.content };
+      })
+    );
+    return found.filter((result) => result !== null);
+  };
+
   app.get(
     '/api/v1/brain/search/similar',
     async (
@@ -488,6 +511,9 @@ export function registerBrainRoutes(app: FastifyInstance, opts: BrainRoutesOptio
         if (!query) {
           return sendError(reply, 400, 'Query parameter "query" is required');
         }
+        if (!brainManager.vectorEnabled) {
+          return sendNoSemanticSearch(reply, 'Semantic search is not switched on for this server');
+        }
         const semPg = parsePagination({ limit }, { maxLimit: MAX_QUERY_LIMIT, defaultLimit: 20 });
         const results = await brainManager.semanticSearch(query, {
           limit: semPg.limit,
@@ -495,8 +521,9 @@ export function registerBrainRoutes(app: FastifyInstance, opts: BrainRoutesOptio
           type: type as 'memories' | 'knowledge' | 'all' | undefined,
           personalityId,
         });
-        return { results };
+        return { results: await withContent(results) };
       } catch (err) {
+        if (brainManager.vectorProblem !== null) return sendNoSemanticSearch(reply);
         return sendError(reply, 400, toErrorMessage(err));
       }
     }
@@ -508,14 +535,23 @@ export function registerBrainRoutes(app: FastifyInstance, opts: BrainRoutesOptio
       return sendError(reply, 429, 'Rate limit exceeded for reindex');
     }
 
+    if (!brainManager.vectorEnabled) {
+      return sendNoSemanticSearch(
+        reply,
+        'Nothing was reindexed: vector memory is not active on this server, so it has no vector index'
+      );
+    }
+
     try {
-      const stats = await brainManager.getStats();
+      const { memories, knowledge } = await brainManager.reindex();
       return {
-        message: 'Reindex triggered',
-        memoriesCount: stats.memories.total,
-        knowledgeCount: stats.knowledge.total,
+        message: 'Reindex finished',
+        indexed: memories + knowledge,
+        memoriesCount: memories,
+        knowledgeCount: knowledge,
       };
     } catch (err) {
+      if (brainManager.vectorProblem !== null) return sendNoSemanticSearch(reply);
       return sendError(reply, 400, toErrorMessage(err));
     }
   });

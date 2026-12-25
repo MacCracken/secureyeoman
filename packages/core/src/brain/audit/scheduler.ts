@@ -17,6 +17,14 @@ const META_PREFIX = 'audit:schedule:';
 const LOCK_KEY = 'audit:lock';
 const LOCK_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
+/** Two audits at once would both compress and merge the same entries. */
+export class AuditRunningError extends Error {
+  constructor() {
+    super('Another memory audit is running');
+    this.name = 'AuditRunningError';
+  }
+}
+
 export class MemoryAuditScheduler {
   private readonly brainStorage: BrainStorage;
   private readonly engine: MemoryAuditEngine;
@@ -99,10 +107,7 @@ export class MemoryAuditScheduler {
     personalityId?: string
   ): Promise<MemoryAuditReport> {
     this.logger.info({ scope, personalityId }, 'Manual audit triggered');
-    const report = await this.engine.runAudit(scope, personalityId);
-    this.history.unshift(report);
-    if (this.history.length > 50) this.history.length = 50;
-    return report;
+    return this.runLocked(() => this.engine.runAudit(scope, personalityId));
   }
 
   getHistory(): MemoryAuditReport[] {
@@ -135,47 +140,41 @@ export class MemoryAuditScheduler {
   }
 
   private async runScheduledAudit(scope: MemoryAuditScope): Promise<void> {
-    if (this.running) return;
-
-    // Acquire lock
-    const locked = await this.acquireLock();
-    if (!locked) {
-      this.logger.debug('Audit lock held by another process, skipping');
-      return;
-    }
-
     this.running = true;
     try {
-      const report = await this.engine.runAudit(scope);
-      this.history.unshift(report);
-      if (this.history.length > 50) this.history.length = 50;
+      await this.runLocked(() => this.engine.runAudit(scope));
     } catch (err) {
-      this.logger.error({ error: String(err), scope }, 'Scheduled audit failed');
+      if (err instanceof AuditRunningError) {
+        this.logger.info({ scope }, 'Scheduled audit skipped: another one is running');
+      } else {
+        this.logger.error({ error: String(err), scope }, 'Scheduled audit failed');
+      }
     } finally {
       this.running = false;
-      await this.releaseLock();
     }
   }
 
-  private async acquireLock(): Promise<boolean> {
-    try {
-      const existing = await this.brainStorage.getMeta(LOCK_KEY);
-      if (existing) {
-        const lockTime = parseInt(existing, 10);
-        if (Date.now() - lockTime < LOCK_TTL_MS) return false;
-      }
-      await this.brainStorage.setMeta(LOCK_KEY, String(Date.now()));
-      return true;
-    } catch {
-      return false;
+  /** Run an audit while no other one runs, on this server or another. */
+  private async runLocked(audit: () => Promise<MemoryAuditReport>): Promise<MemoryAuditReport> {
+    if (!(await this.brainStorage.acquireLock(LOCK_KEY, LOCK_TTL_MS))) {
+      throw new AuditRunningError();
     }
-  }
-
-  private async releaseLock(): Promise<void> {
+    // An audit that asks a model for summaries can outlast the lock
+    const renewal = setInterval(() => {
+      this.brainStorage.renewLock(LOCK_KEY).catch((err: unknown) => {
+        this.logger.warn({ error: String(err) }, 'Audit lock not renewed');
+      });
+    }, LOCK_TTL_MS / 5);
     try {
-      await this.brainStorage.setMeta(LOCK_KEY, '0');
-    } catch {
-      // Best effort
+      const report = await audit();
+      this.history.unshift(report);
+      if (this.history.length > 50) this.history.length = 50;
+      return report;
+    } finally {
+      clearInterval(renewal);
+      await this.brainStorage.releaseLock(LOCK_KEY).catch((err: unknown) => {
+        this.logger.warn({ error: String(err) }, 'Audit lock not released; it will run out');
+      });
     }
   }
 

@@ -15,6 +15,7 @@ const WEBHOOK = {
   id: 'wh-1',
   url: 'https://example.com/hook',
   hookPoints: ['pre-chat'],
+  secret: 'signing-secret',
   enabled: true,
 };
 
@@ -162,6 +163,33 @@ describe('GET /api/v1/extensions/webhooks', () => {
     const res = await app.inject({ method: 'GET', url: '/api/v1/extensions/webhooks' });
     expect(res.statusCode).toBe(200);
     expect(res.json().webhooks).toHaveLength(1);
+  });
+});
+
+describe('the secret of an extension webhook', () => {
+  it('is in no answer, only whether there is one', async () => {
+    const app = buildApp();
+    for (const [method, url, payload] of [
+      ['GET', '/api/v1/extensions/webhooks', undefined],
+      ['POST', '/api/v1/extensions/webhooks', { url: 'https://x.test', hookPoints: [] }],
+      ['PUT', '/api/v1/extensions/webhooks/wh-1', { enabled: false }],
+    ] as const) {
+      const res = await app.inject({ method, url, payload });
+      expect(res.body).not.toContain('signing-secret');
+      expect(res.body).toContain('"hasSecret":true');
+    }
+  });
+
+  it('stays when a client sends back what it has read', async () => {
+    const updateWebhook = vi.fn().mockResolvedValue(WEBHOOK);
+    const app = buildApp({ storage: { updateWebhook } as any });
+    const { webhooks } = (
+      await app.inject({ method: 'GET', url: '/api/v1/extensions/webhooks' })
+    ).json();
+    for (const payload of [webhooks[0], { enabled: true, secret: null }]) {
+      await app.inject({ method: 'PUT', url: '/api/v1/extensions/webhooks/wh-1', payload });
+      expect(updateWebhook.mock.lastCall![1].secret).toBeUndefined();
+    }
   });
 });
 

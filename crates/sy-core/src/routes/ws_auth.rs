@@ -9,8 +9,8 @@ use axum::extract::ws::{CloseFrame, Message, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 
-use crate::auth::jwt;
-use crate::auth::permissions::{check_permission, check_permission_strings};
+use crate::auth::middleware::AuthContext;
+use crate::auth::principal::{self, Refusal};
 use crate::state::AppState;
 
 /// Close code for a refused WebSocket: missing, invalid or revoked token
@@ -24,24 +24,11 @@ const TOKEN_PROTOCOL_PREFIX: &str = "token.";
 /// An authenticated WebSocket principal.
 #[derive(Debug, Clone)]
 pub struct WsPrincipal {
-    pub user_id: String,
-    pub role: String,
-    /// Token scope; empty means "inherit the role".
-    pub permissions: Vec<String>,
+    pub auth: AuthContext,
     /// The `token.<jwt>` subprotocol the client offered. It must be echoed in
     /// the handshake response: browsers fail an upgrade whose requested
     /// subprotocols were all ignored.
     pub protocol: String,
-}
-
-impl WsPrincipal {
-    /// Whether the role — and the token scope, when it carries one — grants
-    /// `resource:action` (the same two checks as the REST RBAC middleware).
-    pub fn can(&self, resource: &str, action: &str) -> bool {
-        check_permission(&self.role, resource, action)
-            && (self.permissions.is_empty()
-                || check_permission_strings(&self.permissions, resource, action))
-    }
 }
 
 /// The `token.<jwt>` subprotocol offered in the handshake, if any.
@@ -62,20 +49,14 @@ pub async fn authenticate(
 ) -> Result<WsPrincipal, &'static str> {
     let protocol = offered_token_protocol(headers).ok_or("Missing authentication token")?;
     let token = &protocol[TOKEN_PROTOCOL_PREFIX.len()..];
-    let claims = jwt::validate_token(state.jwt_config(), token)
-        .map_err(|_| "Invalid authentication token")?;
-    if claims.token_type != "access" {
-        return Err("Invalid authentication token");
-    }
-    match state.is_token_revoked(&claims.jti).await {
-        Ok(false) => {}
-        Ok(true) => return Err("Token has been revoked"),
-        Err(_) => return Err("Token revocation status is unavailable"),
-    }
+    let (claims, principal) = principal::authenticate(state, token)
+        .await
+        .map_err(|refusal| match refusal {
+            Refusal::Invalid(_) => "Invalid authentication token",
+            refusal => refusal.message(),
+        })?;
     Ok(WsPrincipal {
-        user_id: claims.sub,
-        role: claims.role,
-        permissions: claims.permissions,
+        auth: AuthContext::of_token(claims, principal),
         protocol: protocol.to_string(),
     })
 }
@@ -121,24 +102,5 @@ mod tests {
         assert_eq!(offered_token_protocol(&headers("token.")), None);
         assert_eq!(offered_token_protocol(&headers("chat")), None);
         assert_eq!(offered_token_protocol(&HeaderMap::new()), None);
-    }
-
-    #[test]
-    fn scope_narrows_the_role() {
-        let p = WsPrincipal {
-            user_id: "u".into(),
-            role: "admin".into(),
-            permissions: vec!["brain:read".into()],
-            protocol: String::new(),
-        };
-        assert!(p.can("brain", "read"));
-        assert!(!p.can("capture.video", "read"));
-        let viewer = WsPrincipal {
-            role: "viewer".into(),
-            permissions: vec![],
-            ..p
-        };
-        assert!(!viewer.can("capture.video", "read"));
-        assert!(!viewer.can("personality", "write"));
     }
 }

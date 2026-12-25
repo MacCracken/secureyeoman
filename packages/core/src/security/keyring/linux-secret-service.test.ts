@@ -75,11 +75,21 @@ describe('LinuxSecretServiceProvider', () => {
       );
     });
 
-    it('returns undefined when exec fails', () => {
+    it('returns undefined when there is no such secret', () => {
       mockExecFileSync.mockImplementationOnce(() => {
-        throw new Error('not found');
+        throw Object.assign(new Error('Command failed'), { status: 1, stderr: Buffer.from('') });
       });
       expect(provider.get('svc', 'key')).toBeUndefined();
+    });
+
+    it.each([
+      [{ status: 1, stderr: Buffer.from('Cannot autolaunch D-Bus\n') }, 'Cannot autolaunch D-Bus'],
+      [{ status: null, stderr: Buffer.from('') }, 'ETIMEDOUT'],
+    ])('throws when the keyring cannot be read: %j', (result, reason) => {
+      mockExecFileSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error('spawnSync secret-tool ETIMEDOUT'), result);
+      });
+      expect(() => provider.get('svc', 'key')).toThrow(reason);
     });
 
     it('returns undefined when output is empty', () => {

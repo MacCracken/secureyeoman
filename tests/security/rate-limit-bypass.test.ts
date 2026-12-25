@@ -10,6 +10,9 @@ import type { FastifyInstance } from 'fastify';
 import {
   createTestStack,
   createTestGateway,
+  setupTestDb,
+  teardownTestDb,
+  truncateAllTables,
   type TestStack,
 } from './helpers.js';
 
@@ -17,7 +20,9 @@ let stack: TestStack;
 let app: FastifyInstance;
 
 beforeAll(async () => {
-  stack = createTestStack();
+  await setupTestDb();
+  await truncateAllTables();
+  stack = await createTestStack();
   await stack.auditChain.initialize();
   app = await createTestGateway(stack);
 });
@@ -25,6 +30,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   stack.cleanup();
+  await teardownTestDb();
 });
 
 describe('Rate Limit Enforcement', () => {
@@ -41,9 +47,8 @@ describe('Rate Limit Enforcement', () => {
       results.push(res.statusCode);
     }
 
-    // Should see some 429s after exceeding the limit
-    const blocked = results.filter((s) => s === 429);
-    expect(blocked.length).toBeGreaterThan(0);
+    // Five attempts per window, each counted once
+    expect(results).toEqual([401, 401, 401, 401, 401, 429, 429, 429, 429, 429]);
   });
 
   it('should not bypass rate limits with X-Forwarded-For', async () => {
@@ -61,9 +66,8 @@ describe('Rate Limit Enforcement', () => {
       results.push(res.statusCode);
     }
 
-    // Rate limiting should still apply (based on real IP, not spoofed)
-    const unauthorized = results.filter((s) => s === 401 || s === 429);
-    expect(unauthorized.length).toBe(results.length);
+    // The real IP is over the limit since the test above; a spoofed one must not start afresh
+    expect(results).toEqual(Array(10).fill(429));
   });
 
   it('should not bypass rate limits with X-Real-IP', async () => {
@@ -81,8 +85,7 @@ describe('Rate Limit Enforcement', () => {
       results.push(res.statusCode);
     }
 
-    const unauthorized = results.filter((s) => s === 401 || s === 429);
-    expect(unauthorized.length).toBe(results.length);
+    expect(results).toEqual(Array(10).fill(429));
   });
 
   it('should handle concurrent requests without race conditions', async () => {
@@ -91,7 +94,7 @@ describe('Rate Limit Enforcement', () => {
         method: 'POST',
         url: '/api/v1/auth/login',
         payload: { password: 'wrong-password' },
-      }),
+      })
     );
 
     const results = await Promise.all(promises);
@@ -103,22 +106,14 @@ describe('Rate Limit Enforcement', () => {
   });
 
   it('should return appropriate rate limit headers', async () => {
-    // Make requests until rate limited
-    let rateLimitedRes = null;
-    for (let i = 0; i < 20; i++) {
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/login',
-        payload: { password: 'wrong-password' },
-      });
-      if (res.statusCode === 429) {
-        rateLimitedRes = res;
-        break;
-      }
-    }
-
-    if (rateLimitedRes) {
-      expect(rateLimitedRes.statusCode).toBe(429);
-    }
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { password: 'wrong-password' },
+    });
+    expect(res.statusCode).toBe(429);
+    // Seconds until the 15 minute window has passed
+    expect(Number(res.headers['retry-after'])).toBeGreaterThan(0);
+    expect(Number(res.headers['retry-after'])).toBeLessThanOrEqual(900);
   });
 });

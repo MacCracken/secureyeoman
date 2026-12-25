@@ -20,6 +20,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFile, unlink } from 'node:fs/promises';
@@ -27,6 +28,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
+import { isIpInCidr, matchesScope } from './security-tools.js';
 import {
   wrapToolHandler,
   jsonResponse,
@@ -48,31 +50,9 @@ const DISABLED_MSG =
   'Network tools are disabled. Set MCP_EXPOSE_NETWORK_TOOLS=true and configure ' +
   'MCP_ALLOWED_NETWORK_TARGETS to enable network automation tools.';
 
-// ─── Scope helpers (mirrors security-tools.ts, scoped to network targets) ────
+// ─── Scope helpers (the rules of security-tools.ts, for network targets) ─────
 
-/**
- * Check whether a dotted-decimal IPv4 address falls within a CIDR range.
- * Returns false for any malformed input — fail-closed.
- */
-export function isIpInCidrNet(ip: string, cidr: string): boolean {
-  const [network, bitsStr] = cidr.split('/');
-  if (bitsStr === undefined) return false;
-  const bits = parseInt(bitsStr, 10);
-  if (Number.isNaN(bits) || bits < 0 || bits > 32) return false;
-  const ipv4Re = /^\d{1,3}(\.\d{1,3}){3}$/;
-  if (!ipv4Re.test(ip) || !network || !ipv4Re.test(network)) return false;
-  const toNum = (s: string): number =>
-    s.split('.').reduce((acc, octet) => ((acc << 8) + parseInt(octet, 10)) >>> 0, 0) >>> 0;
-  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-  return (toNum(ip) & mask) === (toNum(network) & mask);
-}
-
-export function matchesScopeNet(target: string, entry: string): boolean {
-  if (entry === target) return true;
-  if (entry.includes('/')) return isIpInCidrNet(target, entry);
-  if (entry.startsWith('.')) return target.endsWith(entry) || target === entry.slice(1);
-  return target === entry || target.endsWith(`.${entry}`);
-}
+export { isIpInCidr as isIpInCidrNet, matchesScope as matchesScopeNet };
 
 class ScopeViolationError extends Error {
   constructor(target: string, allowed: string[]) {
@@ -86,10 +66,13 @@ class ScopeViolationError extends Error {
 }
 
 function validateNetworkTarget(target: string, config: McpServiceConfig): void {
+  if (!isIP(target) && !/^[A-Za-z0-9_][A-Za-z0-9._-]*$/.test(target)) {
+    throw new Error(`"${target}" is not a valid hostname or IP address.`);
+  }
   const allowed = config.allowedNetworkTargets ?? [];
   if (allowed.length === 0) throw new ScopeViolationError(target, []);
   if (allowed.includes('*')) return;
-  const ok = allowed.some((entry) => matchesScopeNet(target, entry));
+  const ok = allowed.some((entry) => matchesScope(target, entry));
   if (!ok) throw new ScopeViolationError(target, allowed);
 }
 
@@ -277,6 +260,28 @@ async function runSshCommand(sessionId: string, command: string): Promise<string
   });
 }
 
+/**
+ * What the read-only tools may send: one show, ping or traceroute command. On
+ * many devices a second line, `;` or `>` starts another command or writes a file,
+ * and so do output filters such as `| redirect`, `| tee` and `| append`.
+ */
+const READ_COMMAND =
+  /^(show|ping|traceroute) [\w.:/,*@"^+%=[\]() -]+(\| ?(include|inc|i|exclude|exc|e|begin|beg|b|section|sec|s|count|grep|egrep|json|no-more)( [\w.:/,*@"^+%=[\]() -]+)?)?$/;
+
+function checkReadCommand(command: string): void {
+  if (typeof command !== 'string' || !READ_COMMAND.test(command)) {
+    throw new Error(
+      `Not a read-only command: ${JSON.stringify(command)}. Give one line that starts with "show", ` +
+        'with at most one output filter (include, exclude, begin, section, count).'
+    );
+  }
+}
+
+async function runReadCommand(sessionId: string, command: string): Promise<string> {
+  checkReadCommand(command);
+  return runSshCommand(sessionId, command);
+}
+
 // ─── tshark helpers ───────────────────────────────────────────────────────────
 
 function runTshark(args: string[]): Promise<string> {
@@ -286,8 +291,8 @@ function runTshark(args: string[]): Promise<string> {
       args,
       { maxBuffer: MAX_OUTPUT, timeout: TSHARK_TIMEOUT_MS },
       (err, stdout, stderr) => {
-        if (err && !stdout) {
-          reject(new Error(stderr || err.message));
+        if (err) {
+          reject(new Error(`tshark failed: ${stderr || err.message}\nOutput so far:\n${stdout}`));
           return;
         }
         const out = stdout || stderr;
@@ -567,7 +572,7 @@ export async function registerNetworkTools(
   const tsharkAvailable = await checkTshark();
   if (!tsharkAvailable) {
     // eslint-disable-next-line no-console
-    console.info(
+    console.error(
       '[network-tools] tshark: not found — PCAP tools will return an error at call time'
     );
   }
@@ -618,7 +623,7 @@ export async function registerNetworkTools(
       inputSchema: {
         sessionId: z.string().describe('Session ID from network_device_connect'),
         commands: z
-          .array(z.string().startsWith('show'))
+          .array(z.string().startsWith('show '))
           .min(1)
           .max(10)
           .describe('Show commands to run (must start with "show")'),
@@ -627,8 +632,9 @@ export async function registerNetworkTools(
     wrapToolHandler('network_show_command', middleware, async (args) => {
       const { sessionId, commands } = args as { sessionId: string; commands: string[] };
       const results: Record<string, string> = {};
+      commands.forEach(checkReadCommand);
       for (const cmd of commands) {
-        results[cmd] = await runSshCommand(sessionId, cmd);
+        results[cmd] = await runReadCommand(sessionId, cmd);
       }
       return jsonResponse(results);
     })
@@ -702,8 +708,8 @@ export async function registerNetworkTools(
           validateNetworkTarget(t.host, config);
           const sid = await openSshSession(config, t.host, t.port ?? 22, t.username, t.password);
           const [version, interfaces] = await Promise.all([
-            runSshCommand(sid, 'show version'),
-            runSshCommand(sid, 'show interfaces'),
+            runReadCommand(sid, 'show version'),
+            runReadCommand(sid, 'show interfaces'),
           ]);
           const sess = sshSessions.get(sid);
           try {
@@ -745,7 +751,9 @@ export async function registerNetworkTools(
         target: string;
         count: number;
       };
-      const output = await runSshCommand(
+      // The device sits inside the network: the scope applies to what it probes too.
+      validateNetworkTarget(target, config);
+      const output = await runReadCommand(
         sessionId,
         `ping ${safeNetArg(target, 'target')} repeat ${count ?? 5}`
       );
@@ -769,7 +777,8 @@ export async function registerNetworkTools(
         target: string;
         maxHops: number;
       };
-      const output = await runSshCommand(
+      validateNetworkTarget(target, config);
+      const output = await runReadCommand(
         sessionId,
         `traceroute ${safeNetArg(target, 'target')} ttl 1 ${maxHops ?? 30}`
       );
@@ -790,7 +799,7 @@ export async function registerNetworkTools(
     },
     wrapToolHandler('network_discovery_cdp', middleware, async (args) => {
       const { sessionId } = args as { sessionId: string };
-      const output = await runSshCommand(sessionId, 'show cdp neighbors detail');
+      const output = await runReadCommand(sessionId, 'show cdp neighbors detail');
       return jsonResponse({ raw: output, parsed: parseCdpNeighbors(output) });
     })
   );
@@ -806,7 +815,7 @@ export async function registerNetworkTools(
     },
     wrapToolHandler('network_discovery_lldp', middleware, async (args) => {
       const { sessionId } = args as { sessionId: string };
-      const output = await runSshCommand(sessionId, 'show lldp neighbors detail');
+      const output = await runReadCommand(sessionId, 'show lldp neighbors detail');
       return jsonResponse({ raw: output });
     })
   );
@@ -839,6 +848,8 @@ export async function registerNetworkTools(
       const nodes = new Map<string, { hostname: string; ip: string; platform?: string }>();
       const edges: { from: string; to: string; localIface: string; remoteIface: string }[] = [];
       const visited = new Set<string>();
+      /** Devices that were not queried, so that a gap in the graph does not read as "no neighbours". */
+      const failures: { host: string; error: string }[] = [];
 
       const discover = async (
         host: string,
@@ -848,18 +859,21 @@ export async function registerNetworkTools(
       ): Promise<void> => {
         if (depth > (maxDepth ?? 2) || visited.has(host)) return;
         visited.add(host);
-        validateNetworkTarget(host, config);
-        const sid = await openSshSession(config, host, 22, username, password);
-        const cdpOut = await runSshCommand(sid, 'show cdp neighbors detail');
+        let neighbors: CdpNeighbor[];
         try {
-          sshSessions.get(sid)?.client.end();
-        } catch {
-          /**/
+          const sid = await openSshSession(config, host, 22, username, password);
+          try {
+            neighbors = parseCdpNeighbors(await runReadCommand(sid, 'show cdp neighbors detail'));
+          } finally {
+            sshSessions.get(sid)?.client.end();
+            sshSessions.delete(sid);
+          }
+        } catch (err) {
+          failures.push({ host, error: err instanceof Error ? err.message : String(err) });
+          return;
         }
-        sshSessions.delete(sid);
 
         nodes.set(host, { hostname: host, ip: host });
-        const neighbors = parseCdpNeighbors(cdpOut);
 
         for (const n of neighbors) {
           if (n.ip) {
@@ -875,7 +889,13 @@ export async function registerNetworkTools(
         }
       };
 
-      await Promise.allSettled(seeds.map((s) => discover(s.host, s.username, s.password, 1)));
+      await Promise.all(seeds.map((s) => discover(s.host, s.username, s.password, 1)));
+
+      if (nodes.size === 0) {
+        return errorResponse(
+          `No device could be queried:\n${failures.map((f) => `${f.host}: ${f.error}`).join('\n')}`
+        );
+      }
 
       const nodeList = Array.from(nodes.values());
       const mermaid = [
@@ -886,7 +906,7 @@ export async function registerNetworkTools(
         ),
       ].join('\n');
 
-      return jsonResponse({ nodes: nodeList, edges, mermaid });
+      return jsonResponse({ nodes: nodeList, edges, failures, mermaid });
     })
   );
 
@@ -902,7 +922,7 @@ export async function registerNetworkTools(
     wrapToolHandler('network_arp_table', middleware, async (args) => {
       const { sessionId, vrf } = args as { sessionId: string; vrf?: string };
       const cmd = vrf ? `show arp vrf ${safeNetArg(vrf, 'vrf')}` : 'show arp';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -920,7 +940,7 @@ export async function registerNetworkTools(
     wrapToolHandler('network_mac_table', middleware, async (args) => {
       const { sessionId, vlan } = args as { sessionId: string; vlan?: number };
       const cmd = vlan ? `show mac address-table vlan ${vlan}` : 'show mac address-table';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -952,7 +972,7 @@ export async function registerNetworkTools(
       let cmd = ipv6 ? 'show ipv6 route' : 'show ip route';
       if (protocol && protocol !== 'all') cmd += ` ${protocol}`;
       if (prefix) cmd += ` ${safeNetArg(prefix, 'prefix')}`;
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -968,7 +988,7 @@ export async function registerNetworkTools(
     },
     wrapToolHandler('network_ospf_neighbors', middleware, async (args) => {
       const { sessionId } = args as { sessionId: string };
-      const output = await runSshCommand(sessionId, 'show ip ospf neighbor');
+      const output = await runReadCommand(sessionId, 'show ip ospf neighbor');
       return jsonResponse({ raw: output });
     })
   );
@@ -985,7 +1005,7 @@ export async function registerNetworkTools(
     wrapToolHandler('network_ospf_lsdb', middleware, async (args) => {
       const { sessionId, processId } = args as { sessionId: string; processId?: number };
       const cmd = processId ? `show ip ospf ${processId} database` : 'show ip ospf database';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -1002,7 +1022,7 @@ export async function registerNetworkTools(
     wrapToolHandler('network_bgp_peers', middleware, async (args) => {
       const { sessionId, afi } = args as { sessionId: string; afi: string };
       const cmd = afi === 'ipv4' ? 'show bgp summary' : `show bgp ${afi} unicast summary`;
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -1025,7 +1045,7 @@ export async function registerNetworkTools(
       const cmd = iface
         ? `show interfaces ${safeNetArg(iface, 'interface')}`
         : 'show interfaces status';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -1040,7 +1060,7 @@ export async function registerNetworkTools(
     },
     wrapToolHandler('network_vlan_list', middleware, async (args) => {
       const { sessionId } = args as { sessionId: string };
-      const output = await runSshCommand(sessionId, 'show vlan brief');
+      const output = await runReadCommand(sessionId, 'show vlan brief');
       return jsonResponse({ raw: output });
     })
   );
@@ -1062,7 +1082,7 @@ export async function registerNetworkTools(
       const cmd = aclName
         ? `show ip access-lists ${safeNetArg(aclName, 'aclName')}`
         : 'show ip access-lists';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -1078,8 +1098,8 @@ export async function registerNetworkTools(
     wrapToolHandler('network_aaa_status', middleware, async (args) => {
       const { sessionId } = args as { sessionId: string };
       const [servers, runningConfig] = await Promise.all([
-        runSshCommand(sessionId, 'show aaa servers'),
-        runSshCommand(sessionId, 'show running-config | section aaa'),
+        runReadCommand(sessionId, 'show aaa servers'),
+        runReadCommand(sessionId, 'show running-config | section aaa'),
       ]);
       return jsonResponse({ servers, aaaConfig: runningConfig });
     })
@@ -1100,7 +1120,7 @@ export async function registerNetworkTools(
       const cmd = iface
         ? `show port-security interface ${safeNetArg(iface, 'interface')}`
         : 'show port-security';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -1118,7 +1138,7 @@ export async function registerNetworkTools(
     wrapToolHandler('network_stp_status', middleware, async (args) => {
       const { sessionId, vlan } = args as { sessionId: string; vlan?: number };
       const cmd = vlan ? `show spanning-tree vlan ${vlan}` : 'show spanning-tree';
-      const output = await runSshCommand(sessionId, cmd);
+      const output = await runReadCommand(sessionId, cmd);
       return jsonResponse({ raw: output });
     })
   );
@@ -1134,7 +1154,7 @@ export async function registerNetworkTools(
     },
     wrapToolHandler('network_software_version', middleware, async (args) => {
       const { sessionId } = args as { sessionId: string };
-      const output = await runSshCommand(sessionId, 'show version');
+      const output = await runReadCommand(sessionId, 'show version');
       return jsonResponse({ raw: output, parsed: parseShowVersion(output) });
     })
   );
@@ -1253,7 +1273,7 @@ export async function registerNetworkTools(
     wrapToolHandler('netbox_reconcile', middleware, async (args) => {
       const { sessionId, site } = args as { sessionId: string; site?: string };
 
-      const cdpOut = await runSshCommand(sessionId, 'show cdp neighbors detail');
+      const cdpOut = await runReadCommand(sessionId, 'show cdp neighbors detail');
       const liveNeighbors = parseCdpNeighbors(cdpOut);
 
       const params = ['limit=500'];

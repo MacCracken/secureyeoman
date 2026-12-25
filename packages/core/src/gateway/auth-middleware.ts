@@ -2,11 +2,12 @@
  * Auth Middleware — Fastify onRequest hooks for JWT / API-key auth and RBAC.
  */
 
+import type { Socket } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import type { AuthService, AuthUser } from '../security/auth.js';
 import { AuthError } from '../security/auth.js';
-import type { RBAC } from '../security/rbac.js';
+import { assignedRole, type RBAC } from '../security/rbac.js';
 import type { AuditChain } from '../logging/audit-chain.js';
 import type { SecureLogger } from '../logging/logger.js';
 import { sendError } from '../utils/errors.js';
@@ -18,6 +19,18 @@ declare module 'fastify' {
   interface FastifyRequest {
     authUser?: AuthUser;
   }
+
+  interface FastifyContextConfig {
+    /**
+     * Who may call an /api/ or /ws/ route apart from the permission rules. A route says it where
+     * it is registered (`config: { access: 'public' }`), and nothing else decides it.
+     *
+     * - `public`: no login. The route needs no proof, or checks one of its own that it can not
+     *   skip: a password, a signature, a token in the WebSocket handshake.
+     * - `signed-in`: every signed-in user, whatever the role.
+     */
+    access?: 'public' | 'signed-in';
+  }
 }
 
 // ROUTE_PERMISSIONS removed — see route-permissions.ts
@@ -28,37 +41,17 @@ declare module 'fastify' {
 // resource derived from URL prefix), no action needed. For special cases,
 // call permit() in route-permissions.ts.
 
-const PUBLIC_ROUTES = new Set([
-  '/health',
-  '/health/live',
-  '/health/ready',
-  '/health/deep',
-  '/metrics',
-  '/prom/metrics',
-  '/api/v1/auth/login',
-  '/ws/metrics',
-  '/api/v1/auth/oauth/:provider',
-  '/api/v1/auth/oauth/:provider/callback',
-  '/api/v1/auth/oauth/config',
-  '/api/v1/auth/oauth/claim',
-  // Federation peer-incoming routes — use custom preHandler (shared-secret Bearer auth)
-  '/api/v1/federation/knowledge/search',
-  '/api/v1/federation/marketplace',
-  '/api/v1/federation/marketplace/:skillId',
-  // MCP bootstrap — localhost-only guard enforced in handler
-  '/api/v1/internal/mcp-bootstrap',
-]);
-const TOKEN_ONLY_ROUTES = new Set([
-  '/api/v1/auth/refresh',
-  '/api/v1/auth/logout',
-  '/api/v1/auth/reset-password',
-]);
-
 // ── Helpers ──────────────────────────────────────────────────────────
 
 function routeKey(request: FastifyRequest): string {
   // Fastify stores the route schema path (with :param placeholders) in routeOptions
   return (request.routeOptions?.url ?? request.url.split('?')[0])!;
+}
+
+/** The dashboard's own pages and files need no login, only API and WebSocket routes do. */
+function needsLogin(request: FastifyRequest, path: string): boolean {
+  if (!path.startsWith('/api/') && !path.startsWith('/ws/')) return false;
+  return request.routeOptions?.config?.access !== 'public';
 }
 
 // ── Auth extraction hook ─────────────────────────────────────────────
@@ -69,34 +62,25 @@ export interface AuthHookOptions {
   rbac?: RBAC;
 }
 
+/** Only a TLS socket says whether the peer certificate was verified. */
+function isTlsSocket(socket: Socket): socket is TLSSocket {
+  return 'authorized' in socket && typeof socket.authorized === 'boolean';
+}
+
 export function createAuthHook(opts: AuthHookOptions) {
   return async function authHook(request: FastifyRequest, reply: FastifyReply) {
-    const path = routeKey(request);
-
-    if (PUBLIC_ROUTES.has(path)) return;
-
-    // Personality avatar images are loaded by browsers as <img src> without auth headers
-    if (
-      request.method === 'GET' &&
-      path.startsWith('/api/v1/soul/personalities/') &&
-      path.endsWith('/avatar')
-    )
-      return;
-
-    // SPA routes and static assets don't require auth — only API and WS paths do
-    if (!path.startsWith('/api/') && !path.startsWith('/ws/')) return;
+    if (!needsLogin(request, routeKey(request))) return;
 
     // Try client certificate (mTLS)
-    const socket = request.raw.socket as TLSSocket;
-    if (typeof socket.authorized === 'boolean' && socket.authorized) {
+    const socket = request.raw.socket;
+    if (isTlsSocket(socket) && socket.authorized) {
       try {
         const cert = socket.getPeerCertificate();
         const cn = Array.isArray(cert?.subject?.CN) ? cert.subject.CN[0] : cert?.subject?.CN;
         if (cn) {
-          const assignedRole = (opts.rbac?.getUserRole(cn) ?? 'operator') as AuthUser['role'];
           request.authUser = {
             userId: cn,
-            role: assignedRole,
+            role: (opts.rbac && assignedRole(opts.rbac, cn)) ?? 'operator',
             permissions: [],
             authMethod: 'certificate',
           };
@@ -122,7 +106,7 @@ export function createAuthHook(opts: AuthHookOptions) {
         if (err instanceof AuthError) {
           return sendError(reply, err.statusCode, err.message);
         }
-        return sendError(reply, 401, 'Authentication failed');
+        return credentialsUnchecked(request, reply, err);
       }
     }
 
@@ -140,12 +124,21 @@ export function createAuthHook(opts: AuthHookOptions) {
         if (err instanceof AuthError) {
           return sendError(reply, err.statusCode, err.message);
         }
-        return sendError(reply, 401, 'Authentication failed');
+        return credentialsUnchecked(request, reply, err);
       }
     }
 
     return sendError(reply, 401, 'Missing authentication credentials');
   };
+}
+
+/**
+ * The storage did not answer. That says nothing about the token, and a 401 would make the
+ * client throw it away.
+ */
+function credentialsUnchecked(request: FastifyRequest, reply: FastifyReply, err: unknown) {
+  request.log.error({ err }, 'Credentials could not be checked');
+  return sendError(reply, 503, 'The credentials could not be checked. Try again later');
 }
 
 // ── RBAC enforcement hook ────────────────────────────────────────────
@@ -159,25 +152,14 @@ export interface RbacHookOptions {
 export function createRbacHook(opts: RbacHookOptions) {
   return async function rbacHook(request: FastifyRequest, reply: FastifyReply) {
     const path = routeKey(request);
-
-    // Skip public + token-only routes
-    if (PUBLIC_ROUTES.has(path) || TOKEN_ONLY_ROUTES.has(path)) return;
-
-    // Personality avatar images are public (no auth set by auth hook)
-    if (
-      request.method === 'GET' &&
-      path.startsWith('/api/v1/soul/personalities/') &&
-      path.endsWith('/avatar')
-    )
-      return;
-
-    // SPA routes and static assets are not subject to RBAC
-    if (!path.startsWith('/api/') && !path.startsWith('/ws/')) return;
+    if (!needsLogin(request, path)) return;
 
     const user = request.authUser;
     if (!user) {
       return sendError(reply, 401, 'Not authenticated');
     }
+
+    if (request.routeOptions?.config?.access === 'signed-in') return;
 
     // Look up required permission (convention + overrides)
     const perm = resolvePermission(path, request.method);

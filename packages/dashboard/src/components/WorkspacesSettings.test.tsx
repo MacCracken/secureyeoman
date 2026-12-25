@@ -319,7 +319,7 @@ describe('WorkspacesSettings', () => {
     });
   });
 
-  it('sends undefined description when edit description is cleared', async () => {
+  it('sends an empty description when it is cleared in an edit', async () => {
     const user = userEvent.setup();
     mockUpdateWorkspace.mockResolvedValue({ workspace: WORKSPACE } as any);
     renderSettings();
@@ -332,7 +332,7 @@ describe('WorkspacesSettings', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(mockUpdateWorkspace.mock.calls[0][1]).toEqual(
-      expect.objectContaining({ description: undefined })
+      expect.objectContaining({ description: '' })
     );
   });
 

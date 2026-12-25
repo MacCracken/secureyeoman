@@ -17,11 +17,14 @@ import { IntegrationStorage } from '../integrations/storage.js';
 import { IntegrationManager } from '../integrations/manager.js';
 import { PluginLoader } from '../integrations/plugin-loader.js';
 import { MessageRouter } from '../integrations/message-router.js';
+import { WebhookDeliveryStorage } from '../integrations/webhook-delivery-storage.js';
 import { ConversationManager } from '../integrations/conversation.js';
 import { AgentComms } from '../comms/agent-comms.js';
 import { GroupChatStorage } from '../integrations/group-chat-storage.js';
 import { RoutingRulesStorage } from '../integrations/routing-rules-storage.js';
 import { RoutingRulesManager } from '../integrations/routing-rules-manager.js';
+
+import { toErrorMessage } from '../utils/errors.js';
 
 // Platform adapters are loaded lazily via dynamic import() to avoid pulling
 // heavy SDKs (discord.js, baileys, @slack/bolt, etc.) into the bundle when
@@ -29,6 +32,7 @@ import { RoutingRulesManager } from '../integrations/routing-rules-manager.js';
 
 import type { AuditChain } from '../logging/audit-chain.js';
 import type { TaskExecutor } from '../task/executor.js';
+import type { InputValidator } from '../security/input-validator.js';
 import type { NotificationManager } from '../notifications/notification-manager.js';
 import type { SoulManager } from '../soul/manager.js';
 
@@ -39,6 +43,7 @@ import type { SoulManager } from '../soul/manager.js';
 export interface IntegrationCoreDeps {
   taskExecutor: TaskExecutor;
   notificationManager: NotificationManager | null;
+  validator: InputValidator;
 }
 
 export interface IntegrationLateWiringDeps {
@@ -120,6 +125,9 @@ export class IntegrationModule implements AppModule {
       taskExecutor: deps.taskExecutor,
       integrationManager: this.integrationManager,
       integrationStorage: this.integrationStorage!,
+      deliveries: new WebhookDeliveryStorage(),
+      notificationManager: deps.notificationManager,
+      isBlockedText: (text) => deps.validator.validate(text).blocked,
     });
 
     // Register all 31 platform adapters with lazy dynamic imports.
@@ -257,11 +265,7 @@ export class IntegrationModule implements AppModule {
         integrationManager: this.integrationManager,
         logger: this.logger.child({ component: 'RoutingRulesManager' }),
       });
-      (
-        this.messageRouter as MessageRouter & {
-          setRoutingRulesManager?: (m: RoutingRulesManager) => void;
-        }
-      ).setRoutingRulesManager?.(this.routingRulesManager);
+      this.messageRouter.setRoutingRulesManager(this.routingRulesManager);
       this.logger.debug('Routing rules manager initialized and wired to message router');
     }
 
@@ -300,8 +304,8 @@ export class IntegrationModule implements AppModule {
   initLateWiring(deps: IntegrationLateWiringDeps): void {
     if (!this.messageRouter || !this.integrationManager) return;
 
-    // Wire multimodal into IntegrationManager
-    if (deps.multimodalManager && this.integrationManager) {
+    // Wire multimodal into IntegrationManager and MessageRouter
+    if (deps.multimodalManager) {
       const mmRef = deps.multimodalManager;
       this.integrationManager.setMultimodalManager({
         analyzeImage: (req) => mmRef.analyzeImage(req as Parameters<typeof mmRef.analyzeImage>[0]),
@@ -310,30 +314,36 @@ export class IntegrationModule implements AppModule {
         synthesizeSpeech: (req) =>
           mmRef.synthesizeSpeech(req as Parameters<typeof mmRef.synthesizeSpeech>[0]),
       });
-    }
-
-    // Wire multimodal + personality into MessageRouter
-    if (deps.multimodalManager) {
-      const mmRef = deps.multimodalManager;
-      const soul = deps.soulManager;
-      this.messageRouter.setMultimodalDeps({
-        multimodalManager: {
-          synthesizeSpeech: (req) =>
-            mmRef.synthesizeSpeech(req as Parameters<typeof mmRef.synthesizeSpeech>[0]),
-        },
-        getActivePersonality: soul
-          ? async () => {
-              const p = await soul.getActivePersonality();
-              return p
-                ? {
-                    voice: p.voice,
-                    selectedIntegrations: p.body?.selectedIntegrations ?? [],
-                  }
-                : null;
-            }
-          : undefined,
+      this.messageRouter.setMultimodalManager({
+        synthesizeSpeech: (req) =>
+          mmRef.synthesizeSpeech(req as Parameters<typeof mmRef.synthesizeSpeech>[0]),
       });
     }
+
+    const soul = deps.soulManager;
+    if (soul) {
+      this.messageRouter.setPersonalities(async (id) => {
+        const p = id ? await soul.getPersonality(id) : await soul.getActivePersonality();
+        return p
+          ? {
+              id: p.id,
+              voice: p.voice,
+              selectedIntegrations: p.body?.selectedIntegrations,
+              integrationAccess: p.body?.integrationAccess,
+            }
+          : null;
+      });
+    }
+  }
+
+  /**
+   * Connect the enabled integrations. Called when the gateway takes requests, because
+   * only then can the assistant answer. It does not wait: a platform can take long.
+   */
+  startIntegrations(): void {
+    void this.integrationManager?.startAll().catch((err: unknown) => {
+      this.logger.error({ error: toErrorMessage(err) }, 'Could not start the integrations');
+    });
   }
 
   // ------------------------------------------------------------------

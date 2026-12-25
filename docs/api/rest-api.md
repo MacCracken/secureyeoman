@@ -1,9 +1,30 @@
 # REST API Reference
 
-> Complete API documentation for SecureYeoman
+> The HTTP routes of SecureYeoman
 
-This documentation covers the complete API surface. For real-time events, see:
+This page describes the main groups of routes, not every route. The [OpenAPI file](openapi.yaml) lists more of them. For real-time events, see:
 - [WebSocket API](websocket-api.md) - Real-time WebSocket channels
+
+## Two Servers
+
+SecureYeoman has two servers, which share most paths:
+
+- **sy-core** is what `docker-compose.yml` and the `Dockerfile` build (`crates/sy-core`).
+- **The gateway** is what the released binaries and the published container image contain (`packages/core`).
+
+Where they differ, this page says which one it means. What is not marked is the same on both.
+
+sy-core has routes for things it cannot do yet. They answer `501` and say what is missing:
+```json
+{
+  "error": "Not implemented",
+  "message": "Triggers cannot be created: this server does not run them yet"
+}
+```
+
+Some of these routes, such as the OAuth ones, put the explanation into `error` and have no `message`.
+
+Without a database, the routes of sy-core that need one answer `503` with `{ "error": "Database not available" }`. A path that a server does not have answers `404`.
 
 ## Quick Links
 
@@ -17,7 +38,7 @@ This documentation covers the complete API surface. For real-time events, see:
 | [Integrations](#integrations) | Platform integrations |
 | [Agents](#agents) | Sub-agent profiles and delegation |
 | [Extensions](#extensions) | Lifecycle hooks, webhooks, and extension management |
-| [Execution](#execution) | Sandboxed code execution and session management |
+| [Execution](#execution) | Code execution and session management |
 | [A2A](#a2a-protocol) | Agent-to-Agent discovery, delegation, and messaging |
 | [MCP Servers](#mcp-servers) | MCP server management and tool discovery |
 | [Proactive](#proactive-assistance) | Triggers, suggestions, and pattern learning |
@@ -28,16 +49,17 @@ This documentation covers the complete API surface. For real-time events, see:
 - [Configuration Reference](../configuration.md)
 - [Deployment Guide](../deployment.md)
 - [Troubleshooting Guide](../troubleshooting.md)
-- [Security Model](../security/security-model.md)
+- [Security Model](../guides/security/security-model.md)
 
 ---
 
 ## Base URL
 
 ```
-Development: http://localhost:18789
-Production: https://your-domain.com
+http://localhost:18789
 ```
+
+Both servers listen on port 18789 by default.
 
 ## Authentication
 
@@ -61,6 +83,12 @@ curl -X GET http://localhost:18789/api/v1/tasks \
   -H "X-API-Key: <api-key>"
 ```
 
+### Permissions
+
+Permissions are written `resource:action`, for example `tasks:read`. Each route below names the one it needs. `GET /api/v1/auth/roles` lists what each role may do. "Administrator only" means that no other built-in role has access.
+
+Without a valid token or key, a route answers `401`; without the permission, `403`.
+
 ---
 
 ## Endpoints
@@ -74,12 +102,23 @@ Health check endpoint - no authentication required.
 **Response**
 ```json
 {
-  "status": "healthy",
-  "timestamp": "2026-02-11T00:00:00.000Z",
-  "version": "1.4.1",
-  "uptime": 3600
+  "status": "ok",
+  "version": "0.5.5",
+  "uptime": 3600000,
+  "networkMode": "local",
+  "checks": {
+    "database": true,
+    "auditChain": true
+  }
 }
 ```
+
+- `uptime` is in milliseconds.
+- `networkMode` is `local`, `lan` or `public`.
+- On the gateway, `checks` also has `application`. If a check fails, `status` is `error` and the answer is a `503`.
+- On sy-core, `status` is `degraded` if a check fails, and the answer is always a `200`. It also has `uptimeSeconds` and `environment`.
+
+`GET /health/live` answers `{ "status": "ok" }` while the process runs. `GET /health/ready` answers `503` while the database cannot be reached. The gateway also has `GET /health/deep`.
 
 ---
 
@@ -92,63 +131,76 @@ Login with admin password to get JWT tokens.
 **Request Body**
 ```json
 {
-  "password": "your-admin-password"
+  "password": "your-admin-password",
+  "rememberMe": false
 }
 ```
+
+`rememberMe` is optional; the tokens then last longer.
 
 **Response**
 ```json
 {
-  "access_token": "eyJ...",
-  "refresh_token": "eyJ...",
-  "expires_in": 3600,
-  "token_type": "Bearer"
+  "accessToken": "eyJ...",
+  "refreshToken": "eyJ...",
+  "expiresIn": 3600,
+  "tokenType": "Bearer"
 }
 ```
 
 #### POST /api/v1/auth/refresh
 
-Refresh JWT access token.
+Exchange a refresh token for a new pair of tokens. A refresh token works once.
 
-**Headers**
-- `Authorization: Bearer <refresh-token>`
-
-**Response**
+**Request Body**
 ```json
 {
-  "access_token": "eyJ...",
-  "expires_in": 3600,
-  "token_type": "Bearer"
+  "refreshToken": "eyJ..."
+}
+```
+
+**Response** — the same four fields as a login:
+```json
+{
+  "accessToken": "eyJ...",
+  "refreshToken": "eyJ...",
+  "expiresIn": 3600,
+  "tokenType": "Bearer"
 }
 ```
 
 #### POST /api/v1/auth/logout
 
-Logout and revoke refresh token.
+Revoke the access token of the request.
 
 **Headers**
 - `Authorization: Bearer <access-token>`
 
-**Response**
+On sy-core, send `{ "refreshToken": "eyJ..." }` as the body to revoke the refresh token too.
+
+**Response**: `204 No Content` on sy-core. The gateway answers:
 ```json
 {
-  "message": "Logged out successfully"
+  "message": "Logged out"
 }
 ```
 
 #### POST /api/v1/auth/verify
 
-Validate a JWT token and return user info. Used for service-to-service auth (e.g., MCP service).
+Check a JWT or an API key and return whose it is. Used between services, for example by the MCP service.
 
-**Headers**
-- `Authorization: Bearer <admin-or-service-token>`
+**Required Permissions**: `auth:verify` on sy-core, `auth:read` on the gateway
 
 **Request Body**
 ```json
 {
-  "token": "<jwt-token-to-verify>"
+  "token": "<token-or-api-key-to-verify>",
+  "resource": "tasks",
+  "action": "read"
 }
 ```
+
+`resource` and `action` are optional. With them, the answer also has `authorized`: whether the token may do that.
 
 **Response (valid)**
 ```json
@@ -156,20 +208,18 @@ Validate a JWT token and return user info. Used for service-to-service auth (e.g
   "valid": true,
   "userId": "admin",
   "role": "admin",
-  "permissions": ["*"]
+  "permissions": ["*:*"],
+  "authorized": true
 }
 ```
 
-**Response (invalid)**
-```json
-{
-  "valid": false
-}
-```
+sy-core also returns `sub`, `tokenType` (`access` or `api_key`), `exp`, `iat` and `jti`.
 
-#### GET /api/v1/users/me
+**Response (invalid)**: `{ "valid": false }`. sy-core sends it with a `401` and an `error` text, the gateway with a `200`.
 
-Get current user information.
+#### GET /api/v1/auth/me
+
+Get the signed-in user. sy-core only.
 
 **Headers**
 - `Authorization: Bearer <access-token>`
@@ -177,9 +227,24 @@ Get current user information.
 **Response**
 ```json
 {
-  "id": "user_123",
+  "userId": "admin",
   "role": "admin",
-  "created_at": "2026-02-11T00:00:00.000Z"
+  "permissions": ["*:*"],
+  "authMethod": "Jwt"
+}
+```
+
+`authMethod` is `Jwt` or `ApiKey`.
+
+#### POST /api/v1/auth/reset-password
+
+Change the admin password. All sessions end. Gateway only: sy-core answers `501`; there, set `SECUREYEOMAN_ADMIN_PASSWORD_HASH` and restart.
+
+**Request Body**
+```json
+{
+  "currentPassword": "old-password",
+  "newPassword": "new-password-of-12-or-more"
 }
 ```
 
@@ -191,66 +256,110 @@ Get current user information.
 
 Create new API key.
 
-**Required Permissions**: `api_keys.write`
+**Required Permissions**: `auth:write`
 
 **Request Body**
 ```json
 {
   "name": "My API Key",
-  "permissions": ["tasks.read", "tasks.write"]
+  "role": "viewer",
+  "expiresInDays": 90
 }
 ```
+
+`role` is what the key may do; it cannot be more than the role of the one who creates it (`403`). Without `expiresInDays` the key does not expire.
+
+**Response** (201)
+```json
+{
+  "id": "0199a1b2-...",
+  "name": "My API Key",
+  "key": "sck_...",
+  "rawKey": "sck_...",
+  "prefix": "sck_abcd",
+  "role": "viewer",
+  "createdAt": "2026-02-11T00:00:00.000Z",
+  "expiresAt": "2026-05-12T00:00:00.000Z"
+}
+```
+
+`key` is shown only this once. `rawKey` has the same value.
+
+#### GET /api/v1/auth/api-keys
+
+List the API keys, without the keys themselves. sy-core lists the keys of all users, the gateway only your own.
+
+**Required Permissions**: `auth:read`
 
 **Response**
 ```json
 {
-  "id": "key_123",
-  "name": "My API Key",
-  "api_key": "sk-...",
-  "permissions": ["tasks.read", "tasks.write"],
-  "created_at": "2026-02-11T00:00:00.000Z"
+  "keys": [
+    {
+      "id": "0199a1b2-...",
+      "name": "My API Key",
+      "prefix": "sck_abcd",
+      "role": "viewer",
+      "createdAt": "2026-02-11T00:00:00.000Z",
+      "expiresAt": "2026-05-12T00:00:00.000Z",
+      "lastUsedAt": null
+    }
+  ]
 }
 ```
 
-#### POST /api/v1/auth/api-keys/{keyId}/revoke
+`expiresAt` is `null` for a key that does not expire, and `lastUsedAt` for one that was never used. The gateway leaves both out in that case.
+
+#### DELETE /api/v1/auth/api-keys/{id}
 
 Revoke API key.
 
-**Required Permissions**: `api_keys.write`
+**Required Permissions**: `auth:write`
 
-**Response**
-```json
-{
-  "message": "API key revoked successfully"
-}
-```
+**Response**: `204 No Content` on sy-core. The gateway answers `{ "message": "API key revoked" }`. An unknown ID is a `404`.
 
 ---
 
 ### OAuth2 Connections
 
+Only the gateway can connect an account through OAuth. On sy-core, starting, finishing, claiming and refreshing answer `501`, and the list of providers is empty; add an integration with an access token instead. sy-core can list and remove the accounts that are already stored.
+
 #### GET /api/v1/auth/oauth/:provider
 
-Initiate an OAuth2 authorization flow. Redirects to the provider's authorization page.
+Start an OAuth2 authorization flow (gateway only). Redirects to the provider's authorization page. No authentication required.
 
-**Supported providers**: `google`, `github`, `gmail`, `googlecalendar`, `googledrive`
+**Providers**: `google`, `github`, `gmail`, `googlecalendar` and `googledrive`. `400` if the provider is not configured.
 
-Google service providers (`gmail`, `googlecalendar`, `googledrive`) request `access_type=offline` so refresh tokens are issued.
+**Query Parameters**
+- `return_to` (optional): Address of the dashboard to go back to afterwards. The paths below are added to it. An address that is not on the public address of the server is ignored
+
+The Google providers request `access_type=offline` so refresh tokens are issued.
 
 #### GET /api/v1/auth/oauth/:provider/callback
 
-OAuth2 callback endpoint. After code exchange, tokens for Google services are persisted in the unified `OAuthTokenService` store.
+OAuth2 callback endpoint (gateway only). After the code exchange, the tokens are stored and the browser is redirected:
 
-- `gmail` → redirects to `/connections/email?connected=true&...`
-- `googlecalendar` → redirects to `/connections/calendar?connected=true&...`
-- `googledrive` → redirects to `/connections/drive?connected=true&...`
-- Others → redirects to `/connections/oauth?connected=true&...`
+- `gmail` → `/connections/email?connected=true&...`
+- `googlecalendar` → `/connections/calendar?connected=true&...`, `googledrive` → `/connections/drive?connected=true&...`
+- Others → `/connections/oauth?connected=true&...`
+- After an error → `/connections/oauth?error=...`; for `gmail`, `/connections/email?error=...` if the code exchange failed
+
+#### GET /api/v1/auth/oauth/config
+
+List the providers an account can be connected with. No authentication required. Empty on sy-core.
+
+**Response**
+```json
+{
+  "providers": [{ "id": "github", "name": "GitHub" }]
+}
+```
 
 #### GET /api/v1/auth/oauth/tokens
 
 List all stored OAuth tokens (metadata only — no raw access/refresh token values).
 
-**Required Permissions**: `admin`
+**Required Permissions**: `auth:read`
 
 **Response**
 ```json
@@ -258,10 +367,10 @@ List all stored OAuth tokens (metadata only — no raw access/refresh token valu
   "tokens": [
     {
       "id": "01234abc...",
-      "provider": "googlecalendar",
+      "provider": "gmail",
       "email": "user@example.com",
       "userId": "google_sub_123",
-      "scopes": "openid email calendar.readonly calendar.events",
+      "scopes": "openid email",
       "expiresAt": 1708300000000,
       "createdAt": 1708296400000,
       "updatedAt": 1708296400000
@@ -273,11 +382,36 @@ List all stored OAuth tokens (metadata only — no raw access/refresh token valu
 
 #### DELETE /api/v1/auth/oauth/tokens/:id
 
-Revoke a stored OAuth token by ID.
+Remove a stored OAuth token by ID.
 
-**Required Permissions**: `admin`
+**Required Permissions**: `auth:write`
 
-**Response** `204 No Content`
+**Response**
+```json
+{
+  "message": "Token revoked"
+}
+```
+
+`404` if there is no such token.
+
+#### POST /api/v1/auth/oauth/disconnect
+
+Remove all stored tokens of a provider.
+
+**Required Permissions**: `auth:write`
+
+**Request Body**: `{ "provider": "googledrive" }`
+
+**Response**: `{ "message": "Disconnected from googledrive", "disconnected": 1 }`. `404` if no account of this provider is connected.
+
+#### POST /api/v1/auth/oauth/tokens/:id/refresh
+
+Refresh a stored OAuth token now (gateway only).
+
+**Required Permissions**: `auth:write`
+
+**Response**: `{ "message": "Token refreshed successfully" }`. `404` if there is no such token or the provider refuses.
 
 ---
 
@@ -286,6 +420,8 @@ Revoke a stored OAuth token by ID.
 #### GET /api/v1/auth/roles
 
 List all RBAC roles (built-in and custom).
+
+**Required Permissions**: `auth:read`
 
 **Response**
 ```json
@@ -296,16 +432,19 @@ List all RBAC roles (built-in and custom).
       "name": "Administrator",
       "description": "Full system access",
       "permissions": [{ "resource": "*", "action": "*" }],
-      "inheritFrom": [],
       "isBuiltin": true
     }
   ]
 }
 ```
 
+Each action is an entry of its own.
+
 #### POST /api/v1/auth/roles
 
 Create a custom role. The role ID is auto-generated from the name with a `role_` prefix.
+
+**Required Permissions**: administrator only
 
 **Request Body**
 ```json
@@ -313,8 +452,8 @@ Create a custom role. The role ID is auto-generated from the name with a `role_`
   "name": "Custom Ops",
   "description": "Read-only access to tasks and metrics",
   "permissions": [
-    { "resource": "tasks", "action": "read" },
-    { "resource": "metrics", "action": "read" }
+    { "resource": "tasks", "actions": ["read"] },
+    { "resource": "metrics", "actions": ["read"] }
   ],
   "inheritFrom": ["role_viewer"]
 }
@@ -337,27 +476,36 @@ Create a custom role. The role ID is auto-generated from the name with a `role_`
 }
 ```
 
+`{ "resource": "tasks", "action": "read" }` is accepted too.
+
+`403` for the name of a built-in role, `409` if a role with that ID exists.
+
 #### PUT /api/v1/auth/roles/:id
 
-Update a custom role. Built-in roles (`role_admin`, `role_operator`, `role_auditor`, `role_viewer`, `role_capture_operator`, `role_security_auditor`, `role_voice_operator`) cannot be modified (returns 403).
+Update a custom role. These built-in roles cannot be modified (returns 403): `role_admin`, `role_operator`, `role_auditor`, `role_viewer` and `role_service`; on the gateway also `role_capture_operator`, `role_security_auditor` and `role_voice_operator`.
+
+**Required Permissions**: administrator only
 
 **Request Body**: Same fields as POST (all optional).
 
 #### DELETE /api/v1/auth/roles/:id
 
-Delete a custom role. Built-in roles cannot be deleted (returns 403).
+Delete a custom role. Built-in roles cannot be deleted (returns 403). sy-core answers `409` while the role is in use.
 
-**Response** `204 No Content`
+**Required Permissions**: administrator only
+
+**Response**: `{ "message": "Role deleted" }`
 
 #### GET /api/v1/auth/assignments
 
 List all active user-role assignments.
 
+**Required Permissions**: `auth:read`
+
 **Response**
 ```json
 {
   "assignments": [
-    { "userId": "admin", "roleId": "role_admin" },
     { "userId": "ops-user", "roleId": "role_custom_ops" }
   ]
 }
@@ -365,7 +513,9 @@ List all active user-role assignments.
 
 #### POST /api/v1/auth/assignments
 
-Assign a role to a user.
+Assign a role to a user. A user has one role; assigning another replaces it. An unknown role is a `404`.
+
+**Required Permissions**: administrator only
 
 **Request Body**
 ```json
@@ -381,7 +531,9 @@ Assign a role to a user.
 
 Revoke a user's active role assignment.
 
-**Response** `204 No Content`
+**Required Permissions**: administrator only
+
+**Response**: `{ "message": "Assignment revoked", "revokedKeys": 0 }`. `revokedKeys` is the number of API keys that stop working because the user made them with that role. `404` if the user has no assignment.
 
 ---
 
@@ -389,107 +541,90 @@ Revoke a user's active role assignment.
 
 #### GET /api/v1/tasks
 
-List tasks with filtering and pagination.
+List tasks with filtering and pagination, newest first.
 
-**Required Permissions**: `tasks.read`
+**Required Permissions**: `tasks:read`
 
 **Query Parameters**
-- `status` (optional): Filter by status (`pending`, `running`, `completed`, `failed`)
-- `type` (optional): Filter by type
+- `status` (optional): Filter by status (`pending`, `running`, `completed`, `failed`, `cancelled`, `timeout`)
+- `type` (optional): Filter by type (`execute`, `query`, `file`, `network`, `system`)
 - `limit` (optional): Number of results (default: 50, max: 100)
 - `offset` (optional): Pagination offset (default: 0)
-- `from` (optional): ISO date string for start time
-- `to` (optional): ISO date string for end time
+- `from` (optional): Start time, as an ISO date or Unix milliseconds
+- `to` (optional): End time, as an ISO date or Unix milliseconds
 
 **Response**
 ```json
 {
   "tasks": [
     {
-      "id": "task_123",
+      "id": "0199a1b2-...",
       "type": "execute",
+      "name": "Say hello",
       "status": "completed",
-      "input": { "command": "echo hello" },
-      "output": { "result": "hello" },
-      "created_at": "2026-02-11T00:00:00.000Z",
-      "started_at": "2026-02-11T00:00:01.000Z",
-      "completed_at": "2026-02-11T00:00:02.000Z",
-      "duration_ms": 1000,
+      "inputHash": "9f86d081...",
+      "createdAt": 1770768000000,
+      "startedAt": 1770768001000,
+      "completedAt": 1770768002000,
+      "durationMs": 1000,
+      "timeoutMs": 300000,
+      "result": { "success": true, "outputHash": "2cf24dba..." },
       "resources": {
-        "tokens": { "input": 10, "output": 20, "total": 30 },
-        "memory_peak_mb": 128,
-        "cpu_time_ms": 500
-      }
+        "tokens": { "input": 10, "output": 20, "total": 30, "cached": 0 },
+        "memoryPeakMb": 128,
+        "cpuTimeMs": 500
+      },
+      "securityContext": { "userId": "admin", "role": "admin", "permissionsUsed": [] }
     }
   ],
-  "total": 100,
-  "limit": 50,
-  "offset": 0
+  "total": 100
 }
 ```
 
+The input and output of a task are not returned, only their hashes. `securityContext` names the user who created the task.
+
 #### POST /api/v1/tasks
 
-Create new task.
+Put a question to the assistant and wait for the answer. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: `tasks.write`
+**Required Permissions**: `tasks:write` and `chat:execute`
 
 **Request Body**
 ```json
 {
-  "type": "execute",
+  "name": "Ask for the capital",
+  "type": "query",
   "input": {
-    "command": "echo hello"
+    "message": "What is the capital of France?"
   },
-  "timeout": 30000
+  "timeoutMs": 30000
 }
 ```
 
-**Response**
-```json
-{
-  "id": "task_456",
-  "type": "execute",
-  "status": "pending",
-  "input": { "command": "echo hello" },
-  "created_at": "2026-02-11T00:00:00.000Z",
-  "timeout": 30000
-}
-```
+`query` is the only type that the gateway runs. The other types, `execute`, `file`, `network` and `system`, get `501`; `execute` is meant when there is no `type`. In `input`, `personalityId` names another personality than the active one, and `history` holds earlier turns as `{ "role", "content" }`. Without `input.message` the question is the `description`, or else the `name`. The assistant answers as in the chat, with the tools and memories of the personality; `"trusted": false` in `input` leaves these out. `timeoutMs` is `300000` unless given. `correlationId` and `parentTaskId` are optional.
+
+**Response** (201): the task, in the same shape as in the list, with the answer in `output`: `{ "content", "model", "provider" }`. `429` means that too many tasks run already.
 
 #### GET /api/v1/tasks/{taskId}
 
 Get task details.
 
-**Required Permissions**: `tasks.read`
+**Required Permissions**: `tasks:read`
+
+**Response**: the task, in the same shape as in the list. `404` if there is no such task.
+
+#### DELETE /api/v1/tasks/{taskId}
+
+Delete the record of a task. This does not stop a running task.
+
+**Required Permissions**: `tasks:write`
 
 **Response**
 ```json
 {
-  "id": "task_123",
-  "type": "execute",
-  "status": "completed",
-  "input": { "command": "echo hello" },
-  "output": { "result": "hello" },
-  "created_at": "2026-02-11T00:00:00.000Z",
-  "started_at": "2026-02-11T00:00:01.000Z",
-  "completed_at": "2026-02-11T00:00:02.000Z",
-  "duration_ms": 1000,
-  "resources": {
-    "tokens": { "input": 10, "output": 20, "total": 30 },
-    "memory_peak_mb": 128,
-    "cpu_time_ms": 500
-  }
+  "success": true
 }
 ```
-
-#### DELETE /api/v1/tasks/{taskId}
-
-Cancel task.
-
-**Required Permissions**: `tasks.write`
-
-**Response** `204 No Content`
 
 ---
 
@@ -499,67 +634,49 @@ Cancel task.
 
 Get current system metrics.
 
-**Required Permissions**: `metrics.read`
+**Required Permissions**: `metrics:read`
 
-**Query Parameters**
-- `category` (optional): `tasks`, `resources`, `security`, `all` (default: `all`)
-- `range` (optional): `1h`, `6h`, `24h`, `7d` (default: `1h`)
-
-**Response**
+**Response** (shortened)
 ```json
 {
+  "timestamp": 1770768000000,
   "tasks": {
     "total": 1000,
-    "by_status": {
-      "completed": 800,
-      "failed": 50,
-      "running": 10,
-      "pending": 140
-    },
-    "success_rate": 0.94,
-    "avg_duration_ms": 1500
+    "tasksToday": 12,
+    "byStatus": { "completed": 800, "failed": 50, "running": 10, "pending": 140 },
+    "byType": { "execute": 1000 },
+    "successRate": 0.94,
+    "failureRate": 0.06,
+    "avgDurationMs": 1500,
+    "p95DurationMs": 4000,
+    "queueDepth": 140,
+    "inProgress": 10
   },
   "resources": {
-    "cpu_percent": 45,
-    "memory_used_mb": 512,
-    "memory_limit_mb": 1024,
-    "tokens_used": 50000,
-    "tokens_limit": 100000
+    "cpuPercent": 45,
+    "memoryUsedMb": 512,
+    "memoryLimitMb": 1024,
+    "memoryPercent": 50,
+    "inputTokensToday": 40000,
+    "outputTokensToday": 10000,
+    "tokensUsedToday": 50000,
+    "costUsdToday": 0.42,
+    "costUsdMonth": 9.8,
+    "apiCallsTotal": 200,
+    "apiErrorsTotal": 3
   },
   "security": {
-    "auth_attempts_total": 500,
-    "blocked_requests_total": 25,
-    "rate_limit_hits_total": 10
-  },
-  "timestamp": "2026-02-11T00:00:00.000Z"
+    "authAttemptsTotal": 500,
+    "authFailuresTotal": 4,
+    "blockedRequestsTotal": 25,
+    "rateLimitHitsTotal": 10,
+    "auditEntriesTotal": 4182,
+    "auditChainValid": true
+  }
 }
 ```
 
-#### GET /api/v1/metrics/history
-
-Get historical metrics data.
-
-**Required Permissions**: `metrics.read`
-
-**Query Parameters**
-- `category`: Required category (`tasks`, `resources`, `security`)
-- `range`: Time range (`1h`, `6h`, `24h`, `7d`)
-- `interval`: Data points interval (`1m`, `5m`, `1h`)
-
-**Response**
-```json
-{
-  "category": "tasks",
-  "data_points": [
-    {
-      "timestamp": "2026-02-11T00:00:00.000Z",
-      "total": 100,
-      "completed": 80,
-      "failed": 5
-    }
-  ]
-}
-```
+On sy-core a value is `null` when the server does not measure it.
 
 ---
 
@@ -567,16 +684,16 @@ Get historical metrics data.
 
 #### GET /api/v1/audit
 
-Get audit log entries.
+Get audit log entries, newest first.
 
-**Required Permissions**: `audit.read`
+**Required Permissions**: `audit:read`
 
 **Query Parameters**
-- `level` (optional): Filter by level (`info`, `warn`, `error`, `security`)
-- `event` (optional): Filter by event type
-- `from` (optional): ISO date string for start time
-- `to` (optional): ISO date string for end time
-- `limit` (optional): Number of results (default: 100)
+- `level` (optional): Comma-separated levels (`trace`, `debug`, `info`, `warn`, `error`, `security`)
+- `event` (optional): Comma-separated event types
+- `userId`, `taskId` (optional): Filter by user or task
+- `from`, `to` (optional): Unix milliseconds
+- `limit` (optional): Number of results. sy-core: default 50, max 1000. Gateway: default 20, max 100
 - `offset` (optional): Pagination offset
 
 **Response**
@@ -584,20 +701,22 @@ Get audit log entries.
 {
   "entries": [
     {
-      "id": "audit_123",
-      "timestamp": "2026-02-11T00:00:00.000Z",
+      "id": "0199a1b2-...",
+      "timestamp": 1770768000000,
       "level": "info",
-      "event": "task_completed",
-      "message": "Task completed successfully",
-      "details": {
-        "task_id": "task_123",
-        "duration_ms": 1000
-      },
-      "user_id": "user_123"
+      "event": "auth_success",
+      "message": "Admin login",
+      "userId": "admin",
+      "metadata": { "ip": "127.0.0.1" },
+      "integrity": {
+        "version": "1.0.0",
+        "signature": "…",
+        "previousEntryHash": "…"
+      }
     }
   ],
   "total": 1000,
-  "limit": 100,
+  "limit": 50,
   "offset": 0
 }
 ```
@@ -606,22 +725,23 @@ Get audit log entries.
 
 Verify audit chain integrity.
 
-**Required Permissions**: `audit.verify`
+**Required Permissions**: `audit:verify`
 
 **Response**
 ```json
 {
   "valid": true,
-  "entries_verified": 1000,
-  "last_verification": "2026-02-11T00:00:00.000Z"
+  "entriesChecked": 1000
 }
 ```
+
+If the chain is broken, `valid` is `false`, `error` says why and `brokenAt` names the entry. sy-core also returns `verifiedAt`.
 
 #### POST /api/v1/audit/retention
 
 Enforce audit log retention policy by pruning entries older than the specified age or exceeding the maximum count.
 
-**Required Permissions**: `audit.manage` (admin)
+**Required Permissions**: `audit:write` (administrator)
 
 **Request Body**
 ```json
@@ -644,18 +764,24 @@ Enforce audit log retention policy by pruning entries older than the specified a
 }
 ```
 
+The gateway adds the state of the chain, as in `GET /api/v1/audit/stats`.
+
 #### GET /api/v1/audit/export
 
-Download the full audit log as a JSON file.
+Download the audit log as a JSON file.
 
-**Required Permissions**: `audit.read`
+**Required Permissions**: `audit:export` on sy-core, `audit:read` on the gateway
 
-**Response**: JSON file download with `Content-Disposition: attachment; filename=secureyeoman-audit-export-<date>.json`
+**Query Parameters**
+- `from`, `to` (optional): Unix milliseconds
+- `limit` (optional): Number of entries, at most 100,000
+
+**Response**: JSON file download with `Content-Disposition: attachment; filename="secureyeoman-audit-<YYYY-MM-DD>.json"`
 
 ```json
 {
   "exportedAt": "2026-02-13T12:00:00.000Z",
-  "totalEntries": 5000,
+  "count": 5000,
   "entries": [ ... ]
 }
 ```
@@ -671,10 +797,10 @@ Security events, newest first: the audit-chain entries whose event is one of `au
 **Required Permissions**: `security_events:read`
 
 **Query Parameters**
-- `type` (optional): comma-separated event types; types that are not security events match nothing
+- `type` (optional): comma-separated event types. Types that are not security events match nothing. If no type of the list is a security event, the list is empty
 - `severity` (optional): comma-separated audit levels (`info`, `warn`, `error`, `security`)
 - `from`, `to` (optional): Unix milliseconds, inclusive
-- `limit` (optional): 1–1000 (default 50)
+- `limit` (optional): 1–1000 on sy-core, 1–100 on the gateway (default 50)
 - `offset` (optional): Pagination offset
 
 **Response** — `total` counts every match, not just this page:
@@ -700,7 +826,9 @@ Security events, newest first: the audit-chain entries whose event is one of `au
 }
 ```
 
-`GET /api/v1/security/events/{id}` returns one such entry (404 for an entry that is not a security event).
+`GET /api/v1/security/events/{id}` returns one such entry (404 for an entry that is not a security event). sy-core only.
+
+On the gateway, entries have `integrity` in place of `sequence`, `signature` and `previousHash`.
 
 ---
 
@@ -711,7 +839,7 @@ Security events, newest first: the audit-chain entries whose event is one of `au
 Aggregate ML-relevant security events, compute a deterministic risk score, and return a trend
 chart for the dashboard ML tab.
 
-**Required Permissions**: `security.read`
+**Required Permissions**: `security:read` on sy-core, administrator only on the gateway
 
 **Query Parameters**
 - `period` (optional): Time window — `24h`, `7d`, or `30d` (default: `7d`)
@@ -721,8 +849,8 @@ chart for the dashboard ML tab.
 {
   "enabled": true,
   "period": "7d",
-  "riskScore": 35,
-  "riskLevel": "medium",
+  "riskScore": 50,
+  "riskLevel": "high",
   "detections": {
     "anomaly": 2,
     "injectionAttempt": 1,
@@ -731,8 +859,8 @@ chart for the dashboard ML tab.
     "total": 6
   },
   "trend": [
-    { "bucket": "2026-02-16", "timestamp": 1739664000000, "count": 0 },
-    { "bucket": "2026-02-17", "timestamp": 1739750400000, "count": 2 }
+    { "bucket": "2026-02-16", "timestamp": 1771200000000, "count": 0 },
+    { "bucket": "2026-02-17", "timestamp": 1771286400000, "count": 2 }
   ]
 }
 ```
@@ -754,7 +882,9 @@ score = min(100,
 | `high`     | 50 – 74     |
 | `critical` | 75 – 100    |
 
-Returns a zeroed structure (not 500) if audit storage is unavailable.
+`enabled` says whether anomaly detection is switched on in the security policy. On sy-core it is always `false`: that server has no anomaly detection.
+
+If audit storage is unavailable, the gateway returns a zeroed structure and sy-core a `503`.
 
 ---
 
@@ -764,9 +894,9 @@ Returns a zeroed structure (not 500) if audit storage is unavailable.
 
 Get current security policy configuration.
 
-**Required Permissions**: `security.read`
+**Required Permissions**: `security:read` on sy-core, administrator only on the gateway
 
-**Response**
+**Response** (shortened)
 ```json
 {
   "allowSubAgents": true,
@@ -779,28 +909,25 @@ Get current security policy configuration.
   "allowExperiments": false
 }
 ```
+
+`notEnforced` lists the fields that this server stores but does not act on. On the gateway these are the sandbox switches and `allowAnomalyDetection`.
 
 #### PATCH /api/v1/security/policy
 
 Update security policy configuration.
 
-**Required Permissions**: `security.write`
+**Required Permissions**: `security:write` on sy-core, administrator only on the gateway
 
-**Request Body**
+**Request Body**: the fields to change
 ```json
 {
-  "allowSubAgents": true,
-  "allowA2A": false,
-  "allowSwarms": false,
-  "allowExtensions": false,
-  "allowExecution": true,
-  "allowProactive": false,
-  "allowMultimodal": false,
-  "allowExperiments": false
+  "allowSubAgents": true
 }
 ```
 
-Only the known policy fields are applied, each with its type (an unknown key is ignored; a wrong type is a 400; a body with no known field is a 400). The read-modify-write locks the stored policy, and each change is recorded in the audit chain as a `config_change` naming the changed fields.
+Only the known policy fields are applied: an unknown key is ignored, and a body with no known field is a 400. Each change is recorded in the audit chain as a `config_change` naming the changed fields.
+
+On sy-core a wrong type is a 400, and changing a field listed in `notEnforced` is a 501.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -808,24 +935,12 @@ Only the known policy fields are applied, each with its type (an unknown key is 
 | `allowA2A` | boolean | `false` | Allow A2A networking (requires sub-agents enabled) |
 | `allowSwarms` | boolean | `false` | Allow agent swarms / multi-agent orchestration (requires sub-agents enabled) |
 | `allowExtensions` | boolean | `false` | Allow lifecycle extension hooks |
-| `allowExecution` | boolean | `true` | Allow sandboxed code execution |
+| `allowExecution` | boolean | `true` on the gateway, `false` on sy-core | Allow code execution and `POST /api/v1/terminal/execute` (neither is sandboxed) |
 | `allowProactive` | boolean | `false` | Allow proactive triggers, suggestions, and pattern learning |
 | `allowMultimodal` | boolean | `false` | Allow multimodal I/O (vision, speech, image generation, haptic feedback) |
 | `allowExperiments` | boolean | `false` | Allow A/B experiments (must be explicitly enabled after initialization) |
 
-**Response** — the whole policy after the change (every stored field, not only these):
-```json
-{
-  "allowSubAgents": true,
-  "allowA2A": false,
-  "allowSwarms": false,
-  "allowExtensions": false,
-  "allowExecution": true,
-  "allowProactive": false,
-  "allowMultimodal": false,
-  "allowExperiments": false
-}
-```
+**Response** — the whole policy after the change, in the shape of the GET.
 
 ---
 
@@ -835,26 +950,27 @@ Only the known policy fields are applied, each with its type (an unknown key is 
 
 Get sandbox capabilities and status.
 
-**Required Permissions**: `sandbox.read`
+**Required Permissions**: `sandbox:read`
 
-**Response**
+**Response** (gateway)
 ```json
 {
-  "available": true,
-  "platform": "linux",
+  "enabled": true,
+  "technology": "auto",
+  "sandboxType": "LinuxSandbox",
   "capabilities": {
     "landlock": true,
     "seccomp": false,
-    "namespaces": ["user", "pid"],
-    "rlimits": true
+    "namespaces": true,
+    "rlimits": true,
+    "platform": "linux"
   },
-  "current_limits": {
-    "memory_mb": 512,
-    "cpu_percent": 50,
-    "max_file_size_mb": 100
-  }
+  "credentialProxyUrl": null,
+  "strength": 60
 }
 ```
+
+sy-core runs nothing in a sandbox: `enabled` is `false`, `technology` is `none`, `sandboxType` is `NoopSandbox` and `strength` is `0`. Its `capabilities` say what the system would support (`landlock`, `landlockAbi`, `seccomp`, `namespaces`, `cgroupV2`, `platform`).
 
 ---
 
@@ -864,12 +980,12 @@ Get sandbox capabilities and status.
 
 Get current agent name.
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
 
 **Response**
 ```json
 {
-  "name": "SecureYeoman"
+  "agentName": "SecureYeoman"
 }
 ```
 
@@ -877,85 +993,76 @@ Get current agent name.
 
 Update agent name.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Request Body**
 ```json
 {
-  "name": "MyAgent"
+  "agentName": "MyAgent"
 }
 ```
+
+The answer has the same shape.
 
 #### GET /api/v1/soul/personality
 
 Get the default personality (the one used for new chats and the dashboard).
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
 
-**Response**
+**Response** (shortened)
 ```json
 {
   "personality": {
-    "id": "personality_123",
+    "id": "0199a1b2-...",
     "name": "FRIDAY",
     "description": "Friendly and helpful assistant",
     "isActive": true,
     "isDefault": true,
-    "isArchetype": true,
     "isWithinActiveHours": true,
-    "createdAt": "2026-02-01T00:00:00.000Z"
+    "createdAt": 1769904000000,
+    "updatedAt": 1769904000000
   }
 }
 ```
+
+If there is none, sy-core answers `404` and the gateway `{ "personality": null }`.
 
 | Field | Description |
 |-------|-------------|
 | `isActive` | Personality is in the active (running) set — heartbeat and proactive checks run |
 | `isDefault` | Exclusive flag — this personality is used for new chats and the dashboard default |
-| `isArchetype` | System preset seeded at startup; deletion is blocked |
-| `isWithinActiveHours` | Computed at response time — `true` if current time falls within the personality's `body.activeHours` window (or `false` if active hours are disabled) |
+| `isWithinActiveHours` | Gateway only. `true` if current time falls within the personality's `body.activeHours` window (or `false` if active hours are disabled) |
 
 #### GET /api/v1/soul/personalities
 
 List all personalities.
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
+
+**Query Parameters** (gateway only; sy-core returns them all)
+- `limit` (optional): Number of results (default: 20, max: 100)
+- `offset` (optional): Pagination offset
 
 **Response**
 ```json
 {
   "personalities": [
-    {
-      "id": "personality_123",
-      "name": "FRIDAY",
-      "description": "Friendly and helpful assistant",
-      "isActive": true,
-      "isDefault": true,
-      "isArchetype": true,
-      "isWithinActiveHours": true,
-      "createdAt": "2026-02-01T00:00:00.000Z"
-    },
-    {
-      "id": "personality_456",
-      "name": "T.Ron",
-      "description": "Tactical Response & Operations Network",
-      "isActive": true,
-      "isDefault": false,
-      "isArchetype": true,
-      "isWithinActiveHours": true,
-      "createdAt": "2026-02-01T00:00:00.000Z"
-    }
+    { "id": "0199a1b2-...", "name": "FRIDAY", "isActive": true, "isDefault": true, "..." : "..." },
+    { "id": "0199a1b3-...", "name": "T.Ron", "isActive": true, "isDefault": false, "..." : "..." }
   ]
 }
 ```
 
+The elements have the shape shown above. The gateway adds `total`.
+
 #### GET /api/v1/soul/personalities/:id
 
-Get a single personality by ID.
+Get a single personality by ID. sy-core only.
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
 
-**Response** — same shape as a single element from `GET /api/v1/soul/personalities`.
+**Response** — a single element from `GET /api/v1/soul/personalities`, not wrapped.
 
 **Error Responses**
 - `404 Not Found` — personality not found
@@ -964,7 +1071,7 @@ Get a single personality by ID.
 
 Update a personality. All fields are optional; only supplied fields are changed.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Request Body** — any subset of the `POST /api/v1/soul/personalities` fields.
 
@@ -977,42 +1084,46 @@ Update a personality. All fields are optional; only supplied fields are changed.
 
 **Error Responses**
 - `404 Not Found` — personality not found
+- `409 Conflict` — someone else changed it in the meantime (gateway only)
 
 #### DELETE /api/v1/soul/personalities/:id
 
 Delete a personality.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Response** `204 No Content`
 
 **Error Responses**
-- `400 Bad Request` — personality is the current default (`isDefault = true`) or a system archetype (`isArchetype = true`)
-- `404 Not Found` — personality not found
+- `400 Bad Request` — personality is active, or its deletion mode is `manual`; on sy-core also if it is the default
+- `404 Not Found` — personality not found (sy-core only; the gateway answers `204`)
 
 #### POST /api/v1/soul/personalities/:id/activate
 
-Set a personality as the default (alias for `set-default`; kept for backwards compatibility).
+Make a personality the default and the only active one. All others are switched off.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Response** `200 OK`
 ```json
 {
-  "personality": { "id": "...", "isDefault": true, "isWithinActiveHours": true, "..." : "..." }
+  "personality": { "id": "...", "isActive": true, "isDefault": true, "..." : "..." }
 }
 ```
+
+**Error Responses**
+- `404 Not Found` — personality not found
 
 #### POST /api/v1/soul/personalities/:id/enable
 
 Add a personality to the active (running) set without affecting the default or any other personality.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Response** `200 OK`
 ```json
 {
-  "personality": { "id": "...", "isActive": true, "isDefault": false, "..." : "..." }
+  "success": true
 }
 ```
 
@@ -1021,14 +1132,14 @@ Add a personality to the active (running) set without affecting the default or a
 
 #### POST /api/v1/soul/personalities/:id/disable
 
-Remove a personality from the active set. Has no effect if the personality is the default (`isDefault = true`; the default is always considered active).
+Remove a personality from the active set. It stays the default if it was.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Response** `200 OK`
 ```json
 {
-  "personality": { "id": "...", "isActive": false, "isDefault": false, "..." : "..." }
+  "success": true
 }
 ```
 
@@ -1037,14 +1148,14 @@ Remove a personality from the active set. Has no effect if the personality is th
 
 #### POST /api/v1/soul/personalities/:id/set-default
 
-Atomically move the exclusive `isDefault` flag to this personality. Also pushes the new personality's active-hours schedule to the HeartbeatManager.
+Move the exclusive `isDefault` flag to this personality. Which personalities are active does not change.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Response** `200 OK`
 ```json
 {
-  "personality": { "id": "...", "isDefault": true, "isWithinActiveHours": true, "..." : "..." }
+  "personality": { "id": "...", "isDefault": true, "..." : "..." }
 }
 ```
 
@@ -1055,7 +1166,7 @@ Atomically move the exclusive `isDefault` flag to this personality. Also pushes 
 
 Create new personality.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **Request Body**
 ```json
@@ -1067,7 +1178,7 @@ Create new personality.
   "sex": "unspecified",
   "voice": "professional, clear",
   "preferredLanguage": "English",
-  "defaultModel": { "provider": "anthropic", "model": "claude-sonnet-4-20250514" }
+  "defaultModel": { "provider": "anthropic", "model": "claude-sonnet-4-6" }
 }
 ```
 
@@ -1078,16 +1189,23 @@ Create new personality.
 | `systemPrompt` | string | No | Custom system prompt (max 8000 chars) |
 | `traits` | object | No | Key-value trait pairs (e.g. formality, humor) |
 | `sex` | string | No | `male`, `female`, `non-binary`, `unspecified` |
-| `voice` | string | No | Voice style description |
-| `preferredLanguage` | string | No | Preferred language for responses |
+| `voice` | string | No | Voice style description (max 200 chars) |
+| `preferredLanguage` | string | No | Preferred language for responses (max 100 chars) |
 | `defaultModel` | object\|null | No | Default model `{ provider, model }` for this personality |
 | `modelFallbacks` | array | No | Ordered fallback models (max 5) `[{ provider, model }]` tried when the primary fails |
+| `includeArchetypes` | boolean | No | Add the archetypes text to the system prompt |
+| `injectDateTime` | boolean | No | Tell the model the date and time |
+| `empathyResonance` | boolean | No | Match the tone of the user |
+| `voiceProfileId` | string\|null | No | Voice profile to speak with |
+| `body` | object | No | Capabilities, active hours, resource limits and other settings |
+
+**Response** (201): `{ "personality": { ... } }`
 
 #### GET /api/v1/soul/personalities/presets
 
-List all built-in personality presets available for instantiation.
+List all built-in personality presets available for instantiation. Gateway only.
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
 
 **Response**
 ```json
@@ -1111,12 +1229,12 @@ List all built-in personality presets available for instantiation.
 
 #### POST /api/v1/soul/personalities/presets/:id/instantiate
 
-Create a new personality from a built-in preset. The resulting personality is stored in the database and can be activated like any other personality. Optional body fields override the preset defaults.
+Create a new personality from a built-in preset. Gateway only. The resulting personality is stored in the database and can be activated like any other personality. Optional body fields override the preset defaults.
 
-**Required Permissions**: `soul.write`
+**Required Permissions**: `soul:write`
 
 **URL Parameters**
-- `id`: Preset identifier — `friday` or `t-ron`
+- `id`: Preset identifier from the list, such as `friday` or `t-ron`
 
 **Request Body** (all fields optional — override specific preset values)
 ```json
@@ -1144,9 +1262,9 @@ Create a new personality from a built-in preset. The resulting personality is st
 
 #### GET /api/v1/soul/prompt/preview
 
-Preview the composed system prompt. By default uses the active personality; pass `personalityId` to preview a specific personality's prompt.
+Preview the composed system prompt. Gateway only. By default uses the active personality; pass `personalityId` to preview a specific personality's prompt.
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
 
 **Query Parameters**
 - `personalityId` (optional): ID of the personality to preview. Falls back to the active personality if omitted.
@@ -1165,38 +1283,47 @@ Preview the composed system prompt. By default uses the active personality; pass
 
 List skills with filtering.
 
-**Required Permissions**: `soul.read`
+**Required Permissions**: `soul:read`
 
 **Query Parameters**
-- `status` (optional): Filter by status (`enabled`, `disabled`, `proposed`)
-- `source` (optional): Filter by source (`user_authored`, `ai_proposed`, `autonomous`)
+- `status` (optional): Filter by status (`active`, `pending_approval`, `disabled`)
+- `source` (optional): Filter by source (`user`, `ai_proposed`, `ai_learned`, `marketplace`, `community`)
+- `personalityId` (optional): The skills of this personality and the global ones
+- `limit` (optional): Number of results (default: 20 and max: 100 on the gateway, 1000 on sy-core)
+- `offset` (optional): Pagination offset
 
-**Response**
+**Response** (shortened)
 ```json
 {
   "skills": [
     {
-      "id": "skill_123",
+      "id": "0199a1b2-...",
       "name": "File Operations",
       "description": "Read and write files",
-      "status": "enabled",
-      "source": "user_authored",
-      "created_at": "2026-02-11T00:00:00.000Z"
+      "instructions": "...",
+      "enabled": true,
+      "status": "active",
+      "source": "user",
+      "usageCount": 3,
+      "createdAt": 1770768000000
     }
-  ]
+  ],
+  "total": 1
 }
 ```
 
 #### GET /api/v1/soul/users
 
-List all registered users.
+List the users the assistant knows. The `/soul/users` and `/soul/owner` routes are gateway only.
+
+**Required Permissions**: `soul:read`
 
 **Response**
 ```json
 {
   "users": [
     {
-      "id": "user_abc",
+      "id": "0199a1b2-...",
       "name": "Alice",
       "nickname": "Al",
       "relationship": "owner",
@@ -1205,13 +1332,16 @@ List all registered users.
       "createdAt": 1700000000000,
       "updatedAt": 1700000000000
     }
-  ]
+  ],
+  "total": 1
 }
 ```
 
 #### GET /api/v1/soul/owner
 
 Get the user with `relationship: "owner"`.
+
+**Required Permissions**: `soul:read`
 
 **Response**
 ```json
@@ -1220,13 +1350,21 @@ Get the user with `relationship: "owner"`.
 }
 ```
 
+`owner` is `null` if there is none.
+
 #### GET /api/v1/soul/users/:id
 
 Get a specific user by ID.
 
+**Required Permissions**: `soul:read`
+
+**Response**: `{ "user": { ... } }`. `404` if there is no such user.
+
 #### POST /api/v1/soul/users
 
 Create a new user.
+
+**Required Permissions**: `soul:write`
 
 **Request Body**
 ```json
@@ -1241,13 +1379,21 @@ Create a new user.
 
 Allowed `relationship` values: `owner`, `collaborator`, `user`, `guest`.
 
+**Response** (201): `{ "user": { ... } }`
+
 #### PUT /api/v1/soul/users/:id
 
 Update an existing user.
 
+**Required Permissions**: `soul:write`
+
+**Response**: `{ "user": { ... } }`
+
 #### DELETE /api/v1/soul/users/:id
 
 Delete a user.
+
+**Required Permissions**: `soul:write`
 
 **Response** `204 No Content`
 
@@ -1259,14 +1405,18 @@ Delete a user.
 
 List all passions.
 
-**Required Permissions**: `spirit.read`
+**Required Permissions**: `spirit:read`
+
+**Query Parameters**
+- `personalityId` (optional): Filter by personality (sy-core only)
+- `limit`, `offset` (optional): Page (gateway only; sy-core returns them all)
 
 **Response**
 ```json
 {
   "passions": [
     {
-      "id": "passion_123",
+      "id": "0199a1b2-...",
       "name": "Open Source",
       "description": "Building and contributing to open source software",
       "intensity": 0.9,
@@ -1278,11 +1428,13 @@ List all passions.
 }
 ```
 
+The gateway adds `total`. Inspirations and pains are listed in the same way.
+
 #### POST /api/v1/spirit/passions
 
 Create a new passion.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
 
 **Request Body**
 ```json
@@ -1294,17 +1446,21 @@ Create a new passion.
 }
 ```
 
+**Response** (201): `{ "passion": { ... } }`
+
 #### PUT /api/v1/spirit/passions/{id}
 
 Update a passion.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
+
+**Response**: `{ "passion": { ... } }`
 
 #### DELETE /api/v1/spirit/passions/{id}
 
 Delete a passion.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
 
 **Response** `204 No Content`
 
@@ -1312,13 +1468,13 @@ Delete a passion.
 
 List all inspirations.
 
-**Required Permissions**: `spirit.read`
+**Required Permissions**: `spirit:read`
 
 #### POST /api/v1/spirit/inspirations
 
 Create a new inspiration.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
 
 **Request Body**
 ```json
@@ -1330,17 +1486,21 @@ Create a new inspiration.
 }
 ```
 
+**Response** (201): `{ "inspiration": { ... } }`
+
 #### PUT /api/v1/spirit/inspirations/{id}
 
 Update an inspiration.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
+
+**Response**: `{ "inspiration": { ... } }`
 
 #### DELETE /api/v1/spirit/inspirations/{id}
 
 Delete an inspiration.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
 
 **Response** `204 No Content`
 
@@ -1348,13 +1508,13 @@ Delete an inspiration.
 
 List all pain points.
 
-**Required Permissions**: `spirit.read`
+**Required Permissions**: `spirit:read`
 
 #### POST /api/v1/spirit/pains
 
 Create a new pain point.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
 
 **Request Body**
 ```json
@@ -1366,17 +1526,21 @@ Create a new pain point.
 }
 ```
 
+**Response** (201): `{ "pain": { ... } }`
+
 #### PUT /api/v1/spirit/pains/{id}
 
 Update a pain point.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
+
+**Response**: `{ "pain": { ... } }`
 
 #### DELETE /api/v1/spirit/pains/{id}
 
 Delete a pain point.
 
-**Required Permissions**: `spirit.write`
+**Required Permissions**: `spirit:write`
 
 **Response** `204 No Content`
 
@@ -1384,14 +1548,28 @@ Delete a pain point.
 
 Get spirit system statistics.
 
-**Required Permissions**: `spirit.read`
+**Required Permissions**: `spirit:read`
 
-**Response**
+**Response** (gateway)
 ```json
 {
-  "passions": { "total": 5, "active": 3 },
-  "inspirations": { "total": 4, "active": 4 },
-  "pains": { "total": 3, "active": 2 }
+  "stats": {
+    "passions": { "total": 5, "active": 3 },
+    "inspirations": { "total": 4, "active": 4 },
+    "pains": { "total": 3, "active": 2 }
+  }
+}
+```
+
+**Response** (sy-core)
+```json
+{
+  "totalPassions": 5,
+  "activePassions": 3,
+  "totalInspirations": 4,
+  "activeInspirations": 4,
+  "totalPains": 3,
+  "activePains": 2
 }
 ```
 
@@ -1399,26 +1577,29 @@ Get spirit system statistics.
 
 ### Brain System
 
-> **Search behaviour:** The `search` parameter on memory and knowledge endpoints uses **Hybrid FTS + Reciprocal Rank Fusion**. FTS and pgvector results are merged via `score = Σ 1/(60 + rank_i)` before being returned. This improves recall for exact terms, named entities, and command strings that pure vector search misses. The response shape is unchanged.
+> **Search behaviour:** `search` on memories finds entries by their words and, if an embedding provider is set up (on the gateway: if vector memory is switched on), also by their meaning. The two lists are merged with Reciprocal Rank Fusion: `score = Σ 1/(60 + rank)`.
 
 #### GET /api/v1/brain/memories
 
 List memories with optional filtering.
 
-**Required Permissions**: `brain.read`
+**Required Permissions**: `brain:read`
 
 **Query Parameters**
-- `type` (optional): Filter by memory type (`episodic`, `semantic`, `procedural`, `preference`)
-- `search` (optional): Hybrid FTS + vector search across memory content (RRF merged)
-- `minImportance` (optional): Minimum importance score (0-1)
-- `limit` (optional): Number of results (default: 50)
+- `type` (optional): Filter by memory type (`episodic`, `semantic`, `procedural`, `preference`). sy-core accepts several, separated by commas
+- `search` (optional): Search the memories, best match first
+- `personalityId` (optional): Only memories of this personality and those that belong to none
+- `limit` (optional): Number of results (default: 20; max: 1000 on sy-core, 200 on the gateway)
+- `offset` (optional): Pagination offset (sy-core only)
+- `source` (optional): Filter by source (gateway only)
+- `minImportance` (optional): Minimum importance score, 0-1 (gateway only)
 
 **Response**
 ```json
 {
   "memories": [
     {
-      "id": "mem_123",
+      "id": "0199a1b2-...",
       "type": "semantic",
       "content": "User prefers dark mode interfaces",
       "source": "conversation",
@@ -1436,7 +1617,7 @@ List memories with optional filtering.
 
 Create a new memory.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Request Body**
 ```json
@@ -1449,11 +1630,13 @@ Create a new memory.
 }
 ```
 
+**Response** (201): `{ "memory": { ... } }`
+
 #### DELETE /api/v1/brain/memories/{memoryId}
 
 Delete a memory.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Response** `204 No Content`
 
@@ -1461,20 +1644,26 @@ Delete a memory.
 
 Query knowledge entries.
 
-**Required Permissions**: `brain.read`
+**Required Permissions**: `brain:read`
 
-**Query Parameters**
+**Query Parameters** (sy-core)
+- `q` (optional): Words to search for
+- `personalityId` (optional): Only entries of this personality and those that belong to none
+- `limit` (optional): Number of results (default: 20, max: 100)
+
+**Query Parameters** (gateway)
+- `search` (optional): Words to search for in topic and content
 - `topic` (optional): Filter by topic
-- `search` (optional): Full-text search
 - `minConfidence` (optional): Minimum confidence score (0-1)
-- `limit` (optional): Number of results (default: 50)
+- `personalityId` (optional): As above
+- `limit` (optional): Number of results (default: 20, max: 200)
 
 **Response**
 ```json
 {
   "knowledge": [
     {
-      "id": "know_123",
+      "id": "0199a1b2-...",
       "topic": "TypeScript",
       "content": "Use strict mode for better type safety",
       "source": "documentation",
@@ -1490,7 +1679,7 @@ Query knowledge entries.
 
 Create a new knowledge entry.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Request Body**
 ```json
@@ -1502,40 +1691,45 @@ Create a new knowledge entry.
 }
 ```
 
+**Response** (201): `{ "knowledge": { ... } }`
+
 #### GET /api/v1/brain/stats
 
 Get brain system statistics.
 
-**Required Permissions**: `brain.read`
+**Required Permissions**: `brain:read`
+
+**Query Parameters**
+- `personalityId` (optional): Count only what this personality sees
 
 **Response**
 ```json
 {
   "stats": {
-    "totalMemories": 150,
-    "totalKnowledge": 45,
-    "totalSkills": 12,
-    "memoriesByType": {
-      "episodic": 50,
-      "semantic": 60,
-      "procedural": 25,
-      "preference": 15
-    }
+    "memories": {
+      "total": 150,
+      "byType": { "episodic": 50, "semantic": 60, "procedural": 25, "preference": 15 }
+    },
+    "knowledge": { "total": 45 },
+    "skills": { "total": 12 }
   }
 }
 ```
 
 #### POST /api/v1/brain/maintenance
 
-Run brain maintenance (decay and prune expired memories).
+Run brain maintenance (decay and prune expired memories). Gateway only.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Response**
 ```json
 {
-  "decayed": 10,
-  "pruned": 3
+  "result": {
+    "decayed": 10,
+    "pruned": 3,
+    "vectorSynced": 0
+  }
 }
 ```
 
@@ -1543,16 +1737,23 @@ Run brain maintenance (decay and prune expired memories).
 
 Get heartbeat system status including all configured tasks.
 
-**Response**
+**Required Permissions**: `brain:read`
+
+sy-core has no heartbeat: it answers with `running` and `enabled` set to `false` and no tasks.
+
+**Response** (gateway, shortened)
 ```json
 {
   "running": true,
   "enabled": true,
-  "intervalMs": 60000,
+  "intervalMs": 30000,
   "beatCount": 42,
   "lastBeat": {
     "timestamp": 1700100000000,
-    "results": { "system_health": "ok", "memory_status": "ok" }
+    "durationMs": 15,
+    "checks": [
+      { "name": "system_health", "type": "system_health", "status": "ok", "message": "..." }
+    ]
   },
   "tasks": [
     {
@@ -1562,14 +1763,6 @@ Get heartbeat system status including all configured tasks.
       "intervalMs": 300000,
       "lastRunAt": 1700100000000,
       "config": {}
-    },
-    {
-      "name": "memory_status",
-      "type": "memory_status",
-      "enabled": true,
-      "intervalMs": 600000,
-      "lastRunAt": 1700099400000,
-      "config": {}
     }
   ]
 }
@@ -1577,7 +1770,9 @@ Get heartbeat system status including all configured tasks.
 
 #### GET /api/v1/brain/heartbeat/tasks
 
-List all heartbeat tasks with their scheduling configuration.
+List all heartbeat tasks with their scheduling configuration. sy-core answers with an empty list.
+
+**Required Permissions**: `brain:read`
 
 **Response**
 ```json
@@ -1590,8 +1785,9 @@ List all heartbeat tasks with their scheduling configuration.
       "intervalMs": 300000,
       "lastRunAt": 1700100000000,
       "config": {},
-      "personalityId": null,
-      "personalityName": null
+      "personalityId": "0199a1b2-...",
+      "personalityName": "FRIDAY",
+      "personalities": [{ "id": "0199a1b2-...", "name": "FRIDAY" }]
     }
   ]
 }
@@ -1599,7 +1795,9 @@ List all heartbeat tasks with their scheduling configuration.
 
 #### PUT /api/v1/brain/heartbeat/tasks/:name
 
-Update a heartbeat task's configuration.
+Update a heartbeat task's configuration. Gateway only.
+
+**Required Permissions**: `brain:write`
 
 **Request Body**
 ```json
@@ -1626,7 +1824,9 @@ Update a heartbeat task's configuration.
 
 #### POST /api/v1/brain/heartbeat/beat
 
-Trigger a manual heartbeat check.
+Trigger a manual heartbeat check. Gateway only.
+
+**Required Permissions**: `brain:write`
 
 **Response**
 ```json
@@ -1641,36 +1841,46 @@ Trigger a manual heartbeat check.
 
 #### GET /api/v1/brain/heartbeat/history
 
-Get recent heartbeat results (stored as episodic memories with `source: "heartbeat"`).
+Get recent heartbeat results, stored as memories with `source: "heartbeat"`. Gateway only.
+
+**Required Permissions**: `brain:read`
 
 **Query Parameters**
 - `limit` (optional): Number of results (default: 10)
 
+**Response**: `{ "history": [ ... ] }`
+
 #### GET /api/v1/brain/logs
 
-Query audit logs through the Brain memory-logs bridge.
+Read the audit log through the brain. Gateway only; on sy-core use `GET /api/v1/audit`.
+
+**Required Permissions**: `audit:read`
 
 **Query Parameters**
 - `level` (optional): Comma-separated levels (e.g. `error,warn`)
 - `event` (optional): Comma-separated event types
 - `from` (optional): Start timestamp (Unix ms)
 - `to` (optional): End timestamp (Unix ms)
-- `limit` (optional): Number of results (default: 50)
+- `limit` (optional): Number of results (default: 50, max: 200)
 - `offset` (optional): Pagination offset
 - `order` (optional): `asc` or `desc`
 
 #### GET /api/v1/brain/logs/search
 
-Full-text search audit logs through the Brain.
+Full-text search of the audit log. Gateway only.
+
+**Required Permissions**: `audit:read`
 
 **Query Parameters**
-- `q` (required): FTS5 search query (e.g. `"error OR warning"`, `deploy*`)
-- `limit` (optional): Number of results (default: 50)
+- `q` (required): Words to search for. All of them must occur; operators and wildcards are not supported
+- `limit` (optional): Number of results (default: 50, max: 200)
 - `offset` (optional): Pagination offset
 
 #### GET /api/v1/brain/sync/status
 
-Get external brain sync status (Obsidian/git repo/filesystem).
+Get external brain sync status (Obsidian/git repo/filesystem). Gateway only: sy-core answers `501`. `503` if no external brain is configured.
+
+**Required Permissions**: `brain:read`
 
 **Response**
 ```json
@@ -1685,7 +1895,9 @@ Get external brain sync status (Obsidian/git repo/filesystem).
 
 #### POST /api/v1/brain/sync
 
-Trigger a manual sync of memories and knowledge to the external provider.
+Trigger a manual sync of memories and knowledge to the external provider. Gateway only: sy-core answers `501`.
+
+**Required Permissions**: `brain:write`
 
 **Response**
 ```json
@@ -1705,45 +1917,56 @@ Trigger a manual sync of memories and knowledge to the external provider.
 
 Semantic similarity search across memories and knowledge using vector embeddings.
 
-**Required Permissions**: `brain.read`
+**Required Permissions**: `brain:read`
 
 **Query Parameters**
 - `query` (required): Search query text
-- `limit` (optional): Max results (default: 10)
+- `limit` (optional): Max results (default: 20, max: 200)
 - `threshold` (optional): Minimum similarity score 0-1 (default: from config)
 - `type` (optional): `memories`, `knowledge`, or `all` (default: `all`)
+- `personalityId` (optional): Only entries of this personality and those that belong to none
 
 **Response**
 ```json
 {
   "results": [
     {
-      "id": "mem_123",
+      "id": "0199a1b2-...",
       "score": 0.92,
-      "metadata": { "type": "memory", "memoryType": "semantic" }
+      "content": "The deploy runs on Fridays",
+      "metadata": { "type": "memory", "memoryType": "semantic", "source": "conversation", "personalityId": null }
     }
   ]
 }
 ```
 
+For knowledge entries, `metadata` has `topic` instead of `memoryType`.
+
+`503` with the reason when the embedding model or the vector store does not work; without an embedding provider sy-core answers the same. The gateway answers `501` when semantic search is switched off.
+
 #### POST /api/v1/brain/reindex
 
-Trigger a full reindex of all memories and knowledge in the vector store.
+Write the memories and knowledge to the vector index again. sy-core only embeds the entries that are not in the index yet.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Response**
 ```json
 {
-  "indexed": 155
+  "message": "Reindex finished",
+  "indexed": 155,
+  "memoriesCount": 110,
+  "knowledgeCount": 45
 }
 ```
 
+sy-core works in the background and answers at once: `message` is `Reindexing started` or `Everything is indexed`, the counts say how many entries wait, and there is no `indexed`. It answers `503` without an embedding provider; the gateway answers `501` if vector memory is switched off.
+
 #### POST /api/v1/brain/consolidation/run
 
-Run deep memory consolidation manually.
+Run deep memory consolidation manually. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Response**
 ```json
@@ -1760,9 +1983,9 @@ Run deep memory consolidation manually.
 
 #### GET /api/v1/brain/consolidation/schedule
 
-Get the current consolidation schedule.
+Get the current consolidation schedule. Gateway only.
 
-**Required Permissions**: `brain.read`
+**Required Permissions**: `brain:read`
 
 **Response**
 ```json
@@ -1773,9 +1996,9 @@ Get the current consolidation schedule.
 
 #### PUT /api/v1/brain/consolidation/schedule
 
-Update the consolidation schedule.
+Update the consolidation schedule. Gateway only.
 
-**Required Permissions**: `brain.write`
+**Required Permissions**: `brain:write`
 
 **Request Body**
 ```json
@@ -1786,101 +2009,37 @@ Update the consolidation schedule.
 
 #### GET /api/v1/brain/consolidation/history
 
-Get consolidation run history.
+Get what consolidation wrote: the memories with `source: "consolidation"`. Gateway only.
 
-**Required Permissions**: `brain.read`
-
-**Response**
-```json
-{
-  "history": [
-    {
-      "timestamp": 1700100000000,
-      "totalCandidates": 25,
-      "summary": { "merged": 3, "replaced": 2, "updated": 1, "keptSeparate": 15, "skipped": 4 },
-      "dryRun": false,
-      "durationMs": 5200
-    }
-  ]
-}
-```
-
-#### GET /api/v1/conversations/:id/history
-
-Get tiered conversation history with compression statistics.
-
-**Required Permissions**: `brain.read`
+**Required Permissions**: `brain:read`
 
 **Query Parameters**
-- `tier` (optional): Filter by tier (`message`, `topic`, `bulk`)
+- `limit` (optional): Number of results (default: 50)
 
-**Response**
-```json
-{
-  "entries": [
-    {
-      "id": "entry_1",
-      "conversationId": "conv_123",
-      "tier": "message",
-      "content": "user: Hello",
-      "tokenCount": 5,
-      "sequence": 1,
-      "createdAt": 1700000000000,
-      "sealedAt": null
-    }
-  ]
-}
-```
-
-#### POST /api/v1/conversations/:id/seal-topic
-
-Manually seal the current topic for a conversation, triggering topic-level summarization.
-
-**Required Permissions**: `brain.write`
-
-#### GET /api/v1/conversations/:id/compressed-context
-
-Get assembled compressed context for a conversation within a token budget.
-
-**Required Permissions**: `brain.read`
-
-**Query Parameters**
-- `maxTokens` (optional): Token budget (default: 4000)
-
-**Response**
-```json
-{
-  "context": {
-    "messages": [],
-    "topics": [],
-    "bulk": [],
-    "totalTokens": 850,
-    "tokenBudget": { "messages": 2000, "topics": 1200, "bulk": 800 }
-  }
-}
-```
+**Response**: `{ "history": [ ... ] }`
 
 ---
 
 ### Agent Communication (Comms)
 
+Encrypted messages between agents. On the gateway these routes exist only when `comms.enabled` is set in the configuration. sy-core has no agent communication: sending and receiving answer `501`, the identity is empty (`"status": "not_initialized"`) and the lists are empty.
+
 #### GET /api/v1/comms/identity
 
 Get this agent's communication identity.
 
-**Required Permissions**: `comms.read`
+**Required Permissions**: `comms:read`
 
 **Response**
 ```json
 {
-  "identity": {
-    "id": "agent_abc",
-    "name": "FRIDAY",
-    "publicKey": "base64...",
-    "signingKey": "base64...",
-    "endpoint": "http://localhost:18789/api/v1/comms",
-    "capabilities": ["chat", "task_delegation"]
-  }
+  "id": "agent_abc",
+  "name": "FRIDAY",
+  "publicKey": "base64...",
+  "signingKey": "base64...",
+  "endpoint": "",
+  "capabilities": [],
+  "lastSeenAt": 1700000000000
 }
 ```
 
@@ -1888,13 +2047,15 @@ Get this agent's communication identity.
 
 List known peers.
 
-**Required Permissions**: `comms.read`
+**Required Permissions**: `comms:read`
+
+**Response**: `{ "peers": [ ... ] }`
 
 #### POST /api/v1/comms/peers
 
-Register a new peer agent.
+Register a new peer agent. Gateway only.
 
-**Required Permissions**: `comms.write`
+**Required Permissions**: `comms:write`
 
 **Request Body**
 ```json
@@ -1908,17 +2069,21 @@ Register a new peer agent.
 }
 ```
 
+**Response** (201): `{ "message": "Peer added" }`
+
 #### DELETE /api/v1/comms/peers/{peerId}
 
-Remove a peer agent.
+Remove a peer agent. Gateway only.
 
-**Required Permissions**: `comms.write`
+**Required Permissions**: `comms:write`
 
 **Response** `204 No Content`
 
-#### POST /api/v1/comms/receive
+#### POST /api/v1/comms/message
 
 Receive an encrypted message from a peer. Messages are E2E encrypted using ephemeral X25519 key exchange with AES-256-GCM.
+
+**Required Permissions**: `comms:write`
 
 **Request Body**
 ```json
@@ -1934,31 +2099,42 @@ Receive an encrypted message from a peer. Messages are E2E encrypted using ephem
 }
 ```
 
-#### POST /api/v1/comms/send/{peerId}
+**Response**: `{ "acknowledged": true, "type": "status_update" }`
 
-Send an encrypted message to a peer.
+#### POST /api/v1/comms/send
 
-**Required Permissions**: `comms.write`
+Encrypt a message for a peer. The answer is the encrypted message; it is not sent to the peer.
+
+**Required Permissions**: `comms:write`
 
 **Request Body**
 ```json
 {
-  "type": "chat",
-  "content": "Hello from SecureYeoman",
-  "metadata": {}
+  "toAgentId": "agent_xyz",
+  "payload": {
+    "type": "status_update",
+    "content": "Hello from SecureYeoman",
+    "metadata": {}
+  }
 }
 ```
 
-#### GET /api/v1/comms/messages
+`type` is `task_request`, `task_response`, `knowledge_share`, `status_update` or `coordination`.
+
+**Response** (201): `{ "message": { ... } }`, in the shape that `POST /api/v1/comms/message` accepts.
+
+#### GET /api/v1/comms/log
 
 Query the local message log.
 
-**Required Permissions**: `comms.read`
+**Required Permissions**: `comms:read`
 
 **Query Parameters**
 - `peerId` (optional): Filter by peer
 - `type` (optional): Filter by message type
-- `limit` (optional): Number of results (default: 50)
+- `limit` (optional): Number of results (default: 20, max: 100)
+
+**Response**: `{ "log": [ ... ] }`; on sy-core `{ "messages": [], "total": 0, "message": "..." }`
 
 ---
 
@@ -1968,14 +2144,14 @@ Query the local message log.
 
 List conversations, optionally scoped to a specific personality.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:read`
 
 **Query Parameters**
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `personalityId` | string | No | Filter to conversations belonging to this personality |
-| `limit` | number | No | Max results to return (default: 50) |
+| `limit` | number | No | Max results to return (default: 50, max: 100) |
 | `offset` | number | No | Pagination offset (default: 0) |
 
 **Response**
@@ -2001,13 +2177,13 @@ List conversations, optionally scoped to a specific personality.
 
 Create a new conversation, optionally linked to a personality.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:write`
 
 **Request Body**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `title` | string | Yes | Conversation title |
+| `title` | string | Yes | Conversation title. sy-core uses `New Conversation` if it is missing |
 | `personalityId` | string | No | Personality to scope this conversation to |
 
 **Response**: `201 Created` — the created `Conversation` object.
@@ -2018,11 +2194,11 @@ Create a new conversation, optionally linked to a personality.
 
 Fetch a conversation and its messages.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:read`
 
 **Query Parameters**
-- `limit` (optional): Max messages (default: 1000)
-- `offset` (optional): Message pagination offset
+- `limit` (optional): Max messages (default and max: 1000)
+- `offset` (optional): Message pagination offset. On sy-core it skips the newest messages, on the gateway the oldest
 
 **Response**
 ```json
@@ -2054,7 +2230,7 @@ Fetch a conversation and its messages.
 
 Rename a conversation.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:write`
 
 **Request Body**: `{ "title": "New title" }`
 
@@ -2066,7 +2242,7 @@ Rename a conversation.
 
 Delete a conversation and all its messages (CASCADE).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:write`
 
 **Response**: `204 No Content`
 
@@ -2076,13 +2252,13 @@ Delete a conversation and all its messages (CASCADE).
 
 Send a message to a personality and receive an AI response. When `personalityId` is provided, the system prompt is composed for that personality; otherwise the active personality is used.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:execute`
 
 **Request Body**
 ```json
 {
   "message": "Hello, what can you help me with?",
-  "personalityId": "p-custom-id",
+  "personalityId": "0199a1b2-...",
   "history": [
     { "role": "user", "content": "Previous message" },
     { "role": "assistant", "content": "Previous response" }
@@ -2095,23 +2271,35 @@ Send a message to a personality and receive an AI response. When `personalityId`
 | `message` | string | Yes | The user message |
 | `personalityId` | string | No | Target personality ID (falls back to active) |
 | `history` | array | No | Previous conversation messages |
+| `conversationId` | string | No | Store the message and the answer in this conversation |
+| `memoryEnabled` | boolean | No | Use what the assistant remembers (default: `true`) |
+| `saveAsMemory` | boolean | No | Keep the message and the answer as a memory (gateway only) |
+| `strategyId` | string | No | Reasoning strategy to answer with |
+| `model` | string | No | Model for this message, as `provider/model` or a model name (sy-core only) |
+| `editorContent` | string | No | Text the user has open in the editor (sy-core only) |
 
 **Response**
 ```json
 {
   "role": "assistant",
   "content": "I'm SecureYeoman, your AI assistant. I can help with...",
-  "model": "claude-sonnet-4-20250514",
+  "model": "claude-sonnet-4-6",
   "provider": "anthropic",
-  "tokensUsed": 256
+  "tokensUsed": 256,
+  "conversationId": "0199a1b2-...",
+  "brainContext": null,
+  "creationEvents": [],
+  "thinkingContent": null
 }
 ```
 
+sy-core runs no tools during a chat: `creationEvents` is always empty, and `brainContext` and `thinkingContent` are `null`.
+
 #### POST /api/v1/chat/stream
 
-Stream a chat response in real time using Server-Sent Events (SSE). The response is a `text/event-stream` where each event is a JSON-encoded `ChatStreamEvent`. The full agentic loop (AI reasoning, tool calls, re-reasoning) runs inside the stream, emitting progress events as each step completes rather than waiting for the entire chain to finish.
+Stream a chat response in real time using Server-Sent Events (SSE). The response is a `text/event-stream` where each event is a JSON-encoded `ChatStreamEvent`. On the gateway the full agentic loop (AI reasoning, tool calls, re-reasoning) runs inside the stream, and an event is sent as each step completes. sy-core runs no tools; it sends only `content_delta`, `done` and `error`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:execute` on sy-core, `chat:write` on the gateway
 
 **Request Body** (same shape as `POST /api/v1/chat`)
 
@@ -2130,7 +2318,9 @@ Stream a chat response in real time using Server-Sent Events (SSE). The response
 |-------|------|----------|-------------|
 | `message` | string | Yes | The user message |
 | `personalityId` | string | No | Target personality ID (falls back to active) |
-| `history` | array | No | Previous conversation messages (including any `thinkingBlocks` for Anthropic round-tripping) |
+| `history` | array | No | Previous conversation messages |
+
+The other fields are those of `POST /api/v1/chat`.
 
 **Response**: `text/event-stream`
 
@@ -2145,8 +2335,8 @@ Each line is `data: <JSON>\n\n` where JSON is one of the following event types:
 | `mcp_tool_start` | `toolName: string`, `serverName: string`, `iteration: number` | AI is about to execute an MCP tool |
 | `mcp_tool_result` | `toolName: string`, `serverName: string`, `success: boolean` | MCP tool execution completed |
 | `creation_event` | `event: { tool, label, action, name, id? }` | A resource was created, updated, or deleted |
-| `done` | `content: string`, `model: string`, `provider: string`, `tokensUsed?: number`, `thinkingContent?: string`, `creationEvents: CreationEvent[]` | Stream complete; carries the full final response |
-| `error` | `message: string` | An unhandled error occurred; the stream will close after this event |
+| `done` | `content: string`, `model: string`, `provider: string`, `tokensUsed?: number`, `thinkingContent?: string`, `creationEvents: CreationEvent[]` | Stream complete; carries the full final response. sy-core adds `conversationId` |
+| `error` | `message: string` | An error occurred; the stream closes after this event. If part of the answer had arrived, sy-core adds it as `content`, with `incomplete: true` |
 
 **Example**
 
@@ -2172,7 +2362,7 @@ curl -N -X POST http://localhost:18789/api/v1/chat/stream \
 
 Submit feedback on an assistant message for adaptive learning.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `chat:write`
 
 **Request Body**
 ```json
@@ -2198,30 +2388,49 @@ Submit feedback on an assistant message for adaptive learning.
 }
 ```
 
+#### POST /api/v1/chat/remember
+
+Store a chat message as an episodic memory.
+
+**Required Permissions**: `chat:write`
+
+**Request Body**
+```json
+{
+  "content": "The release is on Friday",
+  "context": { "conversationId": "0199a1b2-..." }
+}
+```
+
+`context` is optional.
+
+**Response**: `{ "memory": { ... } }`
+
 ---
 
 ### Model Management
 
 #### GET /api/v1/model/info
 
-Get current model configuration and list of all available models. Models are dynamically discovered from each provider's API when the provider's API key is configured. Results are cached for 10 minutes.
+Get current model configuration and list of all available models. Models are dynamically discovered from each provider's API when the provider's API key is configured. The list is kept for one minute on the gateway and for 10 seconds on sy-core.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `model:read`
 
 **Response**
 ```json
 {
   "current": {
     "provider": "anthropic",
-    "model": "claude-sonnet-4-20250514",
+    "model": "claude-sonnet-4-6",
     "maxTokens": 16384,
-    "temperature": 0.7
+    "temperature": 0.7,
+    "localFirst": false
   },
   "available": {
     "anthropic": [
       {
         "provider": "anthropic",
-        "model": "claude-sonnet-4-20250514",
+        "model": "claude-sonnet-4-6",
         "inputPer1M": 3,
         "outputPer1M": 15,
         "cachedInputPer1M": 0.3
@@ -2239,11 +2448,13 @@ Get current model configuration and list of all available models. Models are dyn
 }
 ```
 
+On sy-core `temperature` is `null`, and so is a price that is not known.
+
 #### POST /api/v1/model/switch
 
-Switch the AI model at runtime. The switch is not persisted across restarts.
+Switch the AI model at runtime. On the gateway the switch is not persisted across restarts. sy-core stores it, like `POST /api/v1/model/default`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `model:write`
 
 **Request Body**
 ```json
@@ -2265,7 +2476,7 @@ Switch the AI model at runtime. The switch is not persisted across restarts.
 
 Get the persistent model default (survives restarts). Returns `null` values when no override is set.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `model:read`
 
 **Response** (default set)
 ```json
@@ -2285,9 +2496,9 @@ Get the persistent model default (survives restarts). Returns `null` values when
 
 #### POST /api/v1/model/default
 
-Set a persistent model default. Applies immediately and survives restarts (stored in `system_preferences` table).
+Set a persistent model default. Applies immediately and survives restarts.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `model:write`
 
 **Request Body**
 ```json
@@ -2308,9 +2519,9 @@ Set a persistent model default. Applies immediately and survives restarts (store
 
 #### DELETE /api/v1/model/default
 
-Clear the persistent model default. The model will revert to the config file default on next restart.
+Clear the persistent model default. sy-core goes back to the configured model at once, the gateway on next restart.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `model:write`
 
 **Response** `204 No Content`
 
@@ -2320,61 +2531,93 @@ Clear the persistent model default. The model will revert to the config file def
 
 ### Error Response Format
 
+**sy-core**
 ```json
 {
-  "error": {
-    "code": "TASK_NOT_FOUND",
-    "message": "Task with ID 'task_123' not found",
-    "details": {
-      "task_id": "task_123"
-    },
-    "timestamp": "2026-02-11T00:00:00.000Z",
-    "request_id": "req_123"
-  }
+  "error": "Task not found"
 }
 ```
 
-### Common Error Codes
+A missing or invalid token and a missing permission also have `statusCode`; the latter names the `resource`, the `action` and the `role`:
+```json
+{
+  "error": "Insufficient permissions",
+  "statusCode": 403,
+  "resource": "tasks",
+  "action": "write",
+  "role": "viewer"
+}
+```
 
-| Code | HTTP Status | Description |
-|------|-------------|-------------|
-| `UNAUTHORIZED` | 401 | Invalid or missing authentication |
-| `FORBIDDEN` | 403 | Insufficient permissions |
-| `NOT_FOUND` | 404 | Resource not found |
-| `VALIDATION_ERROR` | 400 | Invalid request parameters |
-| `RATE_LIMITED` | 429 | Too many requests |
-| `INTERNAL_ERROR` | 500 | Server error |
-| `TASK_TIMEOUT` | 408 | Task execution timeout |
-| `SANDBOX_ERROR` | 422 | Sandbox violation |
+**Gateway**: `error` is the name of the status and `message` says what went wrong.
+```json
+{
+  "error": "Not Found",
+  "message": "Task not found",
+  "statusCode": 404
+}
+```
+
+Every response has the header `X-Correlation-ID`: the value the client sent in that header, else a new ID.
+
+### Common Status Codes
+
+| HTTP Status | Description |
+|-------------|-------------|
+| 400 | Invalid request |
+| 401 | Invalid or missing authentication |
+| 402 | Gateway: the licence does not include the feature |
+| 403 | Insufficient permissions, or switched off by the security policy |
+| 404 | Not found |
+| 409 | Conflict with what is stored |
+| 429 | Too many requests |
+| 500 | Server error |
+| 501 | sy-core: not implemented yet. Gateway: a feature that is switched off, on a few routes |
+| 502 | A service that the server called did not answer or refused |
+| 503 | A part of the server is not available, for example the database |
 
 ---
 
 ## Rate Limiting
 
+A request over the limit answers `429` with a `Retry-After` header. Limits count per IP address unless noted.
+
+**sy-core**
+
+| Endpoint | Limit | Window |
+|----------|-------|--------|
+| Login, refresh and the other routes that take or give out credentials, together | 5 requests | 1 minute |
+| `/api/v1/chat*` | 30 requests | 1 minute |
+| Other API calls | 600 requests | 1 minute |
+
+**Gateway**
+
 | Endpoint | Limit | Window |
 |----------|-------|--------|
 | POST /api/v1/auth/login | 5 requests | 15 minutes |
-| Task execution | 50 requests | 5 minutes |
+| POST /api/v1/auth/reset-password | 3 requests | 1 hour |
+| The other routes under `/api/v1/auth/` that take or give out credentials, together with login | 5 requests | 1 minute |
+| POST /api/v1/auth/verify | 600 requests | 1 minute |
+| POST /api/v1/chat and /api/v1/chat/stream, per user | 30 requests | 1 minute |
+| `/api/v1/terminal/*` | 10 requests | 1 minute |
+| POST /api/v1/workflows/:id/run | 10 requests | 1 minute |
 | Other API calls | 100 requests | 1 minute |
 
 ---
 
 ## Pagination
 
-List endpoints support pagination:
+Most list endpoints support pagination:
 
-- `limit`: Maximum number of items to return (default: 50, max: 100)
+- `limit`: Maximum number of items to return (default: 20 unless a route says otherwise, usually max: 100)
 - `offset`: Number of items to skip (default: 0)
 
-Responses include pagination metadata:
+The items are in a field named after them, next to the number of all matches:
 
 ```json
 {
-  "items": [...],
-  "total": 1000,
-  "limit": 50,
-  "offset": 0,
-  "has_more": true
+  "tasks": [...],
+  "total": 1000
 }
 ```
 
@@ -2382,23 +2625,65 @@ Responses include pagination metadata:
 
 ### Integrations
 
+sy-core connects to eight platforms: `github`, `gmail`, `googlecalendar`, `jira`, `linear`, `notion`, `todoist` and `twitter`. It uses an integration when a request or a tool needs it. It keeps no adapter running in the background and receives no messages. The gateway runs an adapter for each integration that is switched on.
+
 #### GET /api/v1/integrations/platforms
 
-List registered platform adapters.
+List the platforms this server can connect to.
 
-**Required Permissions**: `integrations.read`
+**Required Permissions**: `integrations:read`
+
+**Response**
+```json
+{
+  "platforms": ["github", "gmail", "googlecalendar", "jira", "linear", "notion", "todoist", "twitter"]
+}
+```
 
 #### GET /api/v1/integrations
 
-List all configured integrations.
+List all configured integrations. Passwords and tokens in `config` are masked.
 
-**Required Permissions**: `integrations.read`
+**Required Permissions**: `integrations:read`
+
+**Query Parameters**
+- `platform` (optional): Filter by platform
+- `enabled` (optional): `true` or `false`
+
+**Response**
+```json
+{
+  "integrations": [
+    {
+      "id": "0199a1b2-...",
+      "platform": "github",
+      "displayName": "My GitHub",
+      "enabled": true,
+      "status": "connected",
+      "config": { "...": "..." },
+      "messageCount": 0,
+      "createdAt": 1700000000000,
+      "updatedAt": 1700000000000
+    }
+  ],
+  "total": 1,
+  "running": 1
+}
+```
+
+#### GET /api/v1/integrations/{id}
+
+Get one integration.
+
+**Required Permissions**: `integrations:read`
+
+**Response**: `{ "integration": { ... }, "running": true, "healthy": true }`
 
 #### POST /api/v1/integrations
 
-Create a new integration.
+Create a new integration. The answer is `201` with `{ "integration": { ... } }`. The gateway needs a licence with the feature `custom_integrations`, if licence checks are switched on.
 
-**Required Permissions**: `integrations.write`
+**Required Permissions**: `integrations:write`
 
 **Request Body**
 ```json
@@ -2410,7 +2695,7 @@ Create a new integration.
 }
 ```
 
-**Email (SMTP) example** — IMAP receive + SMTP send via ProtonMail Bridge (or any IMAP/SMTP server):
+**Email example** (gateway) — receive with IMAP and send with SMTP, here through ProtonMail Bridge:
 
 ```bash
 curl -X POST http://localhost:18789/api/v1/integrations \
@@ -2423,16 +2708,16 @@ curl -X POST http://localhost:18789/api/v1/integrations \
     "config": {
       "imapHost": "127.0.0.1",
       "imapPort": 1143,
-      "imapSecure": false,
       "smtpHost": "127.0.0.1",
       "smtpPort": 1025,
-      "smtpSecure": false,
+      "tls": false,
+      "rejectUnauthorized": false,
       "username": "user@protonmail.com",
       "password": "bridge-app-password",
       "fromAddress": "user@protonmail.com",
-      "checkIntervalMs": 60000,
-      "maxEmailsPerCheck": 10,
-      "markAsRead": true
+      "enableRead": true,
+      "enableSend": true,
+      "pollIntervalMs": 60000
     }
   }'
 ```
@@ -2441,24 +2726,44 @@ Config fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `imapHost` | string | IMAP server hostname |
-| `imapPort` | number | IMAP server port (993 for SSL, 143 for STARTTLS) |
-| `imapSecure` | boolean | Use TLS for IMAP connection |
-| `smtpHost` | string | SMTP server hostname |
-| `smtpPort` | number | SMTP server port (465 for SSL, 587 for STARTTLS) |
-| `smtpSecure` | boolean | Use TLS for SMTP connection |
-| `username` | string | Email account username |
-| `password` | string | Email account password or app-specific password |
-| `fromAddress` | string | From address used when sending replies |
-| `checkIntervalMs` | number | How often to poll for new mail (milliseconds) |
-| `maxEmailsPerCheck` | number | Maximum emails fetched per poll cycle |
-| `markAsRead` | boolean | Mark fetched emails as read in the mailbox |
+| `imapHost` | string | IMAP server hostname (required) |
+| `imapPort` | number | IMAP server port (default: 993, or 143 with `tls: false`) |
+| `smtpHost` | string | SMTP server hostname (required) |
+| `smtpPort` | number | SMTP server port (default: 465, or 587 with `tls: false`) |
+| `tls` | boolean | Connect with TLS from the start (default: `true`) |
+| `rejectUnauthorized` | boolean | Refuse a certificate that cannot be verified (default: `true`) |
+| `username` | string | Email account username (required) |
+| `password` | string | Email account password or app-specific password (required) |
+| `fromAddress` | string | From address used when sending (default: `username`) |
+| `enableRead` | boolean | Receive mail; nothing is fetched unless this is `true` |
+| `enableSend` | boolean | Send mail; nothing is sent unless this is `true` |
+| `mailbox` | string | Mailbox to read (default: `INBOX`) |
+| `pollIntervalMs` | number | How often to poll for new mail in milliseconds (default: 30000) |
+
+
+#### PUT /api/v1/integrations/{id}
+
+Change an integration. All fields of `POST` are optional.
+
+**Required Permissions**: `integrations:write`
+
+sy-core keeps a stored password or token when the masked value is sent back. When `instanceUrl` changes, the credentials must be sent again.
+
+**Response**: `{ "integration": { ... } }`
+
+#### DELETE /api/v1/integrations/{id}
+
+Delete an integration.
+
+**Required Permissions**: `integrations:write`
+
+**Response** `204 No Content`
 
 #### POST /api/v1/integrations/{id}/test
 
 Test an integration's connection credentials without starting/stopping.
 
-**Required Permissions**: `integrations.write`
+**Required Permissions**: `integrations:write`
 
 **Response**:
 ```json
@@ -2468,25 +2773,29 @@ Test an integration's connection credentials without starting/stopping.
 }
 ```
 
-Returns `{ ok: false, message: "..." }` on failure. If the adapter does not implement `testConnection()`, returns a message indicating the adapter is running and whether it is healthy.
+Returns `{ ok: false, message: "..." }` on failure. The gateway answers `400` if the integration is not running, and only says whether the adapter is healthy if it has no test of its own. sy-core answers `501` for a platform it cannot connect to.
 
 #### POST /api/v1/integrations/{id}/start
 
-Start an integration.
+Start an integration. sy-core checks the credentials and switches the integration on; it answers `400` if the platform refuses them and `501` for a platform it cannot connect to.
 
-**Required Permissions**: `integrations.write`
+**Required Permissions**: `integrations:write`
+
+**Response**: `{ "message": "..." }`
 
 #### POST /api/v1/integrations/{id}/stop
 
 Stop an integration.
 
-**Required Permissions**: `integrations.write`
+**Required Permissions**: `integrations:write`
+
+**Response**: `{ "message": "Integration stopped" }`
 
 #### POST /api/v1/integrations/{id}/reload
 
-Reload an integration at runtime without restarting the server. Stops the adapter (if running), fetches the latest config from the database, and starts a fresh adapter instance. Use this after updating credentials via `PUT /api/v1/integrations/:id` to apply changes immediately.
+Reload an integration at runtime without restarting the server. Stops the adapter (if running), fetches the latest config from the database, and starts a fresh adapter instance. Use this after updating credentials via `PUT /api/v1/integrations/{id}` to apply changes immediately. Gateway only; sy-core reads the stored credentials for every request.
 
-**Required Permissions**: `integrations.write`
+**Required Permissions**: `integrations:write`
 
 **Response**
 ```json
@@ -2495,9 +2804,9 @@ Reload an integration at runtime without restarting the server. Stops the adapte
 
 #### GET /api/v1/integrations/plugins
 
-List all external integration plugins loaded from `INTEGRATION_PLUGIN_DIR`.
+List all external integration plugins loaded from `INTEGRATION_PLUGIN_DIR`. sy-core loads no plugins.
 
-**Required Permissions**: `integrations.read`
+**Required Permissions**: `integrations:read`
 
 **Response**
 ```json
@@ -2515,9 +2824,9 @@ List all external integration plugins loaded from `INTEGRATION_PLUGIN_DIR`.
 
 #### POST /api/v1/integrations/plugins/load
 
-Load an external integration plugin at runtime from an absolute file path. The plugin is registered immediately as a new platform factory.
+Load an external integration plugin at runtime from an absolute file path. The plugin is registered immediately as a new platform factory. Gateway only.
 
-**Required Permissions**: `integrations.write` (admin-only recommended)
+**Required Permissions**: `integrations:write`
 
 **Request Body**
 ```json
@@ -2537,43 +2846,92 @@ Load an external integration plugin at runtime from an absolute file path. The p
 
 #### GET /api/v1/integrations/{id}/messages
 
-List messages for an integration.
+List messages for an integration. Gateway only.
 
-**Required Permissions**: `integrations.read`
+**Required Permissions**: `integrations:read`
+
+**Query Parameters**
+- `limit` (optional): Number of results (default: 50, max: 100)
+- `offset` (optional): Pagination offset
+
+**Response**: `{ "messages": [ ... ] }`
 
 #### POST /api/v1/integrations/{id}/messages
 
 Send a message via an integration.
 
-**Required Permissions**: `integrations.write`
+**Required Permissions**: `integrations:write`
+
+**Request Body**
+```json
+{
+  "chatId": "channel-1",
+  "text": "Build passed"
+}
+```
+
+**Response** (201): `{ "platformMessageId": "..." }`
+
+#### POST /api/v1/integrations/message
+
+Send a message to a platform without naming the integration. sy-core only.
+
+**Required Permissions**: `integrations:write`
+
+**Request Body**
+```json
+{
+  "platform": "github",
+  "channelId": "owner/repo/issues/12",
+  "content": "Build passed"
+}
+```
+
+**Response** (201)
+```json
+{
+  "status": "sent",
+  "platform": "github",
+  "channelId": "owner/repo/issues/12",
+  "integrationId": "0199a1b2-...",
+  "platformMessageId": "..."
+}
+```
 
 ---
 
 ### Webhooks
 
+Gateway only: sy-core receives no webhooks. These routes need no token: the signature or secret of the webhook is the proof. They answer:
+
+- `503` if the integration has no `webhookSecret` (`secret` for `custom`), or is not running
+- `401` if the signature or secret is missing or wrong. A signature is checked against the bytes of the body as they were sent
+- `404` if there is no such integration of this platform
+- `413` if the body has more than 1 MB
+- `{ "received": true, "duplicate": true }` if the same delivery was processed before
+
 #### POST /api/v1/webhooks/github/{id}
 
-Receive GitHub webhook events. Verifies HMAC-SHA256 signature against the integration's webhook secret.
-
-**Authentication**: None (verified via webhook signature)
+Receive GitHub webhook events and pass them on to the running integration.
 
 **Headers**
 - `X-Hub-Signature-256`: HMAC-SHA256 signature
-- `X-GitHub-Event`: Event type (push, pull_request, issues, issue_comment)
+- `X-GitHub-Event`: Event type
+
+GitLab, Jira and Azure DevOps have routes of the same kind: `/api/v1/webhooks/gitlab/{id}` (headers `X-Gitlab-Token` and `X-Gitlab-Event`), `/api/v1/webhooks/jira/{id}` and `/api/v1/webhooks/azure/{id}` (header `X-Webhook-Secret`).
 
 #### POST /api/v1/webhooks/custom/{id}
 
-Receive generic webhook events. Optionally verifies HMAC-SHA256 signature if a `secret` is configured on the integration.
-
-**Authentication**: None (verified via webhook signature if secret configured)
+Receive generic webhook events. The integration (platform `webhook`) must be running.
 
 **Headers**
-- `X-Webhook-Signature` (optional): `sha256=<hex digest>` HMAC-SHA256 signature
+- `X-Webhook-Signature`: `sha256=<hex digest>`, the HMAC-SHA256 of the body with the `secret` of the integration
 - `X-Webhook-Event` (optional): Event type string — used to filter transform rules with a `matchEvent` field
 
 **Request Body** (JSON)
 ```json
 {
+  "id": "build-42",
   "senderId": "external-system",
   "senderName": "CI Pipeline",
   "chatId": "channel-1",
@@ -2582,22 +2940,26 @@ Receive generic webhook events. Optionally verifies HMAC-SHA256 signature if a `
 }
 ```
 
+`id` is optional. A message without one is processed each time it is sent.
+
 If webhook transform rules exist for this integration, fields in the body may be overridden
 by the rule's JSONPath extractions before the payload is normalised.
+
+**Response**: `{ "received": true }`
 
 ---
 
 ### Webhook Transform Rules
 
-Webhook transform rules let you reshape inbound webhook payloads from any provider (GitHub, Stripe,
-PagerDuty, etc.) into `UnifiedMessage` fields without writing custom adapters. Rules are applied
-in `priority` order (lowest number first) before `adapter.handleInbound()` is called.
+Webhook transform rules reshape the payloads that `POST /api/v1/webhooks/custom/{id}` receives into
+message fields, without writing a custom adapter. Rules are applied in `priority` order (lowest
+number first). sy-core stores the rules but does not use them, because it receives no webhooks.
 
 #### GET /api/v1/webhook-transforms
 
 List all webhook transform rules.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:read`
 
 **Query Parameters**
 | Parameter | Type | Description |
@@ -2633,7 +2995,7 @@ List all webhook transform rules.
 
 Get a single webhook transform rule.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:read`
 
 **Response**
 ```json
@@ -2646,7 +3008,7 @@ Get a single webhook transform rule.
 
 Create a new webhook transform rule.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:write`
 
 **Request Body**
 ```json
@@ -2694,9 +3056,9 @@ Create a new webhook transform rule.
 
 Update a webhook transform rule (partial update).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:write`
 
-**Request Body** — any subset of POST fields
+**Request Body** — any subset of the POST fields, without `integrationId`
 
 **Response**
 ```json
@@ -2709,7 +3071,7 @@ Update a webhook transform rule (partial update).
 
 Delete a webhook transform rule.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:write`
 
 **Response** `204 No Content`
 
@@ -2719,7 +3081,8 @@ Delete a webhook transform rule.
 
 Outbound webhooks let external systems subscribe to SecureYeoman integration events. When a
 subscribed event occurs (e.g. a message is received, an integration starts), SecureYeoman POSTs
-a JSON payload to every enabled matching URL.
+a JSON payload to every enabled matching URL, and tries again up to three times. sy-core stores the
+subscriptions but does not deliver them; `POST /api/v1/outbound-webhooks/{id}/test` answers `501`.
 
 **Payload shape:**
 ```json
@@ -2756,12 +3119,14 @@ a JSON payload to every enabled matching URL.
 
 List outbound webhook subscriptions.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:read`
 
 **Query Parameters**
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `enabled` | boolean | Filter by enabled state |
+
+No answer has the `secret`; `hasSecret` says whether there is one.
 
 **Response**
 ```json
@@ -2771,7 +3136,7 @@ List outbound webhook subscriptions.
       "id": "01234abc...",
       "name": "Notify n8n",
       "url": "https://n8n.example.com/webhook/abc",
-      "secret": null,
+      "hasSecret": false,
       "events": ["message.inbound", "integration.error"],
       "enabled": true,
       "lastFiredAt": 1700000000000,
@@ -2789,7 +3154,7 @@ List outbound webhook subscriptions.
 
 Get a single outbound webhook subscription.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:read`
 
 **Response**
 ```json
@@ -2800,7 +3165,7 @@ Get a single outbound webhook subscription.
 
 Create a new outbound webhook subscription.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:write`
 
 **Request Body**
 ```json
@@ -2816,7 +3181,7 @@ Create a new outbound webhook subscription.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | Yes | Human-readable name |
-| `url` | string | Yes | Target callback URL |
+| `url` | string | Yes | Target callback URL. It must be a public address |
 | `secret` | string\|null | No | HMAC-SHA256 signing secret |
 | `events` | string[] | No | Event types to subscribe to (default: `[]`) |
 | `enabled` | boolean | No | Whether subscription is active (default: `true`) |
@@ -2830,7 +3195,7 @@ Create a new outbound webhook subscription.
 
 Update an outbound webhook subscription (partial update).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:write`
 
 **Response**
 ```json
@@ -2841,7 +3206,7 @@ Update an outbound webhook subscription (partial update).
 
 Delete an outbound webhook subscription.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `integrations:write`
 
 **Response** `204 No Content`
 
@@ -2851,9 +3216,11 @@ Delete an outbound webhook subscription.
 
 #### GET /api/v1/mcp/servers
 
-List configured MCP servers.
+List configured MCP servers. An entry's `env` has the names of its variables;
+each value is `[REDACTED]`. The same goes for every other response with a server
+in it.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
 **Response**
 ```json
@@ -2861,7 +3228,7 @@ List configured MCP servers.
   "servers": [
     {
       "id": "01234abc...",
-      "name": "SecureYeoman Internal MCP",
+      "name": "YEOMAN MCP",
       "description": "Built-in MCP server",
       "transport": "streamable-http",
       "url": "http://127.0.0.1:3001",
@@ -2876,9 +3243,9 @@ List configured MCP servers.
 
 #### POST /api/v1/mcp/servers
 
-Add a new MCP server. Optionally include a tool manifest to register tools without protocol discovery.
+Add an MCP server, or update the one that has this name already (the answer is then `200` instead of `201`). Optionally include a tool manifest to register tools without protocol discovery. sy-core does not ask a server for its tools: it only knows the ones in `tools`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
 **Request Body**
 ```json
@@ -2904,7 +3271,7 @@ Add a new MCP server. Optionally include a tool manifest to register tools witho
 | `command` | string | No | Command for stdio transport |
 | `args` | string[] | No | Arguments for stdio command |
 | `url` | string | No | URL for SSE / streamable-http transport |
-| `env` | object | No | Environment variables |
+| `env` | object | No | Environment variables. Stored when the server is new; posting the name of an existing server leaves its values as they are. Answers name them but hold no value: `[REDACTED]` on sy-core, an empty string on the gateway |
 | `enabled` | boolean | No | Whether server is enabled (default: true) |
 | `tools` | array | No | Pre-register tool manifest (skips protocol discovery) |
 
@@ -2915,11 +3282,14 @@ Add a new MCP server. Optionally include a tool manifest to register tools witho
 }
 ```
 
+`400` for a new server with an `env` value of `[REDACTED]`. `403` for the name
+`YEOMAN MCP`, which only the bundled MCP service or an administrator can register.
+
 #### PATCH /api/v1/mcp/servers/{id}
 
-Toggle an MCP server enabled/disabled. When disabling, discovered tools are cleared.
+Toggle an MCP server enabled/disabled. The tools of a disabled server are not listed and cannot be called.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
 **Request Body**
 ```json
@@ -2931,23 +3301,24 @@ Toggle an MCP server enabled/disabled. When disabling, discovered tools are clea
 **Response**
 ```json
 {
-  "server": { "id": "...", "name": "...", "enabled": false, "..." : "..." }
+  "server": { "id": "...", "name": "...", "enabled": false, "..." : "..." },
+  "tools": []
 }
 ```
 
 #### DELETE /api/v1/mcp/servers/{id}
 
-Remove an MCP server and clear its discovered tools.
+Remove an MCP server and its tools.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
 **Response** `204 No Content`
 
 #### GET /api/v1/mcp/tools
 
-List all discovered tools from connected MCP servers.
+List the tools of the enabled MCP servers. Tools of the built-in server that are switched off in the feature toggles or by the security policy are left out.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
 **Response**
 ```json
@@ -2958,7 +3329,7 @@ List all discovered tools from connected MCP servers.
       "description": "Search the SecureYeoman knowledge base",
       "inputSchema": {},
       "serverId": "abc123",
-      "serverName": "SecureYeoman Internal MCP"
+      "serverName": "YEOMAN MCP"
     }
   ],
   "total": 34
@@ -2967,9 +3338,9 @@ List all discovered tools from connected MCP servers.
 
 #### POST /api/v1/mcp/tools/call
 
-Call a tool on an MCP server.
+Call a tool on an MCP server. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:execute`
 
 **Request Body**
 ```json
@@ -2989,14 +3360,15 @@ Call a tool on an MCP server.
 
 #### GET /api/v1/mcp/resources
 
-List exposed resources from MCP servers.
+List exposed resources from MCP servers. On sy-core the list is always empty.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
 **Response**
 ```json
 {
-  "resources": []
+  "resources": [],
+  "total": 0
 }
 ```
 
@@ -3004,9 +3376,9 @@ List exposed resources from MCP servers.
 
 Get MCP feature toggles (persisted in database).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
-**Response**
+**Response** (shortened; there is a flag for each group of tools)
 ```json
 {
   "exposeGit": false,
@@ -3022,7 +3394,7 @@ Get MCP feature toggles (persisted in database).
 
 Update MCP feature toggles.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
 **Request Body**
 ```json
@@ -3039,9 +3411,9 @@ All fields are optional. Only provided fields are updated.
 
 #### GET /api/v1/mcp/health
 
-Get health status of all external MCP servers.
+Get what the last check of each MCP server found. sy-core has an entry for every server, with the status `unknown` until it was checked. It checks only when asked to.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
 **Response**
 ```json
@@ -3073,17 +3445,17 @@ Get health status of all external MCP servers.
 
 Get health status of a specific server.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
-**Response**: Same shape as a single health entry above.
+**Response**: Same shape as a single health entry above. On the gateway `404` if the server was not checked yet; on sy-core its status is then `unknown`.
 
 #### POST /api/v1/mcp/servers/{id}/health/check
 
 Trigger an immediate health check for a specific server.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
-**Response**: Returns the updated health entry.
+**Response**: Returns the updated health entry. sy-core waits up to 10 seconds for the server. One that cannot be asked, because it runs as a command or its URL is not a public http(s) address, stays `unknown`, and `lastError` gives the reason. The bundled MCP service is asked wherever it runs. After five failures in a row, `degraded` becomes `unhealthy`.
 
 ### MCP Credential Management
 
@@ -3093,7 +3465,7 @@ Credentials are encrypted at rest using AES-256-GCM. Values are never returned v
 
 List credential keys stored for a server (never returns values).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:read`
 
 **Response**
 ```json
@@ -3104,9 +3476,9 @@ List credential keys stored for a server (never returns values).
 
 #### PUT /api/v1/mcp/servers/{id}/credentials/{key}
 
-Store or update an encrypted credential for a server.
+Store or update an encrypted credential for a server. sy-core does not use the credentials yet, because it does not run MCP tools.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
 **Request Body**
 ```json
@@ -3126,7 +3498,7 @@ Store or update an encrypted credential for a server.
 
 Delete a credential.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `mcp:write`
 
 **Response** `204 No Content`
 
@@ -3138,7 +3510,7 @@ Delete a credential.
 
 List all agent profiles (built-in and custom).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
 
 **Response**
 ```json
@@ -3146,6 +3518,7 @@ List all agent profiles (built-in and custom).
   "profiles": [
     {
       "id": "builtin-researcher",
+      "type": "llm",
       "name": "researcher",
       "description": "Information gathering and analysis specialist",
       "maxTokenBudget": 50000,
@@ -3157,17 +3530,21 @@ List all agent profiles (built-in and custom).
 }
 ```
 
+The gateway adds `total` and accepts `limit` and `offset`.
+
 #### GET /api/v1/agents/profiles/{id}
 
 Get a specific agent profile.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
+
+**Response**: The profile, in the shape of an entry of the list.
 
 #### POST /api/v1/agents/profiles
 
 Create a custom agent profile.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:write`
 
 **Request Body**
 ```json
@@ -3181,25 +3558,31 @@ Create a custom agent profile.
 }
 ```
 
+`type` can be `llm` (default), `binary` or `mcp-bridge`. `maxTokenBudget` is 1 to 500000 (default: 50000).
+
+**Response** (201): `{ "profile": { ... } }`
+
 #### PUT /api/v1/agents/profiles/{id}
 
-Update a custom agent profile. Refuses built-in profiles.
+Update a custom agent profile. sy-core refuses built-in profiles (`404`).
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:write`
+
+**Response**: `{ "profile": { ... } }`
 
 #### DELETE /api/v1/agents/profiles/{id}
 
-Delete a custom agent profile. Refuses built-in profiles.
+Delete a custom agent profile. Refuses built-in profiles (`404` on sy-core, `403` on the gateway); sy-core also refuses, with `409`, those with delegations on record.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:write`
 
 **Response** `204 No Content`
 
 #### POST /api/v1/agents/delegate
 
-Start a sub-agent delegation.
+Run a task with an agent profile and wait for the result. A failed or timed-out run is also answered with `201`; see `status` and `error`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:write`
 
 **Request Body**
 ```json
@@ -3217,32 +3600,36 @@ Start a sub-agent delegation.
 | `profile` | string | Yes | Profile ID or name |
 | `task` | string | Yes | Natural language task description |
 | `context` | string | No | Additional context from parent |
-| `maxTokenBudget` | number | No | Override default token budget |
-| `timeout` | number | No | Timeout in ms (default: 300000) |
+| `maxTokenBudget` | number | No | Token budget; the budget of the profile is the upper limit. The gateway uses at least 20000 |
+| `maxDepth` | number | No | How deep sub-agents may delegate again, 1-10 (default: 3) |
+| `timeout` | number | No | Timeout in ms (default: 300000, max: 600000) |
 
-**Response**
+**Response** (201)
 ```json
 {
   "delegationId": "01234abc...",
   "profile": "researcher",
   "status": "completed",
   "result": "TypeScript 5.x introduces...",
-  "tokenUsage": { "prompt": 1200, "completion": 800 },
+  "error": null,
+  "tokenUsage": { "prompt": 1200, "completion": 800, "total": 2000 },
   "durationMs": 5400,
   "subDelegations": []
 }
 ```
 
+sy-core answers `403` when the security policy does not allow sub-agents, `404` for an unknown profile and `429` when five delegations run already. The gateway answers `400` in these cases.
+
 #### GET /api/v1/agents/delegations
 
 List delegations with filtering and pagination.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
 
 **Query Parameters**
 - `status` (optional): Filter by status (`pending`, `running`, `completed`, `failed`, `cancelled`, `timeout`)
-- `profile` (optional): Filter by profile ID
-- `limit` (optional): Number of results (default: 50)
+- `profileId` (optional): Filter by profile ID
+- `limit` (optional): Number of results (default: 20, max: 100)
 - `offset` (optional): Pagination offset
 
 **Response**
@@ -3257,13 +3644,15 @@ List delegations with filtering and pagination.
 
 List currently active (running) delegations.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
+
+**Response**: `{ "delegations": [ ... ], "total": 1 }`
 
 #### GET /api/v1/agents/delegations/{id}
 
 Get delegation detail including full delegation tree.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
 
 **Response**
 ```json
@@ -3280,20 +3669,15 @@ Get delegation detail including full delegation tree.
 
 Cancel an active delegation.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:write`
 
-**Response**
-```json
-{
-  "message": "Delegation cancelled"
-}
-```
+**Response**: `204 No Content` on sy-core, `{ "success": true }` on the gateway. sy-core answers `404` if the delegation is not running.
 
 #### GET /api/v1/agents/delegations/{id}/messages
 
-Get the sealed conversation messages for a completed delegation.
+Get the conversation of a delegation.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
 
 **Response**
 ```json
@@ -3310,7 +3694,7 @@ Get the sealed conversation messages for a completed delegation.
 
 Get current delegation configuration.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:read`
 
 **Response**
 ```json
@@ -3322,71 +3706,99 @@ Get current delegation configuration.
     "maxConcurrent": 5,
     "tokenBudget": { "default": 50000, "max": 200000 },
     "context": { "sealOnComplete": true, "brainWriteScope": "delegated" }
-  }
+  },
+  "allowedBySecurityPolicy": true
 }
+```
+
+`enabled` is the stored choice; whether agents may run at all is decided by `allowSubAgents` in the security policy, which `allowedBySecurityPolicy` reports. On sy-core `context` is missing and the highest token budget is 500000.
+
+#### PATCH /api/v1/agents/config
+
+Set `enabled`. Answers like `GET /api/v1/agents/config`.
+
+**Required Permissions**: `agents:write`
+
+**Request Body**
+```json
+{ "enabled": true }
 ```
 
 ---
 
 ### Extensions
 
+On the gateway these routes exist only when `extensions.enabled` is set in the configuration (default: off). sy-core stores extensions, hooks and webhooks, but does not run or call them.
+
 #### GET /api/v1/extensions
 
-List all loaded extensions.
+List all registered extensions.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `extensions:read`
 
-**Response**
+**Response** (the gateway leaves out `enabled` and `createdAt`)
 ```json
 {
   "extensions": [
     {
+      "id": "0199a1b2-...",
       "name": "custom-logger",
       "version": "1.0.0",
-      "source": "user",
-      "hooks": ["before_llm_call", "after_llm_call"],
-      "loadedAt": "2026-02-16T00:00:00.000Z"
+      "hooks": [{ "point": "ai:before-request", "semantics": "observe", "priority": 100 }],
+      "enabled": true,
+      "createdAt": 1700000000000
     }
   ]
 }
 ```
 
-#### POST /api/v1/extensions/reload
+#### POST /api/v1/extensions
 
-Reload all extensions from filesystem directories.
+Register an extension.
 
-**Required Permissions**: `admin`
+**Required Permissions**: `extensions:write`
 
-**Response**
+**Request Body**
 ```json
 {
-  "loaded": 5,
-  "errors": []
+  "name": "custom-logger",
+  "version": "1.0.0",
+  "hooks": [{ "point": "ai:before-request", "semantics": "observe", "priority": 100 }]
 }
 ```
 
-#### DELETE /api/v1/extensions/{name}
+`semantics` is `observe`, `transform` or `veto`. `id` and `priority` are optional.
 
-Unload a specific extension by name.
+**Response** (201): `{ "extension": { ... } }`
 
-**Required Permissions**: `admin`
+#### DELETE /api/v1/extensions/{id}
+
+Remove an extension.
+
+**Required Permissions**: `extensions:write`
 
 **Response** `204 No Content`
 
 #### GET /api/v1/extensions/hooks
 
-List all available hook points and their registered handlers.
+List the registered hooks.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `extensions:read`
+
+**Query Parameters**
+- `extensionId` (optional): Filter by extension
+- `hookPoint` (optional): Filter by hook point
 
 **Response**
 ```json
 {
   "hooks": [
     {
-      "name": "before_llm_call",
-      "type": "transform",
-      "handlers": ["custom-logger", "cost-tracker"]
+      "id": "0199a1b2-...",
+      "hookPoint": "ai:before-request",
+      "extensionId": "0199a1b3-...",
+      "priority": 100,
+      "semantics": "observe"
     }
   ]
 }
@@ -3394,18 +3806,21 @@ List all available hook points and their registered handlers.
 
 #### GET /api/v1/extensions/webhooks
 
-List all registered webhooks.
+List all registered webhooks. No answer has the `secret`; `hasSecret` says whether there is one.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `extensions:read`
 
-**Response**
+**Response** (sy-core)
 ```json
 {
   "webhooks": [
     {
-      "hook": "auth_failure",
-      "url": "https://siem.internal/api/events",
-      "createdAt": "2026-02-16T00:00:00.000Z"
+      "id": "0199a1b2-...",
+      "hookPoints": ["security:auth-failure"],
+      "url": "https://siem.example.com/api/events",
+      "hasSecret": true,
+      "enabled": true,
+      "createdAt": 1700000000000
     }
   ]
 }
@@ -3413,52 +3828,51 @@ List all registered webhooks.
 
 #### POST /api/v1/extensions/webhooks
 
-Register a new webhook for a hook point.
+Register a webhook for one or more hook points.
 
-**Required Permissions**: `admin`
+**Required Permissions**: `extensions:write`
 
 **Request Body**
 ```json
 {
-  "hook": "auth_failure",
-  "url": "https://siem.internal/api/events",
+  "hookPoints": ["security:auth-failure"],
+  "url": "https://siem.example.com/api/events",
   "secret": "optional-hmac-secret",
-  "timeout": 5000
+  "enabled": true
 }
 ```
 
-#### DELETE /api/v1/extensions/webhooks
+**Response** (201): `{ "webhook": { ... } }`
 
-Remove a webhook registration.
+#### PUT /api/v1/extensions/webhooks/{id}
 
-**Required Permissions**: `admin`
+Change a webhook. All fields of `POST` are optional.
 
-**Request Body**
-```json
-{
-  "hook": "auth_failure",
-  "url": "https://siem.internal/api/events"
-}
-```
+**Required Permissions**: `extensions:write`
+
+**Response**: `{ "webhook": { ... } }`
+
+#### DELETE /api/v1/extensions/webhooks/{id}
+
+Remove a webhook.
+
+**Required Permissions**: `extensions:write`
 
 **Response** `204 No Content`
 
 #### POST /api/v1/extensions/discover
 
-Discover extensions from the filesystem without loading them.
+Look for extensions in a directory without registering them. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: `admin`
+**Required Permissions**: `extensions:read`
+
+**Request Body**: `{ "directory": "/path/to/extensions" }`. Without `directory`, the configured one is searched.
 
 **Response**
 ```json
 {
-  "discovered": [
-    {
-      "name": "new-extension",
-      "path": "~/.secureyeoman/extensions/_50_new_extension.ts",
-      "source": "user"
-    }
-  ]
+  "manifests": [{ "id": "new-extension", "name": "new-extension", "version": "1.0.0", "hooks": [] }],
+  "count": 1
 }
 ```
 
@@ -3466,11 +3880,13 @@ Discover extensions from the filesystem without loading them.
 
 ### Execution
 
+On the gateway these routes exist only when `execution.enabled` is set in the configuration (default: off). sy-core cannot run code: it only shows and ends stored sessions, shows the history and decides pending approvals.
+
 #### POST /api/v1/execution/run
 
-Execute code in a sandboxed runtime.
+Run code as a child process with the rights of the gateway; it is not sandboxed. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `execution:execute`
 
 **Request Body**
 ```json
@@ -3483,68 +3899,80 @@ Execute code in a sandboxed runtime.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `runtime` | enum | Yes | `python`, `nodejs`, `shell` |
+| `runtime` | enum | Yes | `node`, `python`, `shell`; it must be in `execution.allowedRuntimes` of the configuration (default: only `node`) |
 | `code` | string | Yes | Code to execute |
 | `sessionId` | string | No | Reuse an existing session |
+| `timeout` | number | No | Timeout in ms, 100 to 300000 |
 
 **Response** `202 Accepted`
 ```json
 {
-  "sessionId": "session_abc123",
+  "id": "0199a1b2-...",
+  "sessionId": "0199a1b3-...",
   "stdout": "Hello, world!\n",
   "stderr": "",
   "exitCode": 0,
-  "timedOut": false,
   "truncated": false,
   "duration": 120
 }
 ```
 
+If the code needs an approval first, the answer is also `202`:
+```json
+{
+  "error": "...",
+  "approvalId": "0199a1b2-...",
+  "status": "pending_approval"
+}
+```
+
+After it was [approved](#post-apiv1executionapproveid), send the same request again as the same user.
+
 #### GET /api/v1/execution/sessions
 
-List active execution sessions.
+List execution sessions.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `execution:read`
 
 **Query Parameters**
-- `conversationId` (optional): Filter by conversation
+- `limit` (optional): Number of results (default: 20, max: 100)
+- `offset` (optional): Pagination offset
 
 **Response**
 ```json
 {
   "sessions": [
     {
-      "id": "session_abc123",
-      "conversationId": "conv_123",
+      "id": "0199a1b2-...",
       "runtime": "python",
-      "state": "idle",
-      "createdAt": "2026-02-16T00:00:00.000Z",
-      "lastUsedAt": "2026-02-16T00:01:00.000Z",
-      "executionCount": 5,
-      "trusted": false
+      "status": "active",
+      "createdAt": 1700000000000,
+      "lastActivity": 1700000060000
     }
-  ]
+  ],
+  "total": 1
 }
 ```
 
+`status` is `active`, `expired` or `terminated`.
+
 #### DELETE /api/v1/execution/sessions/{sessionId}
 
-Kill an active execution session.
+End an active execution session.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `execution:write`
 
 **Response** `204 No Content`
 
 #### GET /api/v1/execution/history
 
-Get code execution history from the audit trail.
+Get the code execution history.
 
-**Required Permissions**: `audit.read`
+**Required Permissions**: `execution:read`
 
 **Query Parameters**
 - `sessionId` (optional): Filter by session
-- `runtime` (optional): Filter by runtime
-- `limit` (optional): Number of results (default: 50)
+- `limit` (optional): Number of results (default: 20, max: 100)
 - `offset` (optional): Pagination offset
 
 **Response**
@@ -3552,49 +3980,53 @@ Get code execution history from the audit trail.
 {
   "executions": [
     {
-      "sessionId": "session_abc123",
-      "runtime": "python",
-      "inputCode": "print('hello')",
-      "outputSummary": "hello",
+      "id": "0199a1b2-...",
+      "sessionId": "0199a1b3-...",
       "exitCode": 0,
+      "stdout": "hello\n",
+      "stderr": "",
       "duration": 120,
-      "approved": true,
-      "approvedBy": "admin",
-      "timestamp": "2026-02-16T00:00:00.000Z"
+      "truncated": false,
+      "createdAt": 1700000000000
     }
   ],
   "total": 100
 }
 ```
 
-#### POST /api/v1/execution/approve/{requestId}
+#### POST /api/v1/execution/approve/{id}
 
-Approve or deny a pending code execution request (when autoApprove is disabled).
+Approve a pending code execution request. `{id}` is the `approvalId` from `POST /api/v1/execution/run`. Which requests need an approval is set by `execution.approvalPolicy` (`none`, `first-time` or `always`; default: `first-time`). On the gateway an approval is good for one run, with `always` of exactly this code, and is void 24 hours after it was asked for.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `execution:write`
 
-**Request Body**
-```json
-{
-  "action": "approve",
-  "trustSession": false
-}
-```
+**Response**: `{ "approval": { ... } }`. `404` if nothing is pending under this ID.
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `action` | enum | Yes | `approve` or `deny` |
-| `trustSession` | boolean | No | Auto-approve subsequent executions in this session |
+#### DELETE /api/v1/execution/approve/{id}
+
+Reject a pending code execution request.
+
+**Required Permissions**: `execution:write`
+
+**Response**: `{ "approval": { ... } }` on sy-core, `204 No Content` on the gateway.
 
 ---
 
 ### A2A Protocol
 
+On the gateway these routes exist only when `a2a.enabled` is set in the configuration (default: off). sy-core manages peers, but it cannot find them on the network or delegate tasks to them.
+
 #### GET /api/v1/a2a/peers
 
 List known A2A peers.
 
-**Required Permissions**: `comms.read`
+**Required Permissions**: `agents:read`
+
+**Query Parameters**
+- `status` (optional): Filter by status
+- `trustLevel` (optional): `untrusted`, `verified` or `trusted`
+- `limit` (optional): Number of results (default: 20)
+- `offset` (optional): Pagination offset
 
 **Response**
 ```json
@@ -3603,128 +4035,122 @@ List known A2A peers.
     {
       "id": "agent_xyz",
       "name": "JARVIS",
-      "endpoint": "http://other-host:18789",
+      "url": "https://agent.example.com",
+      "publicKey": "base64...",
       "trustLevel": "verified",
-      "profiles": ["researcher", "coder"],
-      "capacity": { "activeDelegations": 2, "maxConcurrent": 5 },
-      "lastSeen": "2026-02-16T00:00:00.000Z"
+      "status": "online",
+      "lastSeen": 1700000000000,
+      "capabilities": [{ "name": "chat", "description": "...", "version": "1.0.0" }]
     }
-  ]
+  ],
+  "total": 1
 }
 ```
 
 #### POST /api/v1/a2a/peers
 
-Register a new A2A peer.
+Register a new A2A peer. The server asks `<url>/.well-known/a2a-agent` who the peer is. The new peer is `untrusted`. The gateway needs a licence with the feature `a2a_federation`, if licence checks are switched on.
 
-**Required Permissions**: `comms.write`
+**Required Permissions**: `agents:write`
 
 **Request Body**
 ```json
 {
-  "id": "agent_xyz",
-  "name": "JARVIS",
-  "endpoint": "http://other-host:18789",
-  "publicKey": "base64...",
-  "signingKey": "base64..."
+  "url": "https://agent.example.com",
+  "name": "JARVIS"
 }
 ```
+
+`url` must be a public address. `name` is optional.
+
+**Response** (201): `{ "peer": { ... } }`. sy-core answers `409` if the peer is registered already.
+
+#### PUT /api/v1/a2a/peers/{peerId}/trust
+
+Set how far a peer is trusted.
+
+**Required Permissions**: `agents:write`
+
+**Request Body**: `{ "trustLevel": "verified" }` — `untrusted`, `verified` or `trusted`
+
+**Response**: `{ "peer": { ... } }`
 
 #### DELETE /api/v1/a2a/peers/{peerId}
 
 Remove an A2A peer.
 
-**Required Permissions**: `comms.write`
+**Required Permissions**: `agents:write`
 
 **Response** `204 No Content`
 
 #### POST /api/v1/a2a/discover
 
-Trigger A2A peer discovery (mDNS or DNS-SD depending on configuration).
+Look for A2A peers, in the way that `a2a.discoveryMethod` sets (`manual`, `mdns` or `hybrid`; default: `manual`). Gateway only: sy-core answers `501`.
 
-**Required Permissions**: `comms.write`
+**Required Permissions**: `agents:write` on sy-core, `agents:read` on the gateway
 
-**Response**
-```json
-{
-  "discovered": [
-    {
-      "id": "agent_new",
-      "name": "ULTRON",
-      "endpoint": "http://192.168.1.50:18789",
-      "method": "mdns"
-    }
-  ]
-}
-```
+**Response**: `{ "discovered": [ ... ] }`, in the shape of the entries of `GET /api/v1/a2a/peers`.
 
 #### POST /api/v1/a2a/delegate
 
-Delegate a task to a remote A2A peer.
+Send a task to a remote A2A peer. Gateway only: sy-core answers `501`. No SecureYeoman server carries out a task that it receives this way.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `agents:write`
 
 **Request Body**
 ```json
 {
   "peerId": "agent_xyz",
-  "profile": "researcher",
-  "task": "Research the latest A2A protocol specifications",
-  "context": "Focus on Google's A2A and comparison with MCP",
-  "maxTokenBudget": 30000,
-  "timeout": 120000
+  "task": "Research the latest A2A protocol specifications"
 }
 ```
+
+**Response** (201): `{ "message": { ... } }`. `404` if the peer is unknown or cannot be reached.
+
+#### GET /api/v1/a2a/messages
+
+List A2A protocol messages.
+
+**Required Permissions**: `agents:read`
+
+**Query Parameters**
+- `peerId` (optional): Filter by peer
+- `limit` (optional): Number of results (default: 20)
+- `offset` (optional): Pagination offset
 
 **Response**
 ```json
 {
-  "delegationId": "del_remote_123",
-  "peerId": "agent_xyz",
-  "status": "pending",
-  "remote": true
+  "messages": [
+    {
+      "id": "0199a1b2-...",
+      "type": "a2a:delegate",
+      "fromPeerId": "agent_abc",
+      "toPeerId": "agent_xyz",
+      "payload": {},
+      "timestamp": 1700000000000
+    }
+  ],
+  "total": 1
 }
 ```
-
-#### GET /api/v1/a2a/delegations
-
-List remote A2A delegations.
-
-**Required Permissions**: Authenticated
-
-**Query Parameters**
-- `status` (optional): Filter by status
-- `peerId` (optional): Filter by peer
-- `limit` (optional): Number of results (default: 50)
-
-#### GET /api/v1/a2a/messages
-
-Query A2A protocol messages.
-
-**Required Permissions**: `comms.read`
-
-**Query Parameters**
-- `peerId` (optional): Filter by peer
-- `type` (optional): Filter by message type (delegation_offer, delegation_result, capability_query, etc.)
-- `limit` (optional): Number of results (default: 50)
 
 ---
 
 ### Proactive Assistance
 
-All proactive endpoints require the `allowProactive` security policy flag to be `true`. When disabled, all endpoints except `GET /api/v1/proactive/status` return `403 Forbidden`.
+The gateway has these routes only if the security policy `allowProactive` is on, or `proactive.enabled` is set in the configuration, when it starts. sy-core keeps triggers but runs none: creating, enabling and testing a trigger and approving a suggestion answer `501`, and there are no patterns. A single trigger is answered as an object of its own, without a wrapper.
 
 #### GET /api/v1/proactive/triggers
 
 List all configured triggers.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:read`
 
 **Query Parameters**
 - `type` (optional): Filter by trigger type (`schedule`, `event`, `pattern`, `webhook`, `llm`)
 - `enabled` (optional): Filter by enabled state (`true` or `false`)
-- `builtin` (optional): Filter by built-in vs custom (`true` or `false`)
-- `limit` (optional): Number of results (default: 50)
+- `limit` (optional): Number of results (default: 20, max: 100)
 - `offset` (optional): Pagination offset
 
 **Response**
@@ -3732,242 +4158,165 @@ List all configured triggers.
 {
   "triggers": [
     {
-      "id": "trig_abc123",
-      "name": "Daily Standup",
-      "description": "Summarize tasks and meetings for the upcoming day",
-      "type": "schedule",
-      "config": { "cron": "0 9 * * 1-5", "timezone": "UTC" },
+      "id": "0199a1b2-...",
+      "name": "Morning summary",
+      "description": "Summarize tasks for the day",
       "enabled": true,
-      "autoSend": false,
-      "isBuiltin": false,
+      "type": "schedule",
+      "condition": { "type": "schedule", "cron": "0 9 * * 1-5", "timezone": "UTC" },
+      "action": { "type": "message", "content": "Time for the daily summary" },
+      "approvalMode": "suggest",
+      "cooldownMs": 0,
+      "limitPerDay": 0,
+      "builtin": false,
       "lastFiredAt": "2026-02-16T09:00:00.000Z",
-      "createdAt": "2026-02-16T00:00:00.000Z",
-      "updatedAt": "2026-02-16T00:00:00.000Z"
+      "fireCount": 42,
+      "createdAt": "2026-02-01T00:00:00.000Z",
+      "updatedAt": "2026-02-16T09:00:00.000Z"
     }
   ],
-  "total": 12,
-  "limit": 50,
-  "offset": 0
+  "total": 12
 }
 ```
 
 #### POST /api/v1/proactive/triggers
 
-Create a new trigger.
+Create a new trigger. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
 **Request Body**
 ```json
 {
   "name": "Deployment Reminder",
-  "description": "Remind to check deployment status after CI runs",
-  "type": "event",
-  "config": {
-    "event": "task_completed",
-    "filter": { "taskType": "ci_pipeline" }
-  },
+  "description": "Remind to check the deployment on weekdays",
   "enabled": true,
-  "autoSend": false,
-  "prompt": "Check if the recent CI pipeline result requires any follow-up deployment actions."
+  "type": "schedule",
+  "condition": { "type": "schedule", "cron": "0 16 * * 1-5", "timezone": "UTC" },
+  "action": { "type": "message", "content": "Check the state of the deployment" },
+  "approvalMode": "suggest"
 }
 ```
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `name` | string | Yes | Display name (1–100 chars) |
-| `description` | string | No | Short description (max 500 chars) |
+| `name` | string | Yes | Display name (1–256 chars) |
+| `description` | string | No | Short description (max 1024 chars) |
 | `type` | enum | Yes | `schedule`, `event`, `pattern`, `webhook`, or `llm` |
-| `config` | object | Yes | Type-specific configuration (see below) |
+| `condition` | object | Yes | When the trigger fires; `type` as above (see below) |
+| `action` | object | Yes | What it does (see below) |
 | `enabled` | boolean | No | Whether the trigger is active (default: `true`) |
-| `autoSend` | boolean | No | Deliver suggestions immediately without queuing (default: `false`) |
-| `prompt` | string | No | LLM prompt to use when generating the suggestion content |
+| `approvalMode` | enum | No | `auto`: act at once; `suggest` or `manual`: put a suggestion in the queue (default: `suggest`) |
+| `cooldownMs` | number | No | Shortest time between two runs in ms (default: `0`) |
+| `limitPerDay` | number | No | Most runs per day; `0` means no limit (default: `0`) |
 
-**Config by type**:
+**Condition by type**:
 
-| Type | Required fields | Description |
-|------|----------------|-------------|
-| `schedule` | `cron` or `intervalMs` | `cron`: cron expression; `intervalMs`: interval in ms; optional `timezone` |
-| `event` | `event` | Internal hook name (e.g. `task_completed`, `memory_save_after`); optional `filter` object |
-| `pattern` | `patternId` | ID of a detected pattern from `proactive_patterns` |
-| `webhook` | — | No config required; a unique webhook URL is returned after creation |
-| `llm` | `cron` or `intervalMs`, `evaluationPrompt` | `evaluationPrompt`: LLM prompt returning `{"fire": true/false}`; fires only when model returns `fire: true` |
+| Type | Fields |
+|------|--------|
+| `schedule` | `cron`; optional `timezone` (default: `UTC`) |
+| `event` | `eventType`; optional `filter` object |
+| `pattern` | `patternId` of a detected pattern; optional `minConfidence` (default: 0.7) |
+| `webhook` | `path`; optional `secret` and `method` (default: `POST`) |
+| `llm` | `prompt`; optional `model` and `evaluationIntervalMs` (default: 3600000) |
 
-**Response** (201)
-```json
-{
-  "trigger": {
-    "id": "trig_xyz789",
-    "name": "Deployment Reminder",
-    "type": "event",
-    "enabled": true,
-    "createdAt": "2026-02-16T00:00:00.000Z"
-  }
-}
-```
+**Action by type**:
+
+| Type | Fields |
+|------|--------|
+| `message` | `content`; optional `channel` and `targets` |
+| `webhook` | `url`; optional `method`, `headers`, `body` and `timeoutMs` (default: 5000) |
+| `remind` | `content`; optional `delayMs` and `category` |
+| `execute` | `taskName`; optional `taskInput` and `agentProfile` |
+| `learn` | `content`; optional `memoryType`, `category` and `importance` |
+
+**Response** (201): The trigger, in the shape of an entry of `GET /api/v1/proactive/triggers`.
 
 #### GET /api/v1/proactive/triggers/:id
 
 Get a specific trigger by ID.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:read`
 
-**Response**
-```json
-{
-  "trigger": {
-    "id": "trig_abc123",
-    "name": "Daily Standup",
-    "type": "schedule",
-    "config": { "cron": "0 9 * * 1-5", "timezone": "UTC" },
-    "enabled": true,
-    "autoSend": false,
-    "isBuiltin": false,
-    "lastFiredAt": "2026-02-16T09:00:00.000Z",
-    "fireCount": 42,
-    "createdAt": "2026-02-01T00:00:00.000Z",
-    "updatedAt": "2026-02-16T09:00:00.000Z"
-  }
-}
-```
+**Response**: The trigger, in the shape of an entry of `GET /api/v1/proactive/triggers`.
 
 #### PATCH /api/v1/proactive/triggers/:id
 
-Update a trigger. All fields are optional. Built-in triggers may only have `enabled` and `autoSend` modified.
+Update a trigger. All fields of `POST` are optional. Gateway only.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
 **Request Body**
 ```json
 {
   "name": "Morning Standup",
-  "config": { "cron": "0 8 * * 1-5", "timezone": "America/New_York" },
-  "autoSend": true
+  "condition": { "type": "schedule", "cron": "0 8 * * 1-5", "timezone": "America/New_York" }
 }
 ```
 
-**Response**
-```json
-{
-  "trigger": { "id": "trig_abc123", "name": "Morning Standup", "..." : "..." }
-}
-```
+**Response**: The changed trigger.
 
 #### DELETE /api/v1/proactive/triggers/:id
 
-Delete a trigger. Built-in triggers cannot be deleted (returns 403); use the disable endpoint instead.
+Delete a trigger.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
 **Response** `204 No Content`
 
 #### POST /api/v1/proactive/triggers/:id/enable
 
-Enable a trigger.
+Enable a trigger. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Response**
-```json
-{
-  "trigger": { "id": "trig_abc123", "enabled": true }
-}
-```
+**Response**: The trigger.
 
 #### POST /api/v1/proactive/triggers/:id/disable
 
 Disable a trigger without deleting it.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Response**
-```json
-{
-  "trigger": { "id": "trig_abc123", "enabled": false }
-}
-```
+**Response**: The trigger.
 
 #### POST /api/v1/proactive/triggers/:id/test
 
-Fire a trigger immediately regardless of schedule or condition. The generated suggestion is added to the suggestion queue.
+Fire a trigger immediately, whatever its condition says. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
 **Response**
 ```json
 {
-  "fired": true,
-  "suggestionId": "sugg_test123",
-  "content": "Here is your standup summary for today: ..."
+  "success": true,
+  "message": "..."
 }
 ```
 
 #### GET /api/v1/proactive/triggers/builtin
 
-List all built-in triggers with their current enabled state.
+List all built-in triggers. The answer has the shape of `GET /api/v1/proactive/triggers`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:read`
 
-**Response**
-```json
-{
-  "triggers": [
-    {
-      "id": "builtin-daily-standup",
-      "name": "Daily Standup",
-      "description": "Summarize tasks and meetings at 09:00 on weekdays",
-      "type": "schedule",
-      "enabled": false,
-      "isBuiltin": true
-    },
-    {
-      "id": "builtin-weekly-review",
-      "name": "Weekly Review",
-      "description": "Summarize the week's activity every Friday at 17:00",
-      "type": "schedule",
-      "enabled": false,
-      "isBuiltin": true
-    },
-    {
-      "id": "builtin-idle-checkin",
-      "name": "Idle Check-in",
-      "description": "Suggest re-engagement after a configurable period of inactivity",
-      "type": "event",
-      "enabled": false,
-      "isBuiltin": true
-    },
-    {
-      "id": "builtin-memory-insight",
-      "name": "Memory Insight",
-      "description": "Surface patterns detected in recent Brain activity",
-      "type": "pattern",
-      "enabled": false,
-      "isBuiltin": true
-    },
-    {
-      "id": "builtin-webhook-alert",
-      "name": "Webhook Alert",
-      "description": "Template trigger for external system integration via webhook",
-      "type": "webhook",
-      "enabled": false,
-      "isBuiltin": true
-    }
-  ]
-}
-```
+| ID | Name | Fires |
+|----|------|-------|
+| `builtin-daily-standup` | Daily Standup Reminder | On weekdays at 09:00 UTC |
+| `builtin-weekly-summary` | Weekly Summary | On Fridays at 17:00 UTC |
+| `builtin-contextual-followup` | Contextual Follow-up | When an unfinished conversation is detected |
+| `builtin-integration-health` | Integration Health Alert | When an integration disconnects |
+| `builtin-security-digest` | Security Alert Digest | Every day at 08:00 UTC |
+
+All of them are off by default.
 
 #### POST /api/v1/proactive/triggers/builtin/:id/enable
 
-Enable a built-in trigger by its ID.
+Enable a built-in trigger by its ID. Gateway only.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Response**
-```json
-{
-  "trigger": { "id": "builtin-daily-standup", "enabled": true }
-}
-```
+**Response**: The trigger.
 
 ---
 
@@ -3975,12 +4324,12 @@ Enable a built-in trigger by its ID.
 
 List suggestions in the queue.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:read`
 
 **Query Parameters**
-- `status` (optional): Filter by status (`pending`, `approved`, `dismissed`, `expired`, `delivered`)
+- `status` (optional): Filter by status (`pending`, `approved`, `dismissed`, `executed`, `expired`)
 - `triggerId` (optional): Filter by the trigger that generated the suggestion
-- `limit` (optional): Number of results (default: 50)
+- `limit` (optional): Number of results (default: 20, max: 100)
 - `offset` (optional): Pagination offset
 
 **Response**
@@ -3988,150 +4337,109 @@ List suggestions in the queue.
 {
   "suggestions": [
     {
-      "id": "sugg_abc123",
-      "triggerId": "trig_abc123",
-      "triggerName": "Daily Standup",
-      "content": "Good morning! Here is your standup summary for today: ...",
+      "id": "0199a1b2-...",
+      "triggerId": "0199a1b3-...",
+      "triggerName": "Morning summary",
+      "action": { "type": "message", "content": "Time for the daily summary" },
+      "context": {},
+      "confidence": 1,
+      "suggestedAt": "2026-02-16T09:00:00.000Z",
       "status": "pending",
-      "expiresAt": "2026-02-17T09:00:00.000Z",
-      "createdAt": "2026-02-16T09:00:00.000Z"
+      "expiresAt": "2026-02-17T09:00:00.000Z"
     }
   ],
-  "total": 5,
-  "limit": 50,
-  "offset": 0
+  "total": 5
 }
 ```
 
 #### POST /api/v1/proactive/suggestions/:id/approve
 
-Approve a pending suggestion. If the trigger has a delivery integration configured, delivers the suggestion via IntegrationManager immediately.
+Approve a pending suggestion and carry out its action. Gateway only: sy-core answers `501`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Response**
-```json
-{
-  "suggestion": { "id": "sugg_abc123", "status": "approved", "deliveredAt": "2026-02-16T09:05:00.000Z" }
-}
-```
+**Response**: `{ "success": true, "message": "..." }`
 
 #### POST /api/v1/proactive/suggestions/:id/dismiss
 
-Dismiss a pending suggestion without delivering it.
+Dismiss a pending suggestion without carrying it out.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Response**
-```json
-{
-  "suggestion": { "id": "sugg_abc123", "status": "dismissed" }
-}
-```
+**Response**: `{ "success": true }`
 
 #### DELETE /api/v1/proactive/suggestions/expired
 
 Clear all expired suggestions from the queue.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Response** `204 No Content`
+**Response**: `{ "deleted": 3 }` on sy-core, `204 No Content` on the gateway.
 
 ---
 
 #### GET /api/v1/proactive/patterns
 
-List behavioral patterns detected by ProactiveManager's LLM analysis of Brain memories.
+List the patterns detected in the memories of the assistant. On sy-core the list is always empty.
 
-**Required Permissions**: Authenticated
-
-**Query Parameters**
-- `minConfidence` (optional): Minimum confidence score 0–1 (default: 0)
-- `limit` (optional): Number of results (default: 50)
-- `offset` (optional): Pagination offset
+**Required Permissions**: `proactive:read`
 
 **Response**
 ```json
 {
   "patterns": [
     {
-      "id": "pat_abc123",
+      "id": "...",
+      "type": "temporal",
       "description": "User frequently asks for deployment help on Monday mornings",
       "confidence": 0.87,
       "occurrences": 6,
-      "lastObservedAt": "2026-02-16T09:15:00.000Z",
-      "convertedToTriggerId": null,
-      "createdAt": "2026-02-10T00:00:00.000Z"
+      "lastSeen": 1700000000000,
+      "context": {}
     }
-  ],
-  "total": 3
+  ]
 }
 ```
+
+`type` is `temporal`, `sequential` or `contextual`.
 
 #### POST /api/v1/proactive/patterns/:id/convert
 
-Convert a detected pattern into a proactive trigger. Creates a new trigger of type `pattern` pre-configured for this pattern.
+Create a trigger from a detected pattern. Gateway only.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:write`
 
-**Request Body**
-```json
-{
-  "name": "Monday Deployment Helper",
-  "autoSend": false,
-  "prompt": "The user may need deployment assistance this morning. Proactively offer help."
-}
-```
-
-**Response** (201)
-```json
-{
-  "trigger": {
-    "id": "trig_newxyz",
-    "name": "Monday Deployment Helper",
-    "type": "pattern",
-    "config": { "patternId": "pat_abc123" },
-    "enabled": true,
-    "isBuiltin": false,
-    "createdAt": "2026-02-16T09:20:00.000Z"
-  }
-}
-```
+**Response**: The new trigger. `404` if there is no such pattern.
 
 ---
 
 #### GET /api/v1/proactive/status
 
-Get ProactiveManager status. This endpoint is accessible regardless of the `allowProactive` policy — it can be used to check whether proactive assistance is enabled without needing to call the security policy endpoint.
+Get the state of proactive assistance. On sy-core `initialized` and `enabled` are always `false`, and there is no `config`.
 
-**Required Permissions**: Authenticated
+**Required Permissions**: `proactive:read`
 
 **Response**
 ```json
 {
-  "enabled": false,
-  "allowProactive": false,
-  "activeTriggers": 0,
-  "pendingSuggestions": 0,
-  "detectedPatterns": 3,
-  "lastAnalysisAt": "2026-02-16T06:00:00.000Z",
-  "schedulerRunning": false
+  "initialized": true,
+  "enabled": true,
+  "triggers": { "total": 6, "enabled": 1, "byType": { "schedule": 4, "event": 1, "pattern": 1, "webhook": 0, "llm": 0 } },
+  "suggestions": { "pending": 0 },
+  "patterns": { "detected": 3 },
+  "config": { "defaultApprovalMode": "suggest", "maxQueueSize": 50, "learningEnabled": true }
 }
 ```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `enabled` | boolean | Whether the proactive system is currently running |
-| `allowProactive` | boolean | Current value of the `allowProactive` security policy flag |
-| `activeTriggers` | number | Number of enabled triggers |
-| `pendingSuggestions` | number | Number of suggestions awaiting user action |
-| `detectedPatterns` | number | Total detected behavioral patterns |
-| `lastAnalysisAt` | string\|null | ISO timestamp of last pattern analysis run |
-| `schedulerRunning` | boolean | Whether the internal scheduler is active |
 
 ---
 
 ## Multimodal I/O (Phase 7.3)
+
+The gateway has these routes only if the security policy `allowMultimodal` is on, or `multimodal.enabled` is set in the configuration, when it starts. While the policy is off, every request answers `403`. On sy-core analyzing images, transcribing, speaking, generating images and haptic feedback answer `501`.
+
+**Required Permissions**: `multimodal:write` for `POST`, `multimodal:read` for `GET`
+
+The provider of each kind can be chosen in the configuration. OpenAI is the default for speech and images.
 
 ### POST /api/v1/multimodal/vision/analyze
 
@@ -4143,7 +4451,7 @@ Analyze an image using the AI client's vision capability.
 |-------|------|-------------|
 | `imageBase64` | string | Base64-encoded image data |
 | `mimeType` | string | `image/jpeg`, `image/png`, `image/gif`, or `image/webp` |
-| `prompt` | string? | Optional analysis prompt |
+| `prompt` | string? | Optional analysis prompt (max 4096 chars) |
 
 **Response**:
 
@@ -4151,11 +4459,12 @@ Analyze an image using the AI client's vision capability.
 |-------|------|-------------|
 | `description` | string | AI-generated image description |
 | `labels` | string[] | Extracted labels |
+| `confidence` | number? | Confidence, 0-1 |
 | `durationMs` | number | Processing time |
 
 ### POST /api/v1/multimodal/audio/transcribe
 
-Transcribe audio using OpenAI Whisper.
+Transcribe audio, by default with OpenAI Whisper.
 
 **Body Limit**: 20MB
 
@@ -4164,6 +4473,8 @@ Transcribe audio using OpenAI Whisper.
 | `audioBase64` | string | Base64-encoded audio data |
 | `format` | string? | Audio format: `ogg`, `mp3`, `wav`, `webm`, `m4a`, `flac` (default: `ogg`) |
 | `language` | string? | Optional language hint |
+
+`422` if the audio is too short, and for `wav` also if it is not 2 to 30 seconds long, too quiet or clipped.
 
 **Response**:
 
@@ -4175,7 +4486,7 @@ Transcribe audio using OpenAI Whisper.
 
 ### POST /api/v1/multimodal/audio/speak
 
-Synthesize speech using OpenAI TTS.
+Synthesize speech, by default with OpenAI TTS.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -4213,11 +4524,11 @@ Generate an image using OpenAI DALL-E.
 
 ### POST /api/v1/multimodal/haptic/trigger
 
-Dispatch a haptic feedback pattern. The server emits a `multimodal:haptic-triggered` extension hook; connected clients (browser dashboard, native apps) execute the pattern on available hardware via the Web Vibration API or equivalent.
+Dispatch a haptic feedback pattern. The server only emits the extension hook `multimodal:haptic-triggered` with the pattern. The dashboard and the apps do not play it.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `pattern` | number \| number[]? | Vibration pattern in ms — single duration or alternating on/off array (max 20 steps, max 10 000 ms each; default: `200`) |
+| `pattern` | number \| number[]? | Vibration pattern in ms — single duration or alternating on/off array (max 20 steps; at most 5000 ms together unless `multimodal.haptic.maxPatternDurationMs` is changed; default: `200`) |
 | `description` | string? | Optional label for logging/extension context (max 256 chars) |
 
 **Response**:
@@ -4236,12 +4547,14 @@ List multimodal processing jobs.
 |-------------|------|-------------|
 | `type` | string? | Filter by job type (`vision`, `stt`, `tts`, `image_gen`, `haptic`) |
 | `status` | string? | Filter by status (`pending`, `running`, `completed`, `failed`) |
-| `limit` | number? | Page size (default: 50) |
+| `limit` | number? | Page size (default: 50 on sy-core, 20 on the gateway) |
 | `offset` | number? | Pagination offset |
+
+**Response**: `{ "jobs": [ ... ], "total": 0 }`
 
 ### GET /api/v1/multimodal/config
 
-Get current multimodal configuration.
+Get current multimodal configuration and, in `providers`, which providers are available. On sy-core `enabled` is always `false` and no provider is available.
 
 ---
 
@@ -4251,7 +4564,7 @@ Get current multimodal configuration.
 
 Prometheus text exposition format metrics.
 
-**Authentication**: None
+**Authentication**: None, but only clients in a private network get an answer. Others get `403`. Requests that come through a reverse proxy are refused too; sy-core accepts them from a proxy named in `SECUREYEOMAN_TRUSTED_PROXIES`.
 
 **Response**: Prometheus text format with task, resource, and security metrics.
 
@@ -4266,5 +4579,5 @@ See [WebSocket Documentation](websocket-api.md) for real-time updates.
 ## Related Documentation
 
 - [WebSocket API](websocket-api.md)
-- [Security Model](../security/security-model.md)
+- [Security Model](../guides/security/security-model.md)
 - [Configuration Reference](../configuration.md)

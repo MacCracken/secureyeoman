@@ -10,7 +10,6 @@ import type { DaimonClient } from '../../integrations/daimon/daimon-client.js';
 
 export class DaimonVectorStore implements VectorStore {
   private readonly client: DaimonClient;
-  private _count = 0;
 
   constructor(client: DaimonClient) {
     this.client = client;
@@ -20,7 +19,6 @@ export class DaimonVectorStore implements VectorStore {
     await this.client.vectorInsert([
       { id, embedding: vector, content: '', metadata: metadata ?? {} },
     ]);
-    this._count++;
   }
 
   async insertBatch(
@@ -37,7 +35,6 @@ export class DaimonVectorStore implements VectorStore {
       }));
       await this.client.vectorInsert(batch);
     }
-    this._count += items.length;
   }
 
   async search(vector: number[], limit: number, threshold?: number): Promise<VectorResult[]> {
@@ -54,11 +51,7 @@ export class DaimonVectorStore implements VectorStore {
   }
 
   async count(): Promise<number> {
-    try {
-      return await this.client.vectorCount();
-    } catch {
-      return this._count;
-    }
+    return this.client.vectorCount();
   }
 
   async close(): Promise<void> {

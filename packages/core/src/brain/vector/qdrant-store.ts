@@ -5,6 +5,7 @@
  * Auto-creates collection on first use. Auto-reconnects on failure.
  */
 
+import { createHash } from 'node:crypto';
 import type { VectorStore, VectorResult } from './types.js';
 
 export interface QdrantStoreConfig {
@@ -14,15 +15,34 @@ export interface QdrantStoreConfig {
 }
 
 interface QdrantClientLike {
-  getCollection(name: string): Promise<{ points_count?: number }>;
+  getCollection(name: string): Promise<{ config?: { params?: { vectors?: { size?: number } } } }>;
   createCollection(name: string, opts: unknown): Promise<unknown>;
   upsert(collection: string, opts: unknown): Promise<unknown>;
-  search(
+  query(
     collection: string,
     opts: unknown
-  ): Promise<{ id: string | number; score: number; payload?: Record<string, unknown> }[]>;
+  ): Promise<{
+    points: { id: string | number; score: number; payload?: Record<string, unknown> | null }[];
+  }>;
   delete(collection: string, opts: unknown): Promise<unknown>;
+  count(collection: string, opts: unknown): Promise<{ count: number }>;
 }
+
+const REQUEST_TIMEOUT_MS = 30_000;
+
+/** Qdrant takes no other ids than numbers and UUIDs, so ours is in the payload. */
+function pointId(id: string): string {
+  const hex = createHash('sha256').update(id).digest('hex');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20)]
+    .concat(hex.slice(20, 32))
+    .join('-');
+}
+
+const toPoint = (id: string, vector: number[], metadata?: Record<string, unknown>) => ({
+  id: pointId(id),
+  vector,
+  payload: { ...metadata, entryId: id },
+});
 
 export class QdrantVectorStore implements VectorStore {
   private client: QdrantClientLike | null = null;
@@ -42,7 +62,11 @@ export class QdrantVectorStore implements VectorStore {
 
     try {
       const qdrantModule = await import('@qdrant/js-client-rest');
-      this.client = new qdrantModule.QdrantClient({ url: this.url }) as unknown as QdrantClientLike;
+      this.client = new qdrantModule.QdrantClient({
+        url: this.url,
+        timeout: REQUEST_TIMEOUT_MS,
+        checkCompatibility: false,
+      });
     } catch {
       throw new Error(
         '@qdrant/js-client-rest not installed. Install with: npm install @qdrant/js-client-rest'
@@ -51,8 +75,17 @@ export class QdrantVectorStore implements VectorStore {
 
     // Auto-create collection if it doesn't exist
     try {
-      await this.client.getCollection(this.collection);
-    } catch {
+      const { config } = await this.client.getCollection(this.collection);
+      const size = config?.params?.vectors?.size;
+      if (size !== undefined && size !== this.dimensions) {
+        throw new Error(
+          `The Qdrant collection "${this.collection}" holds vectors of ${size} dimensions, but the ` +
+            `embedding model makes ${this.dimensions}. Set another name in ` +
+            'brain.vector.qdrant.collection, or delete the collection.'
+        );
+      }
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
       await this.client.createCollection(this.collection, {
         vectors: {
           size: this.dimensions,
@@ -91,13 +124,8 @@ export class QdrantVectorStore implements VectorStore {
 
     await this.withReconnect(() =>
       this.client!.upsert(this.collection, {
-        points: [
-          {
-            id,
-            vector,
-            payload: metadata ?? {},
-          },
-        ],
+        points: [toPoint(id, vector, metadata)],
+        wait: true,
       })
     );
   }
@@ -109,11 +137,8 @@ export class QdrantVectorStore implements VectorStore {
 
     await this.withReconnect(() =>
       this.client!.upsert(this.collection, {
-        points: items.map((item) => ({
-          id: item.id,
-          vector: item.vector,
-          payload: item.metadata ?? {},
-        })),
+        points: items.map((item) => toPoint(item.id, item.vector, item.metadata)),
+        wait: true,
       })
     );
   }
@@ -121,41 +146,41 @@ export class QdrantVectorStore implements VectorStore {
   async search(vector: number[], limit: number, threshold?: number): Promise<VectorResult[]> {
     await this.ensureInitialized();
 
-    const results = await this.withReconnect(() =>
-      this.client!.search(this.collection, {
-        vector,
+    const { points } = await this.withReconnect(() =>
+      this.client!.query(this.collection, {
+        query: vector,
         limit,
         score_threshold: threshold,
+        with_payload: true,
       })
     );
 
-    return results.map((r) => ({
-      id: String(r.id),
-      score: r.score,
-      metadata: r.payload,
-    }));
+    return points.map(({ id, score, payload }) => {
+      const { entryId, ...metadata } = payload ?? {};
+      return { id: String(entryId ?? id), score, metadata };
+    });
   }
 
   async delete(id: string): Promise<boolean> {
     await this.ensureInitialized();
 
-    try {
-      await this.withReconnect(() =>
-        this.client!.delete(this.collection, {
-          points: [id],
-        })
-      );
-      return true;
-    } catch {
-      return false;
-    }
+    await this.withReconnect(() =>
+      this.client!.delete(this.collection, {
+        points: [pointId(id)],
+        wait: true,
+      })
+    );
+    return true;
   }
 
   async count(): Promise<number> {
     await this.ensureInitialized();
 
-    const info = await this.withReconnect(() => this.client!.getCollection(this.collection));
-    return info.points_count ?? 0;
+    // The figure in the collection info is an estimate
+    const { count } = await this.withReconnect(() =>
+      this.client!.count(this.collection, { exact: true })
+    );
+    return count;
   }
 
   async close(): Promise<void> {

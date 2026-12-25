@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { AuditChain, InMemoryAuditStorage } from './audit-chain.js';
 import { runWithCorrelationId } from '../utils/correlation-context.js';
 import { uuidv7 } from '../utils/crypto.js';
@@ -658,6 +658,121 @@ describe('AuditChain additional branches', () => {
     const result = await chain.verify();
     expect(result.valid).toBe(true);
     expect(result.entriesChecked).toBe(3); // before + rotation_event + after
+  });
+
+  describe('after a restart with a new signing key', () => {
+    const NEW_KEY = 'z'.repeat(64);
+    const event = (name: string) => ({ event: name, level: 'info' as const, message: name });
+
+    beforeEach(async () => {
+      const chain = new AuditChain({ storage, signingKey: SIGNING_KEY });
+      await chain.record(event('before'));
+      await chain.updateSigningKey(NEW_KEY);
+      await chain.record(event('after'));
+    });
+
+    it('the chain verifies with the retired key, and nothing is signed again', async () => {
+      const update = vi.spyOn(storage, 'updateIntegrity');
+      const chain = new AuditChain({
+        storage,
+        signingKey: NEW_KEY,
+        previousSigningKeys: [SIGNING_KEY],
+        repairOnInit: true,
+      });
+      await chain.initialize();
+      expect(await chain.verify()).toEqual({ valid: true, entriesChecked: 3 });
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('a retired key signs no new entries', async () => {
+      await new AuditChain({
+        storage,
+        signingKey: SIGNING_KEY,
+        previousSigningKeys: [NEW_KEY],
+      }).record(event('forged'));
+
+      const chain = new AuditChain({
+        storage,
+        signingKey: NEW_KEY,
+        previousSigningKeys: [SIGNING_KEY],
+      });
+      expect(await chain.verify()).toMatchObject({
+        valid: false,
+        entriesChecked: 4,
+        error: 'Signature verification failed',
+      });
+    });
+
+    it('entries of an unknown key are reported', async () => {
+      const chain = new AuditChain({ storage, signingKey: NEW_KEY });
+      expect(await chain.verify()).toMatchObject({ valid: false, entriesChecked: 1 });
+    });
+  });
+
+  describe('applyRetention()', () => {
+    /** A storage of which the first entries are gone. */
+    async function without(count: number): Promise<InMemoryAuditStorage> {
+      const rest = new InMemoryAuditStorage();
+      let index = 0;
+      for await (const entry of storage.iterate()) if (index++ >= count) await rest.append(entry);
+      return rest;
+    }
+
+    async function chainOf(names: string[]): Promise<AuditChain> {
+      const chain = new AuditChain({ storage, signingKey: SIGNING_KEY });
+      for (const name of names) await chain.record({ event: name, level: 'info', message: name });
+      return chain;
+    }
+
+    it('records where the chain starts now, so that it still verifies', async () => {
+      await chainOf(['e1', 'e2', 'e3', 'e4']);
+      const rest = await without(2);
+      const chain = new AuditChain({ storage: rest, signingKey: SIGNING_KEY });
+      await chain.initialize();
+      expect((await chain.verify()).valid).toBe(false);
+
+      const first = (await rest.query({ order: 'asc' })).entries[0]!;
+      const purge = () => Promise.resolve({ deleted: 2, first });
+      expect(await chain.applyRetention(purge, { maxEntries: 100, appliedBy: 'admin' })).toBe(2);
+
+      expect((await rest.getLast())!).toMatchObject({
+        event: 'audit_retention_applied',
+        userId: 'admin',
+        metadata: {
+          deleted: 2,
+          maxEntries: 100,
+          firstRetainedId: first.id,
+          firstRetainedPreviousHash: first.integrity.previousEntryHash,
+        },
+      });
+      expect(await chain.verify()).toEqual({ valid: true, entriesChecked: 3 });
+    });
+
+    it('does not cover entries that somebody else deleted later', async () => {
+      const chain = await chainOf(['e1', 'e2', 'e3']);
+      const first = (await storage.query({ order: 'asc' })).entries[0]!;
+      await chain.applyRetention(() => Promise.resolve({ deleted: 1, first }), {});
+
+      const tampered = new AuditChain({ storage: await without(1), signingKey: SIGNING_KEY });
+      expect(await tampered.verify()).toMatchObject({
+        valid: false,
+        error: 'Chain link broken: previous hash mismatch',
+      });
+    });
+
+    it('records nothing when nothing was deleted, and says so when it fails', async () => {
+      const chain = await chainOf(['e1']);
+      expect(
+        await chain.applyRetention(() => Promise.resolve({ deleted: 0, first: null }), {})
+      ).toBe(0);
+      expect(await storage.count()).toBe(1);
+
+      await expect(
+        chain.applyRetention(() => Promise.reject(new Error('database is gone')), {})
+      ).rejects.toThrow('database is gone');
+      await chain.record({ event: 'e2', level: 'info', message: 'goes on' });
+      expect((await chain.verify()).valid).toBe(true);
+    });
   });
 
   it('verify() returns error when chain link is broken (previous hash mismatch)', async () => {

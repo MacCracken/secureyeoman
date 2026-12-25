@@ -414,7 +414,7 @@ shruti:
 - `packages/core/src/licensing/license-manager.ts` — enterprise feature gating
 - `packages/core/src/resilience/circuit-breaker.ts` — CircuitBreaker used by all ecosystem clients
 - `packages/core/src/gateway/cicd-webhook-routes.ts` — webhook ingestion for all providers
-- `packages/mcp/src/tools/manifest.ts` — MCP tool registration
+- `packages/mcp/src/tools/index.ts` — MCP tool registration
 - `packages/mcp/src/tools/agnos-tools.ts` — AGNOS MCP tools (20 tools)
 - ADR 029: LLM Pre-Training from Scratch (local training pipeline that Ifran can augment)
 - ADR 027: Federated Learning (complementary distributed training approach)

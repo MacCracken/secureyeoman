@@ -35,7 +35,7 @@ function makeConfig(): { model: ModelConfig; apiKey: string; retryConfig: { maxR
   return {
     model: {
       provider: 'openrouter',
-      model: 'anthropic/claude-sonnet-4',
+      model: 'anthropic/claude-sonnet-4.6',
       apiKeyEnv: 'OPENROUTER_API_KEY',
       maxTokens: 1024,
       temperature: 0.7,
@@ -257,7 +257,7 @@ describe('OpenRouterProvider', () => {
         ok: true,
         json: async () => ({
           data: [
-            { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' },
+            { id: 'anthropic/claude-sonnet-4.6', name: 'Claude Sonnet 4.6' },
             { id: 'openai/gpt-4o', name: 'GPT-4o' },
           ],
         }),
@@ -266,8 +266,8 @@ describe('OpenRouterProvider', () => {
       const models = await OpenRouterProvider.fetchAvailableModels('test-key');
 
       expect(models).toHaveLength(2);
-      expect(models[0].id).toBe('anthropic/claude-sonnet-4');
-      expect(models[0].name).toBe('Claude Sonnet 4');
+      expect(models[0].id).toBe('anthropic/claude-sonnet-4.6');
+      expect(models[0].name).toBe('Claude Sonnet 4.6');
       expect(models[1].id).toBe('openai/gpt-4o');
       expect(models[1].name).toBe('GPT-4o');
       expect(mockFetch).toHaveBeenCalledWith(
@@ -303,7 +303,7 @@ describe('OpenRouterProvider', () => {
       const models = OpenRouterProvider.getKnownModels();
       expect(models).toHaveLength(4);
       expect(models.map((m) => m.id)).toEqual([
-        'anthropic/claude-sonnet-4',
+        'anthropic/claude-sonnet-4.6',
         'openai/gpt-4o',
         'google/gemini-2.0-flash-001',
         'meta-llama/llama-3.3-70b-instruct',

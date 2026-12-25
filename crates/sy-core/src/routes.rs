@@ -4,6 +4,7 @@
 //! as routes are migrated from TypeScript.
 
 pub mod a2a;
+pub mod access_review;
 pub mod agents;
 pub mod alerts;
 pub mod analytics;
@@ -12,6 +13,7 @@ pub mod auth;
 pub mod backup;
 pub mod brain;
 pub mod chat;
+pub mod dlp;
 pub mod edge;
 pub mod event_bridge;
 pub mod execution;
@@ -26,10 +28,12 @@ pub mod google_calendar;
 pub mod health;
 pub mod ifran_proxy;
 pub mod integrations;
+pub mod internal;
 pub mod jira;
 pub mod linear;
 pub mod marketplace;
 pub mod mcp;
+pub mod metrics;
 pub mod models;
 pub mod notifications;
 pub mod notion;
@@ -41,6 +45,8 @@ pub mod security;
 pub mod soul;
 pub mod soul_skills;
 pub mod spirit;
+pub mod sra;
+pub mod strategies;
 pub mod tasks;
 pub mod tenants;
 pub mod todoist;
@@ -51,6 +57,7 @@ pub mod workflow;
 pub mod workspace;
 pub mod ws_auth;
 pub mod ws_collab;
+pub mod ws_conn;
 pub mod ws_metrics;
 pub mod ws_video;
 
@@ -60,7 +67,6 @@ pub mod desktop;
 pub mod group_chat;
 pub mod intent;
 pub mod license;
-pub mod observability;
 pub mod outbound_webhooks;
 pub mod provider_accounts;
 pub mod responsible_ai;
@@ -88,15 +94,21 @@ pub mod multimodal;
 pub mod policy_as_code;
 
 pub mod agent_replay;
+pub mod agent_runs;
 pub mod ai_batch;
 pub mod autonomy;
 pub mod capture;
-pub mod cicd_timeline;
 pub mod comms;
 pub mod compliance;
-pub mod integrations_forge;
 pub mod reports;
 pub mod video_stream;
+
+pub mod athi;
+pub mod security_ml;
+
+mod forge_provider;
+pub(crate) mod respond;
+mod risk_report;
 
 /// `?limit=&offset=` under the TS `parsePagination` rules: a missing or
 /// non-positive limit takes the endpoint's default, anything over 100 is
@@ -118,4 +130,23 @@ impl Page {
     pub(crate) fn offset(&self) -> i64 {
         self.offset.unwrap_or(0).max(0)
     }
+}
+
+/// 501 for an operation the API names but this server does not carry out.
+/// `message` is what clients show; it says so instead of a made-up success.
+pub(crate) fn not_implemented(what: &str) -> axum::response::Response {
+    respond::not_implemented(&format!("{what} is not implemented on this server yet"))
+}
+
+/// Record what the authenticated caller did in the audit chain.
+pub(crate) fn audit_action(
+    state: &crate::state::AppState,
+    auth: Option<axum::Extension<crate::auth::middleware::AuthContext>>,
+    event: &str,
+    message: &str,
+    metadata: serde_json::Value,
+) {
+    let mut entry = crate::db::audit::NewAuditEntry::new(event, "info", message).metadata(metadata);
+    entry.user_id = auth.map(|axum::Extension(a)| a.user_id);
+    state.audit_event(entry);
 }

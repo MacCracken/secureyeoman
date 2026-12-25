@@ -11,12 +11,15 @@
  * experiment runner for retain/discard decisions.
  */
 
+import type { TrainingExperimentStatus } from '@secureyeoman/shared';
 import type { SecureLogger } from '../logging/logger.js';
+import { uuidv7 } from '../utils/crypto.js';
 import type { ExperimentSession, ExperimentBudget, ExperimentResult } from './experiment-runner.js';
 
 // ── Dependency interfaces (avoid hard coupling to concrete managers) ──
 
 export interface TrainingJobLauncher {
+  /** Creates the job and starts it. */
   createJob(config: {
     name: string;
     baseModel: string;
@@ -33,6 +36,8 @@ export interface TrainingJobLauncher {
     jobId: string,
     timeoutMs: number
   ): Promise<{ status: string; adapterPath?: string | null; errorMessage?: string | null }>;
+  /** Makes the trained model answer, for the evaluation. */
+  loadModel?(jobId: string): Promise<(prompt: string) => Promise<string>>;
 }
 
 export interface TrainingEvaluator {
@@ -41,6 +46,7 @@ export interface TrainingEvaluator {
     datasetPath?: string;
     maxSamples?: number;
   }): Promise<{
+    evalId?: string;
     metrics: Record<string, number>;
   }>;
 }
@@ -51,10 +57,13 @@ export interface ExperimentTracker {
     finetuneJobId?: string;
     hyperparameters?: Record<string, unknown>;
     environment?: Record<string, unknown>;
-    status?: string;
+    status?: TrainingExperimentStatus;
     notes?: string;
   }): Promise<{ id: string }>;
-  updateExperiment(id: string, updates: { status?: string; notes?: string }): Promise<unknown>;
+  updateExperiment(
+    id: string,
+    updates: { status?: TrainingExperimentStatus; notes?: string }
+  ): Promise<unknown>;
   linkEvalRun?(
     experimentId: string,
     evalRunId: string,
@@ -75,7 +84,7 @@ export interface TrainingExecutorOpts {
   defaultDatasetPath?: string;
   /** Callback to get model response for evaluation */
   modelFn?: (prompt: string) => Promise<string>;
-  /** Primary metric name to extract from eval results */
+  /** The metric to compare the runs by, instead of the one the session names */
   primaryMetricKey?: string;
 }
 
@@ -87,7 +96,7 @@ export class TrainingExecutor {
   private defaultBaseModel: string;
   private defaultDatasetPath: string;
   private modelFn?: (prompt: string) => Promise<string>;
-  private primaryMetricKey: string;
+  private primaryMetricKey?: string;
 
   constructor(opts: TrainingExecutorOpts) {
     this.logger = opts.logger;
@@ -97,7 +106,7 @@ export class TrainingExecutor {
     this.defaultBaseModel = opts.defaultBaseModel ?? 'llama3.2:3b';
     this.defaultDatasetPath = opts.defaultDatasetPath ?? '';
     this.modelFn = opts.modelFn;
-    this.primaryMetricKey = opts.primaryMetricKey ?? 'char_similarity';
+    this.primaryMetricKey = opts.primaryMetricKey;
   }
 
   /**
@@ -142,6 +151,8 @@ export class TrainingExecutor {
 
     try {
       let metrics: Record<string, number> = {};
+      let modelFn = this.modelFn;
+      let evalId = uuidv7();
 
       // 2. Launch training job if launcher is available
       if (this.jobLauncher) {
@@ -174,24 +185,43 @@ export class TrainingExecutor {
         }
 
         this.logger.info({ jobId: job.id, status: result.status }, 'training job completed');
+        if (this.evaluator && this.jobLauncher.loadModel) {
+          modelFn = await this.jobLauncher.loadModel(job.id);
+        }
       }
 
       // 3. Evaluate if evaluator is available
-      if (this.evaluator && this.modelFn) {
+      if (this.evaluator && modelFn) {
         const evalResult = await this.evaluator.evaluate({
-          modelFn: this.modelFn,
-          datasetPath: (params.evalDatasetPath as string) ?? this.defaultDatasetPath,
+          modelFn,
+          datasetPath:
+            (params.evalDatasetPath as string) ??
+            (params.datasetPath as string) ??
+            this.defaultDatasetPath,
           maxSamples: params.maxEvalSamples as number | undefined,
         });
         metrics = evalResult.metrics;
+        evalId = evalResult.evalId ?? evalId;
+        if (metrics.sample_count === 0) {
+          throw new Error('The trained model answered no sample of the evaluation');
+        }
       } else {
         // Simulated metrics from params (for testing / non-Docker environments)
         metrics = this.extractSimulatedMetrics(params);
       }
 
+      // Not taken as 0: with a metric that has to go down no later run would be better
+      const metricName = this.primaryMetricKey ?? session.metricName;
+      const primaryMetric = metrics[metricName];
+      if (typeof primaryMetric !== 'number') {
+        throw new Error(
+          `The evaluation has no metric "${metricName}", only: ${Object.keys(metrics).join(', ')}`
+        );
+      }
+
       // 4. Link eval to experiment record
       if (experimentId && this.tracker?.linkEvalRun) {
-        await this.tracker.linkEvalRun(experimentId, `eval-${experimentId}`, metrics);
+        await this.tracker.linkEvalRun(experimentId, evalId, metrics);
       }
 
       if (experimentId && this.tracker) {
@@ -199,8 +229,6 @@ export class TrainingExecutor {
       }
 
       // 5. Build result
-      const primaryMetric = metrics[this.primaryMetricKey] ?? metrics[session.metricName] ?? 0;
-
       return {
         primaryMetric,
         metricName: session.metricName,

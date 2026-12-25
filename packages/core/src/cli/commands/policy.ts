@@ -3,12 +3,21 @@
  */
 
 import type { Command, CommandContext } from '../router.js';
-import { extractFlag, extractBoolFlag, extractCommonFlags, apiCall } from '../utils.js';
+import {
+  extractFlag,
+  extractBoolFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+  findPersonality,
+  unwrap,
+} from '../utils.js';
 
 const ALL_POLICY_FLAGS = [
   'allowDynamicTools',
   'sandboxDynamicTools',
   'allowAnomalyDetection',
+  'allowSimulation',
   'sandboxGvisor',
   'sandboxWasm',
   'sandboxCredentialProxy',
@@ -22,12 +31,24 @@ const ALL_POLICY_FLAGS = [
   'allowExperiments',
   'allowStorybook',
   'allowMultimodal',
+  'allowDesktopControl',
+  'allowCamera',
   'allowCommunityGitFetch',
   'allowNetworkTools',
   'allowNetBoxWrite',
   'allowTwingate',
   'allowOrgIntent',
+  'allowIntent',
   'allowIntentEditor',
+  'allowKnowledgeBase',
+  'allowCodeEditor',
+  'allowAdvancedEditor',
+  'allowTrainingExport',
+  'strictSystemPromptConfidentiality',
+  'abuseDetectionEnabled',
+  'contentGuardrailsEnabled',
+  'contentGuardrailsToxicityEnabled',
+  'contentGuardrailsGroundingEnabled',
 ] as const;
 
 type PolicyFlag = (typeof ALL_POLICY_FLAGS)[number];
@@ -37,7 +58,7 @@ Usage: secureyeoman policy [--url URL] [--token TOKEN] [--json] <action> [args]
 
 Actions:
   get                                              Show all security policy settings
-  set <flag> <true|false>                          Update any policy flag
+  set <flag> <true|false>                          Turn a policy flag on or off
       Flags: ${ALL_POLICY_FLAGS.join(', ')}
   dynamic-tools get                                Show DTC status (enabled, sandboxed)
   dynamic-tools enable                             Enable Dynamic Tool Creation globally
@@ -49,10 +70,10 @@ Actions:
   dynamic-tools personality disable [--personality-id ID]
 
 Options:
-  --url <url>              Server URL (default: http://127.0.0.1:3000)
-  --token <token>          Auth token
+  --url <url>              Server URL (default: http://127.0.0.1:18789)
+  --token <token>          Auth token (default: SECUREYEOMAN_TOKEN)
   --json                   Raw JSON output
-  --personality-id <id>    Target personality (for personality subcommands)
+  --personality-id <id>    Target personality, by ID or name (default: the active one)
   -h, --help               Show this help
 `;
 
@@ -102,6 +123,14 @@ export const policyCommand: Command = {
   },
 };
 
+/** What a flag is set to, or that the server does nothing with it. */
+function policyState(policy: unknown, flag: string): string {
+  const values = policy as Record<string, unknown> & { notEnforced?: string[] };
+  if (values.notEnforced?.includes(flag)) return 'not available on this server';
+  const value = values[flag];
+  return value === undefined ? 'unknown' : value ? 'enabled' : 'disabled';
+}
+
 // ── get ───────────────────────────────────────────────────────────────
 
 async function policyGet(
@@ -112,7 +141,7 @@ async function policyGet(
 ): Promise<number> {
   const result = await apiCall(baseUrl, '/api/v1/security/policy', { token });
   if (!result.ok) {
-    ctx.stderr.write(`Failed to get security policy (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to get security policy: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -124,9 +153,13 @@ async function policyGet(
   }
 
   for (const flag of ALL_POLICY_FLAGS) {
-    const val = data[flag];
-    const display = val === undefined ? 'unknown' : val ? 'enabled' : 'disabled';
-    ctx.stdout.write(`${flag.padEnd(24)} ${display}\n`);
+    const display = policyState(result.data, flag);
+    ctx.stdout.write(`${flag.padEnd(38)} ${display}\n`);
+  }
+  // The settings that are no flags, for example promptGuardMode.
+  for (const [key, value] of Object.entries(data)) {
+    if (key === 'notEnforced' || (ALL_POLICY_FLAGS as readonly string[]).includes(key)) continue;
+    ctx.stdout.write(`${key.padEnd(38)} ${String(value) || '(none)'}\n`);
   }
   return 0;
 }
@@ -166,8 +199,7 @@ async function policySet(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to update policy: ${err}\n`);
+    ctx.stderr.write(`Failed to update policy: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -220,7 +252,7 @@ async function dtcGet(
 ): Promise<number> {
   const result = await apiCall(baseUrl, '/api/v1/security/policy', { token });
   if (!result.ok) {
-    ctx.stderr.write(`Failed to get policy (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to get policy: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -241,9 +273,7 @@ async function dtcGet(
   }
 
   ctx.stdout.write(`Dynamic Tool Creation:  ${data.allowDynamicTools ? 'enabled' : 'disabled'}\n`);
-  ctx.stdout.write(
-    `Sandboxed Execution:    ${data.sandboxDynamicTools ? 'enabled' : 'disabled'}\n`
-  );
+  ctx.stdout.write(`Sandboxed Execution:    ${policyState(result.data, 'sandboxDynamicTools')}\n`);
   return 0;
 }
 
@@ -261,8 +291,7 @@ async function dtcToggle(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to update policy: ${err}\n`);
+    ctx.stderr.write(`Failed to update policy: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -297,8 +326,7 @@ async function dtcSandbox(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to update policy: ${err}\n`);
+    ctx.stderr.write(`Failed to update policy: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -329,10 +357,6 @@ async function dtcPersonality(
 
   // Resolve personality
   const personality = await resolvePersonality(baseUrl, token, personalityId);
-  if (!personality) {
-    ctx.stderr.write('Failed to resolve personality\n');
-    return 1;
-  }
 
   if (action === 'get') {
     const bodyRecord = personality.body as Record<string, unknown> | undefined;
@@ -359,23 +383,26 @@ async function dtcPersonality(
   const currentCreationConfig =
     (currentBody.creationConfig as Record<string, unknown> | undefined) ?? {};
 
-  const result = await apiCall(baseUrl, `/api/v1/soul/personalities/${personality.id}`, {
-    method: 'PUT',
-    body: {
+  const result = await apiCall(
+    baseUrl,
+    `/api/v1/soul/personalities/${encodeURIComponent(personality.id)}`,
+    {
+      method: 'PUT',
       body: {
-        ...currentBody,
-        creationConfig: {
-          ...currentCreationConfig,
-          allowDynamicTools: enable,
+        body: {
+          ...currentBody,
+          creationConfig: {
+            ...currentCreationConfig,
+            allowDynamicTools: enable,
+          },
         },
       },
-    },
-    token,
-  });
+      token,
+    }
+  );
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to update personality: ${err}\n`);
+    ctx.stderr.write(`Failed to update personality: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -390,19 +417,19 @@ async function dtcPersonality(
   return 0;
 }
 
-/** Resolve the target personality by ID or fall back to active personality. */
+/** The personality with that ID or name, or the active one. Throws when there is none. */
 async function resolvePersonality(
   baseUrl: string,
   token: string | undefined,
   personalityId: string | undefined
-): Promise<{ id: string; body: unknown } | null> {
-  if (personalityId) {
-    const result = await apiCall(baseUrl, `/api/v1/soul/personalities/${personalityId}`, { token });
-    if (!result.ok) return null;
-    return result.data as { id: string; body: unknown };
-  }
+): Promise<{ id: string; body?: unknown }> {
+  if (personalityId) return findPersonality(baseUrl, token, personalityId);
 
   const result = await apiCall(baseUrl, '/api/v1/soul/personality', { token });
-  if (!result.ok) return null;
-  return result.data as { id: string; body: unknown };
+  if (!result.ok) {
+    throw new Error(`Failed to fetch the active personality: ${apiErrorMessage(result)}`);
+  }
+  const active = unwrap<{ id: string; body?: unknown } | null>(result.data, 'personality');
+  if (!active) throw new Error('No personality is active. Name one with --personality-id.');
+  return active;
 }

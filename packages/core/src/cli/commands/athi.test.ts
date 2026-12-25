@@ -59,11 +59,25 @@ describe('athi command', () => {
     expect(getStdout()).toContain('secureyeoman athi');
   });
 
-  it('prints help for unknown subcommand', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
+  it('names an unknown subcommand on stderr', async () => {
+    const { stdout, stderr, getStdout, getStderr } = createStreams();
     const code = await athiCommand.run({ argv: ['unknown'], stdout, stderr });
     expect(code).toBe(1);
-    expect(getStdout()).toContain('secureyeoman athi');
+    expect(getStderr()).toContain('Unknown subcommand: unknown');
+    expect(getStdout()).toBe('');
+  });
+
+  it.each([
+    [['list'], 'Failed to fetch scenarios'],
+    [['show', 'x'], 'Failed to fetch scenario'],
+    [['create', '--title', 't', '--actor', 'insider'], 'Failed to create scenario'],
+    [['matrix'], 'Failed to fetch matrix'],
+    [['summary'], 'Failed to fetch summary'],
+  ])('says why %j failed', async (argv, prefix) => {
+    mockFetch({ error: 'Unauthorized', message: 'Invalid or expired token', statusCode: 401 }, 401);
+    const { stdout, stderr, getStderr } = createStreams();
+    expect(await athiCommand.run({ argv, stdout, stderr })).toBe(1);
+    expect(getStderr()).toContain(`${prefix}: Invalid or expired token (HTTP 401)`);
   });
 
   // ── list ──────────────────────────────────────────────────────
@@ -72,14 +86,14 @@ describe('athi command', () => {
     mockFetch({
       items: [
         {
-          id: 'athi-001',
+          id: '0193f3c0-1111-7000-8000-000000000005',
           title: 'Prompt Injection',
           actor: 'cybercriminal',
           riskScore: 20,
           status: 'identified',
         },
       ],
-      total: 1,
+      total: 120,
     });
 
     const { stdout, stderr, getStdout } = createStreams();
@@ -87,6 +101,10 @@ describe('athi command', () => {
     expect(code).toBe(0);
     expect(getStdout()).toContain('ATHI Threat Scenarios');
     expect(getStdout()).toContain('Prompt Injection');
+    // show needs the whole ID.
+    expect(getStdout()).toContain('0193f3c0-1111-7000-8000-000000000005');
+    expect(getStdout()).toContain('(1 of 120)');
+    expect((fetch as any).mock.calls[0][0]).toMatch(/scenarios\?limit=100$/);
   });
 
   it('lists scenarios as JSON with --json', async () => {
@@ -191,7 +209,7 @@ describe('athi command', () => {
         '--actor',
         'nation_state',
         '--techniques',
-        'model_theft,supply_chain',
+        'model_theft, supply_chain',
         '--harms',
         'data_breach,financial_loss',
         '--impacts',

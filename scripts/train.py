@@ -13,6 +13,10 @@ Config schema:
   batch_size     int   Per-device batch size (default: 4)
   epochs         int   Number of training epochs (default: 3)
   vram_budget_gb int   Available VRAM in GB — determines 4-bit vs 8-bit quantization
+  learning_rate  float Learning rate (default: 2e-4)
+  warmup_steps   int   Steps until the learning rate is reached (default: 10)
+  checkpoint_steps int Save a checkpoint each so many steps (default: none)
+  resume_from_checkpoint str  Checkpoint directory to go on from
 """
 
 import json
@@ -36,6 +40,10 @@ def load_config():
         "batch_size": int(cfg.get("batch_size", 4)),
         "epochs": int(cfg.get("epochs", 3)),
         "vram_budget_gb": int(cfg.get("vram_budget_gb", 12)),
+        "learning_rate": float(cfg.get("learning_rate", 2e-4)),
+        "warmup_steps": int(cfg.get("warmup_steps", 10)),
+        "checkpoint_steps": int(cfg.get("checkpoint_steps", 0)),
+        "resume_from_checkpoint": cfg.get("resume_from_checkpoint"),
     }
 
 
@@ -45,6 +53,7 @@ def resolve_model_id(model_name: str) -> str:
         "llama3:8b": "unsloth/llama-3.1-8b-bnb-4bit",
         "llama3:8b-instruct": "unsloth/llama-3.1-8b-Instruct-bnb-4bit",
         "llama3:70b": "unsloth/llama-3.1-70b-bnb-4bit",
+        "llama3.2:3b": "unsloth/Llama-3.2-3B-Instruct-bnb-4bit",
         "mistral:7b": "unsloth/mistral-7b-v0.3-bnb-4bit",
         "phi3:mini": "unsloth/Phi-3-mini-4k-instruct",
         "gemma2:9b": "unsloth/gemma-2-9b-bnb-4bit",
@@ -142,20 +151,21 @@ def main():
         args=TrainingArguments(
             per_device_train_batch_size=cfg["batch_size"],
             gradient_accumulation_steps=max(1, 8 // cfg["batch_size"]),
-            warmup_steps=10,
+            warmup_steps=cfg["warmup_steps"],
             num_train_epochs=cfg["epochs"],
-            learning_rate=2e-4,
+            learning_rate=cfg["learning_rate"],
             fp16=not load_in_4bit,
             bf16=False,
             logging_steps=10,
             optim="adamw_8bit",
             output_dir=output_dir,
-            save_strategy="no",
+            save_strategy="steps" if cfg["checkpoint_steps"] else "no",
+            save_steps=cfg["checkpoint_steps"] or 500,
         ),
     )
 
     print("[train.py] Starting training...", flush=True)
-    trainer.train()
+    trainer.train(resume_from_checkpoint=cfg["resume_from_checkpoint"])
 
     # Save adapter weights
     model.save_pretrained(output_dir)

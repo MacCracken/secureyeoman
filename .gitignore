@@ -42,11 +42,16 @@ Thumbs.db
 crates/target/
 crates/**/target/
 
+# Kernel and root file system from scripts/build-firecracker-rootfs.sh (about 170 MB)
+/artifacts/
+
 # Lock files
 *.lock
 # …but Rust binary crates should commit Cargo.lock for reproducible builds
 # (prevents surprise MSRV bumps from transitive-dep patch releases in CI).
 !crates/Cargo.lock
+# Storybook asks for its own lock file to be committed.
+!packages/dashboard/.storybook/storybook.lock
 
 # Test coverage
 coverage/
@@ -77,3 +82,6 @@ data/
 
 # Stray edge-binary build at repo root — built artifacts belong in dist/ or crates/target/
 /secureyeoman-edge
+
+# Crash dumps of a process (they hold its memory, secrets included)
+core.[0-9]*

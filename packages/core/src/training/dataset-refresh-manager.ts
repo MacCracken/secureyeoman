@@ -1,6 +1,6 @@
 /**
- * DatasetRefreshManager — scheduled worker that queries conversations
- * since watermark, runs curation rules, appends samples, updates watermark.
+ * DatasetRefreshManager — keeps count of the conversations that qualify as
+ * training data and remembers up to which one it came.
  */
 
 import type { Pool } from 'pg';
@@ -81,56 +81,65 @@ export class DatasetRefreshManager {
   }
 
   /**
-   * Execute a refresh run: query new conversations since watermark,
-   * apply curation rules, append samples to dataset.
+   * Count the conversations that came since the last run and qualify under the
+   * rules. They are not written to a dataset. `null` if there is no such job.
    */
-  async runRefresh(id: string): Promise<{ samplesAdded: number }> {
-    const job = await this.get(id);
-    if (!job) throw new Error(`Refresh job not found: ${id}`);
-
-    await this.deps.pool.query(
-      `UPDATE training.dataset_refresh_jobs SET status='running', last_run_at=NOW() WHERE id=$1`,
-      [id]
-    );
-
+  async runRefresh(id: string): Promise<{ samplesAdded: number } | null> {
+    const client = await this.deps.pool.connect();
     try {
-      const watermark = job.lastConversationTs ?? '1970-01-01T00:00:00Z';
-      const rules = job.curationRules;
+      await client.query('BEGIN');
+      // Locked until COMMIT: two runs at once would count the same conversations
+      const { rows: jobs } = await client.query<Record<string, unknown>>(
+        `SELECT * FROM training.dataset_refresh_jobs WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
+      if (!jobs[0]) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const { lastConversationTs, curationRules: rules } = rowToJob(jobs[0]);
 
-      // Query conversations since watermark
-      const qualityThreshold = (rules.qualityThreshold as number) ?? 0;
-      const maxSamples = (rules.maxSamples as number) ?? 500;
-
-      const { rows } = await this.deps.pool.query<{ id: string; created_at: Date }>(
-        `SELECT c.id, c.created_at FROM chat.conversations c
+      // Conversations keep their time as Unix ms. WITH TIES: the next run starts
+      // after the last time taken, and would miss the others of that millisecond.
+      const { rows } = await client.query<{ created_at: number }>(
+        `SELECT c.created_at FROM chat.conversations c
          LEFT JOIN training.conversation_quality cq ON cq.conversation_id = c.id
          WHERE c.created_at > $1
            AND (cq.quality_score IS NULL OR cq.quality_score >= $2)
-         ORDER BY c.created_at ASC
-         LIMIT $3`,
-        [watermark, qualityThreshold, maxSamples]
+         ORDER BY c.created_at
+         FETCH FIRST $3 ROWS WITH TIES`,
+        [
+          lastConversationTs ? Date.parse(lastConversationTs) : 0,
+          rules.qualityThreshold ?? 0,
+          rules.maxSamples ?? 500,
+        ]
       );
-
       const samplesAdded = rows.length;
-      const latestTs = rows.length > 0 ? rows[rows.length - 1]!.created_at : null;
+      const latest = rows.at(-1)?.created_at;
 
-      await this.deps.pool.query(
+      await client.query(
         `UPDATE training.dataset_refresh_jobs
-         SET status='completed',
-             samples_added = samples_added + $1,
+         SET status = 'completed',
+             last_run_at = NOW(),
+             samples_added = COALESCE(samples_added, 0) + $1,
              last_conversation_ts = COALESCE($2, last_conversation_ts)
-         WHERE id=$3`,
-        [samplesAdded, latestTs, id]
+         WHERE id = $3`,
+        [samplesAdded, latest ? new Date(latest) : null, id]
       );
+      await client.query('COMMIT');
 
       this.deps.logger.info({ id, samplesAdded }, 'Dataset refresh completed');
       return { samplesAdded };
     } catch (err) {
-      await this.deps.pool.query(
-        `UPDATE training.dataset_refresh_jobs SET status='failed' WHERE id=$1`,
+      await client.query('ROLLBACK');
+      await client.query(
+        `UPDATE training.dataset_refresh_jobs SET status = 'failed', last_run_at = NOW()
+         WHERE id = $1`,
         [id]
       );
       throw err;
+    } finally {
+      client.release();
     }
   }
 

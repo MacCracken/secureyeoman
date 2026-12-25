@@ -49,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [22, 24]
+        node-version: [24, 26]
       fail-fast: false
     steps:
       - uses: actions/checkout@v7
@@ -67,7 +67,7 @@ jobs:
           NODE_ENV: test
 
       - name: Upload coverage
-        if: matrix.node-version == 22
+        if: matrix.node-version == 26
         uses: actions/upload-artifact@v7
         with:
           name: coverage-core-lcov
@@ -105,6 +105,9 @@ jobs:
           cache: "npm"
 
       - run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps --only-shell chromium
 
       - name: MCP tests
         run: npx vitest run --project mcp --reporter=default --reporter=github-actions
@@ -199,8 +202,6 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
-    # Advisory only — does not block the pipeline
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
 
@@ -211,7 +212,57 @@ jobs:
 
       - run: npm ci
 
-      - run: npm audit --audit-level=moderate
+      - run: npm run security:audit
+
+  # Both cargo tools run from crates/, where they find their configuration:
+  # .cargo/audit.toml and deny.toml. The two lists of ignored advisories are
+  # meant to match. Checksums are those of the published release archives.
+  cargo-audit:
+    name: Cargo Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        env:
+          VERSION: "0.23.0"
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v${VERSION}"
+          curl -fsSL --retry 5 -o /tmp/cargo-audit.tgz \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${VERSION}/${name}.tgz"
+          echo "${SHA256}  /tmp/cargo-audit.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/cargo-audit.tgz -C /usr/local/bin --strip-components=1 "${name}/cargo-audit"
+
+      - run: cargo audit
+        working-directory: crates
+
+  cargo-deny:
+    name: Cargo Deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # cargo-deny reads the dependency graph from `cargo metadata`.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100"
+
+      - name: Install cargo-deny
+        env:
+          VERSION: "0.22.3"
+          SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          name="cargo-deny-${VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 5 -o /tmp/cargo-deny.tgz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${VERSION}/${name}.tar.gz"
+          echo "${SHA256}  /tmp/cargo-deny.tgz" | sha256sum -c -
+          sudo tar -xzf /tmp/cargo-deny.tgz -C /usr/local/bin --strip-components=1 "${name}/cargo-deny"
+
+      - run: cargo deny --locked check
+        working-directory: crates
 
   helm-lint:
     name: Helm Lint
@@ -226,7 +277,15 @@ jobs:
         run: helm lint deploy/helm/secureyeoman
 
       - name: Template dry-run
-        run: helm template secureyeoman deploy/helm/secureyeoman -f deploy/helm/secureyeoman/values-production.yaml
+        run: helm template secureyeoman deploy/helm/secureyeoman -f deploy/helm/secureyeoman/values-production.yaml --set secrets.adminPassword=ci
+
+      - name: Template dry-run with the MCP service
+        run: >-
+          helm template secureyeoman deploy/helm/secureyeoman
+          --set secrets.adminPassword=ci
+          --set mcp.enabled=true
+          --set image.mcp.repository=example.com/mcp
+          --set secrets.mcpCoreApiKey=ci-only-key-of-at-least-32-characters
 
   test-rust:
     name: Rust (fmt, clippy, tests)
@@ -254,7 +313,7 @@ jobs:
       # Pinned to the MSRV so a new stable clippy lint cannot break CI unannounced.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.91"
+          toolchain: "1.100"
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
@@ -278,6 +337,11 @@ jobs:
         run: cargo clippy --locked --all-features --all-targets -- -D warnings
         working-directory: crates
 
+      # The compiler does not see the schema: a statement or row type that does
+      # not fit it fails only when it runs.
+      - name: SQL fits the schema
+        run: python3 scripts/check-sql-drift.py postgres://secureyeoman:secureyeoman_dev@localhost:5432/sy_rust_test
+
       - name: Tests
         run: cargo test --locked
         working-directory: crates
@@ -295,7 +359,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.91"
+          toolchain: "1.100"
 
       - uses: Swatinem/rust-cache@v2
         with:

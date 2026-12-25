@@ -8,54 +8,37 @@
 
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { createAnnotation, type Annotation } from '../../api/client.js';
+import { createAnnotation, type Annotation } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import { Tag, X, Check } from 'lucide-react';
 
 type MonacoEditor = import('monaco-editor').editor.IStandaloneCodeEditor;
 type Monaco = typeof import('monaco-editor');
 
 interface AnnotationPopoverProps {
-  selectedText: string;
-  filePath: string;
-  startLine: number;
-  endLine: number;
-  personalityId?: string;
+  selection: Pick<
+    Annotation,
+    'filePath' | 'startLine' | 'endLine' | 'selectedText' | 'personalityId'
+  >;
   position: { x: number; y: number };
   onClose: () => void;
 }
 
-const LABELS: { value: Annotation['label']; label: string; color: string }[] = [
-  { value: 'good', label: 'Good', color: 'bg-green-500' },
-  { value: 'bad', label: 'Bad', color: 'bg-red-500' },
-  { value: 'instruction', label: 'Instruction', color: 'bg-blue-500' },
-  { value: 'response', label: 'Response', color: 'bg-purple-500' },
+const LABELS: { value: Annotation['label']; label: string }[] = [
+  { value: 'good', label: 'Good' },
+  { value: 'bad', label: 'Bad' },
+  { value: 'instruction', label: 'Instruction' },
+  { value: 'response', label: 'Response' },
 ];
 
-function AnnotationPopover({
-  selectedText,
-  filePath,
-  startLine,
-  endLine,
-  personalityId,
-  position,
-  onClose,
-}: AnnotationPopoverProps) {
+function AnnotationPopover({ selection, position, onClose }: AnnotationPopoverProps) {
   const [label, setLabel] = useState<Annotation['label']>('good');
   const [note, setNote] = useState('');
   const queryClient = useQueryClient();
   const ref = useRef<HTMLDivElement>(null);
 
   const mutation = useMutation({
-    mutationFn: () =>
-      createAnnotation({
-        filePath,
-        startLine,
-        endLine,
-        selectedText,
-        label,
-        note: note || undefined,
-        personalityId,
-      }),
+    mutationFn: () => createAnnotation({ ...selection, label, note: note.trim() || undefined }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['annotations'] });
       onClose();
@@ -75,9 +58,12 @@ function AnnotationPopover({
     };
   }, [onClose]);
 
+  const { selectedText } = selection;
   return (
     <div
       ref={ref}
+      role="dialog"
+      aria-label="Add to Training Data"
       className="fixed z-50 bg-popover border border-border rounded-lg shadow-lg p-3 w-64"
       style={{ left: position.x, top: position.y }}
       data-testid="annotation-popover"
@@ -87,7 +73,11 @@ function AnnotationPopover({
           <Tag className="w-3 h-3" />
           Add to Training Data
         </span>
-        <button onClick={onClose} className="text-muted-foreground hover:text-foreground">
+        <button
+          onClick={onClose}
+          aria-label="Close"
+          className="text-muted-foreground hover:text-foreground"
+        >
           <X className="w-3 h-3" />
         </button>
       </div>
@@ -104,6 +94,7 @@ function AnnotationPopover({
             onClick={() => {
               setLabel(l.value);
             }}
+            aria-pressed={label === l.value}
             className={`flex-1 px-1.5 py-1 text-xs rounded border transition-colors ${
               label === l.value
                 ? 'border-primary bg-primary/10 text-primary'
@@ -123,9 +114,11 @@ function AnnotationPopover({
           setNote(e.target.value);
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') mutation.mutate();
+          if (e.key === 'Enter' && !mutation.isPending) mutation.mutate();
         }}
       />
+
+      <ErrorNote error={mutation.error} className="mb-2 text-xs" />
 
       <button
         onClick={() => {
@@ -142,57 +135,55 @@ function AnnotationPopover({
   );
 }
 
-export function useAnnotationContextMenu(personalityId?: string | null) {
-  const [popover, setPopover] = useState<AnnotationPopoverProps | null>(null);
+export function useAnnotationContextMenu(filePath: string, personalityId: string | null) {
+  const [popover, setPopover] = useState<Omit<AnnotationPopoverProps, 'onClose'> | null>(null);
+  const close = useCallback(() => {
+    setPopover(null);
+  }, []);
 
-  const registerAction = useCallback(
-    (editor: MonacoEditor, monaco: Monaco) => {
-      const action = editor.addAction({
-        id: 'training.addAnnotation',
-        label: 'Add to Training Dataset',
-        contextMenuGroupId: 'navigation',
-        contextMenuOrder: 99,
-        keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyT],
-        run: (ed) => {
-          const selection = ed.getSelection();
-          if (!selection || selection.isEmpty()) return;
+  // The action is added once per editor, but the file can be renamed and the personality changed
+  const target = useRef({ filePath, personalityId });
+  useEffect(() => {
+    target.current = { filePath, personalityId };
+  }, [filePath, personalityId]);
 
-          const model = ed.getModel();
-          if (!model) return;
+  const registerAction = useCallback((editor: MonacoEditor, monaco: Monaco) => {
+    editor.addAction({
+      id: 'training.addAnnotation',
+      label: 'Add to Training Dataset',
+      contextMenuGroupId: 'navigation',
+      contextMenuOrder: 99,
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyT],
+      run: (ed) => {
+        const range = ed.getSelection();
+        const selectedText = range ? (ed.getModel()?.getValueInRange(range) ?? '') : '';
+        if (!range || !selectedText.trim()) return;
 
-          const selectedText = model.getValueInRange(selection);
-          if (!selectedText.trim()) return;
+        // Get screen position for popover
+        const coords = ed.getScrolledVisiblePosition(range.getStartPosition());
+        const rect = ed.getDomNode()?.getBoundingClientRect();
+        const x = (rect?.left ?? 0) + (coords?.left ?? 100);
+        const y = (rect?.top ?? 0) + (coords?.top ?? 100) + 20;
 
-          // Get screen position for popover
-          const coords = ed.getScrolledVisiblePosition(selection.getStartPosition());
-          const domNode = ed.getDomNode();
-          const rect = domNode?.getBoundingClientRect();
-          const x = (rect?.left ?? 0) + (coords?.left ?? 100);
-          const y = (rect?.top ?? 0) + (coords?.top ?? 100) + 20;
-
-          setPopover({
+        setPopover({
+          selection: {
+            filePath: target.current.filePath,
+            startLine: range.startLineNumber,
+            endLine: range.endLineNumber,
             selectedText,
-            filePath: (model as any).uri?.path ?? 'untitled',
-            startLine: selection.startLineNumber,
-            endLine: selection.endLineNumber,
-            personalityId: personalityId ?? undefined,
-            position: {
-              x: Math.min(x, window.innerWidth - 280),
-              y: Math.min(y, window.innerHeight - 300),
-            },
-            onClose: () => {
-              setPopover(null);
-            },
-          });
-        },
-      });
+            personalityId: target.current.personalityId ?? undefined,
+          },
+          position: {
+            x: Math.min(x, window.innerWidth - 280),
+            y: Math.min(y, window.innerHeight - 300),
+          },
+        });
+      },
+    });
+  }, []);
 
-      return action;
-    },
-    [personalityId]
-  );
-
-  const PopoverComponent = popover ? <AnnotationPopover {...popover} /> : null;
-
-  return { registerAction, PopoverComponent };
+  return {
+    registerAction,
+    PopoverComponent: popover && <AnnotationPopover {...popover} onClose={close} />,
+  };
 }

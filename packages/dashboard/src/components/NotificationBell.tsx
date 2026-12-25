@@ -2,17 +2,13 @@
 /**
  * Notification Bell
  *
- * In-app notifications from WebSocket security and task events (local, localStorage-backed)
- * plus server-persisted notifications pushed via the `notifications` WebSocket channel
- * (Phase 51: Real-Time Infrastructure).
- *
- * Local notifications (security, task WS events) continue to work as before.
- * Server notifications (heartbeat alerts, etc.) are DB-backed: they persist across
- * reloads and markRead calls the REST API.
+ * Shows what the server has stored (GET /notifications, loaded again every minute and whenever
+ * the `notifications` channel of the WebSocket reports one), together with the security and task
+ * events the WebSocket delivers, which are kept in this browser only.
  */
 
-import { useState, useEffect, useRef, useCallback } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useState, useEffect, useRef } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bell,
   X,
@@ -25,7 +21,14 @@ import {
   Activity,
 } from 'lucide-react';
 import { useWebSocket } from '../hooks/useWebSocket';
-import { markNotificationRead, markAllNotificationsRead, deleteNotification } from '../api/client';
+import { useNotificationPrefs, wantsNotification } from '../hooks/useNotificationPrefs';
+import {
+  fetchNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+  deleteNotification,
+} from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 import type { WebSocketMessage, ServerNotification } from '../types';
 
 // ─── Local notification type (localStorage-backed) ────────────────────────────
@@ -34,7 +37,7 @@ interface LocalNotification {
   id: string;
   /** Discriminator: undefined means legacy local notification */
   origin: 'local';
-  type: 'security' | 'task_completed' | 'task_failed';
+  type: 'security' | 'rate_limit' | 'auth_failure' | 'task_completed' | 'task_failed';
   title: string;
   message: string;
   timestamp: number;
@@ -60,6 +63,8 @@ interface DisplayNotification {
 
 const STORAGE_KEY = 'friday_notifications';
 const MAX_LOCAL = 50;
+const REFRESH_MS = 60_000;
+const CHANNELS = ['notifications', 'tasks', 'security'];
 
 function loadLocal(): LocalNotification[] {
   try {
@@ -84,7 +89,10 @@ function wsMessageToLocal(msg: WebSocketMessage): LocalNotification | null {
     return {
       id: `sec-${ts}-${Math.random().toString(36).slice(2, 6)}`,
       origin: 'local',
-      type: 'security',
+      type:
+        payload.type === 'rate_limit' || payload.type === 'auth_failure'
+          ? payload.type
+          : 'security',
       title: String(payload.type ?? 'Security Event').replace(/_/g, ' '),
       message: String(payload.message ?? 'Security event detected'),
       timestamp: ts,
@@ -110,51 +118,81 @@ function wsMessageToLocal(msg: WebSocketMessage): LocalNotification | null {
   return null;
 }
 
+function toDisplay(n: ServerNotification): DisplayNotification {
+  return {
+    key: `srv-${n.id}`,
+    origin: 'server',
+    dbId: n.id,
+    type: n.type,
+    title: n.title,
+    message: n.body,
+    timestamp: n.createdAt,
+    read: n.readAt != null,
+  };
+}
+
+/** One that is not there has been read or removed elsewhere, which is what was asked for. */
+function ignoreMissing(err: unknown): void {
+  if ((err as { status?: number }).status !== 404) throw err;
+}
+
+/** The server has no route to delete them all. */
+async function deleteAllNotifications(): Promise<void> {
+  for (;;) {
+    const { notifications } = await fetchNotifications({ limit: 100 });
+    if (notifications.length === 0) return;
+    await Promise.all(notifications.map((n) => deleteNotification(n.id).catch(ignoreMissing)));
+  }
+}
+
+function playSound(): void {
+  try {
+    const audio = new AudioContext();
+    const tone = audio.createOscillator();
+    const volume = audio.createGain();
+    volume.gain.value = 0.1;
+    tone.connect(volume).connect(audio.destination);
+    tone.onended = () => void audio.close();
+    tone.start();
+    tone.stop(audio.currentTime + 0.15);
+  } catch {
+    // No audio on this device
+  }
+}
+
 // ─── Component ────────────────────────────────────────────────────────────────
 
 export function NotificationBell() {
   const [localNotifications, setLocalNotifications] = useState<LocalNotification[]>(loadLocal);
-  // Server notifications pushed via WS (kept in component state, not React Query,
-  // so they appear instantly without a round-trip)
-  const [serverNotifications, setServerNotifications] = useState<DisplayNotification[]>([]);
+  // Pushed by the server but not in the stored list (yet)
+  const [pushed, setPushed] = useState<ServerNotification[]>([]);
   const [open, setOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const serverNotificationsRef = useRef(serverNotifications);
-  serverNotificationsRef.current = serverNotifications;
   const queryClient = useQueryClient();
+  const [prefs] = useNotificationPrefs();
   const { lastMessage, subscribe } = useWebSocket('/ws/metrics');
 
-  // Subscribe to the notifications channel on mount
+  const stored = useQuery({
+    queryKey: ['notifications'],
+    queryFn: () => fetchNotifications({ limit: 50 }),
+    refetchInterval: REFRESH_MS,
+  });
+  const refresh = () => queryClient.invalidateQueries({ queryKey: ['notifications'] });
+
   useEffect(() => {
-    subscribe(['notifications']);
+    subscribe(CHANNELS);
   }, [subscribe]);
 
   // Process incoming WS messages
   useEffect(() => {
     if (!lastMessage) return;
 
-    // Server notification pushed from notifications channel
-    if (lastMessage.channel === 'notifications' && lastMessage.payload) {
-      const payload = lastMessage.payload as { notification?: ServerNotification };
-      const n = payload.notification;
-      if (n) {
-        const display: DisplayNotification = {
-          key: `srv-${n.id}`,
-          origin: 'server',
-          dbId: n.id,
-          type: n.type,
-          title: n.title,
-          message: n.body,
-          timestamp: n.createdAt,
-          read: n.readAt != null,
-        };
-        setServerNotifications((prev) => {
-          if (prev.some((x) => x.key === display.key)) return prev;
-          return [display, ...prev].slice(0, 50);
-        });
-        // Invalidate any queries using notifications data
-        void queryClient.invalidateQueries({ queryKey: ['notifications'] });
+    if (lastMessage.channel === 'notifications') {
+      const { notification } = (lastMessage.payload ?? {}) as { notification?: ServerNotification };
+      if (notification) {
+        setPushed((prev) => [notification, ...prev.filter((n) => n.id !== notification.id)]);
       }
+      void queryClient.invalidateQueries({ queryKey: ['notifications'] });
       return;
     }
 
@@ -182,7 +220,7 @@ export function NotificationBell() {
     };
   }, []);
 
-  // ── Merged display list (server first, then local; newest first by timestamp) ──
+  // ── Merged display list (newest first) ───────────────────────────────────────
 
   const localDisplays: DisplayNotification[] = localNotifications.map((n) => ({
     key: `loc-${n.id}`,
@@ -194,92 +232,107 @@ export function NotificationBell() {
     read: n.read,
   }));
 
-  const allNotifications: DisplayNotification[] = [...serverNotifications, ...localDisplays]
+  const storedNotifications = stored.data?.notifications ?? [];
+  const serverDisplays = [
+    ...storedNotifications,
+    ...pushed.filter((p) => !storedNotifications.some((n) => n.id === p.id)),
+  ].map(toDisplay);
+
+  const allNotifications: DisplayNotification[] = [...serverDisplays, ...localDisplays]
+    .filter((n) => wantsNotification(prefs, n.type))
     .sort((a, b) => b.timestamp - a.timestamp)
     .slice(0, 50);
 
-  const unreadCount = allNotifications.filter((n) => !n.read).length;
+  const unread = allNotifications.filter((n) => !n.read);
+  const unreadCount = unread.length;
+
+  // A sound for what arrives while the page is open, not for what was there before
+  const newestUnread = unread[0]?.timestamp ?? 0;
+  const lastHeard = useRef<number | null>(null);
+  useEffect(() => {
+    if (stored.isPending) return;
+    if (lastHeard.current !== null && newestUnread > lastHeard.current && prefs.sound) playSound();
+    lastHeard.current = Math.max(lastHeard.current ?? 0, newestUnread);
+  }, [newestUnread, prefs.sound, stored.isPending]);
 
   // ── Actions ──────────────────────────────────────────────────────────────────
 
-  const markAsRead = useCallback(
-    (item: DisplayNotification) => {
-      if (item.origin === 'server' && item.dbId) {
-        void markNotificationRead(item.dbId).catch(() => {
-          /* non-fatal */
-        });
-        setServerNotifications((prev) =>
-          prev.map((n) => (n.key === item.key ? { ...n, read: true } : n))
-        );
-        void queryClient.invalidateQueries({ queryKey: ['notifications'] });
-      } else {
-        setLocalNotifications((prev) => {
-          const next = prev.map((n) =>
-            n.id === item.key.replace('loc-', '') ? { ...n, read: true } : n
-          );
-          saveLocal(next);
-          return next;
-        });
-      }
-    },
-    [queryClient]
-  );
-
-  const markAllRead = useCallback(() => {
-    // Mark server notifications
-    void markAllNotificationsRead().catch(() => {
-      /* non-fatal */
-    });
-    setServerNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
-    // Mark local notifications
+  const updateLocal = (change: (prev: LocalNotification[]) => LocalNotification[]) => {
     setLocalNotifications((prev) => {
-      const next = prev.map((n) => ({ ...n, read: true }));
+      const next = change(prev);
       saveLocal(next);
       return next;
     });
-    void queryClient.invalidateQueries({ queryKey: ['notifications'] });
-  }, [queryClient]);
+  };
 
-  const removeItem = useCallback(
-    (item: DisplayNotification) => {
-      if (item.origin === 'server' && item.dbId) {
-        void deleteNotification(item.dbId).catch(() => {
-          /* non-fatal */
-        });
-        setServerNotifications((prev) => prev.filter((n) => n.key !== item.key));
-        void queryClient.invalidateQueries({ queryKey: ['notifications'] });
-      } else {
-        const localId = item.key.replace('loc-', '');
-        setLocalNotifications((prev) => {
-          const next = prev.filter((n) => n.id !== localId);
-          saveLocal(next);
-          return next;
-        });
-      }
+  const readMut = useMutation({
+    mutationFn: (id: string) => markNotificationRead(id).catch(ignoreMissing),
+    onSuccess: (_, id) => {
+      setPushed((prev) => prev.map((n) => (n.id === id ? { ...n, readAt: Date.now() } : n)));
     },
-    [queryClient]
-  );
+    onSettled: refresh,
+  });
 
-  const clearAll = useCallback(() => {
-    // Server notifications: delete each (fire-and-forget)
-    for (const n of serverNotificationsRef.current) {
-      if (n.dbId)
-        void deleteNotification(n.dbId).catch(() => {
-          /* non-fatal */
-        });
+  const readAllMut = useMutation({
+    mutationFn: markAllNotificationsRead,
+    onSuccess: () => {
+      setPushed((prev) => prev.map((n) => ({ ...n, readAt: n.readAt ?? Date.now() })));
+    },
+    onSettled: refresh,
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (id: string) => deleteNotification(id).catch(ignoreMissing),
+    onSuccess: (_, id) => {
+      setPushed((prev) => prev.filter((n) => n.id !== id));
+    },
+    onSettled: refresh,
+  });
+
+  const deleteAllMut = useMutation({
+    mutationFn: deleteAllNotifications,
+    onSuccess: () => {
+      setPushed([]);
+    },
+    onSettled: refresh,
+  });
+
+  const markAsRead = (item: DisplayNotification) => {
+    if (item.read) return;
+    if (item.dbId) {
+      readMut.mutate(item.dbId);
+    } else {
+      updateLocal((prev) =>
+        prev.map((n) => (`loc-${n.id}` === item.key ? { ...n, read: true } : n))
+      );
     }
-    setServerNotifications([]);
-    // Local notifications
-    setLocalNotifications([]);
-    saveLocal([]);
-    void queryClient.invalidateQueries({ queryKey: ['notifications'] });
-  }, [queryClient]);
+  };
+
+  const markAllRead = () => {
+    readAllMut.mutate();
+    updateLocal((prev) => prev.map((n) => ({ ...n, read: true })));
+  };
+
+  const removeItem = (item: DisplayNotification) => {
+    if (item.dbId) {
+      deleteMut.mutate(item.dbId);
+    } else {
+      updateLocal((prev) => prev.filter((n) => `loc-${n.id}` !== item.key));
+    }
+  };
+
+  const clearAll = () => {
+    deleteAllMut.mutate();
+    updateLocal(() => []);
+  };
 
   // ── Icon helpers ──────────────────────────────────────────────────────────────
 
   const iconForType = (type: string) => {
     switch (type) {
       case 'security':
+      case 'rate_limit':
+      case 'auth_failure':
         return <Shield className="w-4 h-4 text-warning shrink-0" />;
       case 'task_completed':
         return <CheckCircle className="w-4 h-4 text-success shrink-0" />;
@@ -349,12 +402,32 @@ export function NotificationBell() {
             </div>
           </div>
 
+          <ErrorNote
+            error={stored.error}
+            prefix="Could not load the notifications"
+            className="px-3 py-2"
+          />
+          <ErrorNote
+            error={readMut.error ?? readAllMut.error}
+            prefix="Could not mark as read"
+            className="px-3 py-2"
+          />
+          <ErrorNote
+            error={deleteMut.error ?? deleteAllMut.error}
+            prefix="Could not remove"
+            className="px-3 py-2"
+          />
+
           {/* Notification List */}
           <div className="overflow-y-auto flex-1">
             {allNotifications.length === 0 ? (
-              <div className="px-3 py-6 text-center text-sm text-muted-foreground">
-                No notifications
-              </div>
+              stored.error ? null : (
+                <div className="px-3 py-6 text-center text-sm text-muted-foreground">
+                  {prefs.enabled
+                    ? 'No notifications'
+                    : 'Notifications are switched off in Settings'}
+                </div>
+              )
             ) : (
               allNotifications.map((n) => (
                 <div

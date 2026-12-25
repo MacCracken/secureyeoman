@@ -11,7 +11,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse, errorResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, errorResponse, pathSegment } from './tool-utils.js';
 
 const TEE_DISABLED_MSG =
   'TEE tools are disabled. Enable exposeTee in MCP config to use tee_* tools.';
@@ -43,9 +43,7 @@ export function registerTeeTools(
     },
     wrapToolHandler('tee_status', middleware, async ({ provider }) => {
       if (!(config as any).exposeTee) return errorResponse(TEE_DISABLED_MSG);
-      const result = await client.get(
-        `/api/v1/security/tee/attestation/${encodeURIComponent(provider)}`
-      );
+      const result = await client.get(`/api/v1/security/tee/attestation/${pathSegment(provider)}`);
       return jsonResponse(result);
     })
   );
@@ -59,10 +57,7 @@ export function registerTeeTools(
     },
     wrapToolHandler('tee_verify', middleware, async ({ provider }) => {
       if (!(config as any).exposeTee) return errorResponse(TEE_DISABLED_MSG);
-      const result = await client.post(
-        `/api/v1/security/tee/verify/${encodeURIComponent(provider)}`,
-        {}
-      );
+      const result = await client.post(`/api/v1/security/tee/verify/${pathSegment(provider)}`, {});
       return jsonResponse(result);
     })
   );

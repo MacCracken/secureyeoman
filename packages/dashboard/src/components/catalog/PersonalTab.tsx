@@ -36,6 +36,7 @@ import { ConfirmDialog } from '../common/ConfirmDialog';
 import type { Skill, SkillCreate } from '../../types';
 import { useCollabEditor } from '../../hooks/useCollabEditor.js';
 import { PresenceBanner } from '../PresenceBanner.js';
+import { FailureNote, lastError } from '../personality/shared';
 import { exportSkill } from './shared';
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -96,8 +97,14 @@ export function PersonalTab() {
     onTextChange: onCollabInstructionsChange,
     presenceUsers: instructionsPresence,
   } = useCollabEditor(collabSkillDocId, 'instructions', form.instructions);
+  // What is on screen, with the edits of others, and therefore what gets saved.
+  const instructions = collabSkillDocId ? collabInstructions : form.instructions;
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: loadError,
+  } = useQuery({
     queryKey: ['skills', filterStatus, filterSource],
     queryFn: () =>
       fetchSkills({
@@ -130,24 +137,21 @@ export function PersonalTab() {
   }, [personalities]);
 
   const selectedPersonality = personalities.find((p) => p.id === selectedPersonalityId) ?? null;
-  const skills = selectedPersonalityId
-    ? (data?.skills ?? []).filter(
-        (s) => s.personalityId === selectedPersonalityId && !isSystemSkill(s)
-      )
-    : [];
+  // A global skill belongs to every personality, and this is the only place to change one.
+  const allSkills = data?.skills ?? [];
+  const skills = allSkills.filter(
+    (s) => (!s.personalityId || s.personalityId === selectedPersonalityId) && !isSystemSkill(s)
+  );
   const pendingCount = skills.filter((s) => s.status === 'pending_approval').length;
 
+  const openSkillId = (location.state as { openSkillId?: string } | null)?.openSkillId;
+  const skillToOpen = openSkillId ? allSkills.find((s) => s.id === openSkillId) : undefined;
   useEffect(() => {
-    const openSkillId = (location.state as { openSkillId?: string } | null)?.openSkillId;
-    if (openSkillId && skills.length > 0) {
-      const skill = skills.find((s) => s.id === openSkillId);
-      if (skill) {
-        startEdit(skill);
-        void navigate('/skills', { replace: true, state: null });
-      }
-    }
+    if (!skillToOpen) return;
+    startEdit(skillToOpen);
+    void navigate('/skills', { replace: true, state: null });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [location.state, skills]); // navigate and startEdit are stable
+  }, [skillToOpen?.id]); // once per request to open a skill
 
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: ['skills'] });
 
@@ -157,6 +161,12 @@ export function PersonalTab() {
       invalidate();
       setEditing(null);
     },
+  });
+
+  // Not `createMut`, which belongs to the form: an import leaves a form that is open alone.
+  const importMut = useMutation({
+    mutationFn: (d: SkillCreate) => createSkill(d),
+    onSuccess: invalidate,
   });
 
   const updateMut = useMutation({
@@ -199,41 +209,38 @@ export function PersonalTab() {
     setForm({ ...form, triggerPatterns: (form.triggerPatterns || []).filter((_, i) => i !== idx) });
   };
 
+  // Saving always creates a fresh user-owned skill — never mutate marketplace/built-in records
+  const savesCopy =
+    editing === 'new' || allSkills.some((s) => s.id === editing && s.source !== 'user');
+
+  // The form stays as it is until the server has the skill (onSuccess closes it).
   const handleSubmit = () => {
     if (!editing) return;
-    const originalSkill = editing !== 'new' ? skills.find((s) => s.id === editing) : null;
-    const isNonUserSource = originalSkill && originalSkill.source !== 'user';
-
-    if (editing === 'new' || isNonUserSource) {
-      // Always create a fresh user-owned skill — never mutate marketplace/built-in records
-      createMut.mutate({ ...form, source: 'user' });
+    if (savesCopy) {
+      createMut.mutate({ ...form, instructions, source: 'user' });
     } else {
-      updateMut.mutate({ id: editing, d: { ...form, source: 'user' } });
+      updateMut.mutate({ id: editing, d: { ...form, instructions, source: 'user' } });
     }
-    setEditing(null);
-    setForm({
-      name: '',
-      description: '',
-      instructions: '',
-      triggerPatterns: [],
-      enabled: true,
-      source: 'user',
-      personalityId: selectedPersonalityId || null,
-    });
+  };
+
+  const openForm = (id: string, skill: SkillCreate) => {
+    createMut.reset();
+    updateMut.reset();
+    setForm(skill);
+    setTriggerInput('');
+    setEditing(id);
   };
 
   const startEdit = (s: Skill) => {
-    setForm({
+    openForm(s.id, {
       name: s.name,
       description: s.description,
       instructions: s.instructions,
       triggerPatterns: s.triggerPatterns || [],
       enabled: s.enabled,
       source: 'user',
-      personalityId: s.personalityId ?? (selectedPersonalityId || null),
+      personalityId: s.personalityId ?? null,
     });
-    setTriggerInput('');
-    setEditing(s.id);
   };
 
   /** Validate and submit a File object as an imported skill. */
@@ -278,8 +285,19 @@ export function PersonalTab() {
           ...skillData
         } = raw;
 
-        createMut.mutate(
-          { ...(skillData as unknown as SkillCreate), source: 'user' },
+        // A file from another server names a personality that is not here. A skill of nobody would
+        // be in no list, so it goes to the personality whose skills are shown.
+        const skill = skillData as unknown as SkillCreate;
+        const known =
+          !skill.personalityId ||
+          !personalitiesData ||
+          personalities.some((p) => p.id === skill.personalityId);
+        importMut.mutate(
+          {
+            ...skill,
+            personalityId: known ? skill.personalityId : selectedPersonalityId || null,
+            source: 'user',
+          },
           {
             onSuccess: () => {
               setImportSuccess(`"${raw.name as string}" imported successfully.`);
@@ -307,55 +325,14 @@ export function PersonalTab() {
     processImportFile(file);
   };
 
-  /**
-   * Prefer the File System Access API (showOpenFilePicker) which lets us hint
-   * startIn: 'home' so the picker opens in the user's home directory rather
-   * than the dev-server CWD. Falls back to a hidden <input> for unsupported browsers.
-   */
-  const handleImportClick = async () => {
+  const handleImportClick = () => {
     setImportError(null);
     setImportSuccess(null);
-
-    type ShowOpenFilePicker = (opts?: {
-      startIn?: string;
-      types?: { description: string; accept: Record<string, string[]> }[];
-      multiple?: boolean;
-      excludeAcceptAllOption?: boolean;
-    }) => Promise<{ getFile(): Promise<File> }[]>;
-
-    const picker = (window as Window & { showOpenFilePicker?: ShowOpenFilePicker })
-      .showOpenFilePicker;
-
-    if (typeof picker === 'function') {
-      try {
-        const [handle] = await picker({
-          startIn: 'home',
-          types: [
-            {
-              description: 'Skill JSON file',
-              accept: { 'application/json': ['.json'] },
-            },
-          ],
-          multiple: false,
-          excludeAcceptAllOption: true,
-        });
-        const file = await handle.getFile();
-        processImportFile(file);
-      } catch (err) {
-        // AbortError = user cancelled — not an error worth showing
-        if (err instanceof Error && err.name !== 'AbortError') {
-          setImportError('Could not open file picker.');
-        }
-      }
-    } else {
-      // Fallback: plain <input type="file">
-      importInputRef.current?.click();
-    }
+    importInputRef.current?.click();
   };
 
   return (
     <div className="space-y-6">
-      {/* Fallback hidden input for browsers without showOpenFilePicker */}
       <input
         ref={importInputRef}
         type="file"
@@ -368,8 +345,7 @@ export function PersonalTab() {
       <div className="flex flex-wrap items-center gap-2">
         <button
           onClick={() => {
-            setEditing('new');
-            setForm({
+            openForm('new', {
               name: '',
               description: '',
               instructions: '',
@@ -384,7 +360,7 @@ export function PersonalTab() {
           <Plus className="w-4 h-4 mr-1" /> Add Skill
         </button>
         <button
-          onClick={() => void handleImportClick()}
+          onClick={handleImportClick}
           className="btn btn-secondary"
           title="Import a .skill.json file"
         >
@@ -459,9 +435,9 @@ export function PersonalTab() {
         <Bot className="w-4 h-4 shrink-0 mt-0.5 text-primary" />
         <span>
           Skills for{' '}
-          <span className="font-medium text-foreground">{selectedPersonality?.name ?? '—'}</span>.
-          To see all installed skills across every agent, visit the{' '}
-          <span className="font-medium text-foreground">Installed</span> tab.
+          <span className="font-medium text-foreground">{selectedPersonality?.name ?? '—'}</span>,
+          with the global ones that every personality has. To see all installed skills across every
+          agent, visit the <span className="font-medium text-foreground">Installed</span> tab.
         </span>
       </div>
 
@@ -495,6 +471,10 @@ export function PersonalTab() {
         </div>
       )}
 
+      <FailureNote
+        errors={[loadError, lastError(deleteMut, enableMut, disableMut, approveMut, rejectMut)]}
+      />
+
       {editing !== null && (
         <div className="card p-4 space-y-4">
           <h3 className="font-semibold">{editing === 'new' ? 'Create New Skill' : 'Edit Skill'}</h3>
@@ -518,7 +498,10 @@ export function PersonalTab() {
             <div className="relative">
               <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
               <select
+                aria-label="Personality"
                 value={form.personalityId ?? ''}
+                // The server fixes the owner of a skill when it is created.
+                disabled={!savesCopy}
                 onChange={(e) => {
                   setForm({ ...form, personalityId: e.target.value || null });
                 }}
@@ -551,15 +534,11 @@ export function PersonalTab() {
             <textarea
               className="bg-background border rounded-lg px-3 py-2 text-sm min-h-[80px]"
               placeholder="Instructions (what the skill does)"
-              value={collabSkillDocId ? collabInstructions : form.instructions}
+              value={instructions}
               onChange={(e) => {
                 const val = e.target.value;
-                if (collabSkillDocId) {
-                  onCollabInstructionsChange(val);
-                  setForm({ ...form, instructions: val });
-                } else {
-                  setForm({ ...form, instructions: val });
-                }
+                onCollabInstructionsChange(val);
+                setForm({ ...form, instructions: val });
               }}
             />
             <div className="flex gap-2">
@@ -597,11 +576,12 @@ export function PersonalTab() {
                 ))}
               </div>
             )}
-            {editing !== 'new' && skills.find((s) => s.id === editing)?.source !== 'user' && (
+            {editing !== 'new' && savesCopy && (
               <p className="text-xs text-muted-foreground">
                 Saving creates a personal copy — the original installed skill is unchanged.
               </p>
             )}
+            <FailureNote errors={[createMut.error, updateMut.error]} />
             <div className="flex gap-2">
               <button
                 onClick={handleSubmit}
@@ -633,7 +613,7 @@ export function PersonalTab() {
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
-      ) : !skills.length ? (
+      ) : loadError ? null : !skills.length ? (
         <div className="card p-12 text-center">
           <Wrench className="w-12 h-12 mx-auto text-muted-foreground mb-3" />
           <p className="text-muted-foreground">No skills found</p>
@@ -652,6 +632,11 @@ export function PersonalTab() {
                     <span className="text-xs text-muted-foreground">
                       {SOURCE_LABELS[skill.source] || skill.source}
                     </span>
+                    {!skill.personalityId && (
+                      <span className="text-xs px-2 py-0.5 rounded-sm bg-muted text-muted-foreground">
+                        Global
+                      </span>
+                    )}
                   </div>
                   <p className="text-sm text-muted-foreground mt-1">{skill.description}</p>
                   {(skill.triggerPatterns || []).length > 0 && (
@@ -662,7 +647,7 @@ export function PersonalTab() {
                       {(skill.triggerPatterns || []).map((p, i) => (
                         <span
                           key={i}
-                          className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-sm font-mono"
+                          className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-sm font-mono break-all"
                         >
                           {p}
                         </span>
@@ -678,7 +663,7 @@ export function PersonalTab() {
                       {(skill.mcpToolsAllowed || []).map((t, i) => (
                         <span
                           key={i}
-                          className="text-xs bg-warning/10 text-warning px-2 py-0.5 rounded-sm font-mono"
+                          className="text-xs bg-warning/10 text-warning px-2 py-0.5 rounded-sm font-mono break-all"
                         >
                           {t}
                         </span>

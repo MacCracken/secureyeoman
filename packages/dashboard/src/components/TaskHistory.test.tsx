@@ -1,16 +1,16 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, act, waitFor } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { OpenTasks } from './TaskHistory';
 import { createTask } from '../test/mocks';
+import type { Task } from '../types';
 
 // ── Mock API client ──────────────────────────────────────────────
 vi.mock('../api/client', () => ({
   fetchTasks: vi.fn(),
-  createTask: vi.fn(),
   deleteTask: vi.fn(),
   updateTask: vi.fn(),
   fetchPersonalities: vi.fn(),
@@ -19,7 +19,6 @@ vi.mock('../api/client', () => ({
 import * as api from '../api/client';
 
 const mockFetchTasks = vi.mocked(api.fetchTasks);
-const mockCreateTask = vi.mocked(api.createTask);
 const mockUpdateTask = vi.mocked(api.updateTask);
 const mockDeleteTask = vi.mocked(api.deleteTask);
 
@@ -42,6 +41,14 @@ function renderComponent() {
       </QueryClientProvider>
     </MemoryRouter>
   );
+}
+
+/** Answer as the server does, with the tasks of the status asked for. */
+function serveTasks(tasks: Task[]) {
+  mockFetchTasks.mockImplementation((params) => {
+    const matching = tasks.filter((t) => !params?.status || t.status === params.status);
+    return Promise.resolve({ tasks: matching, total: matching.length });
+  });
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -70,7 +77,7 @@ describe('OpenTasks', () => {
       createTask({ status: 'completed', name: 'Completed task' }),
       createTask({ status: 'failed', name: 'Failed task' }),
     ];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 4 });
+    serveTasks(tasks);
     renderComponent();
 
     expect(await screen.findByText('Pending task')).toBeInTheDocument();
@@ -84,7 +91,7 @@ describe('OpenTasks', () => {
       createTask({ status: 'pending', name: 'Task A' }),
       createTask({ status: 'running', name: 'Task B', durationMs: undefined }),
     ];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 2 });
+    serveTasks(tasks);
     renderComponent();
 
     expect(await screen.findByText('pending')).toBeInTheDocument();
@@ -97,7 +104,7 @@ describe('OpenTasks', () => {
       createTask({ status: 'running', type: 'query', name: 'Task 2', durationMs: undefined }),
       createTask({ status: 'pending', type: 'file', name: 'Task 3' }),
     ];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 3 });
+    serveTasks(tasks);
     renderComponent();
 
     expect(await screen.findByText('execute')).toBeInTheDocument();
@@ -142,7 +149,7 @@ describe('OpenTasks', () => {
       createTask({ status: 'running', name: 'Active job', durationMs: undefined }),
       createTask({ status: 'pending', name: 'Queued job' }),
     ];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 2 });
+    serveTasks(tasks);
     renderComponent();
 
     const statusSelect = await screen.findByLabelText('Filter by status');
@@ -184,7 +191,7 @@ describe('OpenTasks', () => {
     const tasks = Array.from({ length: 15 }, (_, i) =>
       createTask({ status: 'pending', name: `Task ${i + 1}` })
     );
-    mockFetchTasks.mockResolvedValue({ tasks, total: 15 });
+    serveTasks(tasks);
     renderComponent();
 
     await screen.findByText('Task 1');
@@ -205,85 +212,10 @@ describe('OpenTasks', () => {
     expect(screen.queryByLabelText('Export JSON')).not.toBeInTheDocument();
   });
 
-  // ── Create Task Tests ─────────────────────────────────────────────
-
-  it('renders New Task button', async () => {
+  it('says that no task can be started, and offers none', async () => {
     renderComponent();
-    expect(await screen.findByText('New Task')).toBeInTheDocument();
-  });
-
-  it('opens create dialog when New Task button is clicked', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-
-    const newTaskButton = await screen.findByText('New Task');
-    await user.click(newTaskButton);
-
-    expect(screen.getByText('Create New Task')).toBeInTheDocument();
-    expect(screen.getByPlaceholderText('e.g., Run backup')).toBeInTheDocument();
-  });
-
-  it('can fill in the create task form', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-
-    await user.click(screen.getByText('New Task'));
-
-    const nameInput = screen.getByPlaceholderText('e.g., Run backup');
-    await user.type(nameInput, 'My New Task');
-
-    expect(nameInput).toHaveValue('My New Task');
-  });
-
-  it('calls createTask when form is submitted', async () => {
-    const user = userEvent.setup();
-    mockCreateTask.mockResolvedValue({
-      id: 'new-task-id',
-      name: 'My New Task',
-      type: 'execute',
-      status: 'pending',
-      createdAt: Date.now(),
-    });
-    renderComponent();
-
-    await user.click(screen.getByText('New Task'));
-
-    const nameInput = screen.getByPlaceholderText('e.g., Run backup');
-    await user.type(nameInput, 'My New Task');
-
-    await user.click(screen.getByText('Create Task'));
-
-    expect(mockCreateTask).toHaveBeenCalled();
-  });
-
-  it('closes dialog after successful task creation', async () => {
-    const user = userEvent.setup();
-    mockCreateTask.mockResolvedValue({
-      id: 'new-task-id',
-      name: 'My New Task',
-      type: 'execute',
-      status: 'pending',
-      createdAt: Date.now(),
-    });
-    renderComponent();
-
-    await user.click(screen.getByText('New Task'));
-
-    const nameInput = screen.getByPlaceholderText('e.g., Run backup');
-    await user.type(nameInput, 'My New Task');
-
-    await user.click(screen.getByText('Create Task'));
-
-    expect(screen.queryByText('Create New Task')).not.toBeInTheDocument();
-  });
-
-  it('disables create button when name is empty', async () => {
-    renderComponent();
-
-    await userEvent.setup().click(screen.getByText('New Task'));
-
-    const createButton = screen.getByText('Create Task');
-    expect(createButton).toBeDisabled();
+    expect(await screen.findByText(/This server does not start tasks yet/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /new task/i })).not.toBeInTheDocument();
   });
 
   // ── Edit Task Tests ────────────────────────────────────────────────
@@ -291,7 +223,7 @@ describe('OpenTasks', () => {
   it('opens edit dialog when edit button is clicked', async () => {
     const user = userEvent.setup();
     const tasks = [createTask({ status: 'pending', name: 'Pending deploy' })];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 1 });
+    serveTasks(tasks);
     renderComponent();
 
     await screen.findByText('Pending deploy');
@@ -305,7 +237,7 @@ describe('OpenTasks', () => {
   it('calls updateTask when edit form is saved', async () => {
     const user = userEvent.setup();
     const tasks = [createTask({ status: 'pending', name: 'Pending deploy' })];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 1 });
+    serveTasks(tasks);
     mockUpdateTask.mockResolvedValue({
       ...tasks[0],
       name: 'Updated Name',
@@ -332,7 +264,7 @@ describe('OpenTasks', () => {
   it('shows confirmation dialog when delete is clicked', async () => {
     const user = userEvent.setup();
     const tasks = [createTask({ status: 'pending', name: 'Pending deploy' })];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 1 });
+    serveTasks(tasks);
     renderComponent();
 
     await screen.findByText('Pending deploy');
@@ -346,7 +278,7 @@ describe('OpenTasks', () => {
   it('calls deleteTask when confirmation is accepted', async () => {
     const user = userEvent.setup();
     const tasks = [createTask({ status: 'pending', name: 'Pending deploy' })];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 1 });
+    serveTasks(tasks);
     mockDeleteTask.mockResolvedValue(undefined);
     renderComponent();
 
@@ -362,7 +294,7 @@ describe('OpenTasks', () => {
   it('dismisses delete confirmation when Cancel is clicked', async () => {
     const user = userEvent.setup();
     const tasks = [createTask({ status: 'pending', name: 'Pending deploy' })];
-    mockFetchTasks.mockResolvedValue({ tasks, total: 1 });
+    serveTasks(tasks);
     renderComponent();
 
     await screen.findByText('Pending deploy');
@@ -530,29 +462,5 @@ describe('OpenTasks', () => {
 
       expect(mockFetchTasks.mock.calls.length).toBe(callsAfterSecondFetch);
     });
-  });
-
-  // ── staleTime: 0 — immediate refetch after mutation ────────────────
-
-  it('immediately re-fetches after a task is created', async () => {
-    const user = userEvent.setup();
-    mockCreateTask.mockResolvedValue(
-      createTask({ id: 'new-id', name: 'Fresh Task', status: 'pending', durationMs: undefined })
-    );
-
-    renderComponent();
-    await screen.findByText('Open Tasks');
-
-    const callsAfterInit = mockFetchTasks.mock.calls.length;
-
-    await user.click(screen.getByText('New Task'));
-    await user.type(screen.getByPlaceholderText('e.g., Run backup'), 'Fresh Task');
-    await user.click(screen.getByText('Create Task'));
-
-    await waitFor(() => {
-      expect(screen.queryByText('Create New Task')).not.toBeInTheDocument();
-    });
-
-    expect(mockFetchTasks.mock.calls.length).toBeGreaterThan(callsAfterInit);
   });
 });

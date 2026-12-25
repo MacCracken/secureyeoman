@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ObjectivesEditor } from './ObjectivesEditor';
 
 const sampleObjectives = [
@@ -35,17 +35,37 @@ describe('ObjectivesEditor', () => {
     expect(screen.getByText('Aim for 99.9% uptime')).toBeInTheDocument();
   });
 
-  it('should call onChange when adding an objective', () => {
-    const onChange = vi.fn();
+  it('should save a new objective only when it is done and has a title', async () => {
+    const onChange = vi.fn().mockResolvedValue(undefined);
     render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
 
     fireEvent.click(screen.getByText('Add'));
-    expect(onChange).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        ...sampleObjectives,
-        expect.objectContaining({ title: '', priority: 'medium' }),
-      ])
-    );
+    expect(screen.getByText('Done')).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText('Objective title'), {
+      target: { value: ' Hire a second reviewer ' },
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Done'));
+    await waitFor(() => {
+      expect(screen.queryByText('Done')).not.toBeInTheDocument();
+    });
+    expect(onChange.mock.calls).toEqual([
+      [
+        [
+          ...sampleObjectives,
+          { title: 'Hire a second reviewer', description: '', priority: 'medium' },
+        ],
+      ],
+    ]);
+  });
+
+  it('should drop a new objective on Cancel without saving', () => {
+    const onChange = vi.fn();
+    render(<ObjectivesEditor objectives={[]} onChange={onChange} />);
+    fireEvent.click(screen.getByText('Add'));
+    fireEvent.click(screen.getByText('Cancel'));
+    expect(screen.getByText(/No objectives defined/)).toBeInTheDocument();
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('should enter editing mode when clicking an objective', () => {
@@ -57,55 +77,57 @@ describe('ObjectivesEditor', () => {
     expect(screen.getByText('Done')).toBeInTheDocument();
   });
 
-  it('should call onChange when updating title', () => {
-    const onChange = vi.fn();
+  it('should save every edited field at once', async () => {
+    const onChange = vi.fn().mockResolvedValue(undefined);
     render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
-
-    // Enter edit mode
     fireEvent.click(screen.getByText('Reduce downtime'));
 
+    fireEvent.change(screen.getByPlaceholderText('Objective title'), {
+      target: { value: 'New title' },
+    });
+    fireEvent.change(screen.getByDisplayValue('High'), { target: { value: 'low' } });
+    fireEvent.change(screen.getByPlaceholderText('Description (optional)'), {
+      target: { value: 'Updated desc' },
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Done'));
+    await waitFor(() => {
+      expect(screen.queryByText('Done')).not.toBeInTheDocument();
+    });
+    expect(onChange.mock.calls).toEqual([
+      [
+        [
+          { title: 'New title', description: 'Updated desc', priority: 'low' },
+          ...sampleObjectives.slice(1),
+        ],
+      ],
+    ]);
+  });
+
+  it('should keep what was typed and show the message when saving fails', async () => {
+    const onChange = vi.fn().mockRejectedValue(new Error('Database not available'));
+    render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
+    fireEvent.click(screen.getByText('Reduce downtime'));
     const input = screen.getByPlaceholderText('Objective title');
     fireEvent.change(input, { target: { value: 'New title' } });
-
-    expect(onChange).toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Done'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(input).toHaveValue('New title');
   });
 
-  it('should call onChange when changing priority', () => {
-    const onChange = vi.fn();
-    render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
-
-    // Enter edit mode
-    fireEvent.click(screen.getByText('Reduce downtime'));
-
-    const select = screen.getByDisplayValue('High');
-    fireEvent.change(select, { target: { value: 'low' } });
-
-    expect(onChange).toHaveBeenCalled();
-  });
-
-  it('should call onChange when deleting an objective', () => {
-    const onChange = vi.fn();
+  it('should call onChange when deleting an objective', async () => {
+    const onChange = vi.fn().mockResolvedValue(undefined);
     render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
 
     // Click delete button (in view mode via stopPropagation)
     const deleteButtons = screen.getAllByTitle('Delete objective');
-    fireEvent.click(deleteButtons[0]);
+    await act(async () => {
+      fireEvent.click(deleteButtons[0]);
+    });
 
     expect(onChange).toHaveBeenCalledWith(
       expect.not.arrayContaining([expect.objectContaining({ title: 'Reduce downtime' })])
     );
-  });
-
-  it('should exit editing mode when clicking Done', () => {
-    render(<ObjectivesEditor objectives={sampleObjectives} onChange={vi.fn()} />);
-
-    // Enter edit mode
-    fireEvent.click(screen.getByText('Reduce downtime'));
-    expect(screen.getByText('Done')).toBeInTheDocument();
-
-    // Click Done
-    fireEvent.click(screen.getByText('Done'));
-    expect(screen.queryByText('Done')).not.toBeInTheDocument();
   });
 
   it('should show (untitled) for objectives without title', () => {
@@ -114,20 +136,8 @@ describe('ObjectivesEditor', () => {
     expect(screen.getByText('(untitled)')).toBeInTheDocument();
   });
 
-  it('should update description in edit mode', () => {
-    const onChange = vi.fn();
-    render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
-
-    fireEvent.click(screen.getByText('Reduce downtime'));
-
-    const textarea = screen.getByPlaceholderText('Description (optional)');
-    fireEvent.change(textarea, { target: { value: 'Updated desc' } });
-
-    expect(onChange).toHaveBeenCalled();
-  });
-
-  it('should handle delete while editing', () => {
-    const onChange = vi.fn();
+  it('should handle delete while editing', async () => {
+    const onChange = vi.fn().mockResolvedValue(undefined);
     render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
 
     // Enter edit mode on first item
@@ -135,8 +145,38 @@ describe('ObjectivesEditor', () => {
 
     // Delete the item being edited
     const deleteButtons = screen.getAllByTitle('Delete objective');
-    fireEvent.click(deleteButtons[0]);
+    await act(async () => {
+      fireEvent.click(deleteButtons[0]);
+    });
 
     expect(onChange).toHaveBeenCalled();
+  });
+
+  it('deletes one objective at a time, so that none comes back', async () => {
+    let saved = () => {};
+    const onChange = vi.fn(() => new Promise<void>((resolve) => (saved = resolve)));
+    render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
+
+    fireEvent.click(screen.getAllByTitle('Delete objective')[0]);
+    // The list still holds the first one: this would save it again
+    fireEvent.click(screen.getAllByTitle('Delete objective')[1]);
+    expect(onChange.mock.calls).toEqual([[sampleObjectives.slice(1)]]);
+
+    await act(async () => {
+      saved();
+    });
+    fireEvent.click(screen.getAllByTitle('Delete objective')[1]);
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the open objective: no other one can be deleted meanwhile', () => {
+    const onChange = vi.fn().mockResolvedValue(undefined);
+    render(<ObjectivesEditor objectives={sampleObjectives} onChange={onChange} />);
+    fireEvent.click(screen.getByText('Add'));
+    const input = screen.getByPlaceholderText('Objective title');
+    fireEvent.change(input, { target: { value: 'New goal' } });
+    fireEvent.click(screen.getAllByTitle('Delete objective')[0]);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input).toHaveValue('New goal');
   });
 });

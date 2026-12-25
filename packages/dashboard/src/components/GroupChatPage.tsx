@@ -1,22 +1,42 @@
 /**
  * GroupChatPage — Unified Group Chat View (ADR 086)
  *
- * Three-pane layout:
+ * Two-pane layout:
  * 1. Channel list — all (integrationId, chatId) pairs with last-message preview
- * 2. Message thread — paginated messages for the selected channel
- * 3. Reply box — text input + personality selector to send a reply
+ * 2. Message thread — paginated messages for the selected channel, with a reply box when the
+ *    server can send to its platform
+ *
+ * Answers that the assistant may not send by itself (integration access "draft" or "suggest")
+ * wait here for the user, in their channel or all together while no channel is selected.
  */
 
 import { useState, useEffect, useRef } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { MessageSquare, Send, RefreshCw, ChevronLeft, Hash, Clock, User, Bot } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  MessageSquare,
+  RefreshCw,
+  ChevronLeft,
+  Hash,
+  Clock,
+  User,
+  Bot,
+  Send,
+  Loader2,
+  X,
+} from 'lucide-react';
+import {
+  discardGroupChatDraft,
+  fetchAvailablePlatforms,
   fetchGroupChatChannels,
+  fetchGroupChatDrafts,
   fetchGroupChatMessages,
+  sendGroupChatDraft,
   sendGroupChatMessage,
-  fetchPersonalities,
+  type GroupChatChannel,
+  type GroupChatDraft,
   type GroupChatMessage,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 const PLATFORM_ICONS: Record<string, string> = {
   telegram: '✈',
@@ -50,15 +70,14 @@ interface ChannelKey {
 }
 
 export function GroupChatPage() {
-  const qc = useQueryClient();
   const [selected, setSelected] = useState<ChannelKey | null>(null);
-  const [replyText, setReplyText] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // ── Channel list ─────────────────────────────────────────────────────────
   const {
     data: channelsData,
     isLoading: channelsLoading,
+    error: channelsError,
     refetch: refetchChannels,
   } = useQuery({
     queryKey: ['group-chat-channels'],
@@ -68,8 +87,22 @@ export function GroupChatPage() {
 
   const channels = channelsData?.channels ?? [];
 
+  // ── Answers that wait for the user ───────────────────────────────────────
+  const { data: draftsData, error: draftsError } = useQuery({
+    queryKey: ['group-chat-drafts'],
+    queryFn: fetchGroupChatDrafts,
+    refetchInterval: 15_000,
+  });
+  const drafts = draftsData?.drafts ?? [];
+  const draftsOf = (key: ChannelKey) =>
+    drafts.filter((d) => d.integrationId === key.integrationId && d.chatId === key.chatId);
+
   // ── Message thread ───────────────────────────────────────────────────────
-  const { data: messagesData, isLoading: messagesLoading } = useQuery({
+  const {
+    data: messagesData,
+    isLoading: messagesLoading,
+    error: messagesError,
+  } = useQuery({
     queryKey: ['group-chat-messages', selected?.integrationId, selected?.chatId],
     queryFn: () =>
       selected
@@ -81,43 +114,10 @@ export function GroupChatPage() {
 
   const messages = (messagesData?.messages ?? []).slice().reverse(); // show oldest first
 
-  // ── Personalities ────────────────────────────────────────────────────────
-  const { data: personalitiesData } = useQuery({
-    queryKey: ['personalities'],
-    queryFn: () => fetchPersonalities(),
-  });
-  const personalities = personalitiesData?.personalities ?? [];
-
-  // ── Send mutation ─────────────────────────────────────────────────────────
-  const sendMutation = useMutation({
-    mutationFn: ({ text }: { text: string }) =>
-      sendGroupChatMessage(selected!.integrationId, selected!.chatId, text),
-    onSuccess: () => {
-      setReplyText('');
-      void qc.invalidateQueries({
-        queryKey: ['group-chat-messages', selected?.integrationId, selected?.chatId],
-      });
-      void qc.invalidateQueries({ queryKey: ['group-chat-channels'] });
-    },
-  });
-
   // Auto-scroll to latest message
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
-
-  const handleSend = () => {
-    const text = replyText.trim();
-    if (!text || !selected || sendMutation.isPending) return;
-    sendMutation.mutate({ text });
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
-  };
 
   const selectedChannel = selected
     ? channels.find(
@@ -147,20 +147,20 @@ export function GroupChatPage() {
           {channelsLoading && (
             <div className="p-4 text-sm text-muted-foreground text-center">Loading channels…</div>
           )}
-          {!channelsLoading && channels.length === 0 && (
+          {channelsError && (
+            <p role="alert" className="p-4 text-sm text-destructive">
+              The channels could not be loaded: {channelsError.message}
+            </p>
+          )}
+          {!channelsLoading && !channelsError && channels.length === 0 && (
             <div className="p-4 space-y-3">
               <p className="text-sm font-medium text-foreground">No active conversations</p>
               <p className="text-xs text-muted-foreground leading-relaxed">
-                Group Chat shows real-time conversations from your connected integrations —
-                Telegram, Slack, Discord, WhatsApp, and more.
+                Group Chat shows the messages stored for your integrations.
               </p>
               <p className="text-xs text-muted-foreground leading-relaxed">
-                Once an integration is connected and receives an inbound message, the conversation
-                will appear here and you can reply directly from this view.
-              </p>
-              <p className="text-xs text-muted-foreground">
-                To get started, add an integration under{' '}
-                <span className="text-primary font-medium">Connections</span>.
+                A conversation appears here once a message was received or sent through an
+                integration.
               </p>
             </div>
           )}
@@ -180,6 +180,11 @@ export function GroupChatPage() {
                 <div className="flex items-center gap-2 mb-1">
                   <span className="text-base">{platformIcon(ch.platform)}</span>
                   <span className="font-medium text-sm truncate flex-1">{ch.integrationName}</span>
+                  {draftsOf(ch).length > 0 && (
+                    <span className="text-xs text-primary" title="An answer waits for you">
+                      draft
+                    </span>
+                  )}
                   {ch.unrepliedCount > 0 && (
                     <span className="text-xs bg-primary text-primary-foreground rounded-full px-1.5 py-0.5">
                       {ch.unrepliedCount}
@@ -207,11 +212,19 @@ export function GroupChatPage() {
       </div>
 
       {/* ── Main content pane ──────────────────────────────────────────── */}
-      {!selected ? (
+      {!selected && drafts.length > 0 ? (
+        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          <h3 className="font-semibold text-sm">Answers waiting for you</h3>
+          {drafts.map((draft) => (
+            <DraftCard key={draft.id} draft={draft} />
+          ))}
+        </div>
+      ) : !selected ? (
         <div className="flex-1 flex items-center justify-center text-muted-foreground">
           <div className="text-center">
             <MessageSquare className="w-12 h-12 mx-auto mb-3 opacity-30" />
             <p className="text-sm">Select a conversation to view messages</p>
+            <ErrorNote prefix="The waiting answers could not be loaded" error={draftsError} />
           </div>
         </div>
       ) : (
@@ -248,7 +261,12 @@ export function GroupChatPage() {
             {messagesLoading && (
               <div className="text-sm text-muted-foreground text-center">Loading messages…</div>
             )}
-            {!messagesLoading && messages.length === 0 && (
+            {messagesError && (
+              <p role="alert" className="text-sm text-destructive text-center">
+                The messages could not be loaded: {messagesError.message}
+              </p>
+            )}
+            {!messagesLoading && !messagesError && messages.length === 0 && (
               <div className="text-sm text-muted-foreground text-center">No messages yet.</div>
             )}
             {messages.map((msg) => (
@@ -257,50 +275,180 @@ export function GroupChatPage() {
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Reply box */}
-          <div className="p-4 border-t border-border">
-            {personalities.length > 0 && (
-              <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
-                <Bot className="w-3.5 h-3.5" />
-                <span>Replying as: </span>
-                <span className="text-primary font-medium">
-                  {personalities.find((p) => p.isDefault)?.name ??
-                    personalities[0]?.name ??
-                    'Default'}
-                </span>
-              </div>
-            )}
-            <div className="flex gap-2">
-              <textarea
-                value={replyText}
-                onChange={(e) => {
-                  setReplyText(e.target.value);
-                }}
-                onKeyDown={handleKeyDown}
-                placeholder="Type a reply… (Enter to send, Shift+Enter for newline)"
-                rows={2}
-                aria-label="Reply message"
-                className="flex-1 resize-none rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
-              />
-              <button
-                onClick={handleSend}
-                disabled={!replyText.trim() || sendMutation.isPending}
-                className="px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium disabled:opacity-50 hover:bg-primary/90 transition-colors flex items-center gap-2"
-              >
-                <Send className="w-4 h-4" />
-                {sendMutation.isPending ? 'Sending…' : 'Send'}
-              </button>
+          {draftsOf(selected).length > 0 && (
+            <div className="max-h-1/2 overflow-y-auto p-4 border-t border-border space-y-3">
+              {draftsOf(selected).map((draft) => (
+                <DraftCard key={draft.id} draft={draft} />
+              ))}
             </div>
-            {sendMutation.isError && (
-              <p className="mt-1 text-xs text-destructive">
-                Failed to send:{' '}
-                {sendMutation.error instanceof Error ? sendMutation.error.message : 'Unknown error'}
-              </p>
-            )}
-          </div>
+          )}
+
+          {selectedChannel && (
+            // Keyed, so that a text meant for one channel is never sent to another.
+            <ReplyBox
+              key={`${selected.integrationId}:${selected.chatId}`}
+              channel={selectedChannel}
+            />
+          )}
         </div>
       )}
     </div>
+  );
+}
+
+/** What the assistant wants to answer. Nothing leaves the server before the user sends it. */
+function DraftCard({ draft }: { draft: GroupChatDraft }) {
+  const queryClient = useQueryClient();
+  const [text, setText] = useState(draft.text);
+
+  const refresh = () => {
+    for (const key of ['group-chat-drafts', 'group-chat-messages', 'group-chat-channels']) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  };
+  const send = useMutation({
+    mutationFn: () => sendGroupChatDraft(draft.id, text.trim()),
+    onSettled: refresh,
+  });
+  const discard = useMutation({
+    mutationFn: () => discardGroupChatDraft(draft.id),
+    onSettled: refresh,
+  });
+  // Until the list without this draft arrives, it must not be sent again
+  const busy = [send, discard].some((m) => m.isPending || m.isSuccess);
+
+  return (
+    <div className="rounded-lg border border-border p-3 space-y-2" data-testid="draft">
+      <p className="text-xs text-muted-foreground">
+        {platformIcon(draft.platform)} {draft.integrationName} ·{' '}
+        {draft.personalityName ?? 'The assistant'}{' '}
+        {draft.mode === 'suggest' ? 'suggests an answer' : 'wrote an answer'} to {draft.senderName}{' '}
+        · {timeAgo(draft.createdAt)}
+      </p>
+      <blockquote className="border-l-2 border-border pl-2 text-sm text-muted-foreground whitespace-pre-wrap wrap-break-word line-clamp-4">
+        {draft.question}
+      </blockquote>
+      <textarea
+        value={text}
+        onChange={(e) => {
+          setText(e.target.value);
+        }}
+        readOnly={busy}
+        rows={Math.min(10, Math.max(3, text.split('\n').length))}
+        aria-label={`Answer to ${draft.senderName}`}
+        className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
+      />
+      <ErrorNote prefix="The answer was not sent" error={send.error} />
+      <ErrorNote prefix="The answer was not discarded" error={discard.error} />
+      <div className="flex gap-2">
+        <button
+          type="button"
+          disabled={busy || !text.trim()}
+          onClick={() => {
+            send.mutate();
+          }}
+          className="btn btn-primary"
+        >
+          {send.isPending ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Send className="w-4 h-4" />
+          )}
+          Send answer
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            discard.mutate();
+          }}
+          className="btn btn-ghost"
+        >
+          <X className="w-4 h-4" />
+          Discard
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ReplyBox({ channel }: { channel: GroupChatChannel }) {
+  const { integrationId, chatId, platform } = channel;
+  const queryClient = useQueryClient();
+  const [text, setText] = useState('');
+
+  const { data, error } = useQuery({
+    queryKey: ['availablePlatforms'],
+    queryFn: fetchAvailablePlatforms,
+    staleTime: 60_000,
+  });
+
+  const send = useMutation({
+    mutationFn: () => sendGroupChatMessage(integrationId, chatId, text.trim()),
+    onSuccess: () => {
+      setText('');
+      void queryClient.invalidateQueries({
+        queryKey: ['group-chat-messages', integrationId, chatId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['group-chat-channels'] });
+    },
+  });
+  const canSend = !!text.trim() && !send.isPending;
+
+  if (!data) {
+    return (
+      <ErrorNote
+        className="p-4 border-t border-border"
+        prefix="Could not check whether this server can send to the channel"
+        error={error}
+      />
+    );
+  }
+  if (!data.platforms.includes(platform)) {
+    return (
+      <p className="p-4 border-t border-border text-xs text-muted-foreground">
+        Read only: this server cannot send messages to {platform} yet.
+      </p>
+    );
+  }
+  return (
+    <form
+      className="p-4 border-t border-border space-y-2"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (canSend) send.mutate();
+      }}
+    >
+      <div className="flex gap-2">
+        <textarea
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+          }}
+          onKeyDown={(e) => {
+            // Enter that ends the composition of a character does not send.
+            if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
+            e.preventDefault();
+            if (canSend) send.mutate();
+          }}
+          // What is typed while a message is on its way would be cleared with it.
+          readOnly={send.isPending}
+          placeholder="Type a reply… (Enter to send, Shift+Enter for newline)"
+          rows={2}
+          aria-label="Reply message"
+          className="flex-1 min-w-0 resize-none rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
+        />
+        <button type="submit" disabled={!canSend} className="btn btn-primary self-end">
+          {send.isPending ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Send className="w-4 h-4" />
+          )}
+          Send
+        </button>
+      </div>
+      <ErrorNote prefix="The message was not sent" error={send.error} />
+    </form>
   );
 }
 

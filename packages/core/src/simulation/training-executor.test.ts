@@ -69,18 +69,17 @@ describe('TrainingExecutor', () => {
       expect(result.primaryMetric).toBe(64);
     });
 
-    it('falls back to session metricName then 0', async () => {
+    it('fails when the metric of the session was not measured', async () => {
       const executor = new TrainingExecutor({ logger });
 
-      const result = await executor.execute(
+      const run = executor.execute(
         makeSession({ metricName: 'missing' }),
         { something: 42 },
         budget
       );
 
-      // primaryMetricKey is 'char_similarity' (default), not in metrics
-      // session.metricName is 'missing', not in metrics
-      expect(result.primaryMetric).toBe(0);
+      // As 0, a metric that has to go down would never be improved again
+      await expect(run).rejects.toThrow('no metric "missing", only: something');
     });
   });
 
@@ -96,7 +95,7 @@ describe('TrainingExecutor', () => {
       const executor = new TrainingExecutor({ logger, jobLauncher: launcher });
       const session = makeSession({ totalRuns: 2 });
 
-      await executor.execute(session, { learningRate: 0.005 }, budget);
+      await executor.execute(session, { learningRate: 0.005, char_similarity: 0 }, budget);
 
       expect(launcher.createJob).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -131,7 +130,11 @@ describe('TrainingExecutor', () => {
         defaultBaseModel: 'llama3.2:3b',
       });
 
-      await executor.execute(makeSession(), { baseModel: 'mistral:7b' }, budget);
+      await executor.execute(
+        makeSession(),
+        { baseModel: 'mistral:7b', char_similarity: 0 },
+        budget
+      );
 
       expect(launcher.createJob).toHaveBeenCalledWith(
         expect.objectContaining({ baseModel: 'mistral:7b' })
@@ -168,7 +171,8 @@ describe('TrainingExecutor', () => {
 
       const executor = new TrainingExecutor({ logger, evaluator });
       // No modelFn → falls back to simulated metrics
-      const result = await executor.execute(makeSession(), { lr: 0.01 }, budget);
+      const session = makeSession({ metricName: 'lr' });
+      const result = await executor.execute(session, { lr: 0.01 }, budget);
 
       expect(evaluator.evaluate).not.toHaveBeenCalled();
       expect(result.metrics.lr).toBe(0.01);
@@ -185,7 +189,7 @@ describe('TrainingExecutor', () => {
 
       const executor = new TrainingExecutor({ logger, tracker });
 
-      await executor.execute(makeSession(), { lr: 0.01 }, budget);
+      await executor.execute(makeSession({ metricName: 'lr' }), { lr: 0.01 }, budget);
 
       expect(tracker.createExperiment).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -196,7 +200,7 @@ describe('TrainingExecutor', () => {
       );
       expect(tracker.linkEvalRun).toHaveBeenCalledWith(
         'exp-1',
-        'eval-exp-1',
+        expect.any(String),
         expect.objectContaining({ lr: 0.01 })
       );
       expect(tracker.updateExperiment).toHaveBeenCalledWith('exp-1', { status: 'completed' });
@@ -238,7 +242,7 @@ describe('TrainingExecutor', () => {
 
       const executor = new TrainingExecutor({ logger, tracker, jobLauncher: launcher });
 
-      await executor.execute(makeSession(), {}, budget);
+      await executor.execute(makeSession(), { char_similarity: 0 }, budget);
 
       expect(tracker.updateExperiment).toHaveBeenCalledWith('exp-3', {
         notes: 'Finetune job: ft-job-99',
@@ -262,6 +266,7 @@ describe('TrainingExecutor', () => {
       const modelFn = vi.fn().mockResolvedValue('output');
       const evaluator: TrainingEvaluator = {
         evaluate: vi.fn().mockResolvedValue({
+          evalId: 'eval-1',
           metrics: { char_similarity: 0.92, exact_match: 0.75 },
         }),
       };
@@ -286,7 +291,7 @@ describe('TrainingExecutor', () => {
       expect(launcher.createJob).toHaveBeenCalledTimes(1);
       expect(launcher.waitForCompletion).toHaveBeenCalledTimes(1);
       expect(evaluator.evaluate).toHaveBeenCalledTimes(1);
-      expect(tracker.linkEvalRun).toHaveBeenCalledWith('exp-full', 'eval-exp-full', {
+      expect(tracker.linkEvalRun).toHaveBeenCalledWith('exp-full', 'eval-1', {
         char_similarity: 0.92,
         exact_match: 0.75,
       });

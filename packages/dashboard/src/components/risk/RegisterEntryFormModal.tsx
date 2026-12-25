@@ -47,12 +47,21 @@ export interface RegisterEntryFormData {
 interface RegisterEntryFormModalProps {
   open: boolean;
   onClose: () => void;
+  /** The form keeps what was typed until the parent closes it, so a failed save loses nothing. */
   onSubmit: (data: RegisterEntryFormData) => void;
+  saving?: boolean;
+  error?: string;
 }
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
-export function RegisterEntryFormModal({ open, onClose, onSubmit }: RegisterEntryFormModalProps) {
+export function RegisterEntryFormModal({
+  open,
+  onClose,
+  onSubmit,
+  saving = false,
+  error,
+}: RegisterEntryFormModalProps) {
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('operational');
   const [severity, setSeverity] = useState('medium');
@@ -78,15 +87,6 @@ export function RegisterEntryFormModal({ open, onClose, onSubmit }: RegisterEntr
         dueDate: dueDate || undefined,
         description: description.trim() || undefined,
       });
-      // Reset form
-      setTitle('');
-      setCategory('operational');
-      setSeverity('medium');
-      setLikelihood(3);
-      setImpact(3);
-      setOwner('');
-      setDueDate('');
-      setDescription('');
     },
     [title, category, severity, likelihood, impact, owner, dueDate, description, onSubmit]
   );
@@ -238,8 +238,11 @@ export function RegisterEntryFormModal({ open, onClose, onSubmit }: RegisterEntr
               />
             </div>
             <div>
-              <label className="block text-sm font-medium mb-1">Due Date</label>
+              <label htmlFor="risk-entry-due-date" className="block text-sm font-medium mb-1">
+                Due Date
+              </label>
               <input
+                id="risk-entry-due-date"
                 type="date"
                 className="w-full border border-border rounded-sm px-3 py-2 text-sm bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary/50"
                 value={dueDate}
@@ -264,6 +267,12 @@ export function RegisterEntryFormModal({ open, onClose, onSubmit }: RegisterEntr
             />
           </div>
 
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+
           {/* Actions */}
           <div className="flex items-center justify-end gap-3 pt-2 border-t border-border">
             <button
@@ -276,7 +285,7 @@ export function RegisterEntryFormModal({ open, onClose, onSubmit }: RegisterEntr
             <button
               type="submit"
               className="px-4 py-2 text-sm font-medium text-white bg-primary rounded-sm hover:bg-primary/90 transition-colors disabled:opacity-50"
-              disabled={!title.trim()}
+              disabled={!title.trim() || saving}
             >
               Add Entry
             </button>

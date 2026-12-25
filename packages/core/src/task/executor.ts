@@ -52,8 +52,27 @@ export interface ExecutionContext {
 
 export interface TaskHandler {
   type: TaskType;
-  execute: (task: Task, context: ExecutionContext) => Promise<unknown>;
+  execute: (task: Task, context: ExecutionContext, input: unknown) => Promise<unknown>;
   requiredPermissions: PermissionCheck[];
+  /**
+   * For the gateway's own code, which needs its database and its AI client: it runs in this
+   * process. Without it the sandbox, if there is one, runs the handler.
+   */
+  inGateway?: boolean;
+}
+
+/** What `submit` answers. The output is for the caller only: the stored task has its hash. */
+export type FinishedTask = Task & { output?: unknown };
+
+/** Why a task was not taken. `status` is the HTTP status that says the same. */
+export class TaskRefusedError extends Error {
+  constructor(
+    readonly status: 400 | 429 | 501,
+    message: string
+  ) {
+    super(message);
+    this.name = 'TaskRefusedError';
+  }
 }
 
 interface TaskEntry {
@@ -73,7 +92,8 @@ export class TaskExecutor {
   private readonly taskQueue: {
     task: Task;
     context: ExecutionContext;
-    resolve: (task: Task) => void;
+    input: unknown;
+    resolve: (task: FinishedTask) => void;
     reject: (error: Error) => void;
   }[] = [];
   private readonly validator: InputValidator;
@@ -84,6 +104,7 @@ export class TaskExecutor {
   private readonly taskStorage: TaskStorage | null;
   private logger: SecureLogger | null = null;
   private processing = false;
+  private onChange: ((task: Task) => void) | null = null;
 
   constructor(
     config: TaskExecutorConfig,
@@ -122,17 +143,28 @@ export class TaskExecutor {
     this.getLogger().info({ type: handler.type }, 'Task handler registered');
   }
 
+  /** Called with every task that is created, starts or ends. */
+  setChangeListener(listener: (task: Task) => void): void {
+    this.onChange = listener;
+  }
+
+  /** The tasks that run now. */
+  getActiveTasks(): Task[] {
+    return [...this.activeTasks.values()].map(({ task }) => task);
+  }
+
   /**
-   * Create and submit a task for execution
+   * Create and submit a task for execution. Throws TaskRefusedError, or PermissionDeniedError,
+   * when it is not taken; a task that was taken and fails is returned with its error.
    */
-  async submit(create: TaskCreate, context: ExecutionContext): Promise<Task> {
+  async submit(create: TaskCreate, context: ExecutionContext): Promise<FinishedTask> {
     const logContext: LogContext = {
       userId: context.userId,
       correlationId: context.correlationId,
     };
 
     // Validate input
-    const inputStr = JSON.stringify(create.input);
+    const inputStr = JSON.stringify(create.input ?? null);
     const validation = this.validator.validate(inputStr, {
       userId: context.userId,
       correlationId: context.correlationId,
@@ -152,7 +184,10 @@ export class TaskExecutor {
         },
       });
 
-      throw new Error(`Input validation failed: ${validation.blockReason ?? 'unknown reason'}`);
+      throw new TaskRefusedError(
+        400,
+        `Input validation failed: ${validation.blockReason ?? 'unknown reason'}`
+      );
     }
 
     // Check rate limit
@@ -173,7 +208,8 @@ export class TaskExecutor {
         },
       });
 
-      throw new Error(
+      throw new TaskRefusedError(
+        429,
         `Rate limited. Retry after ${String(rateLimitResult.retryAfter ?? 60)} seconds`
       );
     }
@@ -181,7 +217,11 @@ export class TaskExecutor {
     // Check permissions
     const handler = this.handlers.get(create.type);
     if (!handler) {
-      throw new Error(`No handler registered for task type: ${create.type}`);
+      const known = [...this.handlers.keys()].join(', ') || 'none';
+      throw new TaskRefusedError(
+        501,
+        `No handler registered for task type: ${create.type}. This server runs tasks of type: ${known}`
+      );
     }
 
     const rbac = getRBAC();
@@ -246,7 +286,8 @@ export class TaskExecutor {
 
     // Queue for execution
     return new Promise((resolve, reject) => {
-      this.taskQueue.push({ task, context, resolve, reject });
+      this.taskQueue.push({ task, context, input: create.input, resolve, reject });
+      this.onChange?.(task);
       void this.processQueue();
     });
   }
@@ -268,10 +309,10 @@ export class TaskExecutor {
         const item = this.taskQueue.shift();
         if (!item) break;
 
-        const { task, context, resolve, reject } = item;
+        const { task, context, input, resolve, reject } = item;
 
         // Execute task
-        this.executeTask(task, context).then(resolve).catch(reject);
+        this.executeTask(task, context, input).then(resolve).catch(reject);
       }
     } finally {
       this.processing = false;
@@ -286,7 +327,11 @@ export class TaskExecutor {
   /**
    * Execute a single task
    */
-  private async executeTask(task: Task, context: ExecutionContext): Promise<Task> {
+  private async executeTask(
+    task: Task,
+    context: ExecutionContext,
+    input: unknown
+  ): Promise<FinishedTask> {
     const abortController = new AbortController();
     const startTime = Date.now();
 
@@ -310,6 +355,7 @@ export class TaskExecutor {
     };
 
     this.getLogger().info(logContext, 'Task started');
+    this.onChange?.(task);
 
     // Set up timeout
     const timeoutId = setTimeout(() => {
@@ -324,37 +370,38 @@ export class TaskExecutor {
       }
 
       // Execute with abort signal, optionally sandboxed
-      const executeFn = () => handler.execute(task, context);
-      const executionPromise = this.sandbox
-        ? this.sandbox.run(executeFn, this.sandboxOptions).then(async (sandboxResult) => {
-            // Log sandbox violations
-            if (sandboxResult.violations.length > 0) {
-              this.getLogger().warn(
-                {
-                  ...logContext,
-                  violations: sandboxResult.violations.map((v) => v.description),
-                },
-                'Sandbox violations during task execution'
-              );
-              await this.auditChain.record({
-                event: 'sandbox_violation',
-                level: 'warn',
-                message: `Sandbox violations in task: ${task.name}`,
-                userId: context.userId,
-                taskId: task.id,
-                correlationId: task.correlationId,
-                metadata: {
-                  violations: sandboxResult.violations,
-                  resourceUsage: sandboxResult.resourceUsage,
-                },
-              });
-            }
-            if (!sandboxResult.success) {
-              throw sandboxResult.error ?? new Error('Sandbox execution failed');
-            }
-            return sandboxResult.result;
-          })
-        : executeFn();
+      const executeFn = () => handler.execute(task, context, input);
+      const executionPromise =
+        this.sandbox && !handler.inGateway
+          ? this.sandbox.run(executeFn, this.sandboxOptions).then(async (sandboxResult) => {
+              // Log sandbox violations
+              if (sandboxResult.violations.length > 0) {
+                this.getLogger().warn(
+                  {
+                    ...logContext,
+                    violations: sandboxResult.violations.map((v) => v.description),
+                  },
+                  'Sandbox violations during task execution'
+                );
+                await this.auditChain.record({
+                  event: 'sandbox_violation',
+                  level: 'warn',
+                  message: `Sandbox violations in task: ${task.name}`,
+                  userId: context.userId,
+                  taskId: task.id,
+                  correlationId: task.correlationId,
+                  metadata: {
+                    violations: sandboxResult.violations,
+                    resourceUsage: sandboxResult.resourceUsage,
+                  },
+                });
+              }
+              if (!sandboxResult.success) {
+                throw sandboxResult.error ?? new Error('Sandbox execution failed');
+              }
+              return sandboxResult.result;
+            })
+          : executeFn();
 
       const result = await Promise.race([
         executionPromise,
@@ -376,7 +423,7 @@ export class TaskExecutor {
       task.durationMs = endTime - startTime;
       task.result = {
         success: true,
-        outputHash: sha256(JSON.stringify(result)),
+        outputHash: sha256(JSON.stringify(result) ?? 'null'),
       };
 
       // Estimate resource usage (simplified)
@@ -412,7 +459,7 @@ export class TaskExecutor {
         },
       });
 
-      return task;
+      return { ...task, output: result };
     } catch (error) {
       const endTime = Date.now();
       const isTimeout = error instanceof Error && error.message === 'Task timeout';
@@ -467,6 +514,7 @@ export class TaskExecutor {
     } finally {
       clearTimeout(timeoutId);
       this.activeTasks.delete(task.id);
+      this.onChange?.(task);
 
       // Process next task in queue
       void this.processQueue();

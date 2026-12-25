@@ -167,6 +167,10 @@ impl TeeEncryptionManager {
 fn derive_from_tpm() -> Result<Vec<u8>, String> {
     let output = Command::new("tpm2_unseal")
         .args(["-c", "0x81000001"])
+        .env_clear()
+        .envs(crate::child_env::child_env())
+        // Which TPM to talk to.
+        .envs(std::env::var_os("TPM2TOOLS_TCTI").map(|tcti| ("TPM2TOOLS_TCTI", tcti)))
         .output()
         .map_err(|e| format!("TPM key derivation failed: {e}"))?;
 

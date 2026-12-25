@@ -14,6 +14,7 @@ import {
   clearModelDefault,
   fetchModelInfo,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 export const MODEL_PROVIDER_LABELS: Record<string, string> = {
   anthropic: 'Anthropic',
@@ -30,12 +31,12 @@ export const MODEL_PROVIDER_LABELS: Record<string, string> = {
 export function ModelManagement() {
   const queryClient = useQueryClient();
 
-  const { data: modelDefault } = useQuery({
+  const { data: modelDefault, error: defaultError } = useQuery({
     queryKey: ['model-default'],
     queryFn: fetchModelDefault,
   });
 
-  const { data: modelInfo } = useQuery({
+  const { data: modelInfo, error: infoError } = useQuery({
     queryKey: ['model-info'],
     queryFn: fetchModelInfo,
   });
@@ -52,6 +53,7 @@ export function ModelManagement() {
     mutationFn: clearModelDefault,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['model-default'] });
+      void queryClient.invalidateQueries({ queryKey: ['model-info'] });
     },
   });
 
@@ -78,7 +80,7 @@ export function ModelManagement() {
           </span>
         ) : (
           <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-            Using config file
+            {modelDefault ? 'Using config file' : defaultError ? 'Unknown' : 'Loading...'}
           </span>
         )}
       </div>
@@ -133,6 +135,10 @@ export function ModelManagement() {
           </button>
         )}
       </div>
+      <ErrorNote prefix="Could not load the default model" error={defaultError} />
+      <ErrorNote prefix="Could not load the models" error={infoError} />
+      <ErrorNote prefix="The default model was not set" error={setDefaultMutation.error} />
+      <ErrorNote prefix="The default model was not cleared" error={clearDefaultMutation.error} />
     </div>
   );
 }

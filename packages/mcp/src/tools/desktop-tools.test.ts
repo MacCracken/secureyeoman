@@ -9,7 +9,8 @@
  * - Audit logger is wired
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import { connect, fakeCore, passThrough } from '../test-support/fake-core.js';
 import { registerDesktopTools } from './desktop-tools.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
@@ -344,5 +345,44 @@ describe('audit logging', () => {
     registerDesktopTools(server as any, mockClient(), createConfig(true), middleware);
     expect(middleware.auditLogger.log).toBeDefined();
     expect(typeof middleware.auditLogger.log).toBe('function');
+  });
+});
+
+describe('when a desktop tool cannot do its work', () => {
+  /** A fresh module: it remembers the policy that core has given. */
+  async function screenshot(routes: Parameters<typeof fakeCore>[0]) {
+    vi.resetModules();
+    const { registerDesktopTools: register } = await import('./desktop-tools.js');
+    const { client: core } = fakeCore(routes);
+    const { call } = await connect((server) => {
+      register(server, core, createConfig(true), passThrough());
+    });
+    return call('desktop_screenshot');
+  }
+  const allowed = {
+    'GET /api/v1/security/policy': { allowDesktopControl: true },
+    'GET /api/v1/soul/personality': { personality: { body: { capabilities: ['vision'] } } },
+  };
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('it fails with the reason', async () => {
+    const off = await screenshot({ 'GET /api/v1/security/policy': { allowDesktopControl: false } });
+    expect(off.isError).toBe(true);
+    expect(off.text).toContain('Desktop Control is disabled');
+
+    const missing = await screenshot(allowed);
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toContain('This core does not offer this function');
+  });
+
+  it('it does not call a policy off that core did not show', async () => {
+    const refused = await screenshot({
+      'GET /api/v1/security/policy': () =>
+        Response.json({ error: 'Insufficient permissions' }, { status: 403 }),
+    });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('Insufficient permissions');
+    expect(refused.text).not.toContain('disabled');
   });
 });

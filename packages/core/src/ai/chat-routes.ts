@@ -5,21 +5,20 @@
  * falls back to the active personality when omitted.
  */
 
-import { randomBytes } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import { z } from 'zod';
 import type { SecureYeoman } from '../secureyeoman.js';
 import type {
+  AIMessage,
   AIRequest,
-  Tool,
   FallbackModelConfig,
   AIProviderName,
   ChatStreamEvent,
-  McpToolDef,
-  McpFeatures,
   SourceReference,
   CitationMeta,
+  ToolCall,
+  Personality,
 } from '@secureyeoman/shared';
-import type { McpFeatureConfig } from '../mcp/storage.js';
 import { PreferenceLearner, type FeedbackType } from '../brain/preference-learner.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { ToolOutputScanner } from '../security/tool-output-scanner.js';
@@ -38,23 +37,19 @@ import { registerGuardrailPipelineRoutes } from '../security/guardrail-pipeline-
 import { LLMJudge } from '../security/llm-judge.js';
 import { ConstitutionalEngine } from '../security/constitutional.js';
 import { ContextCompactor, getContextWindowSize } from './context-compactor.js';
+import {
+  collectChatTools,
+  NO_TOOLS,
+  readToolOutput,
+  refuseToolCall,
+  reportToolCall,
+  runMcpTool,
+} from './chat-tools.js';
+import { cutText } from './mcp-tool-selection.js';
+import { defaultKeyEnv } from './provider-keys.js';
 import { GroundingChecker } from '../brain/grounding-checker.js';
 import { getLogger } from '../logging/logger.js';
 import { executeCreationTool } from '../soul/creation-tool-executor.js';
-
-// Map provider name → standard API key env var (no-key providers get empty string)
-const PROVIDER_KEY_ENV: Record<string, string> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  openai: 'OPENAI_API_KEY',
-  gemini: 'GOOGLE_GENERATIVE_AI_API_KEY',
-  deepseek: 'DEEPSEEK_API_KEY',
-  mistral: 'MISTRAL_API_KEY',
-  opencode: 'OPENCODE_API_KEY',
-  grok: 'XAI_API_KEY',
-  groq: 'GROQ_API_KEY',
-  openrouter: 'OPENROUTER_API_KEY',
-  agnos: 'AGNOS_GATEWAY_API_KEY',
-};
 
 function resolvePersonalityFallbacks(
   fallbacks: { provider: string; model: string }[]
@@ -62,9 +57,17 @@ function resolvePersonalityFallbacks(
   return fallbacks.map((f) => ({
     provider: f.provider as AIProviderName,
     model: f.model,
-    apiKeyEnv: PROVIDER_KEY_ENV[f.provider] ?? '',
+    apiKeyEnv: defaultKeyEnv(f.provider) ?? '',
   }));
 }
+
+/** Whose provider account and whose budget the requests of a chat go to. */
+const paidBy = (personality: Personality | null) => ({
+  personalityId: personality?.id,
+  accountId: personality?.defaultModel?.accountId,
+});
+
+export { buildMcpToolCatalog, filterMcpTools, selectMcpToolSchemas } from './mcp-tool-selection.js';
 
 export interface ChatRoutesOptions {
   secureYeoman: SecureYeoman;
@@ -72,21 +75,11 @@ export interface ChatRoutesOptions {
 
 // ─── Module-level constants shared by both chat handlers ────────────────────
 
-/**
- * Cheap fast-tier model used for context compaction summarisation.
- * Avoids paying premium-model prices for a simple summarisation side-call.
- */
-const COMPACTION_MODEL = 'claude-haiku-3-5-20241022';
+/** Rounds of tool calls in one turn. Keeps a model that never stops calling from running on. */
+const MAX_TOOL_ROUNDS = 20;
 
-/** Max character length for tool descriptions sent in schemas. */
-const TOOL_DESCRIPTION_MAX_CHARS = 200;
-
-/**
- * Max character length for tool result content appended to the message array.
- * Prevents a single oversized tool output (e.g. web scrape, large file read)
- * from consuming the entire context window in the agentic tool loop.
- */
-const TOOL_RESULT_MAX_CHARS = 16_000;
+/** The answer when the rounds are used up and the model has said nothing. */
+const TOOL_ROUNDS_USED_UP = `I stopped after ${MAX_TOOL_ROUNDS} rounds of tool calls without coming to an answer. Tell me to go on, or ask for a smaller step.`;
 
 /**
  * Max character length for old assistant messages in conversation history.
@@ -97,12 +90,6 @@ const HISTORY_MSG_MAX_CHARS = 2_000;
 
 /** Number of recent history entries to keep untrimmed. */
 const HISTORY_RECENT_FULL = 4;
-
-/** Truncate a tool result string, appending an indicator if trimmed. */
-function truncateToolResult(content: string): string {
-  if (content.length <= TOOL_RESULT_MAX_CHARS) return content;
-  return content.slice(0, TOOL_RESULT_MAX_CHARS) + '\n…[truncated — output exceeded 16 000 chars]';
-}
 
 const CREATION_TOOL_LABELS: Record<string, string> = {
   create_skill: 'Skill',
@@ -140,400 +127,6 @@ function toolAction(toolName: string): string {
   return 'Created';
 }
 
-// Prefix lists compiled once at module load — used inside filterMcpTools.
-const NETWORK_DEVICE_PREFIXES = [
-  'network_device_',
-  'network_show_',
-  'network_config_',
-  'network_health_',
-  'network_ping_',
-  'network_traceroute',
-];
-const NETWORK_DISCOVERY_PREFIXES = [
-  'network_discovery_',
-  'network_topology_',
-  'network_arp_',
-  'network_mac_',
-  'network_routing_',
-  'network_ospf_',
-  'network_bgp_',
-  'network_interface_',
-  'network_vlan_',
-];
-const NETWORK_AUDIT_PREFIXES = [
-  'network_acl_',
-  'network_aaa_',
-  'network_port_',
-  'network_stp_',
-  'network_software_',
-];
-const NETWORK_UTIL_PREFIXES = ['subnet_', 'wildcard_', 'pcap_'];
-
-// ── CLI github_* tool prefixes (gated by exposeGit, NOT exposeGithub) ──────────
-// These are the legacy gh-binary tools registered by git-tools.ts.
-// The Phase-70 REST API tools (github_profile, github_list_repos, …) start with
-// different prefixes and are gated separately by exposeGithub.
-const GITHUB_CLI_PREFIXES = ['github_pr_', 'github_issue_', 'github_repo_'];
-
-/**
- * Return true if a YEOMAN MCP tool name is a CLI git/github tool that requires
- * the `exposeGit` flag, rather than the Phase-70 REST API tools (exposeGithub).
- */
-function isGitCliTool(name: string): boolean {
-  return name.startsWith('git_') || GITHUB_CLI_PREFIXES.some((p) => name.startsWith(p));
-}
-
-/**
- * Keywords that imply the user is likely to need tools from a given group.
- * Used by selectMcpToolSchemas() to decide which full JSON schemas to include.
- * Matching is case-insensitive substring search against the current message.
- *
- * Phase 72 — MCP Tool Context Optimization.
- */
-const TOOL_GROUP_KEYWORDS: Record<string, string[]> = {
-  git: [
-    'git',
-    'commit',
-    'branch',
-    'merge',
-    'diff',
-    'checkout',
-    'stash',
-    'pull request',
-    'rebase',
-    'blame',
-    'log',
-  ],
-  github_api: [
-    'github',
-    'repo',
-    'repository',
-    'fork',
-    'ssh key',
-    'issue',
-    'pr',
-    'pull request',
-    'push',
-    'clone',
-  ],
-  fs: [
-    'file',
-    'directory',
-    'folder',
-    'path',
-    'read file',
-    'write file',
-    'delete file',
-    'list files',
-    'mkdir',
-  ],
-  web_scrape: ['scrape', 'crawl', 'fetch url', 'fetch page', 'extract', 'parse html', 'web page'],
-  web_search: ['search', 'google', 'look up', 'find online', 'search the web', 'web search'],
-  browser: ['browser', 'chrome', 'screenshot', 'click', 'navigate', 'selenium', 'playwright'],
-  gmail: ['email', 'gmail', 'inbox', 'compose', 'send email', 'message', 'mail', 'attachment'],
-  twitter: ['twitter', 'tweet', 'post', 'mention', 'timeline', 'retweet', 'like', 'social media'],
-  github_connected: [
-    'github',
-    'repo',
-    'repository',
-    'fork',
-    'ssh',
-    'issue',
-    'pull request',
-    'push',
-    'clone',
-    'star',
-  ],
-  network: [
-    'network',
-    'device',
-    'topology',
-    'ping',
-    'traceroute',
-    'vlan',
-    'bgp',
-    'ospf',
-    'arp',
-    'interface',
-    'firewall',
-    'acl',
-  ],
-  twingate: ['twingate', 'vpn', 'zero trust', 'network access', 'remote access'],
-  security: [
-    'scan',
-    'nmap',
-    'sqlmap',
-    'nuclei',
-    'gobuster',
-    'hydra',
-    'vulnerability',
-    'pentest',
-    'bruteforce',
-    'security audit',
-  ],
-  ollama: ['ollama', 'model', 'pull model', 'delete model', 'local model', 'llm'],
-};
-
-/**
- * Group name → check function. Returns true if this group's tools should be included
- * based on message keywords or recent conversation history tool calls.
- *
- * "Core" tools (brain, task, sys, soul, audit, intent, skill, mem) always pass —
- * they are short and almost always needed.
- */
-function isGroupRelevant(
-  groupName: string,
-  message: string,
-  historyToolNames: Set<string>
-): boolean {
-  const keywords = TOOL_GROUP_KEYWORDS[groupName];
-  if (!keywords) return true; // unknown group → always include
-
-  const lc = message.toLowerCase();
-  if (keywords.some((kw) => lc.includes(kw))) return true;
-  // If the AI already called a tool from this group in history, keep the schemas hot
-  return historyToolNames.has(groupName);
-}
-
-/**
- * Derive the tool-group name for a YEOMAN MCP tool based on its prefix.
- * Returns null for "core" tools that always get full schemas.
- */
-function toolGroupName(name: string): string | null {
-  if (isGitCliTool(name)) return 'git';
-  if (name.startsWith('github_') && !isGitCliTool(name)) return 'github_api';
-  if (name.startsWith('fs_')) return 'fs';
-  if (
-    name.startsWith('web_scrape') ||
-    name === 'web_extract_structured' ||
-    name === 'web_fetch_markdown'
-  )
-    return 'web_scrape';
-  if (name.startsWith('web_search')) return 'web_search';
-  if (name.startsWith('browser_')) return 'browser';
-  if (name.startsWith('gmail_')) return 'gmail';
-  if (name.startsWith('twitter_')) return 'twitter';
-  if (
-    NETWORK_DEVICE_PREFIXES.some((p) => name.startsWith(p)) ||
-    NETWORK_DISCOVERY_PREFIXES.some((p) => name.startsWith(p)) ||
-    NETWORK_AUDIT_PREFIXES.some((p) => name.startsWith(p)) ||
-    name.startsWith('netbox_') ||
-    name.startsWith('nvd_') ||
-    NETWORK_UTIL_PREFIXES.some((p) => name.startsWith(p))
-  )
-    return 'network';
-  if (name.startsWith('twingate_')) return 'twingate';
-  if (
-    name.startsWith('sec_') ||
-    name.startsWith('nmap_') ||
-    name.startsWith('sqlmap_') ||
-    name.startsWith('nuclei_') ||
-    name.startsWith('gobuster_') ||
-    name.startsWith('hydra_')
-  )
-    return 'security';
-  if (name.startsWith('ollama_')) return 'ollama';
-  // Brain, task, sys, soul, audit, intent, skill, mem → core, always send
-  return null;
-}
-
-/**
- * Build a compact MCP tool catalog block for the system prompt.
- * Lists enabled tool names + one-line descriptions grouped by feature area.
- * This tells the AI what tools exist without sending full JSON schemas.
- *
- * Phase 72 — catalog mode.
- */
-export function buildMcpToolCatalog(tools: Tool[]): string {
-  if (tools.length === 0) return '';
-
-  const groups: Record<string, string[]> = {};
-  for (const tool of tools) {
-    const group = toolGroupName(tool.name) ?? 'core';
-    if (!groups[group]) groups[group] = [];
-    const desc = tool.description ? `: ${tool.description.split('.')[0]}` : '';
-    groups[group].push(`\`${tool.name}\`${desc}`);
-  }
-
-  const GROUP_LABELS: Record<string, string> = {
-    core: 'Core (Brain, Tasks, System, Soul)',
-    git: 'Git / GitHub CLI',
-    github_api: 'GitHub API (OAuth)',
-    fs: 'Filesystem',
-    web_scrape: 'Web Scraping',
-    web_search: 'Web Search',
-    browser: 'Browser Automation',
-    gmail: 'Gmail',
-    twitter: 'Twitter',
-    network: 'Network Tools',
-    twingate: 'Twingate',
-    security: 'Security Toolkit',
-    ollama: 'Ollama Model Management',
-  };
-
-  const lines: string[] = [
-    '## Available MCP Tools',
-    'Full tool schemas are loaded on-demand based on conversation context. All listed tools are available to call.',
-  ];
-  for (const [group, entries] of Object.entries(groups)) {
-    const label = GROUP_LABELS[group] ?? group;
-    lines.push(`\n**${label}** (${entries.length}): ${entries.join(', ')}`);
-  }
-  return lines.join('\n');
-}
-
-/**
- * Filter all available MCP tools down to those the current personality is
- * permitted to access. Applied identically to both the streaming and
- * non-streaming chat handlers so gating logic stays consistent.
- *
- * Phase 72: `github_*` CLI tools (github_pr_*, github_issue_*, github_repo_*)
- * are gated by exposeGit. Phase-70 REST API tools (github_profile, github_list_repos, …)
- * are gated by exposeGithub — previously they were incorrectly bundled with exposeGit.
- */
-export function filterMcpTools(
-  allMcpTools: McpToolDef[],
-  selectedServers: string[],
-  globalConfig: McpFeatureConfig,
-  perPersonality: Partial<McpFeatures>
-): Tool[] {
-  const globalNetworkOk = globalConfig.exposeNetworkTools;
-  const globalTwingateOk = globalConfig.exposeTwingateTools;
-  const tools: Tool[] = [];
-
-  // Data-driven feature gate rules for YEOMAN MCP tools.
-  // Each rule: [match predicate, isAllowed(global, personality) → boolean]
-  // Default logic: requires BOTH global AND personality flags. Override for special cases.
-  type GateRule = [
-    (n: string) => boolean,
-    (g: McpFeatureConfig, p: Partial<McpFeatures>) => boolean,
-  ];
-  const gateRules: GateRule[] = [
-    [isGitCliTool, (g, p) => !!(g.exposeGit && p.exposeGit)],
-    [
-      (n) => n.startsWith('github_') && !isGitCliTool(n),
-      (g, p) => !!(g.exposeGithub && p.exposeGithub),
-    ],
-    [(n) => n.startsWith('fs_'), (g, p) => !!(g.exposeFilesystem && p.exposeFilesystem)],
-    // Web scraping: allowed if (global scraping OR global web) OR personality scraping (OR logic from original)
-    [
-      (n) =>
-        n.startsWith('web_scrape') || n === 'web_extract_structured' || n === 'web_fetch_markdown',
-      (g, p) => !!((g.exposeWebScraping ?? g.exposeWeb) || p.exposeWebScraping),
-    ],
-    [(n) => n.startsWith('web_search'), (g, p) => !!(g.exposeWeb && p.exposeWebSearch)],
-    [(n) => n.startsWith('browser_'), (g, p) => !!(g.exposeBrowser && p.exposeBrowser)],
-    [
-      (n) => NETWORK_DEVICE_PREFIXES.some((px) => n.startsWith(px)),
-      (_g, p) => !!(globalNetworkOk && p.exposeNetworkDevices),
-    ],
-    [
-      (n) => NETWORK_DISCOVERY_PREFIXES.some((px) => n.startsWith(px)),
-      (_g, p) => !!(globalNetworkOk && p.exposeNetworkDiscovery),
-    ],
-    [
-      (n) => NETWORK_AUDIT_PREFIXES.some((px) => n.startsWith(px)),
-      (_g, p) => !!(globalNetworkOk && p.exposeNetworkAudit),
-    ],
-    [(n) => n.startsWith('netbox_'), (_g, p) => !!(globalNetworkOk && p.exposeNetBox)],
-    [(n) => n.startsWith('nvd_'), (_g, p) => !!(globalNetworkOk && p.exposeNvd)],
-    [
-      (n) => NETWORK_UTIL_PREFIXES.some((px) => n.startsWith(px)),
-      (_g, p) => !!(globalNetworkOk && p.exposeNetworkUtils),
-    ],
-    [(n) => n.startsWith('twingate_'), (_g, p) => !!(globalTwingateOk && p.exposeTwingate)],
-    [(n) => n.startsWith('gmail_'), (g, p) => !!(g.exposeGmail && p.exposeGmail)],
-    [(n) => n.startsWith('twitter_'), (g, p) => !!(g.exposeTwitter && p.exposeTwitter)],
-    [(n) => n.startsWith('terminal_'), (g, p) => !!(g.exposeTerminal && p.exposeTerminal)],
-  ];
-
-  for (const tool of allMcpTools) {
-    if (tool.serverName === 'YEOMAN MCP') {
-      const n = tool.name;
-
-      let gated = false;
-      for (const [match, isAllowed] of gateRules) {
-        if (match(n) && !isAllowed(globalConfig, perPersonality)) {
-          gated = true;
-          break;
-        }
-      }
-      if (gated) continue;
-    } else {
-      if (!selectedServers.includes(tool.serverName)) continue;
-    }
-
-    const raw = tool.inputSchema ?? {};
-    const parameters: Tool['parameters'] = raw.type
-      ? (raw as Tool['parameters'])
-      : { type: 'object', properties: {}, ...(raw as object) };
-    // Truncate verbose tool descriptions to save tokens per request
-    let desc = tool.description || undefined;
-    if (desc && desc.length > TOOL_DESCRIPTION_MAX_CHARS) {
-      desc = desc.slice(0, TOOL_DESCRIPTION_MAX_CHARS - 1) + '…';
-    }
-    tools.push({ name: tool.name, description: desc, parameters });
-  }
-
-  return tools;
-}
-
-/**
- * Phase 72 — Two-pass MCP tool schema selector.
- *
- * Pass 1: Feature-flag filter (existing filterMcpTools logic).
- *         Returns all tools the personality is allowed to access.
- *
- * Pass 2: Relevance filter.
- *         If alwaysSendFullSchemas is true → return all of Pass 1.
- *         Otherwise → return only tools whose group is relevant to the
- *         current message or has been used in the recent conversation history.
- *         "Core" tools (brain, task, sys, etc.) always pass.
- *
- * Also returns the full Pass-1 list for catalog generation.
- */
-export function selectMcpToolSchemas(
-  allMcpTools: McpToolDef[],
-  selectedServers: string[],
-  globalConfig: McpFeatureConfig,
-  perPersonality: Partial<McpFeatures>,
-  currentMessage: string,
-  history: { role: string; content: string }[]
-): { schemasToSend: Tool[]; allAllowed: Tool[] } {
-  // Pass 1: feature-flag filter
-  const allAllowed = filterMcpTools(allMcpTools, selectedServers, globalConfig, perPersonality);
-
-  if (globalConfig.alwaysSendFullSchemas) {
-    return { schemasToSend: allAllowed, allAllowed };
-  }
-
-  // Build set of tool groups used in recent history (last 20 messages)
-  const recentHistory = history.slice(-20);
-  const historyToolNames = new Set<string>();
-  for (const msg of recentHistory) {
-    if (msg.role !== 'assistant') continue;
-    // Tool calls appear in assistant messages as JSON tool_use blocks or plain text references.
-    // A simple heuristic: scan for known group keywords in the content.
-    const lc = msg.content.toLowerCase();
-    for (const [group, keywords] of Object.entries(TOOL_GROUP_KEYWORDS)) {
-      if (keywords.some((kw) => lc.includes(kw))) historyToolNames.add(group);
-    }
-  }
-
-  // Pass 2: relevance filter
-  const schemasToSend = allAllowed.filter((tool) => {
-    // External server tools (custom MCP servers) always get full schemas
-    const isYeomanTool = allMcpTools.find((t) => t.name === tool.name)?.serverName === 'YEOMAN MCP';
-    if (!isYeomanTool) return true;
-
-    const group = toolGroupName(tool.name);
-    if (group === null) return true; // core tool — always send
-    return isGroupRelevant(group, currentMessage, historyToolNames);
-  });
-
-  return { schemasToSend, allAllowed };
-}
-
 // ── Citation Instruction Builder (Phase 110) ─────────────────────────────────
 
 /**
@@ -559,44 +152,24 @@ ${sourceList}
 If you cannot find supporting evidence in the sources for a claim, state the claim without a citation.`;
 }
 
+/** One result in the text of the web search tools: number, title, address, and an excerpt below. */
+const WEB_SEARCH_RESULT = /^\s*\d+\. \*\*(.+?)\*\*(?: — |\n\s+)(\S+)\n\s+(.+)$/gm;
+
 /**
- * Parse web search tool results and append them as web_search sources
- * to the brain context for citation.
+ * Append the results of a web search tool as web_search sources to the brain
+ * context for citation.
  */
-function captureWebSearchSources(output: unknown, brainContext: BrainContextMeta): void {
-  try {
-    if (!brainContext.sources) brainContext.sources = [];
-    const nextIndex = () =>
-      brainContext.sources!.length > 0
-        ? Math.max(...brainContext.sources!.map((s) => s.index)) + 1
-        : 1;
-
-    const out = output as Record<string, unknown>;
-
-    // Handle array of results (web_search_batch or web_search returning array)
-    const results = Array.isArray(out.results) ? out.results : Array.isArray(out) ? out : [];
-
-    for (const item of results) {
-      if (typeof item !== 'object' || item === null) continue;
-      const r = item as Record<string, unknown>;
-      const title = String(r.title ?? r.name ?? 'Web result');
-      const snippet = String(r.snippet ?? r.content ?? r.description ?? '');
-      const url =
-        typeof r.url === 'string' ? r.url : typeof r.link === 'string' ? r.link : undefined;
-
-      if (!snippet) continue;
-
-      brainContext.sources.push({
-        index: nextIndex(),
-        type: 'web_search',
-        sourceId: url ?? `web-${Date.now()}-${randomBytes(4).toString('hex')}`,
-        content: snippet,
-        sourceLabel: title,
-        url,
-      });
-    }
-  } catch {
-    // Best-effort — don't break the chat flow
+function captureWebSearchSources(text: string, brainContext: BrainContextMeta): void {
+  const sources = (brainContext.sources ??= []);
+  for (const [, title, url, content] of text.matchAll(WEB_SEARCH_RESULT)) {
+    sources.push({
+      index: Math.max(0, ...sources.map((s) => s.index)) + 1,
+      type: 'web_search',
+      sourceId: url!,
+      content: content!,
+      sourceLabel: title!,
+      url,
+    });
   }
 }
 
@@ -610,6 +183,39 @@ interface ChatRequestBody {
   conversationId?: string;
   clientContext?: { viewportHint?: 'mobile' | 'tablet' | 'desktop' };
 }
+
+/** A message to answer, with who sent it and what they may cause. */
+interface ChatTurn extends ChatRequestBody {
+  userId?: string;
+  ip?: string;
+  /** Where the message comes from, for the records of use and cost. */
+  source?: string;
+  /** False: the model gets no tools. */
+  withTools?: boolean;
+  /** Somebody the operator does not know: the prompt then says nothing about the owner. */
+  stranger?: boolean;
+}
+
+interface ChatAnswer {
+  role: 'assistant';
+  content: string;
+  model: string;
+  provider: string;
+  tokensUsed: number;
+  brainContext: BrainContextMeta;
+  conversationId?: string;
+  creationEvents?: { tool: string; label: string; action: string; name: string; id?: string }[];
+  thinkingContent?: string;
+  citations?: SourceReference[];
+}
+
+/** Why there is no answer: the HTTP status and what the sender may read. */
+interface ChatRefusal {
+  refused: number;
+  message: string;
+}
+
+const refuse = (refused: number, message: string): ChatRefusal => ({ refused, message });
 
 interface RememberRequestBody {
   content: string;
@@ -852,6 +458,50 @@ async function applyPreferenceInjection(
   }
 }
 
+/** The input of a `query` task. */
+const QueryInputSchema = z.object({
+  message: z.string().optional(),
+  personalityId: z.string().optional(),
+  history: z.array(z.object({ role: z.string(), content: z.string() })).optional(),
+  source: z.string().optional(),
+  /** False for a sender who must not reach tools, memories or knowledge. */
+  trusted: z.boolean().default(true),
+});
+
+/** A `query` task is a question to the assistant; the messages of the integrations come as such. */
+function registerQueryTask(
+  secureYeoman: SecureYeoman,
+  answerChat: (turn: ChatTurn) => Promise<ChatAnswer | ChatRefusal>
+): void {
+  secureYeoman.getTaskExecutor?.()?.registerHandler({
+    type: 'query',
+    requiredPermissions: [{ resource: 'chat', action: 'execute' }],
+    inGateway: true,
+    execute: async (task, context, input) => {
+      const parsed = QueryInputSchema.safeParse(input ?? {});
+      if (!parsed.success) {
+        throw new Error('The input of a query task is { message, personalityId?, history? }');
+      }
+      const query = parsed.data;
+      // A task that the model made itself must not make further ones
+      const trusted = query.trusted && context.userId !== 'ai';
+      const answer = await answerChat({
+        message: query.message ?? task.description ?? task.name,
+        history: query.history,
+        personalityId: query.personalityId ?? context.personalityId,
+        userId: context.userId,
+        ip: context.ipAddress,
+        source: query.source ?? 'query_task',
+        withTools: trusted,
+        memoryEnabled: trusted,
+        stranger: !query.trusted,
+      });
+      if ('refused' in answer) throw new Error(answer.message);
+      return { content: answer.content, model: answer.model, provider: answer.provider };
+    },
+  });
+}
+
 export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions): void {
   const { secureYeoman } = opts;
 
@@ -1002,1006 +652,945 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
   // Context compactor — triggers at 80% of the model's context window.
   const compactor = new ContextCompactor();
 
-  app.post(
-    '/api/v1/chat',
-    async (request: FastifyRequest<{ Body: ChatRequestBody }>, reply: FastifyReply) => {
-      const {
-        message,
-        history,
-        personalityId,
-        strategyId,
-        saveAsMemory,
-        memoryEnabled = true,
-        conversationId,
-        clientContext,
-      } = request.body;
+  /**
+   * One turn of the chat, with all its checks. The dashboard and the messages that come in from
+   * the integrations are both answered here.
+   */
+  const answerChat = async (turn: ChatTurn): Promise<ChatAnswer | ChatRefusal> => {
+    const {
+      message,
+      history,
+      personalityId,
+      strategyId,
+      saveAsMemory,
+      memoryEnabled = true,
+      conversationId,
+      clientContext,
+      userId,
+      ip,
+      source = 'dashboard_chat',
+      withTools = true,
+      stranger = false,
+    } = turn;
 
-      if (!message || typeof message !== 'string' || message.trim().length === 0) {
-        return sendError(reply, 400, 'Message is required');
-      }
+    if (!message || typeof message !== 'string' || message.trim().length === 0) {
+      return refuse(400, 'Message is required');
+    }
 
-      // Input validation — check message and history for injection patterns
-      const validator = secureYeoman.getValidator();
-      const msgValidation = validator.validate(message, { source: 'chat' });
-      // Abuse detection session key
-      const _abUserId = request.authUser?.userId ?? request.ip ?? 'anonymous';
-      const _abSessionId = `${_abUserId}:${conversationId ?? 'noconv'}`;
+    // Input validation — check message and history for injection patterns
+    const validator = secureYeoman.getValidator();
+    const msgValidation = validator.validate(message, { source: 'chat' });
+    // Abuse detection session key
+    const _abUserId = userId ?? ip ?? 'anonymous';
+    const _abSessionId = `${_abUserId}:${conversationId ?? 'noconv'}`;
 
-      if (msgValidation.blocked) {
-        void secureYeoman.getAuditChain().record({
-          event: 'injection_attempt',
-          level: 'warn',
-          message: 'Chat message blocked by input validator',
-          userId: (request as FastifyRequest & { user?: { id?: string } }).user?.id,
-          metadata: { endpoint: '/api/v1/chat', reason: msgValidation.blockReason },
-        });
-        abuseDetector.recordBlock(_abSessionId);
-        return sendError(reply, 400, 'Message blocked: invalid content');
-      }
+    if (msgValidation.blocked) {
+      void secureYeoman.getAuditChain().record({
+        event: 'injection_attempt',
+        level: 'warn',
+        message: 'Chat message blocked by input validator',
+        userId,
+        metadata: { endpoint: '/api/v1/chat', reason: msgValidation.blockReason },
+      });
+      abuseDetector.recordBlock(_abSessionId);
+      return refuse(400, 'Message blocked: invalid content');
+    }
 
-      // Abuse detection: cool-down check + topic pivot recording (Phase 77)
-      {
-        const abCheck = abuseDetector.check(_abSessionId);
-        if (abCheck.inCoolDown) {
-          return sendError(
-            reply,
-            429,
-            `Temporarily rate limited due to suspicious activity. Retry after ${abCheck.coolDownUntil}`
-          );
-        }
-        abuseDetector.recordMessage(_abSessionId, message);
-      }
-
-      if (history && Array.isArray(history)) {
-        for (const entry of history) {
-          if (typeof entry.content === 'string') {
-            const hv = validator.validate(entry.content, { source: 'chat_history' });
-            if (hv.blocked) {
-              void secureYeoman.getAuditChain().record({
-                event: 'injection_attempt',
-                level: 'warn',
-                message: 'Chat history entry blocked by input validator',
-                userId: (request as FastifyRequest & { user?: { id?: string } }).user?.id,
-                metadata: { endpoint: '/api/v1/chat', reason: hv.blockReason },
-              });
-              return sendError(reply, 400, 'Message blocked: invalid content in history');
-            }
-          }
-        }
-      }
-
-      // Validate viewportHint if present
-      const VALID_VIEWPORTS = ['mobile', 'tablet', 'desktop'] as const;
-      const viewportHint =
-        clientContext?.viewportHint &&
-        (VALID_VIEWPORTS as readonly string[]).includes(clientContext.viewportHint)
-          ? clientContext.viewportHint
-          : undefined;
-
-      let aiClient;
-      try {
-        aiClient = secureYeoman.getAIClient();
-      } catch {
-        return sendError(
-          reply,
-          503,
-          'AI client is not available. Check provider configuration and API keys.'
+    // Abuse detection: cool-down check + topic pivot recording (Phase 77)
+    {
+      const abCheck = abuseDetector.check(_abSessionId);
+      if (abCheck.inCoolDown) {
+        return refuse(
+          429,
+          `Temporarily rate limited due to suspicious activity. Retry after ${abCheck.coolDownUntil}`
         );
       }
+      abuseDetector.recordMessage(_abSessionId, message);
+    }
 
-      const soulManager = secureYeoman.getSoulManager();
-
-      // Resolve personality early so we can scope brain operations correctly.
-      // Omnipresent personalities access the shared pool (no filter); others use per-personality scoping.
-      const personality = personalityId
-        ? ((await soulManager.getPersonality(personalityId)) ??
-          (await soulManager.getActivePersonality()))
-        : await soulManager.getActivePersonality();
-      const effectivePersonalityId =
-        (personality?.body?.omnipresentMind ?? false)
-          ? undefined
-          : (personality?.id ?? personalityId ?? undefined);
-
-      // Gather Brain context metadata (best-effort — Brain may not be available)
-      const kbMode = personality?.body?.knowledgeMode ?? 'rag';
-      const kbModel = personality?.defaultModel?.model ?? '';
-      const brainContext: BrainContextMeta = memoryEnabled
-        ? await gatherBrainContext(
-            secureYeoman,
-            message,
-            effectivePersonalityId,
-            kbMode,
-            kbModel,
-            personality?.body?.notebookTokenBudget
-          )
-        : { memoriesUsed: 0, knowledgeUsed: 0, contextSnippets: [] };
-
-      let systemPrompt = memoryEnabled
-        ? await soulManager.composeSoulPrompt(message, personalityId, { viewportHint }, strategyId)
-        : await soulManager.composeSoulPrompt(
-            undefined,
-            personalityId,
-            { viewportHint },
-            strategyId
-          );
-
-      // Inject learned preferences into system prompt (best-effort)
-      if (memoryEnabled && systemPrompt) {
-        systemPrompt = await applyPreferenceInjection(secureYeoman, systemPrompt);
-      }
-
-      // Inject notebook source library block when notebook/hybrid mode loaded corpus
-      if (brainContext.notebookBlock) {
-        systemPrompt = (systemPrompt ?? '') + '\n\n' + brainContext.notebookBlock;
-      }
-
-      // Inject inline citation instruction when enabled and sources exist (Phase 110)
-      const citationsEnabled = personality?.body?.enableCitations ?? false;
-      if (citationsEnabled && brainContext.sources && brainContext.sources.length > 0) {
-        systemPrompt = (systemPrompt ?? '') + buildCitationInstruction(brainContext.sources);
-      }
-
-      const messages: AIRequest['messages'] = [];
-
-      if (systemPrompt) {
-        messages.push({ role: 'system', content: systemPrompt });
-      }
-
-      // Append conversation history — trim old assistant messages to save tokens.
-      // The most recent HISTORY_RECENT_FULL messages are kept in full; older
-      // assistant messages are truncated to HISTORY_MSG_MAX_CHARS.
-      if (history && Array.isArray(history)) {
-        const recentStart = Math.max(0, history.length - HISTORY_RECENT_FULL);
-        for (let i = 0; i < history.length; i++) {
-          const msg = history[i]!;
-          const role = msg.role === 'assistant' ? 'assistant' : 'user';
-          if (msg.content && typeof msg.content === 'string') {
-            let content = msg.content;
-            if (i < recentStart && role === 'assistant' && content.length > HISTORY_MSG_MAX_CHARS) {
-              content = content.slice(0, HISTORY_MSG_MAX_CHARS) + '\n…[earlier response trimmed]';
-            }
-            messages.push({ role, content });
+    if (history && Array.isArray(history)) {
+      for (const entry of history) {
+        if (typeof entry.content === 'string') {
+          const hv = validator.validate(entry.content, { source: 'chat_history' });
+          if (hv.blocked) {
+            void secureYeoman.getAuditChain().record({
+              event: 'injection_attempt',
+              level: 'warn',
+              message: 'Chat history entry blocked by input validator',
+              userId,
+              metadata: { endpoint: '/api/v1/chat', reason: hv.blockReason },
+            });
+            return refuse(400, 'Message blocked: invalid content in history');
           }
         }
       }
+    }
 
-      // Append the new user message
-      messages.push({ role: 'user', content: message.trim() });
+    // Validate viewportHint if present
+    const VALID_VIEWPORTS = ['mobile', 'tablet', 'desktop'] as const;
+    const viewportHint =
+      clientContext?.viewportHint &&
+      (VALID_VIEWPORTS as readonly string[]).includes(clientContext.viewportHint)
+        ? clientContext.viewportHint
+        : undefined;
 
-      // Collect tools from personality MCP config + skill tools
-      const tools: Tool[] = [];
+    let aiClient;
+    try {
+      aiClient = secureYeoman.getAIClient();
+    } catch {
+      return refuse(503, 'AI client is not available. Check provider configuration and API keys.');
+    }
 
-      // Rate limiting — global chat_requests rule + optional per-personality override
-      {
-        const rateLimiter = secureYeoman.getRateLimiter();
-        const userId = request.authUser?.userId ?? request.ip ?? 'anonymous';
-        const rlCtx = { userId: request.authUser?.userId, ipAddress: request.ip };
+    const soulManager = secureYeoman.getSoulManager();
 
-        const rateLimitConfig = personality?.body?.resourcePolicy?.rateLimitConfig;
-        const rlEnabled = rateLimitConfig?.enabled ?? true;
+    // Resolve personality early so we can scope brain operations correctly.
+    // Omnipresent personalities access the shared pool (no filter); others use per-personality scoping.
+    const personality = personalityId
+      ? ((await soulManager.getPersonality(personalityId)) ??
+        (await soulManager.getActivePersonality()))
+      : await soulManager.getActivePersonality();
+    const effectivePersonalityId =
+      (personality?.body?.omnipresentMind ?? false)
+        ? undefined
+        : (personality?.id ?? personalityId ?? undefined);
 
-        if (rlEnabled) {
-          // Check global rule first
-          const globalResult = await Promise.resolve(
-            rateLimiter.check('chat_requests', userId, rlCtx)
-          );
-          if (!globalResult.allowed) {
+    // Gather Brain context metadata (best-effort — Brain may not be available)
+    const kbMode = personality?.body?.knowledgeMode ?? 'rag';
+    const kbModel = personality?.defaultModel?.model ?? '';
+    const brainContext: BrainContextMeta = memoryEnabled
+      ? await gatherBrainContext(
+          secureYeoman,
+          message,
+          effectivePersonalityId,
+          kbMode,
+          kbModel,
+          personality?.body?.notebookTokenBudget
+        )
+      : { memoriesUsed: 0, knowledgeUsed: 0, contextSnippets: [] };
+
+    let systemPrompt = await soulManager.composeSoulPrompt(
+      memoryEnabled || stranger ? message : undefined,
+      personalityId,
+      { viewportHint, ...(stranger && { stranger }) },
+      strategyId
+    );
+
+    // Inject learned preferences into system prompt (best-effort)
+    if (memoryEnabled && systemPrompt) {
+      systemPrompt = await applyPreferenceInjection(secureYeoman, systemPrompt);
+    }
+
+    // Inject notebook source library block when notebook/hybrid mode loaded corpus
+    if (brainContext.notebookBlock) {
+      systemPrompt = (systemPrompt ?? '') + '\n\n' + brainContext.notebookBlock;
+    }
+
+    // Inject inline citation instruction when enabled and sources exist (Phase 110)
+    const citationsEnabled = personality?.body?.enableCitations ?? false;
+    if (citationsEnabled && brainContext.sources && brainContext.sources.length > 0) {
+      systemPrompt = (systemPrompt ?? '') + buildCitationInstruction(brainContext.sources);
+    }
+
+    const messages: AIRequest['messages'] = [];
+
+    if (systemPrompt) {
+      messages.push({ role: 'system', content: systemPrompt });
+    }
+
+    // Append conversation history — trim old assistant messages to save tokens.
+    // The most recent HISTORY_RECENT_FULL messages are kept in full; older
+    // assistant messages are truncated to HISTORY_MSG_MAX_CHARS.
+    if (history && Array.isArray(history)) {
+      const recentStart = Math.max(0, history.length - HISTORY_RECENT_FULL);
+      for (let i = 0; i < history.length; i++) {
+        const msg = history[i]!;
+        const role = msg.role === 'assistant' ? 'assistant' : 'user';
+        if (msg.content && typeof msg.content === 'string') {
+          let content = msg.content;
+          if (i < recentStart && role === 'assistant' && content.length > HISTORY_MSG_MAX_CHARS) {
+            content = cutText(content, HISTORY_MSG_MAX_CHARS) + '\n…[earlier response trimmed]';
+          }
+          messages.push({ role, content });
+        }
+      }
+    }
+
+    // Append the new user message
+    messages.push({ role: 'user', content: message.trim() });
+
+    // Rate limiting — global chat_requests rule + optional per-personality override
+    {
+      const rateLimiter = secureYeoman.getRateLimiter();
+      const rateKey = userId ?? ip ?? 'anonymous';
+      const rlCtx = { userId, ipAddress: ip };
+
+      const rateLimitConfig = personality?.body?.resourcePolicy?.rateLimitConfig;
+      const rlEnabled = rateLimitConfig?.enabled ?? true;
+
+      if (rlEnabled) {
+        // Check global rule first
+        const globalResult = await Promise.resolve(
+          rateLimiter.check('chat_requests', rateKey, rlCtx)
+        );
+        if (!globalResult.allowed) {
+          void secureYeoman.getAuditChain().record({
+            event: 'rate_limit',
+            level: 'warn',
+            message: 'Chat rate limit exceeded (global)',
+            userId,
+            metadata: { rule: 'chat_requests', endpoint: '/api/v1/chat' },
+          });
+          return refuse(429, 'Too many requests. Please slow down.');
+        }
+
+        // Per-personality override
+        if (rateLimitConfig?.chatRequestsPerMinute !== undefined) {
+          const ruleName = `chat_personality_${personality!.id}`;
+          rateLimiter.addRule({
+            name: ruleName,
+            windowMs: 60000,
+            maxRequests: rateLimitConfig.chatRequestsPerMinute,
+            keyType: 'user',
+            onExceed: 'reject',
+          });
+          const perResult = await Promise.resolve(rateLimiter.check(ruleName, rateKey, rlCtx));
+          if (!perResult.allowed) {
             void secureYeoman.getAuditChain().record({
               event: 'rate_limit',
               level: 'warn',
-              message: 'Chat rate limit exceeded (global)',
-              userId: request.authUser?.userId,
-              metadata: { rule: 'chat_requests', endpoint: '/api/v1/chat' },
+              message: 'Chat rate limit exceeded (per-personality)',
+              userId,
+              metadata: {
+                rule: ruleName,
+                endpoint: '/api/v1/chat',
+                personalityId: personality!.id,
+              },
             });
-            return sendError(reply, 429, 'Too many requests. Please slow down.');
-          }
-
-          // Per-personality override
-          if (rateLimitConfig?.chatRequestsPerMinute !== undefined) {
-            const ruleName = `chat_personality_${personality!.id}`;
-            rateLimiter.addRule({
-              name: ruleName,
-              windowMs: 60000,
-              maxRequests: rateLimitConfig.chatRequestsPerMinute,
-              keyType: 'user',
-              onExceed: 'reject',
-            });
-            const perResult = await Promise.resolve(rateLimiter.check(ruleName, userId, rlCtx));
-            if (!perResult.allowed) {
-              void secureYeoman.getAuditChain().record({
-                event: 'rate_limit',
-                level: 'warn',
-                message: 'Chat rate limit exceeded (per-personality)',
-                userId: request.authUser?.userId,
-                metadata: {
-                  rule: ruleName,
-                  endpoint: '/api/v1/chat',
-                  personalityId: personality!.id,
-                },
-              });
-              return sendError(reply, 429, 'Too many requests for this personality.');
-            }
+            return refuse(429, 'Too many requests for this personality.');
           }
         }
       }
+    }
 
-      // Skill-based tools — scoped to this personality + global skills
-      tools.push(...(await soulManager.getActiveTools(personality?.id ?? null)));
-
-      const mcpClient = secureYeoman.getMcpClientManager();
-      const mcpStorage = secureYeoman.getMcpStorage();
-
-      if (personality?.body?.enabled && mcpClient && mcpStorage) {
-        const globalConfig = await mcpStorage.getConfig();
-        const { schemasToSend, allAllowed } = selectMcpToolSchemas(
-          mcpClient.getAllTools(),
-          personality.body.selectedServers ?? [],
-          globalConfig,
-          personality.body.mcpFeatures ?? {},
+    const personalityFallbacks = personality?.modelFallbacks?.length
+      ? resolvePersonalityFallbacks(personality.modelFallbacks)
+      : undefined;
+    const chatTools = !withTools
+      ? NO_TOOLS
+      : await collectChatTools(secureYeoman, {
+          personality,
           message,
-          history ?? []
-        );
-        tools.push(...schemasToSend);
+          history,
+          messages,
+          fallbacks: personalityFallbacks,
+        });
+    const { tools } = chatTools;
 
-        // Phase 72: inject compact catalog into system prompt so the AI knows
-        // what tools exist even when their schemas are not sent this turn.
-        const catalog = buildMcpToolCatalog(allAllowed);
-        const firstMsg = messages[0];
-        if (catalog && firstMsg?.role === 'system') {
-          messages[0] = { role: 'system', content: (firstMsg.content ?? '') + '\n\n' + catalog };
+    // ── Cost budget check (Phase 119) ─────────────────────────────────
+    const costBudget = personality?.body?.costBudget;
+    if (costBudget && personality) {
+      const budgetChecker = secureYeoman.getCostBudgetChecker?.();
+      if (budgetChecker) {
+        const budgetResult = await budgetChecker.checkBudget(personality.id, costBudget);
+        if (!budgetResult.allowed) {
+          return refuse(
+            429,
+            `${budgetResult.blockedBy} cost budget exceeded for this personality.`
+          );
         }
+      }
+    }
 
-        // Telemetry: log schema reduction metrics
+    // Proactive context compaction — summarise older turns before the API
+    // call when token usage approaches the model's context-window limit.
+    const currentModel = personality?.defaultModel?.model ?? 'unknown';
+    const overflowStrategy = personality?.body?.contextOverflowStrategy ?? 'summarise';
+    if (compactor.needsCompaction(messages, currentModel)) {
+      if (overflowStrategy === 'error') {
+        return refuse(413, 'Context overflow');
+      } else if (overflowStrategy === 'truncate') {
+        // Drop oldest non-system messages until under 80% threshold
+        const nonSystem = messages.filter((m) => m.role !== 'system');
+        const system = messages.filter((m) => m.role === 'system');
+        while (
+          nonSystem.length > 2 &&
+          compactor.needsCompaction([...system, ...nonSystem], currentModel)
+        ) {
+          nonSystem.shift();
+        }
+        messages.length = 0;
+        messages.push(...system, ...nonSystem);
+      } else {
+        // 'summarise' — default; use a cheap fast-tier model to avoid
+        // paying premium-model prices for a summarisation side-call.
+        try {
+          const compactionResult = await compactor.compact(
+            messages,
+            currentModel,
+            async (prompt) => {
+              const summaryReq: AIRequest = {
+                messages: [{ role: 'user', content: prompt }],
+                stream: false,
+                model: aiClient.getFastModel(),
+                maxTokens: 1024,
+              };
+              const summaryResp = await aiClient.chat(summaryReq, {
+                source: 'context_compaction',
+                ...paidBy(personality),
+              });
+              return summaryResp.content;
+            }
+          );
+          if (compactionResult.compacted) {
+            messages.length = 0;
+            messages.push(...compactionResult.messages);
+          }
+        } catch (compactErr) {
+          const logger = getLogger().child({ component: 'chat-routes' });
+          logger.warn(
+            {
+              error: String(compactErr),
+            },
+            'Context compaction failed, proceeding with uncompacted context'
+          );
+        }
+      }
+    }
+
+    // Read thinking config from personality body
+    const thinkingBudgetTokens = personality?.body?.thinkingConfig?.enabled
+      ? (personality.body.thinkingConfig.budgetTokens ?? 10000)
+      : undefined;
+
+    // Reasoning effort (Phase 119 — OpenAI o3 reasoning_effort)
+    const reasoningEffort = personality?.body?.reasoningConfig?.enabled
+      ? personality.body.reasoningConfig.effort
+      : undefined;
+
+    const aiRequest: AIRequest = {
+      messages,
+      stream: false,
+      ...(tools.length > 0 ? { tools } : {}),
+      ...(thinkingBudgetTokens ? { thinkingBudgetTokens } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
+
+    // A/B test model override (Phase 98)
+    {
+      const abTestManager = secureYeoman.getAbTestManager();
+      if (abTestManager && personality && conversationId) {
+        const override = await abTestManager.resolveModel(personality.id, conversationId);
+        if (override) aiRequest.model = override.model;
+      }
+    }
+
+    // Prompt-assembly injection guard — runs after all context is assembled,
+    // before the LLM call. Catches injection that survived the HTTP boundary
+    // (e.g. planted in brain memory, skill instructions, or spirit context).
+    {
+      const guardResult = promptGuard.scan(messages, {
+        userId,
+        source: 'chat',
+      });
+      if (guardResult.findings.length > 0) {
         void secureYeoman.getAuditChain().record({
-          event: 'mcp_tools_selected',
-          level: 'debug',
-          message: 'MCP tool schemas selected for chat request',
+          event: 'injection_attempt',
+          level: 'warn',
+          message: 'Prompt-assembly injection pattern detected by PromptGuard',
+          userId,
           metadata: {
-            tools_available_count: allAllowed.length,
-            tools_sent_count: schemasToSend.length,
-            full_schemas: globalConfig.alwaysSendFullSchemas,
-            personalityId: personality?.id,
+            endpoint: '/api/v1/chat',
+            source: 'prompt_assembly',
+            findings: guardResult.findings.map((f) => ({
+              pattern: f.patternName,
+              role: f.messageRole,
+              severity: f.severity,
+            })),
           },
         });
       }
-
-      // ── Cost budget check (Phase 119) ─────────────────────────────────
-      const costBudget = personality?.body?.costBudget;
-      if (costBudget && personality) {
-        const budgetChecker = secureYeoman.getCostBudgetChecker?.();
-        if (budgetChecker) {
-          const budgetResult = await budgetChecker.checkBudget(personality.id, costBudget);
-          if (!budgetResult.allowed) {
-            return sendError(
-              reply,
-              429,
-              `${budgetResult.blockedBy} cost budget exceeded for this personality.`
-            );
-          }
-        }
+      if (!guardResult.passed) {
+        return refuse(400, 'Request blocked: prompt injection pattern detected');
       }
+    }
 
-      // Proactive context compaction — summarise older turns before the API
-      // call when token usage approaches the model's context-window limit.
-      const currentModel = personality?.defaultModel?.model ?? 'unknown';
-      const overflowStrategy = personality?.body?.contextOverflowStrategy ?? 'summarise';
-      if (compactor.needsCompaction(messages, currentModel)) {
-        if (overflowStrategy === 'error') {
-          return sendError(reply, 413, 'Context overflow');
-        } else if (overflowStrategy === 'truncate') {
-          // Drop oldest non-system messages until under 80% threshold
-          const nonSystem = messages.filter((m) => m.role !== 'system');
-          const system = messages.filter((m) => m.role === 'system');
-          while (
-            nonSystem.length > 2 &&
-            compactor.needsCompaction([...system, ...nonSystem], currentModel)
-          ) {
-            nonSystem.shift();
-          }
-          messages.length = 0;
-          messages.push(...system, ...nonSystem);
-        } else {
-          // 'summarise' — default; use a cheap fast-tier model to avoid
-          // paying premium-model prices for a summarisation side-call.
-          try {
-            const compactionResult = await compactor.compact(
-              messages,
-              currentModel,
-              async (prompt) => {
-                const summaryReq: AIRequest = {
-                  messages: [{ role: 'user', content: prompt }],
-                  stream: false,
-                  model: COMPACTION_MODEL,
-                  maxTokens: 1024,
-                };
-                const summaryResp = await aiClient.chat(summaryReq, {
-                  source: 'context_compaction',
-                });
-                return summaryResp.content;
-              }
-            );
-            if (compactionResult.compacted) {
-              messages.length = 0;
-              messages.push(...compactionResult.messages);
-            }
-          } catch (compactErr) {
-            const logger = getLogger().child({ component: 'chat-routes' });
-            logger.warn(
-              {
-                error: String(compactErr),
-              },
-              'Context compaction failed, proceeding with uncompacted context'
-            );
-          }
-        }
-      }
+    try {
+      // Agentic tool-execution loop.
+      // When the model returns stopReason 'tool_use' we execute each tool,
+      // append the results as tool-role messages, and call the model again.
+      // This repeats until the model produces a final text response or we
+      // hit the iteration cap (prevents infinite loops on misbehaving models).
+      let iterationCount = 0;
 
-      // Read thinking config from personality body
-      const thinkingBudgetTokens = personality?.body?.thinkingConfig?.enabled
-        ? (personality.body.thinkingConfig.budgetTokens ?? 10000)
-        : undefined;
+      // Accumulate thinking content across all iterations
+      const thinkingParts: string[] = [];
 
-      // Reasoning effort (Phase 119 — OpenAI o3 reasoning_effort)
-      const reasoningEffort = personality?.body?.reasoningConfig?.enabled
-        ? personality.body.reasoningConfig.effort
-        : undefined;
+      // Collect resource-action events to surface in the chat UI and task history.
+      const creationEvents: {
+        tool: string;
+        label: string;
+        action: string;
+        name: string;
+        id?: string;
+      }[] = [];
 
-      const aiRequest: AIRequest = {
-        messages,
-        stream: false,
-        ...(tools.length > 0 ? { tools } : {}),
-        ...(thinkingBudgetTokens ? { thinkingBudgetTokens } : {}),
-        ...(reasoningEffort ? { reasoningEffort } : {}),
-      };
+      // Resolve once — used inside the tool loop to record every resource action.
+      const { uuidv7, sha256 } = await import('../utils/crypto.js');
+      const { TaskStatus } = await import('@secureyeoman/shared');
+      const taskStorage = secureYeoman.getTaskStorage?.();
 
-      // A/B test model override (Phase 98)
-      {
-        const abTestManager = secureYeoman.getAbTestManager();
-        if (abTestManager && personality && conversationId) {
-          const override = await abTestManager.resolveModel(personality.id, conversationId);
-          if (override) aiRequest.model = override.model;
-        }
-      }
+      let rawResponse = await aiClient.chat(
+        aiRequest,
+        { source, ...paidBy(personality) },
+        personalityFallbacks
+      );
+      if (rawResponse.thinkingContent) thinkingParts.push(rawResponse.thinkingContent);
 
-      // Prompt-assembly injection guard — runs after all context is assembled,
-      // before the LLM call. Catches injection that survived the HTTP boundary
-      // (e.g. planted in brain memory, skill instructions, or spirit context).
-      {
-        const guardResult = promptGuard.scan(messages, {
-          userId: request.authUser?.userId,
-          source: 'chat',
+      while (
+        rawResponse.stopReason === 'tool_use' &&
+        rawResponse.toolCalls?.length &&
+        iterationCount < MAX_TOOL_ROUNDS
+      ) {
+        iterationCount++;
+
+        // Append assistant's tool-call turn to the running message list,
+        // including thinking blocks so they are round-tripped to the API
+        messages.push({
+          role: 'assistant' as const,
+          content: rawResponse.content || undefined,
+          toolCalls: rawResponse.toolCalls,
+          thinkingBlocks: rawResponse.thinkingBlocks,
         });
-        if (guardResult.findings.length > 0) {
-          void secureYeoman.getAuditChain().record({
-            event: 'injection_attempt',
-            level: 'warn',
-            message: 'Prompt-assembly injection pattern detected by PromptGuard',
-            userId: request.authUser?.userId,
-            metadata: {
-              endpoint: '/api/v1/chat',
-              source: 'prompt_assembly',
-              findings: guardResult.findings.map((f) => ({
-                pattern: f.patternName,
-                role: f.messageRole,
-                severity: f.severity,
-              })),
-            },
-          });
-        }
-        if (!guardResult.passed) {
-          return sendError(reply, 400, 'Request blocked: prompt injection pattern detected');
-        }
-      }
 
-      try {
-        const personalityFallbacks = personality?.modelFallbacks?.length
-          ? resolvePersonalityFallbacks(personality.modelFallbacks)
-          : undefined;
-
-        // Agentic tool-execution loop.
-        // When the model returns stopReason 'tool_use' we execute each tool,
-        // append the results as tool-role messages, and call the model again.
-        // This repeats until the model produces a final text response or we
-        // hit the iteration cap (prevents infinite loops on misbehaving models).
-        const MAX_TOOL_ITERATIONS = 20;
-        let iterationCount = 0;
-
-        // Accumulate thinking content across all iterations
-        const thinkingParts: string[] = [];
-
-        // Collect resource-action events to surface in the chat UI and task history.
-        const creationEvents: {
-          tool: string;
-          label: string;
-          action: string;
-          name: string;
-          id?: string;
-        }[] = [];
-
-        // Resolve once — used inside the tool loop to record every resource action.
-        const { uuidv7, sha256 } = await import('../utils/crypto.js');
-        const { TaskStatus } = await import('@secureyeoman/shared');
-        const taskStorage = secureYeoman.getTaskStorage?.();
-
-        let rawResponse = await aiClient.chat(
-          aiRequest,
-          { source: 'dashboard_chat' },
-          personalityFallbacks
-        );
-        if (rawResponse.thinkingContent) thinkingParts.push(rawResponse.thinkingContent);
-
-        while (
-          rawResponse.stopReason === 'tool_use' &&
-          rawResponse.toolCalls?.length &&
-          iterationCount < MAX_TOOL_ITERATIONS
-        ) {
-          iterationCount++;
-
-          // Append assistant's tool-call turn to the running message list,
-          // including thinking blocks so they are round-tripped to the API
-          messages.push({
-            role: 'assistant' as const,
-            content: rawResponse.content || undefined,
-            toolCalls: rawResponse.toolCalls,
-            thinkingBlocks: rawResponse.thinkingBlocks,
-          });
-
-          // Execute every tool call and collect results
-          const executionContext = {
-            personalityId: personality?.id ?? null,
-            personalityName: personality?.name ?? null,
-          };
-          const _intentMgrForJudge = secureYeoman.getIntentManager?.() ?? null;
-          for (const toolCall of rawResponse.toolCalls) {
-            // ── LLM-as-Judge (Phase 54) ───────────────────────────────────────
-            if (llmJudge?.shouldJudge(personality ?? null)) {
-              try {
-                const activeIntent = _intentMgrForJudge?.getActiveIntent?.();
-                const judgeVerdict = await llmJudge.judge({
-                  toolName: toolCall.name,
-                  toolArgs: toolCall.arguments ?? {},
-                  personality: personality ?? null,
-                  intentGoals: activeIntent?.goals?.map((g) => g.name),
-                  intentBoundaries: activeIntent?.hardBoundaries?.map((b) => b.rule),
-                  brainContextSnippets: brainContext?.contextSnippets,
-                });
-                if (judgeVerdict.decision === 'block') {
-                  messages.push({
-                    role: 'tool' as const,
-                    toolResult: {
-                      toolCallId: toolCall.id,
-                      content: JSON.stringify({
-                        error: `[BLOCKED by LLM Judge] ${judgeVerdict.reason}`,
-                      }),
-                      isError: true,
-                    },
-                  });
-                  void secureYeoman.getAuditChain().record({
-                    event: 'llm_judge_block',
-                    level: 'warn',
-                    message: `LLM Judge blocked tool: ${toolCall.name}`,
-                    metadata: {
-                      tool: toolCall.name,
-                      reason: judgeVerdict.reason,
-                      concerns: judgeVerdict.concerns,
-                    },
-                  });
-                  continue;
-                }
-                if (judgeVerdict.decision === 'warn') {
-                  void secureYeoman.getAuditChain().record({
-                    event: 'llm_judge_warn',
-                    level: 'warn',
-                    message: `LLM Judge warned for tool: ${toolCall.name}`,
-                    metadata: {
-                      tool: toolCall.name,
-                      reason: judgeVerdict.reason,
-                      concerns: judgeVerdict.concerns,
-                    },
-                  });
-                  try {
-                    await _intentMgrForJudge?.logEnforcement({
-                      eventType: 'policy_warn',
-                      rule: `llm_judge_warn: ${toolCall.name}`,
-                      actionAttempted: toolCall.name,
-                      metadata: { tool: toolCall.name, reason: judgeVerdict.reason },
-                    });
-                  } catch {
-                    /* best-effort */
-                  }
-                }
-              } catch {
-                /* fail-open: proceed */
-              }
-            }
-
-            // ── Intent enforcement (Phase 48) ────────────────────────────────
-            const intentMgr = secureYeoman.getIntentManager?.();
-            if (intentMgr) {
-              // 1. Hard boundary check — always-block, outermost gate
-              const boundaryResult = await intentMgr.checkHardBoundaries(
-                `call tool: ${toolCall.name}`,
-                toolCall.name
-              );
-              if (!boundaryResult.allowed) {
+        // Execute every tool call and collect results
+        const executionContext = {
+          personalityId: personality?.id ?? null,
+          personalityName: personality?.name ?? null,
+        };
+        const _intentMgrForJudge = secureYeoman.getIntentManager?.() ?? null;
+        for (const toolCall of rawResponse.toolCalls) {
+          // ── LLM-as-Judge (Phase 54) ───────────────────────────────────────
+          if (llmJudge?.shouldJudge(personality ?? null)) {
+            try {
+              const activeIntent = _intentMgrForJudge?.getActiveIntent?.();
+              const judgeVerdict = await llmJudge.judge({
+                toolName: toolCall.name,
+                toolArgs: toolCall.arguments ?? {},
+                personality: personality ?? null,
+                intentGoals: activeIntent?.goals?.map((g) => g.name),
+                intentBoundaries: activeIntent?.hardBoundaries?.map((b) => b.rule),
+                brainContextSnippets: brainContext?.contextSnippets,
+              });
+              if (judgeVerdict.decision === 'block') {
                 messages.push({
                   role: 'tool' as const,
                   toolResult: {
                     toolCallId: toolCall.id,
                     content: JSON.stringify({
-                      error: `[BLOCKED] Hard boundary violated: ${boundaryResult.violated?.rationale ?? boundaryResult.violated?.rule ?? 'boundary rule'}`,
+                      error: `[BLOCKED by LLM Judge] ${judgeVerdict.reason}`,
                     }),
                     isError: true,
                   },
                 });
                 void secureYeoman.getAuditChain().record({
-                  event: 'intent_boundary_violated',
+                  event: 'llm_judge_block',
                   level: 'warn',
-                  message: `Hard boundary blocked tool: ${toolCall.name}`,
-                  metadata: { boundaryId: boundaryResult.violated?.id, tool: toolCall.name },
-                });
-                continue;
-              }
-
-              // 2. Policy check — warn logs and proceeds; block halts
-              const policyResult = await intentMgr.checkPolicies(
-                `call tool: ${toolCall.name}`,
-                toolCall.name
-              );
-              if (policyResult.action === 'block') {
-                messages.push({
-                  role: 'tool' as const,
-                  toolResult: {
-                    toolCallId: toolCall.id,
-                    content: JSON.stringify({
-                      error: `[BLOCKED] Policy: ${policyResult.violated?.rule ?? 'policy rule'}`,
-                    }),
-                    isError: true,
+                  message: `LLM Judge blocked tool: ${toolCall.name}`,
+                  metadata: {
+                    tool: toolCall.name,
+                    reason: judgeVerdict.reason,
+                    concerns: judgeVerdict.concerns,
                   },
                 });
                 continue;
               }
-              // 'warn' — already logged to enforcement log inside checkPolicies; continue dispatch
-
-              // 3. Authorized tool check — if active intent restricts mcpTools
-              const permitted = intentMgr.getPermittedMcpTools();
-              if (permitted !== null && !permitted.has(toolCall.name)) {
-                messages.push({
-                  role: 'tool' as const,
-                  toolResult: {
-                    toolCallId: toolCall.id,
-                    content: JSON.stringify({
-                      error: `[BLOCKED] Tool '${toolCall.name}' is not in the authorized actions list for active goals.`,
-                    }),
-                    isError: true,
-                  },
-                });
+              if (judgeVerdict.decision === 'warn') {
                 void secureYeoman.getAuditChain().record({
-                  event: 'intent_action_blocked',
+                  event: 'llm_judge_warn',
                   level: 'warn',
-                  message: `Unauthorized tool call blocked: ${toolCall.name}`,
-                  metadata: { tool: toolCall.name },
-                });
-                continue;
-              }
-            }
-
-            // Check if this is an MCP tool and route appropriately
-            const mcpTool = mcpClient?.getAllTools().find((t) => t.name === toolCall.name);
-            let result: { output: unknown; isError: boolean };
-
-            if (mcpTool) {
-              try {
-                const mcpResult = await mcpClient!.callTool(
-                  mcpTool.serverId,
-                  toolCall.name,
-                  toolCall.arguments
-                );
-                result = { output: mcpResult, isError: false };
-              } catch (err) {
-                result = {
-                  output: { error: toErrorMessage(err) },
-                  isError: true,
-                };
-              }
-            } else {
-              result = await executeCreationTool(toolCall, secureYeoman, executionContext);
-            }
-
-            // Record every recognised resource action: sparkle card + task history entry.
-            const label = CREATION_TOOL_LABELS[toolCall.name];
-            if (label && !result.isError) {
-              const out = result.output as Record<string, unknown>;
-              const item = (out.skill ??
-                out.task ??
-                out.personality ??
-                out.experiment ??
-                out.swarm ??
-                out.workflow ??
-                out.run) as Record<string, unknown> | undefined;
-              const args = toolCall.arguments;
-              const name = String(
-                item?.name ??
-                  item?.workflowName ??
-                  (typeof out.name === 'string' ? out.name : undefined) ??
-                  (typeof args?.name === 'string' ? args.name : undefined) ??
-                  (typeof args?.task === 'string' ? args.task : undefined) ??
-                  toolCall.name
-              );
-              const action = toolAction(toolCall.name);
-              const id = typeof item?.id === 'string' ? item.id : undefined;
-
-              // Sparkle card in the chat bubble
-              creationEvents.push({ tool: toolCall.name, label, action, name, id });
-
-              // Task history entry — status is taken from the result item when
-              // present (e.g. PENDING for a newly created task) or defaults to
-              // COMPLETED for every other resource action.
-              if (taskStorage) {
-                const status =
-                  typeof item?.status === 'string' ? (item.status as any) : TaskStatus.COMPLETED;
-                const now = Date.now();
-                await taskStorage.storeTask({
-                  id: uuidv7(),
-                  type: 'execute',
-                  name: `${label} ${action}: ${name}`,
-                  description: toolCall.name,
-                  status,
-                  createdAt: now,
-                  ...(status === TaskStatus.COMPLETED ? { completedAt: now, durationMs: 0 } : {}),
-                  inputHash: sha256(JSON.stringify(toolCall.arguments ?? {})),
-                  securityContext: {
-                    userId: 'ai',
-                    role: 'operator',
-                    permissionsUsed: [],
-                    personalityId: executionContext.personalityId ?? undefined,
-                    personalityName: executionContext.personalityName ?? undefined,
+                  message: `LLM Judge warned for tool: ${toolCall.name}`,
+                  metadata: {
+                    tool: toolCall.name,
+                    reason: judgeVerdict.reason,
+                    concerns: judgeVerdict.concerns,
                   },
-                  timeoutMs: 0,
                 });
+                try {
+                  await _intentMgrForJudge?.logEnforcement({
+                    eventType: 'policy_warn',
+                    rule: `llm_judge_warn: ${toolCall.name}`,
+                    actionAttempted: toolCall.name,
+                    metadata: { tool: toolCall.name, reason: judgeVerdict.reason },
+                  });
+                } catch {
+                  /* best-effort */
+                }
               }
+            } catch {
+              /* fail-open: proceed */
             }
+          }
 
-            // Capture web search results as citable sources (Phase 110)
-            if (
-              citationsEnabled &&
-              !result.isError &&
-              (toolCall.name === 'web_search' || toolCall.name === 'web_search_batch')
-            ) {
-              captureWebSearchSources(result.output, brainContext);
-            }
-
+          const refusal = await refuseToolCall(secureYeoman, chatTools, toolCall);
+          if (refusal) {
             messages.push({
               role: 'tool' as const,
               toolResult: {
                 toolCallId: toolCall.id,
-                content: truncateToolResult(JSON.stringify(result.output)),
-                isError: result.isError,
+                content: JSON.stringify({ error: refusal }),
+                isError: true,
               },
             });
+            continue;
           }
 
-          // Re-call the model with the updated conversation
-          rawResponse = await aiClient.chat(
-            { ...aiRequest, messages },
-            { source: 'dashboard_chat' },
-            personalityFallbacks
+          // Check if this is an MCP tool and route appropriately
+          const mcpTool = chatTools.findMcpTool(toolCall.name);
+          if (mcpTool) {
+            const outcome = await reportToolCall(
+              secureYeoman,
+              toolCall.name,
+              chatTools.personalityId,
+              () =>
+                runMcpTool(
+                  secureYeoman.getMcpClientManager()!,
+                  mcpTool,
+                  toolCall.arguments,
+                  chatTools.personalityId
+                )
+            );
+            // Capture web search results as citable sources (Phase 110)
+            if (citationsEnabled && !outcome.isError && toolCall.name.startsWith('web_search')) {
+              captureWebSearchSources(outcome.content, brainContext);
+            }
+            messages.push({
+              role: 'tool' as const,
+              toolResult: { toolCallId: toolCall.id, ...outcome },
+            });
+            continue;
+          }
+
+          const result = await reportToolCall(
+            secureYeoman,
+            toolCall.name,
+            chatTools.personalityId,
+            () => executeCreationTool(toolCall, secureYeoman, executionContext)
           );
-          if (rawResponse.thinkingContent) thinkingParts.push(rawResponse.thinkingContent);
+
+          // Record every recognised resource action: sparkle card + task history entry.
+          const label = CREATION_TOOL_LABELS[toolCall.name];
+          if (label && !result.isError) {
+            const out = result.output as Record<string, unknown>;
+            const item = (out.skill ??
+              out.task ??
+              out.personality ??
+              out.experiment ??
+              out.swarm ??
+              out.workflow ??
+              out.run) as Record<string, unknown> | undefined;
+            const args = toolCall.arguments;
+            const name = String(
+              item?.name ??
+                item?.workflowName ??
+                (typeof out.name === 'string' ? out.name : undefined) ??
+                (typeof args?.name === 'string' ? args.name : undefined) ??
+                (typeof args?.task === 'string' ? args.task : undefined) ??
+                toolCall.name
+            );
+            const action = toolAction(toolCall.name);
+            const id = typeof item?.id === 'string' ? item.id : undefined;
+
+            // Sparkle card in the chat bubble
+            creationEvents.push({ tool: toolCall.name, label, action, name, id });
+
+            // Task history entry — status is taken from the result item when
+            // present (e.g. PENDING for a newly created task) or defaults to
+            // COMPLETED for every other resource action.
+            if (taskStorage) {
+              const status =
+                typeof item?.status === 'string' ? (item.status as any) : TaskStatus.COMPLETED;
+              const now = Date.now();
+              await taskStorage.storeTask({
+                id: uuidv7(),
+                type: 'execute',
+                name: `${label} ${action}: ${name}`,
+                description: toolCall.name,
+                status,
+                createdAt: now,
+                ...(status === TaskStatus.COMPLETED ? { completedAt: now, durationMs: 0 } : {}),
+                inputHash: sha256(JSON.stringify(toolCall.arguments ?? {})),
+                securityContext: {
+                  userId: 'ai',
+                  role: 'operator',
+                  permissionsUsed: [],
+                  personalityId: executionContext.personalityId ?? undefined,
+                  personalityName: executionContext.personalityName ?? undefined,
+                },
+                timeoutMs: 0,
+              });
+            }
+          }
+
+          messages.push({
+            role: 'tool' as const,
+            toolResult: {
+              toolCallId: toolCall.id,
+              content: readToolOutput(result.output),
+              isError: result.isError,
+            },
+          });
         }
 
-        // Scan LLM response for credential leaks before returning to caller.
-        const scanResult = scanner.scan(rawResponse.content, 'llm_response');
-        const response = scanResult.redacted
-          ? { ...rawResponse, content: scanResult.text }
-          : rawResponse;
+        // Re-call the model with the updated conversation
+        rawResponse = await aiClient.chat(
+          { ...aiRequest, messages },
+          { source, ...paidBy(personality) },
+          personalityFallbacks
+        );
+        if (rawResponse.thinkingContent) thinkingParts.push(rawResponse.thinkingContent);
+      }
+      if (rawResponse.stopReason === 'tool_use') {
+        const content = [rawResponse.content, TOOL_ROUNDS_USED_UP].filter(Boolean).join('\n\n');
+        rawResponse = { ...rawResponse, content };
+      }
 
-        // ── Constitutional AI — self-critique and revision ──────────────────────
-        if (constitutionalEngine?.isEnabled) {
-          const constMode = secureYeoman.getConfig().security.constitutional.mode;
-          const userPrompt = messages.filter((m) => m.role === 'user').pop()?.content ?? '';
-          const revision = await constitutionalEngine.critiqueAndRevise(
-            typeof userPrompt === 'string' ? userPrompt : '',
-            response.content
-          );
+      // Scan LLM response for credential leaks before returning to caller.
+      const scanResult = scanner.scan(rawResponse.content, 'llm_response');
+      const response = scanResult.redacted
+        ? { ...rawResponse, content: scanResult.text }
+        : rawResponse;
 
-          if (revision.critiques.some((c) => c.violated)) {
+      // ── Constitutional AI — self-critique and revision ──────────────────────
+      if (constitutionalEngine?.isEnabled) {
+        const constMode = secureYeoman.getConfig().security.constitutional.mode;
+        const userPrompt = messages.filter((m) => m.role === 'user').pop()?.content ?? '';
+        const revision = await constitutionalEngine.critiqueAndRevise(
+          typeof userPrompt === 'string' ? userPrompt : '',
+          response.content
+        );
+
+        if (revision.critiques.some((c) => c.violated)) {
+          void secureYeoman.getAuditChain().record({
+            event: 'constitutional_critique',
+            level: 'info',
+            message: `Constitutional critique: ${revision.critiques.filter((c) => c.violated).length} violation(s) found`,
+            metadata: {
+              violations: revision.critiques.filter((c) => c.violated).map((c) => c.principleId),
+              revised: revision.revised,
+              mode: constMode,
+            },
+          });
+        }
+
+        // In online mode, apply the revision
+        if (constMode === 'online' && revision.revised) {
+          response.content = revision.revisedResponse;
+        }
+
+        // Record preference pairs for DPO training
+        if (
+          revision.revised &&
+          secureYeoman.getConfig().security.constitutional.recordPreferencePairs
+        ) {
+          try {
+            const prefMgr = secureYeoman.getPreferenceManager?.();
+            if (prefMgr) {
+              void prefMgr.recordAnnotation({
+                prompt: typeof userPrompt === 'string' ? userPrompt : '',
+                chosen: revision.revisedResponse,
+                rejected: revision.originalResponse,
+                source: 'constitutional',
+                conversationId: conversationId ?? undefined,
+                personalityId: personality?.id,
+                metadata: {
+                  critiques: revision.critiques
+                    .filter((c) => c.violated)
+                    .map((c) => ({ id: c.principleId, severity: c.severity })),
+                  round: revision.revisionRound,
+                },
+              });
+            }
+          } catch {
+            // Non-critical — don't block response
+          }
+        }
+      }
+
+      // ── Guardrail Pipeline (Phase 143) — unified output filter chain ──────
+      // Wraps ResponseGuard, ContentGuardrail, ToolOutputScanner + custom filters.
+      if (pipelineConfig.enabled) {
+        responseGuardFilter.setOptions({
+          brainContext: {
+            contextSnippets: brainContext?.contextSnippets,
+            memoriesUsed: brainContext?.memoriesUsed,
+          },
+          systemPrompt,
+          strictConfidentiality:
+            personality?.body?.strictSystemPromptConfidentiality ??
+            secureYeoman.getConfig().security.strictSystemPromptConfidentiality,
+        });
+        contentGuardrailFilter.setPersonalityConfig(personality?.body?.contentGuardrails);
+
+        const pipelineResult = await guardrailPipeline.runOutput(
+          response.content,
+          {
+            source,
+            personalityId: personality?.id,
+            conversationId: conversationId,
+          },
+          personality?.body?.guardrailPipeline
+        );
+        if (!pipelineResult.passed) {
+          return refuse(400, 'Response blocked: guardrail policy violation');
+        }
+        if (pipelineResult.text !== response.content) {
+          response.content = pipelineResult.text;
+        }
+      } else {
+        // ── Legacy path: direct guard calls (pipeline disabled) ──────────────
+        {
+          const rgResult = responseGuard.scan(response.content, {
+            source,
+          });
+          if (!rgResult.passed) {
             void secureYeoman.getAuditChain().record({
-              event: 'constitutional_critique',
-              level: 'info',
-              message: `Constitutional critique: ${revision.critiques.filter((c) => c.violated).length} violation(s) found`,
+              event: 'response_injection_detected',
+              level: 'warn',
+              message: 'ResponseGuard blocked LLM response',
               metadata: {
-                violations: revision.critiques.filter((c) => c.violated).map((c) => c.principleId),
-                revised: revision.revised,
-                mode: constMode,
+                findingCount: rgResult.findings.length,
+                findings: rgResult.findings.map((f) => f.patternName),
+              },
+            });
+            return refuse(400, 'Response blocked: safety policy violation');
+          }
+          if (rgResult.findings.length > 0) {
+            void secureYeoman.getAuditChain().record({
+              event: 'response_injection_detected',
+              level: 'warn',
+              message: 'ResponseGuard findings in LLM response (warn mode)',
+              metadata: {
+                findingCount: rgResult.findings.length,
+                findings: rgResult.findings.map((f) => f.patternName),
               },
             });
           }
-
-          // In online mode, apply the revision
-          if (constMode === 'online' && revision.revised) {
-            response.content = revision.revisedResponse;
-          }
-
-          // Record preference pairs for DPO training
-          if (
-            revision.revised &&
-            secureYeoman.getConfig().security.constitutional.recordPreferencePairs
-          ) {
-            try {
-              const prefMgr = secureYeoman.getPreferenceManager?.();
-              if (prefMgr) {
-                void prefMgr.recordAnnotation({
-                  prompt: typeof userPrompt === 'string' ? userPrompt : '',
-                  chosen: revision.revisedResponse,
-                  rejected: revision.originalResponse,
-                  source: 'constitutional',
-                  conversationId: conversationId ?? undefined,
-                  personalityId: personality?.id,
-                  metadata: {
-                    critiques: revision.critiques
-                      .filter((c) => c.violated)
-                      .map((c) => ({ id: c.principleId, severity: c.severity })),
-                    round: revision.revisionRound,
-                  },
-                });
-              }
-            } catch {
-              // Non-critical — don't block response
+          responseGuard.checkBrainConsistency(response.content, {
+            contextSnippets: brainContext?.contextSnippets,
+            memoriesUsed: brainContext?.memoriesUsed,
+          });
+          const _strictConf =
+            personality?.body?.strictSystemPromptConfidentiality ??
+            secureYeoman.getConfig().security.strictSystemPromptConfidentiality;
+          if (_strictConf && systemPrompt) {
+            const _leakResult = responseGuard.checkSystemPromptLeak(response.content, systemPrompt);
+            if (_leakResult.hasLeak) {
+              void secureYeoman.getAuditChain().record({
+                event: 'system_prompt_leak_detected',
+                level: 'warn',
+                message: 'System prompt content leak detected in response',
+                metadata: { overlapRatio: _leakResult.overlapRatio.toFixed(3) },
+              });
+              response.content = _leakResult.redacted;
             }
           }
         }
-
-        // ── Guardrail Pipeline (Phase 143) — unified output filter chain ──────
-        // Wraps ResponseGuard, ContentGuardrail, ToolOutputScanner + custom filters.
-        if (pipelineConfig.enabled) {
-          responseGuardFilter.setOptions({
-            brainContext: {
-              contextSnippets: brainContext?.contextSnippets,
-              memoriesUsed: brainContext?.memoriesUsed,
-            },
-            systemPrompt,
-            strictConfidentiality:
-              personality?.body?.strictSystemPromptConfidentiality ??
-              secureYeoman.getConfig().security.strictSystemPromptConfidentiality,
-          });
-          contentGuardrailFilter.setPersonalityConfig(personality?.body?.contentGuardrails);
-
-          const pipelineResult = await guardrailPipeline.runOutput(
+        {
+          const cgResult = await contentGuardrail.scan(
             response.content,
             {
-              source: 'dashboard_chat',
+              source,
               personalityId: personality?.id,
               conversationId: conversationId,
             },
-            personality?.body?.guardrailPipeline
+            personality?.body?.contentGuardrails
           );
-          if (!pipelineResult.passed) {
-            return sendError(reply, 400, 'Response blocked: guardrail policy violation');
+          if (!cgResult.passed) {
+            return refuse(400, 'Response blocked: content policy violation');
           }
-          if (pipelineResult.text !== response.content) {
-            response.content = pipelineResult.text;
-          }
-        } else {
-          // ── Legacy path: direct guard calls (pipeline disabled) ──────────────
-          {
-            const rgResult = responseGuard.scan(response.content, {
-              source: 'dashboard_chat',
-            });
-            if (!rgResult.passed) {
-              void secureYeoman.getAuditChain().record({
-                event: 'response_injection_detected',
-                level: 'warn',
-                message: 'ResponseGuard blocked LLM response',
-                metadata: {
-                  findingCount: rgResult.findings.length,
-                  findings: rgResult.findings.map((f) => f.patternName),
-                },
-              });
-              return sendError(reply, 400, 'Response blocked: safety policy violation');
-            }
-            if (rgResult.findings.length > 0) {
-              void secureYeoman.getAuditChain().record({
-                event: 'response_injection_detected',
-                level: 'warn',
-                message: 'ResponseGuard findings in LLM response (warn mode)',
-                metadata: {
-                  findingCount: rgResult.findings.length,
-                  findings: rgResult.findings.map((f) => f.patternName),
-                },
-              });
-            }
-            responseGuard.checkBrainConsistency(response.content, {
-              contextSnippets: brainContext?.contextSnippets,
-              memoriesUsed: brainContext?.memoriesUsed,
-            });
-            const _strictConf =
-              personality?.body?.strictSystemPromptConfidentiality ??
-              secureYeoman.getConfig().security.strictSystemPromptConfidentiality;
-            if (_strictConf && systemPrompt) {
-              const _leakResult = responseGuard.checkSystemPromptLeak(
-                response.content,
-                systemPrompt
-              );
-              if (_leakResult.hasLeak) {
-                void secureYeoman.getAuditChain().record({
-                  event: 'system_prompt_leak_detected',
-                  level: 'warn',
-                  message: 'System prompt content leak detected in response',
-                  metadata: { overlapRatio: _leakResult.overlapRatio.toFixed(3) },
-                });
-              }
-            }
-          }
-          {
-            const cgResult = await contentGuardrail.scan(
-              response.content,
-              {
-                source: 'dashboard_chat',
-                personalityId: personality?.id,
-                conversationId: conversationId,
-              },
-              personality?.body?.contentGuardrails
-            );
-            if (!cgResult.passed) {
-              return sendError(reply, 400, 'Response blocked: content policy violation');
-            }
-            if (cgResult.text !== response.content) {
-              response.content = cgResult.text;
-            }
+          if (cgResult.text !== response.content) {
+            response.content = cgResult.text;
           }
         }
-
-        // ── OPA output compliance (Phase 54) ──────────────────────────────────
-        try {
-          const _intentMgrNS = secureYeoman.getIntentManager?.();
-          if (_intentMgrNS) {
-            const complianceResult = await _intentMgrNS.checkOutputCompliance(response.content);
-            if (!complianceResult.compliant) {
-              void secureYeoman.getAuditChain().record({
-                event: 'output_compliance_warning',
-                level: 'warn',
-                message: 'OPA output compliance check failed',
-                metadata: { reason: complianceResult.reason },
-              });
-            }
-          }
-        } catch {
-          /* best-effort */
-        }
-
-        // Assemble thinking content now so it's available for both persistence and response.
-        const thinkingContent = thinkingParts.join('\n\n---\n\n') || undefined;
-
-        // ── Grounding enforcement (Phase 110) ─────────────────────────────────
-        let groundingScore: number | null = null;
-        const groundednessMode = personality?.body?.groundednessMode ?? 'off';
-        if (groundednessMode !== 'off' && brainContext.sources && brainContext.sources.length > 0) {
-          const groundingResult = groundingChecker.check(
-            response.content,
-            brainContext.sources,
-            groundednessMode
-          );
-          groundingScore = groundingResult.score;
-
-          if (groundingResult.blocked) {
-            return sendError(reply, 400, 'Response blocked: insufficient grounding in sources');
-          }
-          if (groundingResult.content !== response.content) {
-            response.content = groundingResult.content;
-          }
-          // Audit low grounding scores
-          if (groundingResult.score < 0.5) {
-            void secureYeoman.getAuditChain().record({
-              event: 'low_grounding_score',
-              level: 'warn',
-              message: `AI response grounding score ${groundingResult.score.toFixed(2)} below threshold`,
-              metadata: {
-                score: groundingResult.score,
-                totalSentences: groundingResult.totalSentences,
-                groundedSentences: groundingResult.groundedSentences,
-                personalityId: personality?.id,
-              },
-            });
-          }
-        }
-
-        // Persist messages to conversation storage when conversationId is provided
-        if (conversationId) {
-          try {
-            const convStorage = secureYeoman.getConversationStorage();
-            if (convStorage) {
-              await convStorage.addMessage({
-                conversationId,
-                role: 'user',
-                content: message.trim(),
-                injectionScore:
-                  msgValidation.injectionScore > 0 ? msgValidation.injectionScore : null,
-              });
-              // Build citation metadata for persistence (Phase 110)
-              const citationsMeta: CitationMeta | null =
-                citationsEnabled && brainContext.sources && brainContext.sources.length > 0
-                  ? {
-                      sources: brainContext.sources,
-                      citationsEnabled: true,
-                      groundednessMode,
-                      groundingScore: groundingScore ?? undefined,
-                    }
-                  : null;
-
-              await convStorage.addMessage({
-                conversationId,
-                role: 'assistant',
-                content: response.content,
-                model: response.model,
-                provider: response.provider,
-                tokensUsed: response.usage.totalTokens,
-                brainContext,
-                creationEvents: creationEvents.length > 0 ? creationEvents : null,
-                thinkingContent: thinkingContent ?? null,
-                citationsMeta,
-                groundingScore,
-              });
-            }
-          } catch {
-            // Conversation storage not available — skip persistence
-          }
-        }
-
-        // Optionally store the exchange as an episodic memory
-        if (memoryEnabled && saveAsMemory) {
-          try {
-            const brainManager = secureYeoman.getBrainManager();
-            await brainManager.remember(
-              'episodic',
-              `User: ${message.trim()}\nAssistant: ${response.content}`,
-              'dashboard_chat',
-              { personalityId: personalityId ?? 'default' },
-              undefined,
-              effectivePersonalityId
-            );
-          } catch {
-            // Brain not available — skip memory storage
-          }
-        }
-
-        // Fire-and-forget anomaly detection (Phase 96)
-        try {
-          const anomalyDetector = secureYeoman.getUsageAnomalyDetector?.();
-          if (anomalyDetector && request.authUser?.userId) {
-            anomalyDetector.recordMessage(request.authUser.userId, effectivePersonalityId);
-          }
-        } catch {
-          // Best-effort — skip on error
-        }
-
-        // Fire-and-forget sentiment → mood feedback loop (bhava Phase 1)
-        if (effectivePersonalityId && response.content) {
-          soulManager
-            .processSentimentFeedback(effectivePersonalityId, response.content)
-            .catch(() => {});
-        }
-
-        return {
-          role: 'assistant' as const,
-          content: response.content,
-          model: response.model,
-          provider: response.provider,
-          tokensUsed: response.usage.totalTokens,
-          brainContext,
-          conversationId: conversationId ?? undefined,
-          creationEvents: creationEvents.length > 0 ? creationEvents : undefined,
-          thinkingContent,
-          citations:
-            citationsEnabled && brainContext.sources && brainContext.sources.length > 0
-              ? brainContext.sources
-              : undefined,
-        };
-      } catch (err) {
-        return sendError(reply, 502, `AI request failed: ${toErrorMessage(err)}`);
       }
+
+      // ── OPA output compliance (Phase 54) ──────────────────────────────────
+      try {
+        const _intentMgrNS = secureYeoman.getIntentManager?.();
+        if (_intentMgrNS) {
+          const complianceResult = await _intentMgrNS.checkOutputCompliance(response.content);
+          if (!complianceResult.compliant) {
+            void secureYeoman.getAuditChain().record({
+              event: 'output_compliance_warning',
+              level: 'warn',
+              message: 'OPA output compliance check failed',
+              metadata: { reason: complianceResult.reason },
+            });
+          }
+        }
+      } catch {
+        /* best-effort */
+      }
+
+      // Assemble thinking content now so it's available for both persistence and response.
+      let thinkingContent = thinkingParts.join('\n\n---\n\n') || undefined;
+      if (
+        thinkingContent &&
+        (personality?.body?.strictSystemPromptConfidentiality ??
+          secureYeoman.getConfig().security.strictSystemPromptConfidentiality)
+      ) {
+        // Models like to quote their instructions there
+        thinkingContent = responseGuard.checkSystemPromptLeak(
+          thinkingContent,
+          systemPrompt
+        ).redacted;
+      }
+
+      // ── Grounding enforcement (Phase 110) ─────────────────────────────────
+      let groundingScore: number | null = null;
+      const groundednessMode = personality?.body?.groundednessMode ?? 'off';
+      if (groundednessMode !== 'off' && brainContext.sources && brainContext.sources.length > 0) {
+        const groundingResult = groundingChecker.check(
+          response.content,
+          brainContext.sources,
+          groundednessMode
+        );
+        groundingScore = groundingResult.score;
+
+        if (groundingResult.blocked) {
+          return refuse(400, 'Response blocked: insufficient grounding in sources');
+        }
+        if (groundingResult.content !== response.content) {
+          response.content = groundingResult.content;
+        }
+        // Audit low grounding scores
+        if (groundingResult.score < 0.5) {
+          void secureYeoman.getAuditChain().record({
+            event: 'low_grounding_score',
+            level: 'warn',
+            message: `AI response grounding score ${groundingResult.score.toFixed(2)} below threshold`,
+            metadata: {
+              score: groundingResult.score,
+              totalSentences: groundingResult.totalSentences,
+              groundedSentences: groundingResult.groundedSentences,
+              personalityId: personality?.id,
+            },
+          });
+        }
+      }
+
+      // Persist messages to conversation storage when conversationId is provided
+      if (conversationId) {
+        try {
+          const convStorage = secureYeoman.getConversationStorage();
+          if (convStorage) {
+            await convStorage.addMessage({
+              conversationId,
+              role: 'user',
+              content: message.trim(),
+              injectionScore:
+                msgValidation.injectionScore > 0 ? msgValidation.injectionScore : null,
+            });
+            // Build citation metadata for persistence (Phase 110)
+            const citationsMeta: CitationMeta | null =
+              citationsEnabled && brainContext.sources && brainContext.sources.length > 0
+                ? {
+                    sources: brainContext.sources,
+                    citationsEnabled: true,
+                    groundednessMode,
+                    groundingScore: groundingScore ?? undefined,
+                  }
+                : null;
+
+            await convStorage.addMessage({
+              conversationId,
+              role: 'assistant',
+              content: response.content,
+              model: response.model,
+              provider: response.provider,
+              tokensUsed: response.usage.totalTokens,
+              brainContext,
+              creationEvents: creationEvents.length > 0 ? creationEvents : null,
+              thinkingContent: thinkingContent ?? null,
+              citationsMeta,
+              groundingScore,
+            });
+          }
+        } catch {
+          // Conversation storage not available — skip persistence
+        }
+      }
+
+      // Optionally store the exchange as an episodic memory
+      if (memoryEnabled && saveAsMemory) {
+        try {
+          const brainManager = secureYeoman.getBrainManager();
+          await brainManager.remember(
+            'episodic',
+            `User: ${message.trim()}\nAssistant: ${response.content}`,
+            source,
+            { personalityId: personalityId ?? 'default' },
+            undefined,
+            effectivePersonalityId
+          );
+        } catch {
+          // Brain not available — skip memory storage
+        }
+      }
+
+      // Fire-and-forget anomaly detection (Phase 96)
+      try {
+        const anomalyDetector = secureYeoman.getUsageAnomalyDetector?.();
+        if (anomalyDetector && userId) {
+          anomalyDetector.recordMessage(userId, effectivePersonalityId);
+        }
+      } catch {
+        // Best-effort — skip on error
+      }
+
+      // Fire-and-forget sentiment → mood feedback loop (bhava Phase 1)
+      if (effectivePersonalityId && response.content && !stranger) {
+        soulManager
+          .processSentimentFeedback(effectivePersonalityId, response.content)
+          .catch(() => {});
+      }
+
+      return {
+        role: 'assistant' as const,
+        content: response.content,
+        model: response.model,
+        provider: response.provider,
+        tokensUsed: response.usage.totalTokens,
+        brainContext,
+        conversationId: conversationId ?? undefined,
+        creationEvents: creationEvents.length > 0 ? creationEvents : undefined,
+        thinkingContent,
+        citations:
+          citationsEnabled && brainContext.sources && brainContext.sources.length > 0
+            ? brainContext.sources
+            : undefined,
+      };
+    } catch (err) {
+      return refuse(502, `AI request failed: ${toErrorMessage(err)}`);
+    }
+  };
+
+  app.post(
+    '/api/v1/chat',
+    async (request: FastifyRequest<{ Body: ChatRequestBody }>, reply: FastifyReply) => {
+      const answer = await answerChat({
+        ...request.body,
+        userId: request.authUser?.userId,
+        ip: request.ip,
+        source: undefined,
+        withTools: undefined,
+        stranger: undefined,
+      });
+      return 'refused' in answer ? sendError(reply, answer.refused, answer.message) : answer;
     }
   );
+
+  registerQueryTask(secureYeoman, answerChat);
 
   // ── Remember endpoint — store a message as an episodic memory ──
 
@@ -2238,16 +1827,13 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
                 role === 'assistant' &&
                 content.length > HISTORY_MSG_MAX_CHARS
               ) {
-                content = content.slice(0, HISTORY_MSG_MAX_CHARS) + '\n…[earlier response trimmed]';
+                content = cutText(content, HISTORY_MSG_MAX_CHARS) + '\n…[earlier response trimmed]';
               }
               messages.push({ role, content });
             }
           }
         }
         messages.push({ role: 'user', content: message.trim() });
-
-        // Tools
-        const tools: Tool[] = [];
 
         // Rate limiting — global chat_requests rule + optional per-personality override
         {
@@ -2304,47 +1890,17 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
           }
         }
 
-        tools.push(...(await soulManager.getActiveTools(personality?.id ?? null)));
-
-        const mcpClientStream = secureYeoman.getMcpClientManager();
-        const mcpStorageStream = secureYeoman.getMcpStorage();
-
-        if (personality?.body?.enabled && mcpClientStream && mcpStorageStream) {
-          const globalConfigS = await mcpStorageStream.getConfig();
-          const { schemasToSend: streamSchemas, allAllowed: streamAllAllowed } =
-            selectMcpToolSchemas(
-              mcpClientStream.getAllTools(),
-              personality.body.selectedServers ?? [],
-              globalConfigS,
-              personality.body.mcpFeatures ?? {},
-              message,
-              history ?? []
-            );
-          tools.push(...streamSchemas);
-
-          // Phase 72: catalog injection for streaming handler
-          const streamCatalog = buildMcpToolCatalog(streamAllAllowed);
-          const streamFirstMsg = messages[0];
-          if (streamCatalog && streamFirstMsg?.role === 'system') {
-            messages[0] = {
-              role: 'system',
-              content: (streamFirstMsg.content ?? '') + '\n\n' + streamCatalog,
-            };
-          }
-
-          // Telemetry
-          void secureYeoman.getAuditChain().record({
-            event: 'mcp_tools_selected',
-            level: 'debug',
-            message: 'MCP tool schemas selected for stream request',
-            metadata: {
-              tools_available_count: streamAllAllowed.length,
-              tools_sent_count: streamSchemas.length,
-              full_schemas: globalConfigS.alwaysSendFullSchemas,
-              personalityId: personality?.id,
-            },
-          });
-        }
+        const personalityFallbacks = personality?.modelFallbacks?.length
+          ? resolvePersonalityFallbacks(personality.modelFallbacks)
+          : undefined;
+        const chatTools = await collectChatTools(secureYeoman, {
+          personality,
+          message,
+          history,
+          messages,
+          fallbacks: personalityFallbacks,
+        });
+        const { tools } = chatTools;
 
         // ── Cost budget check (streaming, Phase 119) ──────────────
         const streamCostBudget = personality?.body?.costBudget;
@@ -2392,10 +1948,10 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
                     {
                       messages: [{ role: 'user', content: prompt }],
                       stream: false,
-                      model: COMPACTION_MODEL,
+                      model: aiClient.getFastModel(),
                       maxTokens: 1024,
                     },
-                    { source: 'context_compaction' }
+                    { source: 'context_compaction', ...paidBy(personality) }
                   );
                   return summaryResp.content;
                 }
@@ -2418,11 +1974,6 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
         // Reasoning effort (Phase 119)
         const streamReasoningEffort = personality?.body?.reasoningConfig?.enabled
           ? personality.body.reasoningConfig.effort
-          : undefined;
-
-        // Not applied: the streaming path uses the default provider.
-        const _personalityFallbacks = personality?.modelFallbacks?.length
-          ? resolvePersonalityFallbacks(personality.modelFallbacks)
           : undefined;
 
         const aiRequest: AIRequest = {
@@ -2477,7 +2028,18 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
 
         // ── Streaming agentic loop ────────────────────────────────────
 
-        const MAX_TOOL_ITERATIONS_S = 20;
+        // Whether the text repeats the system prompt shows only at its end. Until then, a
+        // personality that keeps its prompt confidential sends none of it.
+        const isHeldBack =
+          !!systemPrompt &&
+          (personality?.body?.strictSystemPromptConfidentiality ??
+            secureYeoman.getConfig().security.strictSystemPromptConfidentiality);
+        const emitText = (event: ChatStreamEvent): void => {
+          // The comment keeps proxies and browsers from closing the silent connection
+          if (isHeldBack) reply.raw.write(': keepalive\n\n');
+          else emit(event);
+        };
+
         let iterationCountS = 0;
         const thinkingPartsS: string[] = [];
         const contentPartsS: string[] = [];
@@ -2504,46 +2066,35 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
         let finalProvider = '';
         let stopReason = 'end_turn';
 
-        while (iterationCountS <= MAX_TOOL_ITERATIONS_S) {
+        while (true) {
           // Collect tool calls and final metadata from this iteration
-          const pendingToolCalls = new Map<
-            string,
-            { id: string; name: string; argsJson: string }
-          >();
-          let _currentToolId = '';
+          let toolCallsForMsg: ToolCall[] = [];
+          let thinkingBlocks: AIMessage['thinkingBlocks'];
           stopReason = 'end_turn';
           // Mark start of this iteration's content so we can slice it out later
           iterContentStart = contentPartsS.length;
 
           // Stream model response
-          for await (const chunk of aiClient.chatStream({ ...aiRequest, messages })) {
+          for await (const chunk of aiClient.chatStream(
+            { ...aiRequest, messages },
+            { source: 'dashboard_chat', ...paidBy(personality) },
+            personalityFallbacks
+          )) {
             if (chunk.type === 'thinking_delta') {
               thinkingPartsS.push(chunk.thinking);
-              emit({ type: 'thinking_delta', thinking: chunk.thinking });
+              emitText({ type: 'thinking_delta', thinking: chunk.thinking });
             } else if (chunk.type === 'content_delta') {
               contentPartsS.push(chunk.content);
-              emit({ type: 'content_delta', content: chunk.content });
-            } else if (chunk.type === 'tool_call_delta') {
-              const tc = chunk.toolCall;
-              if (tc.id && tc.name) {
-                _currentToolId = tc.id;
-                pendingToolCalls.set(tc.id, { id: tc.id, name: tc.name, argsJson: '' });
-              }
+              emitText({ type: 'content_delta', content: chunk.content });
             } else if (chunk.type === 'done') {
               stopReason = chunk.stopReason;
+              thinkingBlocks = chunk.thinkingBlocks;
               if (chunk.usage) {
                 totalTokensUsed += chunk.usage.totalTokens;
               }
-              // Use complete tool calls from the done event (includes full args JSON)
-              if (chunk.toolCalls) {
-                for (const tc of chunk.toolCalls) {
-                  pendingToolCalls.set(tc.id, {
-                    id: tc.id,
-                    name: tc.name,
-                    argsJson: JSON.stringify(tc.arguments ?? {}),
-                  });
-                }
-              }
+              // Only these have the arguments; the deltas before are a sign of life. The
+              // objects go back as they are, for a provider to know its calls again.
+              toolCallsForMsg = chunk.toolCalls ?? [];
             }
           }
 
@@ -2553,29 +2104,25 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
             finalProvider = personality?.defaultModel?.provider ?? 'unknown';
           }
 
-          if (stopReason !== 'tool_use' || pendingToolCalls.size === 0) break;
+          if (stopReason !== 'tool_use' || toolCallsForMsg.length === 0) break;
+          if (iterationCountS >= MAX_TOOL_ROUNDS) {
+            const content = (contentPartsS.length > 0 ? '\n\n' : '') + TOOL_ROUNDS_USED_UP;
+            contentPartsS.push(content);
+            emitText({ type: 'content_delta', content });
+            break;
+          }
 
           // Append assistant turn with tool calls.
           // Use only THIS iteration's text (slice from iterContentStart), not the
           // full accumulated content — passing cumulative text caused the model to
           // re-state the entire response preamble on every continuation turn.
-          const toolCallsForMsg = Array.from(pendingToolCalls.values()).map((tc) => ({
-            id: tc.id,
-            name: tc.name,
-            arguments: (() => {
-              try {
-                return JSON.parse(tc.argsJson || '{}') as Record<string, unknown>;
-              } catch {
-                return {};
-              }
-            })(),
-          }));
-
           const iterContent = contentPartsS.slice(iterContentStart).join('');
           messages.push({
             role: 'assistant' as const,
             content: iterContent || undefined,
             toolCalls: toolCallsForMsg,
+            // With a thinking budget, Anthropic rejects a tool turn that comes back without them
+            thinkingBlocks,
           });
 
           // SSE keepalive — prevents proxy/browser from closing a long-running
@@ -2648,7 +2195,26 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
               }
             }
 
-            const mcpToolS = mcpClientStream?.getAllTools().find((t) => t.name === toolCall.name);
+            const refusal = await refuseToolCall(secureYeoman, chatTools, toolCall);
+            if (refusal) {
+              emit({
+                type: 'tool_result',
+                toolName: toolCall.name,
+                success: false,
+                isError: true,
+              });
+              messages.push({
+                role: 'tool' as const,
+                toolResult: {
+                  toolCallId: toolCall.id,
+                  content: JSON.stringify({ error: refusal }),
+                  isError: true,
+                },
+              });
+              continue;
+            }
+
+            const mcpToolS = chatTools.findMcpTool(toolCall.name);
 
             if (mcpToolS) {
               emit({
@@ -2663,42 +2229,32 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
                 serverName: mcpToolS.serverName,
                 isMcp: true,
               });
-              try {
-                const mcpResult = await mcpClientStream!.callTool(
-                  mcpToolS.serverId,
-                  toolCall.name,
-                  toolCall.arguments
-                );
-                emit({
-                  type: 'mcp_tool_result',
-                  toolName: toolCall.name,
-                  serverName: mcpToolS.serverName,
-                  success: true,
-                });
-                messages.push({
-                  role: 'tool' as const,
-                  toolResult: {
-                    toolCallId: toolCall.id,
-                    content: JSON.stringify(mcpResult),
-                    isError: false,
-                  },
-                });
-              } catch (err) {
-                emit({
-                  type: 'mcp_tool_result',
-                  toolName: toolCall.name,
-                  serverName: mcpToolS.serverName,
-                  success: false,
-                });
-                messages.push({
-                  role: 'tool' as const,
-                  toolResult: {
-                    toolCallId: toolCall.id,
-                    content: JSON.stringify({ error: String(err) }),
-                    isError: true,
-                  },
-                });
+              const outcome = await reportToolCall(
+                secureYeoman,
+                toolCall.name,
+                chatTools.personalityId,
+                () =>
+                  runMcpTool(
+                    secureYeoman.getMcpClientManager()!,
+                    mcpToolS,
+                    toolCall.arguments,
+                    chatTools.personalityId
+                  )
+              );
+              emit({
+                type: 'mcp_tool_result',
+                toolName: toolCall.name,
+                serverName: mcpToolS.serverName,
+                success: !outcome.isError,
+              });
+              // Capture web search results as citable sources (Phase 110)
+              if (citationsEnabledS && !outcome.isError && toolCall.name.startsWith('web_search')) {
+                captureWebSearchSources(outcome.content, brainContext);
               }
+              messages.push({
+                role: 'tool' as const,
+                toolResult: { toolCallId: toolCall.id, ...outcome },
+              });
             } else {
               const baseLabel = CREATION_TOOL_LABELS[toolCall.name] ?? toolCall.name;
               // Enrich delegation label with agent profile and task snippet
@@ -2714,7 +2270,12 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
                 iteration: iterationCountS,
               });
               toolCallsS.push({ toolName: toolCall.name, label, isMcp: false });
-              const result = await executeCreationTool(toolCall, secureYeoman, executionContextS);
+              const result = await reportToolCall(
+                secureYeoman,
+                toolCall.name,
+                chatTools.personalityId,
+                () => executeCreationTool(toolCall, secureYeoman, executionContextS)
+              );
               emit({
                 type: 'tool_result',
                 toolName: toolCall.name,
@@ -2770,20 +2331,11 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
                   });
                 }
               }
-              // Capture web search results as citable sources (Phase 110)
-              if (
-                citationsEnabledS &&
-                !result.isError &&
-                (toolCall.name === 'web_search' || toolCall.name === 'web_search_batch')
-              ) {
-                captureWebSearchSources(result.output, brainContext);
-              }
-
               messages.push({
                 role: 'tool' as const,
                 toolResult: {
                   toolCallId: toolCall.id,
-                  content: truncateToolResult(JSON.stringify(result.output)),
+                  content: readToolOutput(result.output),
                   isError: result.isError,
                 },
               });
@@ -2794,7 +2346,10 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
         }
 
         const finalContent = contentPartsS.join('');
-        const finalThinking = thinkingPartsS.join('') || undefined;
+        let finalThinking = thinkingPartsS.join('') || undefined;
+        if (finalThinking && isHeldBack) {
+          finalThinking = responseGuard.checkSystemPromptLeak(finalThinking, systemPrompt).redacted;
+        }
 
         // Credential scan
         const scanResult = scanner.scan(finalContent, 'llm_response');
@@ -2824,7 +2379,7 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
 
           if (constModeS === 'online' && revisionS.revised) {
             safeContent = revisionS.revisedResponse;
-            emit({ type: 'content_delta', content: '\n\n[Revised by Constitutional AI]' });
+            emitText({ type: 'content_delta', content: '\n\n[Revised by Constitutional AI]' });
           }
 
           if (
@@ -2864,9 +2419,7 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
               memoriesUsed: brainContext?.memoriesUsed,
             },
             systemPrompt,
-            strictConfidentiality:
-              personality?.body?.strictSystemPromptConfidentiality ??
-              secureYeoman.getConfig().security.strictSystemPromptConfidentiality,
+            strictConfidentiality: isHeldBack,
           });
           contentGuardrailFilter.setPersonalityConfig(personality?.body?.contentGuardrails);
 
@@ -2916,10 +2469,7 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
               contextSnippets: brainContext?.contextSnippets,
               memoriesUsed: brainContext?.memoriesUsed,
             });
-            const _strictConfS =
-              personality?.body?.strictSystemPromptConfidentiality ??
-              secureYeoman.getConfig().security.strictSystemPromptConfidentiality;
-            if (_strictConfS && systemPrompt) {
+            if (isHeldBack) {
               const _leakResultS = responseGuard.checkSystemPromptLeak(safeContent, systemPrompt);
               if (_leakResultS.hasLeak) {
                 void secureYeoman.getAuditChain().record({
@@ -2928,6 +2478,7 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
                   message: 'System prompt content leak detected in streamed response',
                   metadata: { overlapRatio: _leakResultS.overlapRatio.toFixed(3) },
                 });
+                safeContent = _leakResultS.redacted;
               }
             }
           }
@@ -3078,6 +2629,11 @@ export function registerChatRoutes(app: FastifyInstance, opts: ChatRoutesOptions
           soulManager
             .processSentimentFeedback(effectivePersonalityId, guardrailedContent)
             .catch(() => {});
+        }
+
+        if (isHeldBack) {
+          if (finalThinking) emit({ type: 'thinking_delta', thinking: finalThinking });
+          emit({ type: 'content_delta', content: guardrailedContent });
         }
 
         emit({

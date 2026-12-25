@@ -36,6 +36,22 @@ function makeCtx(argv: string[]): CommandContext & { out: string; err: string } 
   return ctx;
 }
 
+const SESSION = {
+  id: 'fl-1700000000000-ab12',
+  name: 'Train v1',
+  description: '',
+  modelId: 'llama-3',
+  aggregationStrategy: 'fedavg',
+  minParticipants: 2,
+  maxRounds: 40,
+  currentRound: 7,
+  status: 'active',
+  participantIds: ['fp-1', 'fp-2', 'fp-3'],
+  createdAt: Date.UTC(2026, 2, 8),
+  updatedAt: Date.UTC(2026, 2, 8),
+  tenantId: 'default',
+};
+
 describe('federated CLI command', () => {
   beforeEach(() => {
     mockApiCall.mockReset();
@@ -77,10 +93,8 @@ describe('federated CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          sessions: [
-            { id: 'abc12345-1234-1234-1234-1234567890ab', status: 'active', name: 'Train v1' },
-            { id: 'def67890-1234-1234-1234-1234567890ab', status: 'paused', name: 'Train v2' },
-          ],
+          items: [SESSION, { ...SESSION, id: 'fl-2', status: 'paused', name: 'Train v2' }],
+          total: 260,
         },
       } as any);
       const ctx = makeCtx(['sessions']);
@@ -89,23 +103,27 @@ describe('federated CLI command', () => {
       expect(ctx.out).toContain('Federated Learning Sessions');
       expect(ctx.out).toContain('Train v1');
       expect(ctx.out).toContain('active');
+      expect(ctx.out).toContain('(2 of 260)');
+      // The other subcommands need the whole ID.
+      expect(ctx.out).toContain(SESSION.id);
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/federated/sessions?limit=200');
     });
 
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { sessions: [{ id: 's1', status: 'active' }] },
+        data: { items: [{ id: 's1', status: 'active' }] },
       } as any);
       const ctx = makeCtx(['--json', 'sessions']);
       const code = await federatedCommand.run(ctx);
       expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ sessions: [{ id: 's1', status: 'active' }] });
+      expect(JSON.parse(ctx.out)).toEqual({ items: [{ id: 's1', status: 'active' }] });
     });
 
     it('handles empty sessions', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { sessions: [] },
+        data: { items: [], total: 0 },
       } as any);
       const ctx = makeCtx(['sessions']);
       const code = await federatedCommand.run(ctx);
@@ -114,11 +132,15 @@ describe('federated CLI command', () => {
     });
 
     it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
+      mockApiCall.mockResolvedValue({
+        ok: false,
+        status: 401,
+        data: { error: 'Unauthorized', message: 'Missing authentication credentials' },
+      });
       const ctx = makeCtx(['sessions']);
       const code = await federatedCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch sessions');
+      expect(ctx.err).toContain('Failed to fetch sessions: Missing authentication credentials');
     });
   });
 
@@ -128,16 +150,7 @@ describe('federated CLI command', () => {
     it('displays session details', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: {
-          session: {
-            id: 'abc12345-1234',
-            name: 'Train v1',
-            status: 'active',
-            participantCount: 5,
-            roundCount: 3,
-            createdAt: '2026-03-08T00:00:00Z',
-          },
-        },
+        data: SESSION,
       } as any);
       const ctx = makeCtx(['show', 'abc12345-1234']);
       const code = await federatedCommand.run(ctx);
@@ -145,7 +158,15 @@ describe('federated CLI command', () => {
       expect(ctx.out).toContain('Session Details');
       expect(ctx.out).toContain('Train v1');
       expect(ctx.out).toContain('active');
-      expect(ctx.out).toContain('5');
+      expect(ctx.out).toContain('Participants: 3');
+      expect(ctx.out).toContain('7 of 40');
+      expect(ctx.out).toContain('2026-03-08');
+    });
+
+    it('encodes the session ID', async () => {
+      mockApiCall.mockResolvedValue({ ok: false, status: 404, data: null });
+      await federatedCommand.run(makeCtx(['show', 'a/b']));
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/federated/sessions/a%2Fb');
     });
 
     it('requires sessionId', async () => {
@@ -166,13 +187,25 @@ describe('federated CLI command', () => {
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { session: { id: 's1', status: 'active' } },
+        data: { id: 's1', status: 'active' },
       } as any);
       const ctx = makeCtx(['--json', 'show', 's1']);
       const code = await federatedCommand.run(ctx);
       expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ session: { id: 's1', status: 'active' } });
+      expect(JSON.parse(ctx.out)).toEqual({ id: 's1', status: 'active' });
     });
+  });
+
+  it.each([
+    ['pause', { ...SESSION, status: 'paused' }],
+    ['resume', SESSION],
+    ['cancel', { ok: true }],
+  ])('outputs JSON with %s --json', async (sub, data) => {
+    mockApiCall.mockResolvedValue({ ok: true, status: 200, data });
+    const ctx = makeCtx([sub, SESSION.id, '--json']);
+    expect(await federatedCommand.run(ctx)).toBe(0);
+    expect(JSON.parse(ctx.out)).toEqual(data);
+    expect(mockApiCall.mock.calls[0]?.[1]).toBe(`/api/v1/federated/sessions/${SESSION.id}/${sub}`);
   });
 
   // ── pause ───────────────────────────────────────────────────────────────
@@ -247,7 +280,8 @@ describe('federated CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          participants: [{ id: 'p1-full-uuid-here', status: 'active', name: 'Node A' }],
+          items: [{ id: 'fp-1700000000000-ab', peerId: 'x', status: 'active', name: 'Node A' }],
+          total: 730,
         },
       } as any);
       const ctx = makeCtx(['participants']);
@@ -255,12 +289,14 @@ describe('federated CLI command', () => {
       expect(code).toBe(0);
       expect(ctx.out).toContain('Registered Participants');
       expect(ctx.out).toContain('Node A');
+      expect(ctx.out).toContain('fp-1700000000000-ab');
+      expect(ctx.out).toContain('(1 of 730)');
     });
 
     it('handles empty participants', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { participants: [] },
+        data: { items: [], total: 0 },
       } as any);
       const ctx = makeCtx(['participants']);
       const code = await federatedCommand.run(ctx);
@@ -279,12 +315,12 @@ describe('federated CLI command', () => {
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { participants: [{ id: 'p1', name: 'Node A' }] },
+        data: { items: [{ id: 'p1', name: 'Node A' }] },
       } as any);
       const ctx = makeCtx(['--json', 'participants']);
       const code = await federatedCommand.run(ctx);
       expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ participants: [{ id: 'p1', name: 'Node A' }] });
+      expect(JSON.parse(ctx.out)).toEqual({ items: [{ id: 'p1', name: 'Node A' }] });
     });
   });
 
@@ -295,10 +331,25 @@ describe('federated CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          rounds: [
-            { roundNumber: 1, status: 'active', participantCount: 3 },
-            { roundNumber: 2, status: 'failed', participantCount: 2 },
+          items: [
+            {
+              id: 'fr-1',
+              roundNumber: 1,
+              status: 'training',
+              participantIds: ['a', 'b', 'c'],
+              updatesReceived: 1,
+              updatesRequired: 2,
+            },
+            {
+              id: 'fr-2',
+              roundNumber: 2,
+              status: 'failed',
+              participantIds: [],
+              updatesReceived: 0,
+              updatesRequired: 2,
+            },
           ],
+          total: 2,
         },
       } as any);
       const ctx = makeCtx(['rounds', 'abc12345-1234']);
@@ -306,7 +357,8 @@ describe('federated CLI command', () => {
       expect(code).toBe(0);
       expect(ctx.out).toContain('Training Rounds');
       expect(ctx.out).toContain('Round 1');
-      expect(ctx.out).toContain('active');
+      expect(ctx.out).toContain('training');
+      expect(ctx.out).toContain('participants: 3  updates: 1 of 2');
       expect(ctx.out).toContain('failed');
     });
 
@@ -320,7 +372,7 @@ describe('federated CLI command', () => {
     it('handles empty rounds', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { rounds: [] },
+        data: { items: [], total: 0 },
       } as any);
       const ctx = makeCtx(['rounds', 'abc12345-1234']);
       const code = await federatedCommand.run(ctx);
@@ -331,12 +383,12 @@ describe('federated CLI command', () => {
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { rounds: [{ roundNumber: 1, status: 'active' }] },
+        data: { items: [{ roundNumber: 1, status: 'active' }] },
       } as any);
       const ctx = makeCtx(['--json', 'rounds', 'abc12345-1234']);
       const code = await federatedCommand.run(ctx);
       expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ rounds: [{ roundNumber: 1, status: 'active' }] });
+      expect(JSON.parse(ctx.out)).toEqual({ items: [{ roundNumber: 1, status: 'active' }] });
     });
 
     it('handles API error', async () => {

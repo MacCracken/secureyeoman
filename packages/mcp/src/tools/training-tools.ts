@@ -10,7 +10,22 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { registerApiProxyTool } from './tool-utils.js';
+import { jsonResponse, pathSegment, registerApiProxyTool, wrapToolHandler } from './tool-utils.js';
+
+const SEARCHES = '/api/v1/training/hyperparam/searches';
+
+/** Every setting that the trials of a hyperparameter search take, with the same schema. */
+function trialSettings<T extends z.ZodType>(value: T) {
+  return {
+    loraRank: value.optional(),
+    loraAlpha: value.optional(),
+    batchSize: value.optional(),
+    epochs: value.optional(),
+    learningRate: value.optional(),
+    warmupSteps: value.optional(),
+    checkpointSteps: value.optional(),
+  };
+}
 
 export function registerTrainingTools(
   server: McpServer,
@@ -51,18 +66,35 @@ export function registerTrainingTools(
     buildBody: (args) => ({ ...args, trainingMethod: 'rlhf' }),
   });
 
-  registerApiProxyTool(server, client, middleware, {
-    name: 'training_hyperparam_search',
-    description:
-      'Create and start a hyperparameter search (grid or random) across training configurations',
-    method: 'post',
-    inputSchema: {
-      name: z.string().describe('Search name'),
-      searchStrategy: z.enum(['grid', 'random']).describe('Search strategy'),
-      maxTrials: z.number().int().min(1).optional().describe('Maximum trials (default 10)'),
+  server.registerTool(
+    'training_hyperparam_search',
+    {
+      description:
+        'Create and start a hyperparameter search (grid or random) across training configurations. ' +
+        'Each trial is a fine-tuning job; the one with the lowest eval loss wins',
+      inputSchema: {
+        name: z.string().describe('Search name'),
+        baseConfig: z
+          .strictObject({
+            baseModel: z.string().describe('Base model to fine-tune'),
+            datasetPath: z.string().describe('Path to training data'),
+            ...trialSettings(z.number()),
+          })
+          .describe('Settings that all trials share'),
+        paramSpace: z
+          .strictObject(trialSettings(z.array(z.number()).min(1)))
+          .refine((space) => Object.keys(space).length > 0, 'Name at least one setting to vary')
+          .describe('Values to try per setting, e.g. {"learningRate": [0.0001, 0.0002]}'),
+        searchStrategy: z.enum(['grid', 'random']).describe('Search strategy'),
+        maxTrials: z.number().int().min(1).optional().describe('Maximum trials (default 10)'),
+      },
     },
-    buildPath: () => '/api/v1/training/hyperparam/searches',
-  });
+    wrapToolHandler('training_hyperparam_search', middleware, async (args) => {
+      const search = await client.post<{ id: string }>(SEARCHES, args);
+      await client.post(`${SEARCHES}/${pathSegment(search.id)}/start`);
+      return jsonResponse({ ...search, status: 'running' });
+    })
+  );
 
   registerApiProxyTool(server, client, middleware, {
     name: 'training_list_checkpoints',
@@ -70,7 +102,7 @@ export function registerTrainingTools(
     inputSchema: {
       jobId: z.string().describe('Fine-tune job ID'),
     },
-    buildPath: (args) => `/api/v1/training/finetune/jobs/${args.jobId}/checkpoints`,
+    buildPath: (args) => `/api/v1/training/finetune/jobs/${pathSegment(args.jobId)}/checkpoints`,
   });
 
   registerApiProxyTool(server, client, middleware, {
@@ -81,7 +113,7 @@ export function registerTrainingTools(
       jobId: z.string().describe('Original job ID to resume from'),
       checkpointPath: z.string().optional().describe('Path to checkpoint'),
     },
-    buildPath: (args) => `/api/v1/training/finetune/jobs/${args.jobId}/resume`,
+    buildPath: (args) => `/api/v1/training/finetune/jobs/${pathSegment(args.jobId)}/resume`,
     buildBody: (args) => ({ checkpointPath: args.checkpointPath }),
   });
 
@@ -93,6 +125,17 @@ export function registerTrainingTools(
     method: 'post',
     inputSchema: {
       name: z.string().optional().describe('Batch job name'),
+      prompts: z
+        .array(
+          z.object({
+            id: z.string().describe('Your id for the prompt; its result carries it'),
+            prompt: z.string(),
+            systemPrompt: z.string().optional(),
+          })
+        )
+        .min(1)
+        .max(10_000)
+        .describe('Prompts to run'),
       concurrency: z.number().int().min(1).optional().describe('Max parallel requests (default 5)'),
     },
     buildPath: () => '/api/v1/ai/batch',
@@ -104,7 +147,7 @@ export function registerTrainingTools(
     inputSchema: {
       id: z.string().describe('Batch job ID'),
     },
-    buildPath: (args) => `/api/v1/ai/batch/${args.id}`,
+    buildPath: (args) => `/api/v1/ai/batch/${pathSegment(args.id)}`,
   });
 
   registerApiProxyTool(server, client, middleware, {
@@ -162,11 +205,15 @@ export function registerTrainingTools(
 
   registerApiProxyTool(server, client, middleware, {
     name: 'training_online_update',
-    description: 'Start an online LoRA adapter update from recent high-quality conversations',
+    description: 'Start an online LoRA adapter update from the given conversations',
     method: 'post',
     inputSchema: {
       personalityId: z.string().describe('Personality ID'),
       adapterName: z.string().describe('Output adapter name'),
+      conversationIds: z
+        .array(z.string())
+        .min(1)
+        .describe('IDs of the conversations to learn from'),
       gradientAccumulationSteps: z
         .number()
         .int()

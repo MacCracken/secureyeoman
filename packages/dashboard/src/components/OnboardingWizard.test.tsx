@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { OnboardingWizard } from './OnboardingWizard';
 
@@ -287,6 +288,25 @@ describe('OnboardingWizard', () => {
       expect(screen.getByText(/You're all set/i)).toBeInTheDocument();
     });
     expect(screen.getByText(/Step 5 of 5/)).toBeInTheDocument();
+  });
+
+  it('writes the prompt for the whole name, not for its first letter', async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await user.clear(screen.getByLabelText('Agent Name'));
+    await user.type(screen.getByLabelText('Agent Name'), 'Nova');
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    for (let step = 0; step < 3; step++) {
+      await user.click(await screen.findByRole('button', { name: /skip for now/i }));
+    }
+    await user.click(await screen.findByRole('button', { name: /Launch SecureYeoman/i }));
+    expect(api.completeOnboarding).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentName: 'Nova',
+        name: 'Nova',
+        systemPrompt: expect.stringMatching(/^You are Nova, a helpful/),
+      })
+    );
   });
 
   it('done step Launch button calls completeOnboarding', async () => {

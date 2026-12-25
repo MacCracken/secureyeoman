@@ -9,6 +9,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Key, Plus, Trash2, Copy, Check } from 'lucide-react';
 import { fetchApiKeys, createApiKey, revokeApiKey } from '../api/client';
 import { ConfirmDialog } from './common/ConfirmDialog';
+import { ErrorNote } from './common/ErrorNote';
 import type { ApiKey, ApiKeyCreateRequest, ApiKeyCreateResponse } from '../types';
 
 function formatDate(ts: string): string {
@@ -36,7 +37,11 @@ export function ApiKeysSettings() {
   const [copiedKey, setCopiedKey] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<ApiKey | null>(null);
 
-  const { data: keysData, isLoading: keysLoading } = useQuery({
+  const {
+    data: keysData,
+    isLoading: keysLoading,
+    error: keysError,
+  } = useQuery({
     queryKey: ['apiKeys'],
     queryFn: fetchApiKeys,
   });
@@ -109,6 +114,7 @@ export function ApiKeysSettings() {
             onClick={() => {
               setShowCreateKey(true);
               setCreatedKey(null);
+              createKeyMutation.reset();
             }}
           >
             <Plus className="w-4 h-4" />
@@ -188,6 +194,7 @@ export function ApiKeysSettings() {
                 />
               </div>
             </div>
+            <ErrorNote error={createKeyMutation.error} prefix="Could not create the key" />
             <div className="flex gap-2">
               <button
                 className="btn btn-ghost text-sm px-3 py-1"
@@ -210,9 +217,13 @@ export function ApiKeysSettings() {
           </div>
         )}
 
+        <ErrorNote error={revokeKeyMutation.error} prefix="Could not revoke the key" />
+
         {/* Keys list */}
         {keysLoading ? (
           <p className="text-sm text-muted-foreground">Loading...</p>
+        ) : keysError && !keysData ? (
+          <ErrorNote error={keysError} prefix="Could not load the keys" />
         ) : !keysData?.keys?.length ? (
           <p className="text-sm text-muted-foreground">No API keys created yet.</p>
         ) : (

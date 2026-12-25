@@ -64,9 +64,9 @@ describe('DepartmentalRiskTab', () => {
     expect(screen.getByText('Department Risks')).toBeInTheDocument();
   });
 
-  it('defaults to Business Risks view', () => {
+  it('defaults to Business Risks view', async () => {
     renderComponent();
-    expect(screen.getByText('No risk summary data available yet.')).toBeInTheDocument();
+    expect(await screen.findByText('No risk summary data available yet.')).toBeInTheDocument();
   });
 
   it('switches to Department Risks view on click', async () => {
@@ -80,9 +80,9 @@ describe('DepartmentalRiskTab', () => {
 
   // ── Business Risks (C-Suite) ────────────────────────────────────
 
-  it('shows empty state when no risk summary', () => {
+  it('shows empty state when no risk summary', async () => {
     renderComponent();
-    expect(screen.getByText('No risk summary data available yet.')).toBeInTheDocument();
+    expect(await screen.findByText('No risk summary data available yet.')).toBeInTheDocument();
   });
 
   // ── Department Risks ────────────────────────────────────────────
@@ -145,7 +145,11 @@ describe('DepartmentalRiskTab', () => {
       items: [{ id: 'd1', name: 'Engineering' }],
     } as any);
     vi.mocked(api.fetchDepartmentScorecard).mockResolvedValue({
-      scorecard: { department: { name: 'Engineering' }, latestScore: 50, topRisks: [] },
+      scorecard: {
+        department: { name: 'Engineering', riskAppetite: { security: 50 }, objectives: [] },
+        latestScore: null,
+        topRisks: [],
+      },
     } as any);
     vi.mocked(api.fetchRegisterEntries).mockResolvedValue({ items: [] } as any);
     renderComponent();

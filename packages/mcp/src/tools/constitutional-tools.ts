@@ -14,7 +14,7 @@ import type { ToolMiddleware } from './index.js';
 import { wrapToolHandler, jsonResponse, errorResponse } from './tool-utils.js';
 
 const CONSTITUTIONAL_DISABLED_MSG =
-  'Constitutional AI tools are disabled. Enable constitutional AI in security config to use these tools.';
+  'Constitutional AI tools are disabled: core does not let the MCP service use its security API.';
 
 export function registerConstitutionalTools(
   server: McpServer,
@@ -28,8 +28,8 @@ export function registerConstitutionalTools(
     'List the active constitutional AI principles used for self-critique and response revision.',
     {},
     wrapToolHandler('constitutional_principles', middleware, async () => {
-      if (!(config as any).exposeConstitutional) return errorResponse(CONSTITUTIONAL_DISABLED_MSG);
-      const result = await client.get('/security/constitutional/principles');
+      if (!config.exposeConstitutional) return errorResponse(CONSTITUTIONAL_DISABLED_MSG);
+      const result = await client.get('/api/v1/security/constitutional/principles');
       return jsonResponse(result);
     })
   );
@@ -43,8 +43,11 @@ export function registerConstitutionalTools(
       response: z.string().describe('The AI response to critique'),
     },
     wrapToolHandler('constitutional_critique', middleware, async ({ prompt, response }) => {
-      if (!(config as any).exposeConstitutional) return errorResponse(CONSTITUTIONAL_DISABLED_MSG);
-      const result = await client.post('/security/constitutional/critique', { prompt, response });
+      if (!config.exposeConstitutional) return errorResponse(CONSTITUTIONAL_DISABLED_MSG);
+      const result = await client.post('/api/v1/security/constitutional/critique', {
+        prompt,
+        response,
+      });
       return jsonResponse(result);
     })
   );
@@ -58,8 +61,11 @@ export function registerConstitutionalTools(
       response: z.string().describe('The AI response to revise'),
     },
     wrapToolHandler('constitutional_revise', middleware, async ({ prompt, response }) => {
-      if (!(config as any).exposeConstitutional) return errorResponse(CONSTITUTIONAL_DISABLED_MSG);
-      const result = await client.post('/security/constitutional/revise', { prompt, response });
+      if (!config.exposeConstitutional) return errorResponse(CONSTITUTIONAL_DISABLED_MSG);
+      const result = await client.post('/api/v1/security/constitutional/revise', {
+        prompt,
+        response,
+      });
       return jsonResponse(result);
     })
   );

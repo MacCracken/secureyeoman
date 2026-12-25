@@ -14,6 +14,8 @@ export interface LocalEmbeddingConfig extends EmbeddingProviderConfig {
   pythonPath?: string;
 }
 
+const LOAD_TIMEOUT_MS = 60_000;
+
 const PYTHON_SCRIPT = `
 import sys, json
 from sentence_transformers import SentenceTransformer
@@ -47,6 +49,8 @@ export class LocalEmbeddingProvider extends BaseEmbeddingProvider {
     reject: (err: Error) => void;
   }[] = [];
   private buffer = '';
+  /** The last the process wrote to stderr, which says why it ended. */
+  private lastWords = '';
 
   constructor(config: LocalEmbeddingConfig = {}, logger?: SecureLogger) {
     super(config, logger);
@@ -86,11 +90,12 @@ export class LocalEmbeddingProvider extends BaseEmbeddingProvider {
       this.process.removeAllListeners();
     }
 
-    this.process = spawn(this.pythonPath, ['-c', PYTHON_SCRIPT, this.model], {
+    const child = spawn(this.pythonPath, ['-c', PYTHON_SCRIPT, this.model], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    this.process = child;
 
-    this.process.stdout!.on('data', (data: Buffer) => {
+    child.stdout.on('data', (data: Buffer) => {
       this.buffer += data.toString();
       const lines = this.buffer.split('\n');
       this.buffer = lines.pop()!;
@@ -113,41 +118,59 @@ export class LocalEmbeddingProvider extends BaseEmbeddingProvider {
       }
     });
 
-    this.process.stderr!.on('data', (data: Buffer) => {
+    child.stderr.on('data', (data: Buffer) => {
+      this.lastWords = data.toString().trim().split('\n').at(-1) ?? '';
       this.logger?.debug({ message: data.toString().trim() }, 'Local embedding process stderr');
     });
 
-    this.process.on('exit', (code) => {
-      this.logger?.warn({ code }, 'Local embedding process exited');
-      this.process = null;
-      // Reject pending requests
-      for (const handler of this.responseQueue) {
-        handler.reject(new Error(`Embedding process exited with code ${code}`));
-      }
-      this.responseQueue = [];
+    // Writing to a process that has ended is an error of the pipe; 'exit' says more
+    child.stdin.on('error', () => {});
+
+    const ended = new Promise<never>((_, reject) => {
+      const end = (reason: string) => {
+        const err = new Error(reason);
+        reject(err);
+        // After close() the requests may be those of the next process
+        if (this.process === child) this.forgetProcess(err);
+      };
+      child.on('exit', (code) => {
+        this.logger?.warn({ code }, 'Local embedding process exited');
+        end(`Embedding process exited with code ${code}: ${this.lastWords}`);
+      });
+      // Without a listener this error, say of a missing python3, ends the gateway
+      child.on('error', (err) => {
+        end(`The local embedding provider cannot run ${this.pythonPath}: ${err.message}`);
+      });
     });
+    ended.catch(() => {});
 
     // Wait for the model to load
-    await new Promise<void>((resolve) => {
-      const onData = (data: Buffer) => {
-        if (data.toString().includes('Loaded')) {
-          this.process?.stderr?.off('data', onData);
-          resolve();
-        }
+    let onData: (data: Buffer) => void;
+    let timer: ReturnType<typeof setTimeout>;
+    const loaded = new Promise<void>((resolve) => {
+      onData = (data) => {
+        if (data.toString().includes('Loaded')) resolve();
       };
-      this.process?.stderr?.on('data', onData);
-      // Timeout after 60s
-      setTimeout(() => {
-        this.process?.stderr?.off('data', onData);
-        resolve();
-      }, 60000);
+      child.stderr.on('data', onData);
+      timer = setTimeout(resolve, LOAD_TIMEOUT_MS);
     });
+    await Promise.race([loaded, ended]).finally(() => {
+      clearTimeout(timer);
+      child.stderr.off('data', onData);
+    });
+  }
+
+  private forgetProcess(reason: Error): void {
+    this.process = null;
+    this.buffer = '';
+    for (const handler of this.responseQueue) handler.reject(reason);
+    this.responseQueue = [];
   }
 
   async close(): Promise<void> {
     if (this.process && !this.process.killed) {
       this.process.kill();
-      this.process = null;
+      this.forgetProcess(new Error('The local embedding provider was closed'));
     }
   }
 }

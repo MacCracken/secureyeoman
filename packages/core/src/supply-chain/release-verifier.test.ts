@@ -275,6 +275,11 @@ describe('Release Verifier', () => {
       // Second call is the verify-blob
       const verifyCall = vi.mocked(execFile).mock.calls[1];
       expect(verifyCall[0]).toBe('cosign');
+      expect(verifyCall[1].slice(0, 3)).toEqual([
+        'verify-blob',
+        '--bundle',
+        '/bin/secureyeoman.sigstore.json',
+      ]);
       expect(verifyCall[1]).toContain('--certificate-identity');
       expect(verifyCall[1]).toContain('user@example.com');
       expect(verifyCall[1]).toContain('--certificate-oidc-issuer');

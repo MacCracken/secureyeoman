@@ -13,7 +13,10 @@
  * - computeMood — world mood derivation
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import type { AuditEntry, Task } from '@secureyeoman/shared';
+import { gatewayError, runCommand, type Answer } from '../__tests__/run-command.js';
+import { fakeTerminal, restoreTerminal } from '../__tests__/terminal.js';
 import {
   worldCommand,
   deriveState,
@@ -176,37 +179,140 @@ describe('worldCommand', () => {
 
   // ── Non-TTY guard ──────────────────────────────────────────────────────────
 
-  describe('non-TTY guard', () => {
-    afterEach(() => {
-      Object.defineProperty(process.stdout, 'isTTY', {
-        value: undefined,
-        writable: true,
-        configurable: true,
-      });
-    });
+  afterEach(restoreTerminal);
 
-    it('returns 1 and writes TTY error when stdout is not a TTY', async () => {
-      Object.defineProperty(process.stdout, 'isTTY', {
-        value: false,
-        writable: true,
-        configurable: true,
-      });
-      const ctx = makeCtx([]);
-      const code = await worldCommand.run(ctx as any);
-      expect(code).toBe(1);
-      expect(ctx.errLines.join('')).toContain('TTY');
-    });
+  it.each([
+    { stdin: true, stdout: false },
+    // Nothing could end it without a keyboard.
+    { stdin: false, stdout: true },
+  ])('refuses to start without a terminal: %o', async (isTTY) => {
+    fakeTerminal(isTTY);
+    const { code, out, err, requests } = await runCommand(worldCommand, []);
+    expect(code).toBe(1);
+    expect(err).toContain('TTY');
+    expect(out).toBe('');
+    expect(requests).toEqual([]);
+  });
 
-    it('does not print to stdout on non-TTY exit', async () => {
-      Object.defineProperty(process.stdout, 'isTTY', {
-        value: false,
-        writable: true,
-        configurable: true,
-      });
-      const ctx = makeCtx([]);
-      await worldCommand.run(ctx as any);
-      expect(ctx.outLines).toHaveLength(0);
+  // ── What it shows of the server ────────────────────────────────────────────
+
+  const task = (over: Partial<Task>): Partial<Task> => ({
+    id: 't-1',
+    type: 'execute',
+    name: 'Write report',
+    status: 'running',
+    createdAt: Date.now() - 60_000,
+    startedAt: Date.now() - 60_000,
+    securityContext: { userId: 'u-1', role: 'admin', permissionsUsed: [], personalityId: 'p-1' },
+    ...over,
+  });
+  const entry = (over: Partial<AuditEntry>): Partial<AuditEntry> => ({
+    id: 'e-1',
+    event: 'low_grounding_score',
+    level: 'warn',
+    message: '',
+    timestamp: Date.now(),
+    ...over,
+  });
+  const world =
+    (tasks: Partial<Task>[], entries: Partial<AuditEntry>[]): Answer =>
+    ({ path }) => {
+      switch (path) {
+        case '/api/v1/soul/personalities':
+          return {
+            personalities: [
+              { id: 'p-1', name: 'FRIDAY', isActive: true },
+              { id: 'p-2', name: 'JARVIS', isActive: true },
+            ],
+            total: 2,
+          };
+        case '/api/v1/tasks':
+          return { tasks, total: tasks.length };
+        case '/api/v1/audit':
+          return { entries, total: entries.length, limit: 50, offset: 0 };
+        default:
+          return undefined;
+      }
+    };
+
+  async function watch(answer: Answer, shown: string, ...argv: string[]) {
+    const { keys, screen } = fakeTerminal();
+    const running = runCommand(worldCommand, argv, answer);
+    await vi.waitFor(() => {
+      expect(screen.text).toContain(shown);
     });
+    keys.write('q');
+    return { ...(await running), text: screen.text };
+  }
+
+  it('shows who works on what, and who has just answered', async () => {
+    const { code, text, requests } = await watch(
+      world(
+        [task({})],
+        [
+          entry({ metadata: { personalityId: 'p-2' } }),
+          entry({ id: 'e-2', event: 'login', userId: 'admin' }),
+        ]
+      ),
+      'JARVIS',
+      '--size',
+      'compact',
+      '--token',
+      'jwt'
+    );
+    expect(code).toBe(0);
+    expect(requests.map((r) => [r.method, r.path, r.query, r.headers.Authorization])).toEqual([
+      ['GET', '/api/v1/soul/personalities', { limit: '100' }, 'Bearer jwt'],
+      ['GET', '/api/v1/tasks', { status: 'running', limit: '100' }, 'Bearer jwt'],
+      ['GET', '/api/v1/audit', { limit: '50' }, 'Bearer jwt'],
+    ]);
+    expect(text).toContain('2 agents');
+    expect(text).toContain('writing');
+    expect(text).toContain('Write report');
+    expect(text).toContain('talking');
+    expect(text).toMatch(/\d\d:\d\d {2}low_grounding_score · JARVIS/);
+    expect(text).toMatch(/\d\d:\d\d {2}login · admin/);
+  });
+
+  it('shows the task on the map', async () => {
+    const { text } = await watch(world([task({})], []), 'Write report');
+    expect(text).toContain('MEETING ROOM');
+    expect(text).toContain('[^_^]');
+  });
+
+  it('says why it shows nobody', async () => {
+    const refused = await watch(
+      () => gatewayError(401, 'Unauthorized', 'Missing authentication credentials'),
+      'Missing authentication credentials (HTTP 401). Pass --token'
+    );
+    expect(refused.text).toContain('0 agents');
+    await watch(() => {
+      throw new Error('ECONNREFUSED');
+    }, 'unreachable');
+  });
+
+  it('is as fast as --fps, --speed or the mood say', async () => {
+    const delays = async (answer: Answer, ...argv: string[]) => {
+      const timeout = vi.spyOn(globalThis, 'setTimeout');
+      await watch(answer, 'WORKSPACE', ...argv);
+      const used = timeout.mock.calls.map(([, ms]) => ms);
+      timeout.mockRestore();
+      return used;
+    };
+    const calm = world([], []);
+    const busy = world(
+      Array.from({ length: 5 }, (_, i) => task({ id: `t-${i}` })),
+      []
+    );
+    const done = (age: number) =>
+      world([], [entry({ event: 'task_completed', timestamp: Date.now() - age })]);
+    expect(await delays(calm)).toContain(1000 / 2);
+    expect(await delays(done(1000))).toContain(1000 / 8);
+    // It stays in the audit log, but is celebrated only when it is new.
+    expect(await delays(done(3_600_000))).not.toContain(1000 / 8);
+    expect(await delays(busy)).toContain(1000 / 6);
+    expect(await delays(calm, '--speed', 'fast')).toContain(1000 / 8);
+    expect(await delays(calm, '--speed', 'fast', '--fps', '10')).toContain(1000 / 10);
   });
 });
 

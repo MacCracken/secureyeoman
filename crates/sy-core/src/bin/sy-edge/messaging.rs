@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::env_value;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MessageTarget {
     pub name: String,
@@ -29,7 +31,7 @@ impl Messenger {
     pub fn from_env() -> Self {
         let mut targets = Vec::new();
 
-        if let Ok(url) = std::env::var("SLACK_WEBHOOK_URL") {
+        if let Some(url) = env_value("SLACK_WEBHOOK_URL") {
             targets.push(Target {
                 name: "slack".into(),
                 platform: "slack".into(),
@@ -38,7 +40,7 @@ impl Messenger {
             });
         }
 
-        if let Ok(url) = std::env::var("DISCORD_WEBHOOK_URL") {
+        if let Some(url) = env_value("DISCORD_WEBHOOK_URL") {
             targets.push(Target {
                 name: "discord".into(),
                 platform: "discord".into(),
@@ -47,9 +49,9 @@ impl Messenger {
             });
         }
 
-        if let (Ok(token), Ok(chat_id)) = (
-            std::env::var("TELEGRAM_BOT_TOKEN"),
-            std::env::var("TELEGRAM_CHAT_ID"),
+        if let (Some(token), Some(chat_id)) = (
+            env_value("TELEGRAM_BOT_TOKEN"),
+            env_value("TELEGRAM_CHAT_ID"),
         ) {
             targets.push(Target {
                 name: "telegram".into(),

@@ -12,6 +12,8 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { Command, CommandContext } from '../router.js';
 import { extractBoolFlag, colorContext, formatTable } from '../utils.js';
+import { errorToString } from '../../utils/errors.js';
+import { COMMAND_NAMES } from './completion.js';
 
 const ALIASES_DIR = join(homedir(), '.config', 'secureyeoman');
 const ALIASES_FILE = join(ALIASES_DIR, 'aliases.json');
@@ -25,6 +27,7 @@ Actions:
   delete <name>                 Delete an alias
 
 Options:
+  --json                        Output raw JSON (list)
   -h, --help                    Show this help
 
 Examples:
@@ -42,17 +45,20 @@ export function getAliasesPath(): string {
   return ALIASES_FILE;
 }
 
+/** Throws when the file is damaged: read as empty, the next change would drop all aliases in it. */
 export function loadAliases(path?: string): AliasMap {
   const file = path ?? ALIASES_FILE;
+  if (!existsSync(file)) return {};
+  let parsed: unknown;
   try {
-    if (!existsSync(file)) return {};
-    const raw = readFileSync(file, 'utf-8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
-    return parsed as AliasMap;
-  } catch {
-    return {};
+    parsed = JSON.parse(readFileSync(file, 'utf-8'));
+  } catch (err) {
+    throw new Error(`Cannot read the aliases in ${file}: ${errorToString(err)}`, { cause: err });
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Cannot read the aliases in ${file}: not a JSON object`);
+  }
+  return parsed as AliasMap;
 }
 
 export function saveAliases(aliases: AliasMap, path?: string): void {
@@ -68,50 +74,16 @@ export function saveAliases(aliases: AliasMap, path?: string): void {
  * Resolve an alias name to argv tokens. Returns null if the alias doesn't exist.
  */
 export function resolveAlias(name: string, path?: string): string[] | null {
-  const aliases = loadAliases(path);
-  const expansion = aliases[name];
-  if (!expansion) return null;
+  let aliases: AliasMap;
+  try {
+    aliases = loadAliases(path);
+  } catch {
+    return null;
+  }
+  if (!Object.hasOwn(aliases, name)) return null;
   // Split the expansion into tokens, respecting quoted strings
-  return expansion.match(/(?:[^\s"]+|"[^"]*")+/g)?.map((t) => t.replace(/^"|"$/g, '')) ?? [];
+  return aliases[name]!.match(/(?:[^\s"]+|"[^"]*")+/g)?.map((t) => t.replaceAll('"', '')) ?? [];
 }
-
-// Reserved names that cannot be used as aliases
-const RESERVED_NAMES = new Set([
-  'start',
-  'health',
-  'status',
-  'config',
-  'init',
-  'integration',
-  'role',
-  'extension',
-  'execute',
-  'a2a',
-  'repl',
-  'browser',
-  'memory',
-  'scraper',
-  'multimodal',
-  'model',
-  'policy',
-  'completion',
-  'plugin',
-  'mcp-server',
-  'migrate',
-  'security',
-  'mcp-quickbooks',
-  'agnostic',
-  'tui',
-  'agents',
-  'training',
-  'world',
-  'crew',
-  'license',
-  'strategy',
-  'help',
-  'alias',
-  'chat',
-]);
 
 export const aliasCommand: Command = {
   name: 'alias',
@@ -129,12 +101,26 @@ export const aliasCommand: Command = {
     }
     argv = helpResult.rest;
 
+    const jsonResult = extractBoolFlag(argv, 'json');
     const action = argv[0];
+
+    let aliases: AliasMap;
+    try {
+      aliases = loadAliases();
+    } catch (err) {
+      ctx.stderr.write(`${errorToString(err)}\n`);
+      return 1;
+    }
 
     switch (action) {
       case 'create': {
         const name = argv[1];
-        const expansion = argv.slice(2).join(' ');
+        const words = argv.slice(2);
+        // One word is the whole command line; of several, those with spaces need quotes.
+        const expansion =
+          words.length === 1
+            ? words[0]
+            : words.map((word) => (/\s/.test(word) ? `"${word}"` : word)).join(' ');
 
         if (!name) {
           ctx.stderr.write('Missing alias name.\n');
@@ -144,14 +130,17 @@ export const aliasCommand: Command = {
           ctx.stderr.write('Missing command expansion.\n');
           return 1;
         }
-        if (RESERVED_NAMES.has(name)) {
+        if (name.startsWith('-')) {
+          ctx.stderr.write('An alias name cannot start with "-".\n');
+          return 1;
+        }
+        if (COMMAND_NAMES.has(name)) {
           ctx.stderr.write(
             `${red(`"${name}" is a reserved command name and cannot be used as an alias.`)}\n`
           );
           return 1;
         }
 
-        const aliases = loadAliases();
         aliases[name] = expansion;
         saveAliases(aliases);
 
@@ -160,7 +149,10 @@ export const aliasCommand: Command = {
       }
 
       case 'list': {
-        const aliases = loadAliases();
+        if (jsonResult.value) {
+          ctx.stdout.write(JSON.stringify(aliases, null, 2) + '\n');
+          return 0;
+        }
         const entries = Object.entries(aliases);
         if (entries.length === 0) {
           ctx.stdout.write('No aliases defined.\n');
@@ -179,8 +171,7 @@ export const aliasCommand: Command = {
           return 1;
         }
 
-        const aliases = loadAliases();
-        if (!(name in aliases)) {
+        if (!Object.hasOwn(aliases, name)) {
           ctx.stderr.write(`Alias "${name}" not found.\n`);
           return 1;
         }

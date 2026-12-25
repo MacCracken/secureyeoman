@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
 import Fastify from 'fastify';
 import { registerModelRoutes } from './model-routes.js';
@@ -897,7 +899,86 @@ describe('Model Routes', () => {
 
     expect(res.statusCode).toBe(200);
     // OllamaProvider.pull should have been called with default URL
-    expect(OllamaProvider.pull).toHaveBeenCalledWith('http://localhost:11434', 'phi3:mini');
+    expect(OllamaProvider.pull).toHaveBeenCalledWith('http://localhost:11434', 'phi3:mini', {
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  describe('a download that goes on', () => {
+    /** Lets a client download from an Ollama that never ends; its answer, and when it is cancelled. */
+    async function startDownload() {
+      const { OllamaProvider } = await import('./providers/ollama.js');
+      const cancelled = new Promise<void>((resolve) => {
+        vi.mocked(OllamaProvider.pull).mockImplementation(async function* (_url, _model, opts) {
+          yield { status: 'pulling manifest' };
+          await new Promise((_resolve, reject) => {
+            const { signal } = opts!;
+            signal!.addEventListener('abort', () => {
+              resolve();
+              reject(signal!.reason as Error);
+            });
+          });
+        });
+      });
+      registerModelRoutes(app, {
+        secureYeoman: createMockSecureYeoman({ provider: 'ollama', model: 'llama3:latest' }),
+      });
+      await app.listen({ port: 0, host: '127.0.0.1' });
+
+      // Not with fetch, which this file replaces
+      const client = httpRequest({
+        port: app.addresses()[0]!.port,
+        host: '127.0.0.1',
+        method: 'POST',
+        path: '/api/v1/model/ollama/pull',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      client.end(JSON.stringify({ model: 'phi3:mini' }));
+      const [res] = (await once(client, 'response')) as [IncomingMessage];
+      expect(String((await once(res, 'data'))[0])).toContain('pulling manifest');
+      return { client, res, cancelled };
+    }
+
+    it('is cancelled when the client leaves', async () => {
+      const { client, cancelled } = await startDownload();
+      client.destroy();
+      await cancelled;
+      await app.close();
+    });
+
+    it('does not keep the gateway from stopping, and the client learns of it', async () => {
+      const { res, cancelled } = await startDownload();
+      const rest = once(res, 'data');
+      await app.close();
+      await cancelled;
+      expect(String((await rest)[0])).toContain('{"error":"The server is stopping"}');
+    });
+  });
+
+  it('POST /api/v1/model/ollama/pull keeps the connection alive while Ollama is silent', async () => {
+    const { OllamaProvider } = await import('./providers/ollama.js');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      vi.mocked(OllamaProvider.pull).mockImplementation(async function* () {
+        yield { status: 'verifying sha256 digest' };
+        vi.advanceTimersByTime(60_000);
+        yield { status: 'success' };
+      });
+      registerModelRoutes(app, {
+        secureYeoman: createMockSecureYeoman({ provider: 'ollama', model: 'llama3:latest' }),
+      });
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/model/ollama/pull',
+        payload: { model: 'phi3:mini' },
+      });
+      // A comment, which the readers of the events pass over
+      expect(res.payload.match(/^: keep-alive\n\n/gm)).toHaveLength(6);
+      expect(res.payload).toMatch(/data: {"status":"done"}\n\n$/);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // ── POST /api/v1/model/estimate-cost error path ──────────────────────────

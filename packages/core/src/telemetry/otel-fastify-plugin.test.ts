@@ -1,3 +1,4 @@
+import Fastify from 'fastify';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { SpanStatusCode } from '@opentelemetry/api';
 
@@ -10,7 +11,7 @@ const { mockSpan, mockTracer } = vi.hoisted(() => {
     setStatus: vi.fn(),
     end: vi.fn(),
     recordException: vi.fn(),
-    spanContext: vi.fn().mockReturnValue({ traceId: 'abc123traceId00000000000000000000' }),
+    spanContext: vi.fn().mockReturnValue({ traceId: '0af7651916cd43dd8448eb211c80319c' }),
   };
   const mockTracer = {
     startSpan: vi.fn().mockReturnValue(mockSpan),
@@ -70,7 +71,7 @@ describe('otelFastifyPlugin', () => {
     mockSpan.setStatus.mockClear();
     mockSpan.end.mockClear();
     mockSpan.recordException.mockClear();
-    mockSpan.spanContext.mockReturnValue({ traceId: 'abc123traceId00000000000000000000' });
+    mockSpan.spanContext.mockReturnValue({ traceId: '0af7651916cd43dd8448eb211c80319c' });
     mockTracer.startSpan.mockReturnValue(mockSpan);
     (getTracer as any).mockReturnValue(mockTracer);
     app = makeFakeApp();
@@ -112,6 +113,41 @@ describe('otelFastifyPlugin', () => {
     });
   });
 
+  describe('on a server', () => {
+    async function get(url: string) {
+      const server = Fastify();
+      await server.register(otelFastifyPlugin);
+      server.get('/api/items/:id', async () => ({ ok: true }));
+      try {
+        return await server.inject({ url });
+      } finally {
+        await server.close();
+      }
+    }
+
+    it('covers the routes outside the plugin, and answers with the trace', async () => {
+      const res = await get('/api/items/7?token=secret');
+
+      expect(res.headers['x-trace-id']).toBe('0af7651916cd43dd8448eb211c80319c');
+      expect(mockTracer.startSpan).toHaveBeenCalledWith(
+        'GET /api/items/:id',
+        expect.objectContaining({
+          attributes: expect.objectContaining({
+            'http.route': '/api/items/:id',
+            'http.target': '/api/items/7',
+          }),
+        })
+      );
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('http.status_code', 200);
+      expect(mockSpan.end).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives no trace while tracing is off', async () => {
+      mockSpan.spanContext.mockReturnValue({ traceId: '00000000000000000000000000000000' });
+      expect((await get('/api/items/7')).headers).not.toHaveProperty('x-trace-id');
+    });
+  });
+
   describe('onResponse hook', () => {
     it('sets status code attribute and ends span', async () => {
       await otelFastifyPlugin(app as any);
@@ -132,29 +168,6 @@ describe('otelFastifyPlugin', () => {
       req._otelSpan = mockSpan;
       await app._hooks.onResponse!(req, makeReply(500));
       expect(mockSpan.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR });
-    });
-
-    it('adds X-Trace-Id header when traceId is real', async () => {
-      await otelFastifyPlugin(app as any);
-      const req = makeRequest() as any;
-      req._otelSpan = mockSpan;
-      const reply = makeReply(200);
-
-      await app._hooks.onResponse!(req, reply);
-
-      expect(reply.header).toHaveBeenCalledWith('X-Trace-Id', 'abc123traceId00000000000000000000');
-    });
-
-    it('does NOT add X-Trace-Id when traceId is all zeros (no-op tracer)', async () => {
-      mockSpan.spanContext.mockReturnValue({ traceId: '00000000000000000000000000000000' });
-      await otelFastifyPlugin(app as any);
-      const req = makeRequest() as any;
-      req._otelSpan = mockSpan;
-      const reply = makeReply(200);
-
-      await app._hooks.onResponse!(req, reply);
-
-      expect(reply.header).not.toHaveBeenCalled();
     });
 
     it('skips gracefully when no span on request', async () => {

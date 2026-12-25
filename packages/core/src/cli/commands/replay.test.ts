@@ -1,320 +1,186 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import Fastify from 'fastify';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ExecutionTrace } from '@secureyeoman/shared';
+import { registerReplayRoutes, type ReplayRouteOptions } from '../../agent-replay/replay-routes.js';
+import { runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { replayCommand } from './replay.js';
-import type { CommandContext } from '../router.js';
 
-// Mock apiCall
-vi.mock('../utils.js', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../utils.js')>();
-  return {
-    ...mod,
-    apiCall: vi.fn(),
-  };
+const trace = (over: Partial<ExecutionTrace> = {}): ExecutionTrace => ({
+  id: '019a0000-0000-7000-8000-00000000000a',
+  personalityName: 'Friday',
+  model: 'claude-x',
+  provider: 'anthropic',
+  input: 'question',
+  output: 'answer',
+  steps: [
+    {
+      type: 'tool_call',
+      index: 0,
+      startedAt: 0,
+      durationMs: 5,
+      toolName: 'web_search',
+      args: { q: 'a' },
+      result: 'r',
+      isError: false,
+      blocked: false,
+    } as ExecutionTrace['steps'][number],
+  ],
+  totalDurationMs: 2400,
+  totalInputTokens: 1000,
+  totalOutputTokens: 500,
+  totalCostUsd: 0.03,
+  toolIterations: 1,
+  success: true,
+  tags: [],
+  isReplay: false,
+  createdAt: Date.UTC(2026, 2, 8),
+  tenantId: 'default',
+  ...over,
 });
 
-import { apiCall } from '../utils.js';
-const mockApiCall = vi.mocked(apiCall);
+const A = trace();
+const B = trace({
+  id: '019a0000-0000-7000-8000-00000000000b',
+  output: 'other',
+  steps: [],
+  success: false,
+  errorMessage: 'provider down',
+  totalDurationMs: 3000,
+  totalInputTokens: 900,
+  totalCostUsd: 0.02,
+  isReplay: true,
+  sourceTraceId: A.id,
+});
 
-function makeCtx(argv: string[]): CommandContext & { out: string; err: string } {
-  const ctx = {
-    argv,
-    out: '',
-    err: '',
-    stdout: {
-      write: (s: string) => {
-        ctx.out += s;
-        return true;
-      },
-      isTTY: true,
-    } as any,
-    stderr: {
-      write: (s: string) => {
-        ctx.err += s;
-        return true;
-      },
-    } as any,
-  };
-  return ctx;
-}
+const store = {
+  listTraces: vi.fn(async () => ({ items: [A, B], total: 2 })),
+  getTrace: vi.fn(async (id: string) => [A, B].find((t) => t.id === id) ?? null),
+  getReplayChain: vi.fn(async (id: string) => (id === B.id ? [A, B] : [])),
+  deleteTrace: vi.fn(async (id: string) => id === A.id),
+};
 
-describe('replay CLI command', () => {
-  beforeEach(() => {
-    mockApiCall.mockReset();
-  });
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  const app = Fastify();
+  registerReplayRoutes(app, {
+    traceStore: store,
+    replayEngine: {},
+  } as unknown as ReplayRouteOptions);
+  await app.ready();
+  server = servedBy(app);
+});
 
-  it('shows help with -h', async () => {
-    const ctx = makeCtx(['-h']);
-    const code = await replayCommand.run(ctx);
+const replay = (...argv: string[]) => runCommand(replayCommand, argv, server);
+
+describe('replay', () => {
+  it.each(['-h', '--help'])('shows help with %s', async (flag) => {
+    const { code, out } = await replay(flag);
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
-    expect(ctx.out).toContain('list');
-    expect(ctx.out).toContain('show');
+    expect(out).toContain('Usage:');
   });
 
-  it('shows help with --help', async () => {
-    const ctx = makeCtx(['--help']);
-    const code = await replayCommand.run(ctx);
+  it('refuses an unknown or a missing subcommand', async () => {
+    expect((await replay('unknown')).err).toContain('Unknown subcommand: unknown');
+    expect((await replay()).code).toBe(1);
+  });
+
+  it.each([['show'], ['summary'], ['chain'], ['delete'], ['diff'], ['diff', 'a']])(
+    'asks for the trace ID that is missing: %s %s',
+    async (...argv) => {
+      const { code, err, requests } = await replay(...argv);
+      expect(code).toBe(1);
+      expect(err).toContain('Usage');
+      expect(requests).toEqual([]);
+    }
+  );
+
+  it('lists traces with the IDs that the other subcommands take', async () => {
+    const { code, out } = await replay('list');
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
+    expect(out).toContain('Agent Traces (2)');
+    expect(out).toContain(`${A.id}  succeeded  anthropic/claude-x  2026-03-08 00:00:00`);
+    expect(out).toContain(`${B.id}  failed`);
   });
 
-  it('returns error for unknown subcommand', async () => {
-    const ctx = makeCtx(['unknown']);
-    const code = await replayCommand.run(ctx);
+  it('says how much of the list is shown, and passes the limit on', async () => {
+    store.listTraces.mockResolvedValueOnce({ items: [A], total: 320 });
+    const { out } = await replay('list', '--limit', '1');
+    expect(out).toContain('(1 of 320)');
+    expect(store.listTraces).toHaveBeenCalledWith(expect.objectContaining({ limit: 1 }));
+  });
+
+  it('says that there are no traces', async () => {
+    store.listTraces.mockResolvedValueOnce({ items: [], total: 0 });
+    expect((await replay('list')).out).toContain('No traces found');
+    // As sy-core answers.
+    const { code, out } = await runCommand(replayCommand, ['list'], () => []);
+    expect({ code, out }).toEqual({ code: 0, out: '  No traces found.\n' });
+  });
+
+  it('prints the answer with --json', async () => {
+    expect(JSON.parse((await replay('list', '--json')).out).items).toHaveLength(2);
+    expect(JSON.parse((await replay('delete', A.id, '--json')).out)).toEqual({ ok: true });
+  });
+
+  it('shows a trace', async () => {
+    const { out } = await replay('show', B.id);
+    expect(out).toContain('Friday');
+    expect(out).toContain('failed');
+    expect(out).toContain('provider down');
+    expect((await replay('show', A.id)).out).toContain('0. tool_call web_search');
+  });
+
+  it('shows cost, duration and tools in the summary', async () => {
+    const { out } = await replay('summary', A.id);
+    expect(out).toContain('Tokens:    1500');
+    expect(out).toContain('Cost:      $0.0300');
+    expect(out).toContain('Duration:  2400ms');
+    expect(out).toContain('Tools:     web_search');
+  });
+
+  it('shows the outcome of each trace of a chain', async () => {
+    const { out } = await replay('chain', B.id);
+    expect(out).toContain('Replay Chain (2 entries)');
+    expect(out).toContain(`${A.id}  succeeded  2026-03-08 00:00:00`);
+    expect(out).toContain(`${B.id}  failed`);
+  });
+
+  it('does not take the empty chain of an unknown trace for an answer', async () => {
+    const { code, err } = await replay('chain', 'nope');
     expect(code).toBe(1);
-    expect(ctx.err).toContain('Unknown subcommand');
+    expect(err).toContain('Trace not found: nope');
   });
 
-  it('returns error for no subcommand', async () => {
-    const ctx = makeCtx([]);
-    const code = await replayCommand.run(ctx);
+  it('shows what differs between two traces', async () => {
+    const { out } = await replay('diff', A.id, B.id);
+    expect(out).toContain('Output:    differs');
+    expect(out).toContain('Duration:  +600ms');
+    expect(out).toContain('Tokens:    -100');
+    expect(out).toContain('Cost:      -0.0100 USD');
+    expect(out).toContain('Steps:     1 of 1 differ');
+    expect(out).toContain('Only in A: Tool: web_search');
+    expect(out).toContain('web_search removed in b');
+  });
+
+  it('deletes a trace', async () => {
+    const { code, out } = await replay('delete', A.id);
+    expect(code).toBe(0);
+    expect(out).toContain(`Deleted trace ${A.id}`);
+  });
+
+  it('shows the reason of the server', async () => {
+    const { code, err } = await replay('show', 'a/b?c');
+    expect(store.getTrace).toHaveBeenCalledWith('a/b?c');
     expect(code).toBe(1);
+    expect(err).toContain('Failed to fetch trace: Trace not found (HTTP 404)');
   });
 
-  // ── list ─────────────────────────────────────────────────────────────
-
-  describe('list', () => {
-    it('displays traces', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          traces: [
-            {
-              id: 'abc12345-1234-1234-1234-1234567890ab',
-              status: 'completed',
-              agentId: 'agent-1',
-            },
-          ],
-        },
-      } as any);
-      const ctx = makeCtx(['list']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Agent Traces');
-      expect(ctx.out).toContain('abc12345');
-      expect(ctx.out).toContain('completed');
+  it('reports a server that cannot be reached', async () => {
+    const { code, err } = await runCommand(replayCommand, ['list'], () => {
+      throw new Error('fetch failed');
     });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { traces: [{ id: 't1', status: 'completed' }] },
-      } as any);
-      const ctx = makeCtx(['--json', 'list']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ traces: [{ id: 't1', status: 'completed' }] });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['list']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed');
-    });
-
-    it('shows empty message when no traces', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { traces: [] },
-      } as any);
-      const ctx = makeCtx(['list']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('No traces found');
-    });
-  });
-
-  // ── show ─────────────────────────────────────────────────────────────
-
-  describe('show', () => {
-    it('displays trace details', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          trace: {
-            id: 'trace-001',
-            agentId: 'agent-1',
-            status: 'completed',
-            steps: [{ id: 's1' }, { id: 's2' }],
-            createdAt: '2026-03-08T00:00:00Z',
-          },
-        },
-      } as any);
-      const ctx = makeCtx(['show', 'trace-001']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Trace Details');
-      expect(ctx.out).toContain('trace-001');
-      expect(ctx.out).toContain('agent-1');
-      expect(ctx.out).toContain('Steps');
-      expect(ctx.out).toContain('2');
-    });
-
-    it('requires traceId', async () => {
-      const ctx = makeCtx(['show']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'not found' } } as any);
-      const ctx = makeCtx(['show', 'bad-id']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch trace');
-    });
-  });
-
-  // ── summary ──────────────────────────────────────────────────────────
-
-  describe('summary', () => {
-    it('displays trace summary', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          summary: {
-            totalTokens: 1500,
-            totalCost: '0.03',
-            durationMs: 2400,
-            stepCount: 5,
-            errorCount: 1,
-            toolsUsed: ['web_search', 'file_read'],
-          },
-        },
-      } as any);
-      const ctx = makeCtx(['summary', 'trace-001']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Trace Summary');
-      expect(ctx.out).toContain('1500');
-      expect(ctx.out).toContain('$0.03');
-      expect(ctx.out).toContain('2400ms');
-      expect(ctx.out).toContain('Steps');
-      expect(ctx.out).toContain('5');
-      expect(ctx.out).toContain('Errors');
-      expect(ctx.out).toContain('1');
-      expect(ctx.out).toContain('web_search');
-      expect(ctx.out).toContain('file_read');
-    });
-
-    it('requires traceId', async () => {
-      const ctx = makeCtx(['summary']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-  });
-
-  // ── chain ────────────────────────────────────────────────────────────
-
-  describe('chain', () => {
-    it('displays replay chain', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          chain: [
-            { id: 'trace-001-full-id', status: 'completed', createdAt: '2026-03-08T00:00:00Z' },
-            { id: 'trace-002-full-id', status: 'completed', createdAt: '2026-03-08T01:00:00Z' },
-          ],
-        },
-      } as any);
-      const ctx = makeCtx(['chain', 'trace-001']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Replay Chain');
-      expect(ctx.out).toContain('2 entries');
-      expect(ctx.out).toContain('trace-00');
-    });
-
-    it('requires traceId', async () => {
-      const ctx = makeCtx(['chain']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-  });
-
-  // ── diff ─────────────────────────────────────────────────────────────
-
-  describe('diff', () => {
-    it('displays trace diff', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          diff: { changeCount: 3 },
-        },
-      } as any);
-      const ctx = makeCtx(['diff', 'trace-aaa-full', 'trace-bbb-full']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Trace Diff');
-      expect(ctx.out).toContain('trace-aa');
-      expect(ctx.out).toContain('trace-bb');
-      expect(ctx.out).toContain('3');
-    });
-
-    it('requires both trace IDs', async () => {
-      const ctx = makeCtx(['diff', 'trace-aaa']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('requires at least one trace ID', async () => {
-      const ctx = makeCtx(['diff']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-  });
-
-  // ── delete ───────────────────────────────────────────────────────────
-
-  describe('delete', () => {
-    it('deletes a trace', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: {} } as any);
-      const ctx = makeCtx(['delete', 'trace-001-full-id']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Deleted');
-      expect(ctx.out).toContain('trace-00');
-    });
-
-    it('requires traceId', async () => {
-      const ctx = makeCtx(['delete']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'not found' } } as any);
-      const ctx = makeCtx(['delete', 'bad-id']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to delete trace');
-    });
-  });
-
-  // ── error catch block ─────────────────────────────────────────────────
-
-  describe('error handling', () => {
-    it('catches thrown errors', async () => {
-      mockApiCall.mockRejectedValue(new Error('Network error'));
-      const ctx = makeCtx(['list']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Network error');
-    });
-
-    it('catches non-Error thrown values', async () => {
-      mockApiCall.mockRejectedValue('string error');
-      const ctx = makeCtx(['list']);
-      const code = await replayCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('string error');
-    });
+    expect(code).toBe(1);
+    expect(err).toContain('is the server running?');
   });
 });

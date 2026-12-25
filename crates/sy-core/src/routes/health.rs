@@ -1,17 +1,15 @@
-//! Health check endpoints — must match the existing TS response shape exactly.
+//! Health probes. `/health` and `/health/live` answer 200 as long as the
+//! process does; `/health/ready` answers 503 while the database is down.
 
 use axum::Json;
 use axum::extract::State;
-// HealthResponse is available at crate::types::HealthResponse if callers need it.
+use axum::http::StatusCode;
 
 use crate::state::AppState;
 
-/// GET /health — liveness probe.
-///
-/// Returns health status with checks for database, MCP, and audit chain.
-/// Dashboard expects `checks.database`, `checks.auditChain`, `checks.mcp`.
-pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let db_ok = state.db().is_some();
+/// The current state of what the server depends on.
+async fn report(state: &AppState) -> (bool, serde_json::Value) {
+    let db_ok = state.database_up().await;
     let tls_enabled = std::env::var("TLS_TERMINATED_BY_PROXY")
         .map(|v| v == "true")
         .unwrap_or(false);
@@ -24,9 +22,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "local"
     };
 
-    Json(serde_json::json!({
+    let body = serde_json::json!({
         "status": if db_ok { "ok" } else { "degraded" },
         "version": state.version(),
+        // Milliseconds, the field clients read.
+        "uptime": (state.uptime_seconds() * 1000.0) as u64,
         "uptimeSeconds": state.uptime_seconds(),
         "environment": state.config().environment,
         "networkMode": network_mode,
@@ -38,42 +38,29 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
                 .audit()
                 .and_then(|trail| trail.last_verification())
                 .map_or(db_ok, |v| db_ok && v.valid),
-            "mcp": true,
         },
-    }))
+    });
+    (db_ok, body)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::Router;
-    use axum::body::Body;
-    use axum::http::Request;
-    use axum::routing::get;
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
+/// GET /health — 200 even when degraded: container liveness checks point here,
+/// and restarting the server does not bring its database back.
+pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(report(&state).await.1)
+}
 
-    fn test_state() -> AppState {
-        AppState::new(crate::types::CoreConfig::default())
-    }
+/// GET /health/live — the process answers.
+pub async fn live() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "status": "ok" }))
+}
 
-    #[tokio::test]
-    async fn health_returns_ok() {
-        let app = Router::new()
-            .route("/health", get(health))
-            .with_state(test_state());
-
-        let resp = app
-            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), 200);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["status"], "degraded");
-        assert_eq!(json["checks"]["database"], false);
-        assert!(json["version"].is_string());
-        assert!(json["uptimeSeconds"].is_number());
-    }
+/// GET /health/ready — whether to send traffic here: 503 without a database.
+pub async fn ready(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    let (db_ok, body) = report(&state).await;
+    let status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body))
 }

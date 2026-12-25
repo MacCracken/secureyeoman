@@ -1,8 +1,9 @@
 /**
- * CodeExecutionManager — Manages sandboxed code execution sessions,
+ * CodeExecutionManager — Manages code execution sessions,
  * runtime dispatch, secrets filtering, and approval workflow.
  */
 
+import { createHash } from 'node:crypto';
 import type { ExecutionConfig } from '@secureyeoman/shared';
 import type { AuditChain } from '../logging/audit-chain.js';
 import type { SecureLogger } from '../logging/logger.js';
@@ -16,17 +17,27 @@ import type {
 } from './types.js';
 import { NodeRuntime, PythonRuntime, ShellRuntime, type RuntimeAdapter } from './runtimes.js';
 import { createSecretsFilter } from './secrets-filter.js';
-import { uuidv7 } from '../utils/crypto.js';
 
 export interface CodeExecutionManagerDeps {
   storage: ExecutionStorage;
   logger: SecureLogger;
   auditChain: AuditChain;
+  /** Whether the security policy allows code execution; asked on every run. */
+  isAllowed: () => boolean;
+}
+
+export class ExecutionNotAllowedError extends Error {
+  constructor() {
+    super('Code execution is switched off in the security policy (allowExecution)');
+    this.name = 'ExecutionNotAllowedError';
+  }
 }
 
 const DEFAULT_TIMEOUT = 30_000;
 const MAX_OUTPUT_LENGTH = 1_000_000; // 1 MB
 const SESSION_EXPIRY_CHECK_INTERVAL_MS = 60_000;
+/** How long after it was asked for an approval can be given and used. */
+const APPROVAL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export class CodeExecutionManager {
   private readonly config: ExecutionConfig;
@@ -81,6 +92,7 @@ export class CodeExecutionManager {
     if (!this.config.enabled) {
       throw new Error('Code execution is disabled');
     }
+    if (!this.deps.isAllowed()) throw new ExecutionNotAllowedError();
 
     // Validate runtime is allowed
     if (!this.config.allowedRuntimes.includes(request.runtime)) {
@@ -100,33 +112,8 @@ export class CodeExecutionManager {
       throw new Error(`Code validation failed: ${validation.errors.join('; ')}`);
     }
 
-    // Check approval policy
-    if (this.config.approvalPolicy === 'always') {
-      const approval = await this.deps.storage.createApproval({
-        requestId: uuidv7(),
-      });
-      throw new ApprovalRequiredError('Execution requires approval', approval.id);
-    }
-
-    if (this.config.approvalPolicy === 'first-time') {
-      // Check if this runtime has been used in any session before
-      const { sessions } = await this.deps.storage.listSessions();
-      const hasUsedRuntime = sessions.some(
-        (s) => s.runtime === request.runtime && s.status !== 'terminated'
-      );
-      if (!hasUsedRuntime) {
-        const approval = await this.deps.storage.createApproval({
-          requestId: uuidv7(),
-        });
-        throw new ApprovalRequiredError(
-          `First-time execution of '${request.runtime}' runtime requires approval`,
-          approval.id
-        );
-      }
-    }
-
-    // Get or create session
-    let session: ExecutionSession;
+    // Get the session, or make sure that a new one may be made
+    let session: ExecutionSession | null = null;
     if (request.sessionId) {
       const existing = await this.deps.storage.getSession(request.sessionId);
       if (!existing) {
@@ -148,10 +135,15 @@ export class CodeExecutionManager {
       if (activeSessions.length >= this.config.maxConcurrent) {
         throw new Error(`Maximum concurrent sessions (${this.config.maxConcurrent}) reached`);
       }
-      session = await this.deps.storage.createSession({
-        runtime: request.runtime,
-      });
     }
+
+    // Last, so that no approval is used up by a request that cannot run
+    await this.requireApproval(request);
+
+    session ??= await this.deps.storage.createSession({
+      runtime: request.runtime,
+      userId: request.userId,
+    });
 
     // Execute code via the runtime adapter
     const timeout = request.timeout ?? DEFAULT_TIMEOUT;
@@ -164,7 +156,9 @@ export class CodeExecutionManager {
     try {
       for await (const chunk of adapter.execute(request.code, session, {
         timeout,
+        signal: request.signal,
       })) {
+        exitCode = chunk.exitCode ?? exitCode;
         const filtered = this.secretsFilter(chunk.data);
         if (chunk.stream === 'stdout') {
           stdout += filtered;
@@ -190,11 +184,13 @@ export class CodeExecutionManager {
     // Update session last activity
     await this.deps.storage.updateSession(session.id, {
       lastActivity: Date.now(),
+      ...(request.oneOff && { status: 'expired' as const }),
     });
 
     // Record execution in history
     const result = await this.deps.storage.recordExecution({
       sessionId: session.id,
+      code: this.secretsFilter(request.code),
       exitCode,
       stdout,
       stderr,
@@ -214,6 +210,37 @@ export class CodeExecutionManager {
     });
 
     return result;
+  }
+
+  /**
+   * Throws ApprovalRequiredError unless the approval policy lets this run pass:
+   * `always` needs an approval of this very code for each run, `first-time` one
+   * of the runtime until the user has run something with it.
+   */
+  private async requireApproval(request: ExecutionRequest): Promise<void> {
+    const { approvalPolicy } = this.config;
+    if (approvalPolicy === 'none') return;
+
+    const requestedBy = request.userId ?? '';
+    const firstTime = approvalPolicy === 'first-time';
+    if (firstTime && (await this.deps.storage.hasUsedRuntime(request.runtime, requestedBy))) return;
+
+    const approval = {
+      requestId: firstTime
+        ? `runtime:${request.runtime}`
+        : `code:${request.runtime}:${createHash('sha256').update(request.code).digest('hex')}`,
+      requestedBy,
+      maxAgeMs: APPROVAL_MAX_AGE_MS,
+    };
+    if (await this.deps.storage.useApproval(approval)) return;
+
+    const { id } = await this.deps.storage.createApproval(approval);
+    throw new ApprovalRequiredError(
+      firstTime
+        ? `First-time execution of '${request.runtime}' runtime requires approval`
+        : 'Execution requires approval',
+      id
+    );
   }
 
   // ── Session management ──────────────────────────────────────────
@@ -276,7 +303,11 @@ export class CodeExecutionManager {
   // ── Approval workflow ───────────────────────────────────────────
 
   async approve(requestId: string): Promise<ApprovalRecord | null> {
-    const approval = await this.deps.storage.updateApproval(requestId, 'approved');
+    const approval = await this.deps.storage.updateApproval(
+      requestId,
+      'approved',
+      APPROVAL_MAX_AGE_MS
+    );
 
     if (approval) {
       await this.auditRecord('execution_approved', {
@@ -289,7 +320,11 @@ export class CodeExecutionManager {
   }
 
   async reject(requestId: string): Promise<ApprovalRecord | null> {
-    const approval = await this.deps.storage.updateApproval(requestId, 'rejected');
+    const approval = await this.deps.storage.updateApproval(
+      requestId,
+      'rejected',
+      APPROVAL_MAX_AGE_MS
+    );
 
     if (approval) {
       await this.auditRecord('execution_rejected', {

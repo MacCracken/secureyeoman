@@ -19,6 +19,7 @@ import {
 } from '../../api/client';
 import type { RoleInfo, AssignmentInfo } from '../../api/client';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { ErrorNote } from '../common/ErrorNote';
 
 // ── Role Form ───────────────────────────────────────────────────────
 
@@ -35,12 +36,14 @@ export function RoleForm({
   onSubmit,
   onCancel,
   isPending,
+  error,
 }: {
   initial?: RoleFormData;
   existingRoleIds: string[];
   onSubmit: (data: RoleFormData) => void;
   onCancel: () => void;
   isPending: boolean;
+  error?: Error | null;
 }) {
   const [form, setForm] = useState(
     initial ?? { name: '', description: '', permissions: '', inheritFrom: '' }
@@ -100,6 +103,7 @@ export function RoleForm({
           }}
         />
       </div>
+      <ErrorNote prefix="The role was not saved" error={error} />
       <div className="flex gap-2 pt-1">
         <button
           className="btn btn-ghost text-sm px-3 py-1"
@@ -139,7 +143,11 @@ export function formatPerm(p: { resource: string; action: string }): string {
 export function RolesSettings() {
   const queryClient = useQueryClient();
 
-  const { data: rolesData, isLoading: rolesLoading } = useQuery({
+  const {
+    data: rolesData,
+    isLoading: rolesLoading,
+    error: rolesError,
+  } = useQuery({
     queryKey: ['auth-roles'],
     queryFn: fetchRoles,
   });
@@ -210,20 +218,17 @@ export function RolesSettings() {
 
   const handleUpdateRole = (form: RoleFormData) => {
     if (!editingRole) return;
-    const permissions = parsePermissions(form.permissions);
-    const inheritFrom = form.inheritFrom.trim()
-      ? form.inheritFrom
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : undefined;
+    // Empty fields are sent as well: the server keeps what is left out.
     updateRoleMutation.mutate({
       id: editingRole.id,
       data: {
         name: form.name.trim(),
-        description: form.description.trim() || undefined,
-        permissions,
-        inheritFrom,
+        description: form.description.trim(),
+        permissions: parsePermissions(form.permissions),
+        inheritFrom: form.inheritFrom
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
       },
     });
   };
@@ -240,6 +245,7 @@ export function RolesSettings() {
             <button
               className="btn btn-ghost text-sm flex items-center gap-1"
               onClick={() => {
+                createRoleMutation.reset();
                 setShowRoleForm(true);
               }}
             >
@@ -256,15 +262,18 @@ export function RolesSettings() {
                 setShowRoleForm(false);
               }}
               isPending={createRoleMutation.isPending}
+              error={createRoleMutation.error}
             />
           )}
+          <ErrorNote prefix="The role was not deleted" error={deleteRoleMutation.error} />
+          <ErrorNote prefix="Could not load the roles" error={rolesError} />
 
           {rolesLoading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="w-4 h-4 animate-spin" /> Loading roles...
             </div>
           ) : roles.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No roles configured.</p>
+            !rolesError && <p className="text-sm text-muted-foreground">No roles configured.</p>
           ) : (
             roles.map((role) =>
               editingRole?.id === role.id ? (
@@ -282,6 +291,7 @@ export function RolesSettings() {
                     setEditingRole(null);
                   }}
                   isPending={updateRoleMutation.isPending}
+                  error={updateRoleMutation.error}
                 />
               ) : (
                 <div key={role.id} className="border rounded-md p-3">
@@ -301,6 +311,7 @@ export function RolesSettings() {
                           className="btn btn-ghost p-1"
                           title="Edit role"
                           onClick={() => {
+                            updateRoleMutation.reset();
                             setEditingRole(role);
                           }}
                         >
@@ -366,12 +377,16 @@ export function RolesSettings() {
 export function UserRoleAssignments() {
   const queryClient = useQueryClient();
 
-  const { data: rolesData } = useQuery({
+  const { data: rolesData, error: rolesError } = useQuery({
     queryKey: ['auth-roles'],
     queryFn: fetchRoles,
   });
 
-  const { data: assignmentsData, isLoading: assignmentsLoading } = useQuery({
+  const {
+    data: assignmentsData,
+    isLoading: assignmentsLoading,
+    error: assignmentsError,
+  } = useQuery({
     queryKey: ['auth-assignments'],
     queryFn: fetchAssignments,
   });
@@ -384,6 +399,8 @@ export function UserRoleAssignments() {
     onSuccess: () => {
       void invalidateAssignments();
       setShowAssignForm(false);
+      setAssignUserId('');
+      setAssignRoleId('');
     },
   });
 
@@ -391,6 +408,7 @@ export function UserRoleAssignments() {
     mutationFn: revokeAssignment,
     onSuccess: () => {
       void invalidateAssignments();
+      void queryClient.invalidateQueries({ queryKey: ['apiKeys'] });
     },
   });
 
@@ -407,7 +425,7 @@ export function UserRoleAssignments() {
       <ConfirmDialog
         open={!!confirmRevoke}
         title="Revoke Assignment"
-        message={`Revoke role assignment for user "${confirmRevoke?.userId}"?`}
+        message={`Revoke role assignment for user "${confirmRevoke?.userId}"? They go back to the role they sign in with, and API keys they made with the assigned one stop working.`}
         confirmLabel="Revoke"
         destructive
         onConfirm={() => {
@@ -430,6 +448,7 @@ export function UserRoleAssignments() {
           <button
             className="btn btn-ghost text-sm flex items-center gap-1"
             onClick={() => {
+              assignRoleMutation.reset();
               setShowAssignForm(true);
             }}
           >
@@ -441,16 +460,23 @@ export function UserRoleAssignments() {
         {showAssignForm && (
           <div className="border rounded-md p-4 space-y-3 bg-muted/30">
             <div>
-              <label className="block text-sm font-medium mb-1">User ID</label>
+              <label className="block text-sm font-medium mb-1" htmlFor="assign-user-id">
+                User ID
+              </label>
               <input
+                id="assign-user-id"
                 type="text"
                 className="input w-full"
-                placeholder="e.g. admin"
+                placeholder="oidc:https://login.example.com|1234"
                 value={assignUserId}
                 onChange={(e) => {
                   setAssignUserId(e.target.value);
                 }}
               />
+              <p className="text-xs text-muted-foreground mt-1">
+                The ID somebody signs in with, as the audit log shows it. The configured
+                administrator always has the admin role.
+              </p>
             </div>
             <div>
               <label className="block text-sm font-medium mb-1">Role</label>
@@ -469,6 +495,8 @@ export function UserRoleAssignments() {
                 ))}
               </select>
             </div>
+            <ErrorNote prefix="Could not load the roles" error={rolesError} />
+            <ErrorNote prefix="The role was not assigned" error={assignRoleMutation.error} />
             <div className="flex gap-2 pt-1">
               <button
                 className="btn btn-ghost text-sm"
@@ -501,12 +529,16 @@ export function UserRoleAssignments() {
           </div>
         )}
 
+        <ErrorNote prefix="The role was not revoked" error={revokeAssignmentMutation.error} />
+        <ErrorNote prefix="Could not load the role assignments" error={assignmentsError} />
         {assignmentsLoading ? (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="w-4 h-4 animate-spin" /> Loading assignments...
           </div>
         ) : assignments.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No active user role assignments.</p>
+          !assignmentsError && (
+            <p className="text-sm text-muted-foreground">No active user role assignments.</p>
+          )
         ) : (
           <table className="w-full text-sm">
             <thead>

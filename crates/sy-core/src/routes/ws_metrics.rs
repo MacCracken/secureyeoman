@@ -15,12 +15,13 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures::{SinkExt, StreamExt};
 use std::collections::HashSet;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
+use crate::auth::principal::access_lost;
 use crate::routes::ws_auth::{self, WsPrincipal};
+use crate::routes::ws_conn::{self, Connection};
 use crate::state::AppState;
 
 /// Channel → required RBAC resource:action, in the resource names the REST
@@ -46,7 +47,7 @@ pub const CHANNEL_PERMISSIONS: &[(&str, &str, &str)] = &[
 
 /// Largest client message (subscribe/unsubscribe requests are tiny).
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
-/// Bytes queued for a client that stops reading before it is dropped.
+/// Bytes buffered in a client's socket.
 const MAX_QUEUED_BYTES: usize = 1024 * 1024;
 /// Channels one client may hold, and the longest channel name accepted.
 const MAX_SUBSCRIPTIONS: usize = 64;
@@ -64,7 +65,8 @@ fn channel_permission(channel: &str) -> Option<(&'static str, &'static str)> {
 
 /// Whether `principal` may subscribe to `channel`.
 fn may_subscribe(principal: &WsPrincipal, channel: &str) -> bool {
-    channel_permission(channel).is_none_or(|(resource, action)| principal.can(resource, action))
+    channel_permission(channel)
+        .is_none_or(|(resource, action)| principal.auth.can(resource, action))
 }
 
 pub fn router() -> Router<AppState> {
@@ -84,35 +86,46 @@ async fn ws_metrics_upgrade(
         }
     };
 
+    let Some(slot) = ws_conn::admit(&principal.auth.user_id) else {
+        return ws_auth::refuse(
+            ws,
+            &headers,
+            ws_conn::CLOSE_TRY_AGAIN,
+            "Too many connections",
+        );
+    };
+
     // Subscribe to the metrics broadcast channel
     let rx = state.bridge_subscribe();
+    let ended = access_lost(state, principal.auth.clone());
 
     ws.protocols([principal.protocol.clone()])
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
         .max_write_buffer_size(MAX_QUEUED_BYTES)
-        .on_upgrade(move |socket| handle_ws_client(socket, principal, rx))
+        .on_upgrade(move |socket| {
+            handle_ws_client(Connection::new(socket, slot, ended), principal, rx)
+        })
         .into_response()
 }
 
 /// Handle a connected WebSocket client.
 async fn handle_ws_client(
-    socket: WebSocket,
+    mut conn: Connection<WebSocket>,
     principal: WsPrincipal,
     mut rx: broadcast::Receiver<crate::state::BridgeEvent>,
 ) {
-    let (mut sender, mut receiver) = socket.split();
     let client_id = uuid::Uuid::now_v7().to_string();
     let mut subscribed_channels: HashSet<String> = HashSet::new();
 
-    debug!(client_id = %client_id, role = %principal.role, "WebSocket client connected");
+    debug!(client_id = %client_id, role = %principal.auth.role, "WebSocket client connected");
 
     loop {
         tokio::select! {
             // Incoming messages from client
-            msg = receiver.next() => {
+            msg = conn.recv() => {
                 match msg {
-                    Some(Ok(Message::Text(text))) => {
+                    Some(Message::Text(text)) => {
                         if let Ok(data) = serde_json::from_str::<serde_json::Value>(&text) {
                             let msg_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
                             let channels: Vec<String> = data
@@ -145,7 +158,9 @@ async fn handle_ws_client(
                                         "timestamp": now_ms(),
                                         "sequence": 0,
                                     });
-                                    let _ = sender.send(Message::Text(ack.to_string().into())).await;
+                                    if !conn.send(Message::Text(ack.to_string().into())).await {
+                                        break;
+                                    }
                                 }
                                 "unsubscribe" => {
                                     let mut removed = Vec::new();
@@ -161,29 +176,34 @@ async fn handle_ws_client(
                                         "timestamp": now_ms(),
                                         "sequence": 0,
                                     });
-                                    let _ = sender.send(Message::Text(ack.to_string().into())).await;
+                                    if !conn.send(Message::Text(ack.to_string().into())).await {
+                                        break;
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    _ => {} // Ping/Pong handled by axum
+                    None => break,
+                    _ => {}
                 }
             }
             // Broadcast events from server → subscribed clients
             event = rx.recv() => {
                 match event {
                     Ok(evt) if subscribed_channels.contains(&evt.event) => {
+                        // The bridge carries JSON text; clients expect the value.
+                        let payload = serde_json::from_str(&evt.data)
+                            .unwrap_or(serde_json::Value::String(evt.data));
                         let msg = serde_json::json!({
                             "type": "update",
                             "channel": evt.event,
-                            "payload": evt.data,
+                            "payload": payload,
                             "timestamp": now_ms(),
                             "sequence": now_ms(),
                         });
-                        if sender.send(Message::Text(msg.to_string().into())).await.is_err() {
-                            break; // Client disconnected
+                        if !conn.send(Message::Text(msg.to_string().into())).await {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -209,12 +229,20 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::middleware::{AuthContext, AuthMethod};
 
     fn principal(role: &str) -> WsPrincipal {
         WsPrincipal {
-            user_id: "u".into(),
-            role: role.into(),
-            permissions: vec![],
+            auth: AuthContext {
+                user_id: "u".into(),
+                role: role.into(),
+                role_grants: vec![],
+                base_role: role.into(),
+                permissions: vec![],
+                auth_method: AuthMethod::Jwt,
+                jti: None,
+                exp: None,
+            },
             protocol: String::new(),
         }
     }
@@ -230,6 +258,14 @@ mod tests {
         assert!(may_subscribe(&auditor, "audit"));
         assert!(may_subscribe(&auditor, "security"));
         assert!(may_subscribe(&principal("admin"), "video_stream"));
+
+        // A custom role's grants count, and a token's scope narrows them.
+        let mut custom = principal("role_watcher");
+        custom.auth.role_grants = vec!["tasks:read".into(), "audit:read".into()];
+        custom.auth.permissions = vec!["audit:read".into()];
+        assert!(may_subscribe(&custom, "audit"));
+        assert!(!may_subscribe(&custom, "tasks"));
+        assert!(!may_subscribe(&custom, "security"));
     }
 
     #[test]

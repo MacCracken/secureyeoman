@@ -37,7 +37,8 @@ export interface LazyCommand {
 export interface Router {
   register(cmd: Command): void;
   registerLazy(lazy: LazyCommand): void;
-  resolve(argv: string[]): ResolvedCommand;
+  /** Undefined when the first argument is the name of no command. */
+  resolve(argv: string[]): ResolvedCommand | undefined;
   getCommands(): Command[];
   printHelp(stderr: NodeJS.WritableStream): void;
 }
@@ -70,17 +71,8 @@ export function createRouter(defaultCommand = 'start'): Router {
     register(wrapper);
   }
 
-  function resolve(argv: string[]): ResolvedCommand {
+  function resolve(argv: string[]): ResolvedCommand | undefined {
     const sub = argv[2];
-
-    // No subcommand or starts with '-' → default command, pass argv[2..] as rest
-    if (!sub || sub.startsWith('-')) {
-      const cmd = commands.get(defaultCommand);
-      if (!cmd) {
-        throw new Error(`Default command "${defaultCommand}" not registered`);
-      }
-      return { command: cmd, rest: argv.slice(2) };
-    }
 
     // Help shortcut
     if (sub === '--help' || sub === '-h') {
@@ -88,13 +80,14 @@ export function createRouter(defaultCommand = 'start'): Router {
       if (helpCmd) return { command: helpCmd, rest: [] };
     }
 
-    // Version shortcut
-    if (sub === '--version' || sub === '-v') {
+    // No subcommand or starts with '-' → default command, pass argv[2..] as rest.
+    // --version is one of its flags.
+    if (!sub || sub.startsWith('-')) {
       const cmd = commands.get(defaultCommand);
       if (!cmd) {
         throw new Error(`Default command "${defaultCommand}" not registered`);
       }
-      return { command: cmd, rest: [sub] };
+      return { command: cmd, rest: argv.slice(2) };
     }
 
     // Look up by name
@@ -110,12 +103,8 @@ export function createRouter(defaultCommand = 'start'): Router {
       return { command: cmd, rest: argv.slice(3) };
     }
 
-    // Unknown subcommand → fall through to default with full rest
-    const fallback = commands.get(defaultCommand);
-    if (!fallback) {
-      throw new Error(`Unknown command: ${sub}`);
-    }
-    return { command: fallback, rest: argv.slice(2) };
+    // Not the default command: a mistyped name must not start a server.
+    return undefined;
   }
 
   function getCommands(): Command[] {

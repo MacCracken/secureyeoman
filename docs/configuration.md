@@ -34,7 +34,7 @@ Options:
   -p, --port <number>           Gateway port (default: 18789)
   -H, --host <string>           Gateway bind address (default: 127.0.0.1)
   -c, --config <path>           Path to YAML config file
-  -l, --log-level <level>       Log level: trace|debug|info|warn|error|fatal
+  -l, --log-level <level>       Log level: trace|debug|info|warn|error
       --tls                     Enable TLS (auto-generates dev certs if needed)
       --dashboard-dist <path>   Path to pre-built dashboard SPA dist directory
                                 (overrides env SECUREYEOMAN_DASHBOARD_DIST and
@@ -80,7 +80,7 @@ security:
 
   sandbox:
     enabled: true
-    technology: auto             # auto | seccomp | landlock | none
+    technology: auto             # see security.sandbox below for the technologies
     allowedReadPaths: []
     allowedWritePaths: []
     maxMemoryMb: 1024            # max 4096
@@ -240,33 +240,25 @@ brain:
   maxContentLength: 4096           # Max characters per memory/knowledge content
   importanceFloor: 0.05            # Auto-prune memories below this importance
   vector:
-    enabled: false                 # Enable vector semantic memory
-    provider: local                # local | api | both
-    backend: faiss                 # faiss | qdrant
+    enabled: false                 # Semantic search; the released binary needs provider api and qdrant, chroma or agnos
+    provider: local                # local (python3 with sentence-transformers) | api
+    backend: faiss                 # faiss | qdrant | chroma | agnos
     similarityThreshold: 0.7      # 0.0 - 1.0
     maxResults: 10                 # max results per query
     local:
       model: all-MiniLM-L6-v2     # sentence-transformers model
     api:
-      provider: openai             # openai | gemini
-      model: text-embedding-3-small
+      provider: openai             # openai | gemini | ollama | hoosh
+      model: text-embedding-3-small  # with gemini or ollama this default means gemini-embedding-001 or nomic-embed-text
+      # baseUrl: http://localhost:11434
     faiss:
-      persistDir: ~/.secureyeoman/data/faiss
+      persistDir: ~/.secureyeoman/vector/faiss
     qdrant:
       url: http://localhost:6333
-      collection: secureyeoman-memories
-  consolidation:
-    enabled: false                 # Enable LLM memory consolidation
-    schedule: "0 2 * * *"          # Cron schedule for deep consolidation
-    quickCheck:
-      autoDedupThreshold: 0.95     # Auto-dedup above this similarity
-      flagThreshold: 0.85          # Flag for review above this
-    deepConsolidation:
-      replaceThreshold: 0.9        # Replace above this similarity
-      batchSize: 50                # Memories per consolidation run
-      timeoutMs: 30000             # Timeout per run
-      dryRun: false                # Preview-only mode
-    model: null                    # LLM model for consolidation (null = default)
+      collection: secureyeoman_memories
+    chroma:
+      url: http://localhost:8000
+      collection: secureyeoman_memories
 
 delegation:
   enabled: true
@@ -283,7 +275,7 @@ delegation:
 conversation:
   history:
     compression:
-      enabled: false               # Enable progressive history compression
+      enabled: false               # Not used yet; the chat shortens long conversations by itself
       tiers:
         messagePct: 50             # % of token budget for recent messages
         topicPct: 30               # % for topic summaries
@@ -310,7 +302,7 @@ extensions:
   maxHooksPerPoint: 10             # Max registered handlers per hook point (max 50)
 
 execution:
-  enabled: false                   # Enable sandboxed code execution
+  enabled: false                   # Enable code execution (not sandboxed, see below)
   allowedRuntimes:
     - python
     - node
@@ -381,7 +373,7 @@ Policy toggles are managed via the Security Settings page in the dashboard or th
 | `allowBinaryAgents` | boolean | `false` | Allow `binary` sub-agent profile type (spawns external processes via JSON stdin/stdout) |
 | `allowSwarms` | boolean | `false` | Allow agent swarms / multi-agent orchestration (requires sub-agents enabled) |
 | `allowExtensions` | boolean | `false` | Allow lifecycle extension hooks |
-| `allowExecution` | boolean | `true` | Allow sandboxed code execution |
+| `allowExecution` | boolean | `true` | Allow the terminal of the editor, and code execution once `execution.enabled` is set too |
 | `allowNetworkTools` | boolean | `false` | Enable Phase 46 Network Evaluation & Protection MCP tools |
 | `allowNetBoxWrite` | boolean | `false` | Allow NetBox write operations (device/IP/VLAN mutations) within network tools |
 | `allowTwingate` | boolean | `false` | Enable Phase 45 Twingate zero-trust remote MCP proxy and management tools |
@@ -393,13 +385,60 @@ Policy toggles are managed via the Security Settings page in the dashboard or th
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable sandboxed execution |
-| `technology` | enum | `"auto"` | `auto`, `seccomp`, `landlock`, `none` |
+| `technology` | enum | `"auto"` | `auto`, `firecracker`, `gvisor`, `agnos`, `landlock`, `wasm`, `none` (also accepted: `seccomp`, `sgx`, `sev`, which refuse every task) |
 | `allowedReadPaths` | string[] | `[]` | Filesystem paths allowed for reading |
 | `allowedWritePaths` | string[] | `[]` | Filesystem paths allowed for writing |
 | `maxMemoryMb` | number | `1024` | Memory limit in MB (max 4096) |
-| `maxCpuPercent` | number | `50` | CPU usage limit (max 100) |
+| `maxCpuPercent` | number | `50` | CPU usage limit (max 100). Enforced by gVisor run as root only |
 | `maxFileSizeMb` | number | `100` | Max file size in MB (max 10240) |
 | `networkAllowed` | boolean | `true` | Allow network access from sandbox |
+| `firecracker.firecrackerPath` | string | from `PATH` | Firecracker binary |
+| `firecracker.jailerPath` | string | from `PATH` | Jailer binary |
+| `firecracker.kernelPath` | string | — | Guest kernel (`vmlinux`) |
+| `firecracker.rootfsPath` | string | — | Guest root file system (ext4) |
+| `firecracker.memorySizeMb` | number | `128` | Guest memory in MB (max 4096) |
+| `firecracker.vcpuCount` | number | `1` | Virtual CPUs (max 32) |
+| `firecracker.useJailer` | boolean | as root, if there is one | Start Firecracker through the jailer. Needs root |
+| `firecracker.enableNetwork` | boolean | `false` | Connect the guest to the TAP device `tap0`, which you set up yourself |
+
+These settings confine the tasks of the task executor, and nothing else. As shipped, the gateway only
+runs tasks that ask the assistant. These run in the gateway itself, and all others are refused, so
+nothing runs in the sandbox yet. Code execution
+([execution](#execution)) and dynamic tools do not use it.
+
+`auto` takes the strongest technology that works on the host. Where there is none, tasks run in the
+gateway process **without isolation**: the log says so at start, every result carries a violation of
+the type `isolation`, `GET /api/v1/sandbox/status` shows strength 0 and `GET /api/v1/sandbox/health`
+is unhealthy. A technology that you name yourself is never replaced: if it does not work on the
+host, every task is refused with the reason.
+
+| Technology | Confines by | Needs |
+|------------|-------------|-------|
+| `firecracker` | a microVM per task | Linux, read and write access to `/dev/kvm`, `firecracker`, `mkfs.ext4` (e2fsprogs), and the kernel and root file system from `scripts/build-firecracker-rootfs.sh` |
+| `gvisor` | a gVisor container per task | Linux and `runsc`. The memory and CPU limits need root and cgroups that can be changed, which most containers do not have |
+| `agnos` | Landlock, with a record at daimon | AgnosticOS or `AGNOS_RUNTIME_URL`, and the needs of `landlock` |
+| `landlock` | a process per task that reaches only the allowed paths | Linux 6.2 or later with Landlock on x64 or arm64, `prlimit`, and `setpriv` of util-linux 2.41 or later |
+| `wasm` | a V8 isolate without files and network, in a process per task | the `isolated-vm` module, which the released single-file binaries do not contain |
+| `seccomp`, `sgx`, `sev` | — | Not implemented |
+
+`auto` also uses a container of the `sy-agnos:latest` image where Docker or Podman has that image. On
+macOS it uses `wasm` where the module is installed, else `sandbox-exec`.
+
+What a setting covers depends on the technology:
+
+- `allowedReadPaths` and `allowedWritePaths` apply to `landlock`, `agnos`, `gvisor` and `sandbox-exec`.
+  A task under another technology sees no files of the host at all.
+- `networkAllowed` applies to the same four. `wasm` and `sy-agnos` never give a task the network, and
+  `firecracker` does so only with `firecracker.enableNetwork`.
+- `maxMemoryMb` does not apply to `firecracker`, whose guest has `firecracker.memorySizeMb`.
+  `sandbox-exec` limits neither memory nor the size of files.
+- Under `landlock` and `agnos` a task cannot use Unix sockets, and it cannot change the permissions,
+  the owner or the times of a file, not even in an allowed path. `fs.copyFile` works there, `fs.cp`
+  of Node.js does not.
+
+A confined task runs outside the gateway process. It must not use variables or imports of the code
+around it, and its result must be JSON. A Firecracker task returns its result over the serial
+console, at about 25 KB per second.
 
 ### security.rateLimiting
 
@@ -445,7 +484,7 @@ When `cors.origins` contains `'*'` (wildcard), `Access-Control-Allow-Credentials
 | `provider` | enum | `"anthropic"` | `anthropic`, `openai`, `gemini`, `ollama`, `opencode`, `lmstudio`, `localai`, `deepseek`, `mistral`, `grok` |
 | `model` | string | varies | Model identifier for the chosen provider |
 | `maxTokens` | number | `16384` | Max tokens per response |
-| `temperature` | number | `0.7` | Sampling temperature (0.0–2.0) |
+| `temperature` | number | `0.7` | Sampling temperature (0.0–2.0). Not sent to Claude models that no longer take one (Opus 4.7, Sonnet 5, Haiku 5.5 and later) |
 | `requestTimeoutMs` | number | `120000` | Request timeout (max 5 min) |
 | `maxRetries` | number | `3` | Retry count on transient errors |
 | `fallbacks` | array | `[]` | Ordered list of fallback models (max 5). Tried on rate limit (429) or provider unavailability (502/503). |
@@ -499,7 +538,7 @@ Model Context Protocol support for tool/resource interoperability via the in-pro
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable in-process MCP protocol support |
-| `serverPort` | number | `18790` | Port for MCP JSON-RPC server (1024–65535) |
+| `serverPort` | number | `3001` | Port for MCP JSON-RPC server (1024–65535) |
 | `exposeSkillsAsTools` | boolean | `true` | Expose SecureYeoman's skills as MCP tools |
 | `exposeKnowledgeAsResources` | boolean | `true` | Expose Brain knowledge as MCP resources |
 
@@ -535,22 +574,28 @@ Every MCP request (`/mcp/v1` and the internal tool-call endpoint) needs a princi
 | `MCP_TRANSPORT` | `streamable-http` | Transport mode: `streamable-http`, `sse`, `stdio`. Streamable HTTP uses per-session server instances (each `initialize` creates a new `McpServer` + transport pair, enabling concurrent sessions). |
 | `MCP_AUTO_REGISTER` | `true` | Auto-register with core's MCP server list on startup |
 | `MCP_CORE_URL` | `http://127.0.0.1:18789` | Core gateway URL |
+| `MCP_CORE_API_KEY` | *(required)* | Key to sign in to core with, at least 32 characters; the service exits when it is missing or shorter. Core needs the same value in its own environment |
+| `MCP_ADVERTISE_URL` | *(empty)* | URL under which core reaches this service, sent at registration. Empty = `http://<MCP_HOST>:<MCP_PORT>`. In Docker set the URL of the service, e.g. `http://sy-mcp:3001` |
 | `MCP_EXPOSE_FILESYSTEM` | `false` | Enable filesystem tools (`fs_read`, `fs_write`, `fs_list`, `fs_search`) — admin-only |
 | `MCP_ALLOWED_PATHS` | *(empty)* | Comma-separated paths the filesystem **and git** tools may use. Required by both: while empty they refuse every path. Containment is decided on whole path segments after resolving symlinks (`/data` does not admit `/data-secrets`) |
-| `MCP_EXPOSE_WEB` | `false` | Enable web tools (`web_scrape_*`, `web_search*`, `web_extract_*`) |
+| `MCP_EXPOSE_WEB` | `false` | Enable web tools (`web_scrape_*`, `web_search*`, `web_extract_*`, `web_fetch_markdown`). While it is `false` they make no request and answer that they are disabled. Pages on private addresses are refused, also when a public name resolves to one. |
 | `MCP_ALLOWED_URLS` | *(empty)* | Comma-separated domain allowlist for web tools (empty = all public URLs) |
 | `MCP_WEB_RATE_LIMIT` | `10` | Max web requests per minute (1–100) |
 | `MCP_EXPOSE_WEB_SCRAPING` | `true` | Sub-toggle for scraping tools (only effective when `MCP_EXPOSE_WEB=true`) |
 | `MCP_EXPOSE_WEB_SEARCH` | `true` | Sub-toggle for search tools (only effective when `MCP_EXPOSE_WEB=true`) |
-| `MCP_WEB_SEARCH_PROVIDER` | `duckduckgo` | Search backend: `duckduckgo`, `serpapi`, `tavily` |
-| `MCP_WEB_SEARCH_API_KEY` | *(empty)* | API key for SerpAPI or Tavily (not needed for DuckDuckGo) |
-| `MCP_EXPOSE_BROWSER` | `false` | Enable browser automation tools (requires Playwright/Puppeteer — deferred) |
-| `MCP_BROWSER_ENGINE` | `playwright` | Browser engine: `playwright`, `puppeteer` |
+| `MCP_WEB_SEARCH_PROVIDER` | `duckduckgo` | Search backend of `web_search`: `duckduckgo`, `serpapi`, `tavily`, `brave`, `bing`, `exa`, `searxng` |
+| `MCP_WEB_SEARCH_API_KEY` | *(empty)* | API key for SerpAPI or Tavily, and for Brave, Bing or Exa when their own key is not set (not needed for DuckDuckGo) |
+| `MCP_BRAVE_SEARCH_API_KEY` | *(empty)* | Brave Search API key. `web_search_multi` asks every provider that has its own key |
+| `MCP_BING_SEARCH_API_KEY` | *(empty)* | Bing Search API key |
+| `MCP_EXA_API_KEY` | *(empty)* | Exa API key |
+| `MCP_SEARXNG_URL` | *(empty)* | URL of a SearXNG instance, e.g. `http://localhost:8080` |
+| `MCP_EXPOSE_BROWSER` | `false` | Enable browser automation tools (`browser_*`; needs the `playwright` package and its Chromium). Everything a page loads, redirects and subresources included, passes a filter that refuses private addresses and hosts outside `MCP_ALLOWED_URLS`. |
+| `MCP_BROWSER_ENGINE` | `playwright` | Reserved; has no effect. The browser tools always use Playwright |
 | `MCP_BROWSER_HEADLESS` | `true` | Run browser in headless mode |
 | `MCP_BROWSER_MAX_PAGES` | `3` | Max concurrent browser pages (1–10) |
 | `MCP_BROWSER_TIMEOUT_MS` | `30000` | Browser navigation timeout in ms (5000–120000) |
 | `MCP_RATE_LIMIT_PER_TOOL` | `30` | Max tool calls per second per tool (1–1000) |
-| `MCP_LOG_LEVEL` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`, `fatal` |
+| `MCP_LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error` or `fatal`. The `system_config` tool shows it; the service writes all its messages whatever the level |
 | `MCP_PROXY_ENABLED` | `false` | Master toggle for proxy rotation layer |
 | `MCP_PROXY_PROVIDERS` | *(empty)* | Comma-separated list: `brightdata`, `scrapingbee`, `scraperapi` |
 | `MCP_PROXY_STRATEGY` | `round-robin` | Provider selection strategy: `round-robin` or `random` |
@@ -570,7 +615,8 @@ Every MCP request (`/mcp/v1` and the internal tool-call endpoint) needs a princi
 | `MCP_EXPOSE_SECURITY_TOOLS` | `false` | Enable `sec_*` MCP tools. Must be explicitly set to `true`. |
 | `MCP_SECURITY_TOOLS_MODE` | `native` | `native` — invoke tools from host PATH; `docker-exec` — invoke via `docker exec` into the container |
 | `MCP_SECURITY_TOOLS_CONTAINER` | `kali-sy-toolkit` | Container name for `docker-exec` mode. Provisioned by `secureyeoman security setup`. |
-| `MCP_ALLOWED_TARGETS` | *(empty)* | Comma-separated CIDRs, hostnames, and URL prefixes that active tools are permitted to reach. Use `*` for unrestricted lab/CTF mode (skips scope enforcement). Required when `MCP_EXPOSE_SECURITY_TOOLS=true`. |
+| `MCP_ALLOWED_TARGETS` | *(empty)* | Comma-separated CIDRs, IP addresses and hostnames that active tools are permitted to reach. A hostname includes its subdomains; the scope is checked against the host inside a URL target, so an entry with a URL path never matches. `sec_nmap` accepts a fixed set of nmap options, and none that names another host or a file. sqlmap follows no redirect, and nuclei and WhatWeb follow one only on the same host. Use `*` for unrestricted lab/CTF mode (skips scope enforcement). Required when `MCP_EXPOSE_SECURITY_TOOLS=true`. |
+| `MCP_ALLOW_BRUTE_FORCE` | `false` | Also allow `sec_hydra` and nmap's `*-brute` scripts. |
 | `SHODAN_API_KEY` | *(empty)* | Shodan REST API key. Required to enable the `sec_shodan` tool. |
 
 #### Network Evaluation & Protection
@@ -579,21 +625,90 @@ Every MCP request (`/mcp/v1` and the internal tool-call endpoint) needs a princi
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MCP_EXPOSE_NETWORK_TOOLS` | `false` | Enable all network evaluation and protection tools. Must be `true` and `security.allowNetworkTools` must be enabled in Security Settings. |
-| `MCP_ALLOWED_NETWORK_TARGETS` | *(empty)* | Comma-separated CIDR ranges and/or hostnames that SSH and active probing tools are permitted to reach. Empty = all active tools blocked. Use `*` for unrestricted lab mode. |
+| `MCP_EXPOSE_NETWORK_TOOLS` | `false` | Enable all network evaluation and protection tools. This is the only switch the MCP service checks: `security.allowNetworkTools` in Security Settings decides whether core lists the tools. |
+| `MCP_ALLOWED_NETWORK_TARGETS` | *(empty)* | Comma-separated CIDR ranges and/or hostnames that SSH and active probing tools are permitted to reach, including targets that a connected device is told to ping or trace. Empty = all active tools blocked. Use `*` for unrestricted lab mode. |
 | `NETBOX_URL` | *(empty)* | NetBox API base URL (e.g. `https://netbox.example.com`). Required for `netbox_*` tools. |
 | `NETBOX_TOKEN` | *(empty)* | NetBox API token (read-only or read-write). Required for `netbox_*` tools. |
 | `NVD_API_KEY` | *(empty)* | NVD REST API key. Optional — without it, rate limited to 5 req/30s; with it, 50 req/30s. Register at https://nvd.nist.gov/developers/request-an-api-key |
 
 #### Twingate Remote MCP Access
 
-> Zero-trust tunneling for private MCP servers (Phase 45). Requires `security.allowTwingate` enabled in Security Settings and `MCP_EXPOSE_TWINGATE_TOOLS=true`.
+> Zero-trust tunneling for private MCP servers (Phase 45). **Cannot be switched on yet**: `twingate_mcp_connect` has no target allowlist, so the MCP service ignores `MCP_EXPOSE_TWINGATE_TOOLS` and says so on startup.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MCP_EXPOSE_TWINGATE_TOOLS` | `false` | Enable Twingate resource management and MCP proxy tools. Must be `true` and `security.allowTwingate` must be enabled in Security Settings. |
+| `MCP_EXPOSE_TWINGATE_TOOLS` | `false` | Reserved; has no effect (see above). |
 | `TWINGATE_API_KEY` | *(empty)* | Twingate tenant API key for GraphQL management tools. Generate in the Twingate Admin Console under Settings → API. |
 | `TWINGATE_NETWORK` | *(empty)* | Twingate tenant name (e.g. `acme` → calls `acme.twingate.com`). Found in your Twingate Admin Console URL. |
+
+#### Document Tools
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MCP_EXPOSE_PDF` | `true` | PDF analysis tools (`pdf_*`). Set to `false` to switch them off. |
+| `MCP_EXPOSE_PDF_ADVANCED` | `true` | Sub-toggle for page, table, form and visual PDF analysis (only effective when `MCP_EXPOSE_PDF` is on) |
+| `MCP_EXPOSE_CHARTING` | `true` | Charting tools (`chart_*`). Set to `false` to switch them off. |
+| `MCP_EXPOSE_EXCALIDRAW` | `true` | Excalidraw diagram tools (`excalidraw_*`). Set to `false` to switch them off. |
+
+#### CI/CD Tools
+
+> See the [CI/CD Integration Guide](guides/integrations/cicd-integration.md). Each group also has a switch on the dashboard's MCP page, which decides whether core offers its tools in chat.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MCP_EXPOSE_GITHUB_ACTIONS` | `false` | GitHub Actions tools (`gha_*`). They use the token in `GITHUB_TOKEN`, or else `GH_TOKEN`, not the GitHub account connected in the dashboard. |
+| `MCP_EXPOSE_JENKINS` | `false` | Jenkins tools (`jenkins_*`). Need the three variables below. |
+| `JENKINS_URL` | *(empty)* | Jenkins base URL, e.g. `https://ci.example.com` |
+| `JENKINS_USERNAME` | *(empty)* | Jenkins user name |
+| `JENKINS_API_TOKEN` | *(empty)* | API token of that user, not the password |
+| `MCP_EXPOSE_GITLAB_CI` | `false` | GitLab CI tools (`gitlab_*`). Need `GITLAB_TOKEN`. |
+| `GITLAB_URL` | `https://gitlab.com` | GitLab server URL. Set it for the gateway too if workflows start pipelines |
+| `GITLAB_TOKEN` | *(empty)* | Personal access token with the `api` scope. The same applies |
+| `MCP_EXPOSE_NORTHFLANK` | `false` | Northflank tools (`northflank_*`). Need `NORTHFLANK_API_KEY`. |
+| `NORTHFLANK_API_KEY` | *(empty)* | Northflank API key |
+
+#### Other Tool Groups
+
+> Core has a switch of its own for most of these groups, which decides whether chat offers their tools: `exposeKnowledgeBase`, `exposeDockerTools`, `exposeVoiceTools`, `exposeEdgeTools`, `exposeBullshiftTools`, `exposePhotisnadiTools`, `exposeIfranTools`, `exposeDeltaTools`, `exposeShrutiTools`, `exposeAgnosTools`, and `exposeAgnosticTools` for the [Agnostic bridge](#agnostic-qa-team-bridge). All are off by default except `exposeVoiceTools`. The dashboard's MCP page has the switches for the knowledge base and Docker. Set the others through the API, e.g. `PATCH /api/v1/mcp/config` with `{"exposeEdgeTools": true}`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MCP_EXPOSE_KNOWLEDGE_BASE` | `false` | Knowledge base tools (`kb_*`): search, add, list and delete documents |
+| `MCP_EXPOSE_COGNITIVE_MEMORY` | `false` | `memory_activation_stats` and `memory_associations` |
+| `MCP_EXPOSE_EVAL` | `false` | Agent evaluation tools (`eval_*`). Core refuses their calls as long as the role `service` has no `eval` permission. |
+| `MCP_EXPOSE_VOICE_TOOLS` | `true` | Voice profile tools (`voice_profile_*`). Core refuses their calls as long as the role `service` has no `multimodal` permission. |
+| `MCP_EXPOSE_EDGE_TOOLS` | `false` | Edge fleet tools (`edge_*`). Core refuses their calls as long as the role `service` has no `edge` permission. |
+| `MCP_EXPOSE_DOCKER` | `false` | Docker tools (`docker_*`). See [Docker MCP Tools](guides/deployment/docker-mcp-tools.md). |
+| `MCP_DOCKER_MODE` | `socket` | `socket` — the Docker daemon the service already reaches; `dind` — the one named in `MCP_DOCKER_HOST` |
+| `MCP_DOCKER_HOST` | *(empty)* | `DOCKER_HOST` for the mode `dind`, e.g. `tcp://docker:2376` |
+| `MCP_EXPOSE_QUICKBOOKS_TOOLS` | `false` | QuickBooks Online tools (`qbo_*`). While it is `false` only `qbo_health` exists. |
+| `QUICKBOOKS_ENVIRONMENT` | `sandbox` | `sandbox` or `production` |
+| `QUICKBOOKS_CLIENT_ID`, `QUICKBOOKS_CLIENT_SECRET`, `QUICKBOOKS_REALM_ID`, `QUICKBOOKS_REFRESH_TOKEN` | *(empty)* | Credentials of the QuickBooks app; all four are needed |
+| `MCP_EXPOSE_BULLSHIFT_TOOLS` | `false` | BullShift trading tools (`bullshift_*`, `trading_*`, `market_*`). See the [guide](guides/integrations/bullshift-trading-tools.md). |
+| `BULLSHIFT_API_URL` | `http://localhost:8787` | BullShift API server URL |
+| `ALPHAVANTAGE_API_KEY`, `FINNHUB_API_KEY` | *(empty)* | Market data provider of the `market_*` tools; one of the two is enough |
+| `MCP_EXPOSE_PHOTISNADI_TOOLS` | `false` | Photisnadi task and ritual tools (`photisnadi_*`) |
+| `PHOTISNADI_SUPABASE_URL`, `PHOTISNADI_SUPABASE_KEY`, `PHOTISNADI_USER_ID` | *(empty)* | Photisnadi's Supabase project, its key and your user ID; all three are needed |
+| `MCP_EXPOSE_IFRAN_TOOLS` | `false` | Ifran LLM controller tools (`ifran_*`) |
+| `IFRAN_API_URL` | `http://localhost:8420` | Ifran base URL |
+| `MCP_EXPOSE_DELTA_TOOLS` | `false` | Delta code forge tools (`delta_*`) |
+| `DELTA_URL` | `http://localhost:8070` | Delta base URL |
+| `DELTA_API_TOKEN` | *(empty)* | Delta API token |
+| `MCP_EXPOSE_SHRUTI_TOOLS` | `false` | Shruti audio workstation tools (`shruti_*`) |
+| `SHRUTI_URL` | `http://localhost:8050` | Shruti base URL |
+| `SHRUTI_API_KEY` | *(empty)* | Shruti API key |
+| `MCP_EXPOSE_AEQUI_TOOLS` | `false` | Reserved; there are no Aequi tools yet |
+| `AEQUI_URL` | `http://localhost:8060` | Reserved, like the switch |
+| `MCP_EXPOSE_AGNOS_TOOLS` | `false` | AGNOS runtime and gateway tools (`agnos_*`) |
+| `AGNOS_RUNTIME_URL` | `http://127.0.0.1:8090` | AGNOS agent runtime URL |
+| `AGNOS_RUNTIME_API_KEY` | *(empty)* | AGNOS agent runtime API key |
+| `AGNOS_GATEWAY_URL` | `http://127.0.0.1:8088` | AGNOS LLM gateway URL |
+| `AGNOS_GATEWAY_API_KEY` | *(empty)* | AGNOS LLM gateway API key |
+| `AGNOS_BRIDGE_PROFILE` | `full` | Which of this service's tools the bridge announces to AGNOS: `sensor`, `security`, `devops`, `web`, `analysis`, `full` |
+
+#### Tool Groups That Stay Disabled
+
+The Twingate, terminal, DLP, SRA, TEE, constitutional, organizational intent and desktop control tools stay disabled, because their checks do not hold yet, or core does not serve what they need or does not let the MCP service use it. If you switch on one of `MCP_EXPOSE_TWINGATE_TOOLS`, `MCP_EXPOSE_TERMINAL`, `MCP_EXPOSE_DLP`, `MCP_EXPOSE_SRA`, `MCP_EXPOSE_TEE`, `MCP_EXPOSE_CONSTITUTIONAL`, `MCP_EXPOSE_ORG_INTENT_TOOLS` or `MCP_EXPOSE_DESKTOP_CONTROL`, the service only writes the reason to stderr on startup.
 
 #### Markdown for Agents (Content Negotiation)
 
@@ -625,7 +740,7 @@ Every MCP request (`/mcp/v1` and the internal tool-call endpoint) needs a princi
 |----------|---------|-------------|
 | `AGNOSTIC_PATH` | *(auto-detect)* | Absolute path to the Agnostic project directory. Auto-detected from `../agnostic`, `~/agnostic`, `~/Repos/agnostic`, `~/Projects/agnostic` when not set. Override with `--path` flag or this variable. |
 
-**Authentication:** The MCP service authenticates to core via an auto-provisioned API key (`sck_…` prefix, `role: service`). On first boot, core generates the key, stores the hash in `auth.api_keys` and the raw key encrypted (AES-256-GCM) in `internal.auto_secrets`. MCP retrieves the key by polling core's internal bootstrap endpoint (`GET /api/v1/internal/mcp-bootstrap`, private-network-only, no auth required). No shared secrets or manual token configuration needed. Users can regenerate the key from the dashboard Security panel.
+**Authentication:** The MCP service signs in to core with `MCP_CORE_API_KEY`, a key of at least 32 characters that you give to both (`openssl rand -hex 32`; Docker Compose generates one on first boot and shares it, the Helm chart takes `secrets.mcpCoreApiKey`). Core accepts it as an API key of the user `mcp-service` with the role `service`, ignores a shorter value with a warning, and does not store it. The MCP service exits when the variable is not set or its value is too short. To change the key, set the new value for both and restart them. The keys that earlier versions generated and handed out are revoked by the database migration.
 
 See the [Getting Started Guide](guides/getting-started/getting-started.md#mcp-service-optional) for step-by-step setup instructions.
 
@@ -637,14 +752,17 @@ Memory and knowledge storage configuration.
 |-------|------|---------|-------------|
 | `maxContentLength` | number | `4096` | Maximum characters per memory or knowledge entry (100–65536). Enforced on `remember()` and `learn()`. |
 | `importanceFloor` | number | `0.05` | Memories with importance below this threshold are auto-pruned during maintenance (0.0–1.0). |
-| `vector.enabled` | boolean | `false` | Enable vector semantic memory (FAISS or Qdrant) |
-| `vector.backend` | enum | `"faiss"` | Vector backend: `faiss` (local) or `qdrant` (remote) |
+| `vector.enabled` | boolean | `false` | Search by meaning. Entries that exist already are indexed by themselves |
+| `vector.provider` | enum | `"local"` | Who makes the embeddings: `local` runs `python3` with sentence-transformers, `api` asks the service in `vector.api` |
+| `vector.api.provider` | enum | `"openai"` | `openai`, `gemini`, `ollama` or `hoosh`. The first two take the key of the provider from the environment |
+| `vector.backend` | enum | `"faiss"` | Where the vectors are kept: `faiss`, `qdrant`, `chroma` or `agnos`. `faiss` needs the npm package `faiss-node`, which the released binary cannot load. `daimon` cannot be used, because Daimon has no routes for vectors |
 | `vector.similarityThreshold` | number | `0.7` | Minimum similarity score for search results (0.0–1.0) |
-| `consolidation.enabled` | boolean | `false` | Enable LLM-powered memory consolidation |
-| `consolidation.schedule` | string | `"0 2 * * *"` | Full 5-field cron schedule for deep consolidation (minute, hour, day-of-month, month, day-of-week) |
-| `consolidation.deepConsolidation.timeoutMs` | number | `30000` | Timeout per consolidation run (enforced via `Promise.race()`) |
 
-> **Note on pgvector:** If using the PostgreSQL `pgvector` extension, the embedding column is hardcoded at 384 dimensions (matching `all-MiniLM-L6-v2`). Change the migration if you use a different embedding model.
+When the embedding service or the vector store does not answer, the gateway starts all the same, logs the reason, and switches semantic search on once both answer.
+
+The settings under `consolidation`, `contextRetrieval`, `workingMemory` and `salience` have no effect yet.
+
+This section is about the gateway. `sy-core` keeps its vectors in PostgreSQL and is set up with [environment variables](guides/ai-and-llm/ollama-embeddings.md).
 
 ### heartbeat
 
@@ -880,7 +998,7 @@ extensions:
 
 ### execution
 
-Sandboxed code execution tool allowing the agent to write and execute Python, Node.js, and shell code within the existing sandbox infrastructure.
+Lets the assistant write and run Python, Node.js and shell code. The code runs as a child process with the rights of the gateway, not in the sandbox: it can read and change every file that the gateway can. It gets only harmless environment variables, and `secretPatterns` are removed from its output.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -888,7 +1006,7 @@ Sandboxed code execution tool allowing the agent to write and execute Python, No
 | `allowedRuntimes` | string[] | `["node", "python", "shell"]` | Permitted runtimes |
 | `sessionTimeout` | number | `1800000` | Session idle timeout in ms (60000-3600000) |
 | `maxConcurrent` | number | `5` | Max concurrent execution sessions (1-20) |
-| `approvalPolicy` | enum | `"first-time"` | `none` (no approval), `first-time` (approve once per session), `always` (per-execution approval) |
+| `approvalPolicy` | enum | `"first-time"` | `none` (no approval), `first-time` (each user needs one approval per runtime), `always` (per-execution approval) |
 | `secretPatterns` | string[] | `[]` | Additional regex patterns for output secret filtering |
 
 Example:
@@ -974,10 +1092,10 @@ Controls where SecureYeoman reads and writes named secrets (API keys, service cr
 
 | Value | Description |
 |-------|-------------|
-| `auto` | Tries `keyring` first, then `env`, then `file`. Use for development. |
+| `auto` | The system keyring if there is one, otherwise like `env`. |
 | `keyring` | OS native keyring (macOS Keychain, Linux Secret Service / GNOME Keyring). Best for single-user desktop installs. |
 | `env` | Reads secrets from environment variables. Simple but leaks secrets into process environment. |
-| `file` | Reads secrets from `~/.secureyeoman/secrets.json`. Encrypted at rest using `SECUREYEOMAN_ENCRYPTION_KEY`. |
+| `file` | Keeps secrets in `secrets.enc` in `core.dataDir`, encrypted with `SECUREYEOMAN_ENCRYPTION_KEY`. The gateway does not start with it unless you set that key, to 16 characters or more. |
 | `vault` | HashiCorp Vault (or OpenBao) KV v2. Requires `security.vault` to be configured. |
 
 ### security.vault
@@ -1019,7 +1137,7 @@ When `policies[]` in an OrgIntent document includes entries with a `rego` field,
 
 ### SSO / OIDC
 
-Identity providers are configured at runtime via the admin API or dashboard, not in the YAML config file. The `auth.identity_providers` table stores all provider config.
+Identity providers are configured at runtime via the admin API, not in the YAML config file. The `auth.identity_providers` table stores all provider config.
 
 ```bash
 # Create an OIDC provider via API
@@ -1045,7 +1163,7 @@ curl http://localhost:18789/api/v1/auth/sso/providers
 GET http://localhost:18789/api/v1/auth/sso/authorize/<providerId>
 ```
 
-Supported provider types: `oidc` (Okta, Azure AD, Auth0, Google Workspace, and any standards-compliant OIDC issuer). `saml` is reserved for future use.
+Supported provider type: `oidc` (Okta, Azure AD, Auth0, Google Workspace, and any standards-compliant OIDC issuer). There is no SAML. See [Single Sign-On](guides/security/sso-saml.md).
 
 ---
 
@@ -1079,7 +1197,7 @@ The `LogRotator` supports size-based and age-based rotation with optional gzip c
 
 ### Prometheus Metrics
 
-The `/metrics` endpoint exposes Prometheus-compatible metrics. It is served on the main gateway port and does not require authentication by default.
+The `/metrics` endpoint exposes Prometheus-compatible metrics. It is served on the main gateway port without authentication, and only to private addresses that connect directly: a request that came through a reverse proxy gets 403, because every client behind it has the proxy's address.
 
 Configure via the `metrics.export.prometheus` section in the YAML config:
 
@@ -1151,6 +1269,7 @@ All security-sensitive values are referenced by environment variable name in the
 | `MCP_TRANSPORT` | No | MCP transport: `streamable-http`, `sse`, `stdio` |
 | `MCP_AUTO_REGISTER` | No | Auto-register MCP service with core (default: `true`) |
 | `MCP_CORE_URL` | No | Core gateway URL (default: `http://127.0.0.1:18789`) |
+| `MCP_CORE_API_KEY` | For the MCP service | Key of at least 32 characters the MCP service signs in to core with; the same value for both |
 | `MCP_EXPOSE_FILESYSTEM` | No | Enable MCP filesystem tools (default: `false`) |
 | `MCP_ALLOWED_PATHS` | No | Comma-separated allowed filesystem paths |
 | `MCP_EXPOSE_WEB` | No | Enable web scraping/search tools (default: `false`) |
@@ -1158,34 +1277,52 @@ All security-sensitive values are referenced by environment variable name in the
 | `MCP_WEB_RATE_LIMIT` | No | Max web requests per minute (default: `10`) |
 | `MCP_EXPOSE_WEB_SCRAPING` | No | Sub-toggle for scraping tools (default: `true`) |
 | `MCP_EXPOSE_WEB_SEARCH` | No | Sub-toggle for search tools (default: `true`) |
-| `MCP_WEB_SEARCH_PROVIDER` | No | Search backend: `duckduckgo`, `serpapi`, `tavily` |
-| `MCP_WEB_SEARCH_API_KEY` | No | API key for SerpAPI or Tavily |
+| `MCP_WEB_SEARCH_PROVIDER` | No | Search backend: `duckduckgo` (default), `serpapi`, `tavily`, `brave`, `bing`, `exa`, `searxng` |
+| `MCP_WEB_SEARCH_API_KEY` | No | API key for SerpAPI or Tavily; Brave, Bing, Exa and SearXNG have [variables of their own](#mcp-service-secureyeomanmcp) |
 | `MCP_EXPOSE_BROWSER` | No | Enable browser automation tools (default: `false`) |
-| `MCP_BROWSER_ENGINE` | No | Browser engine: `playwright`, `puppeteer` |
+| `MCP_BROWSER_ENGINE` | No | Reserved; has no effect (the tools always use Playwright) |
 | `MCP_BROWSER_HEADLESS` | No | Headless mode (default: `true`) |
 | `MCP_BROWSER_MAX_PAGES` | No | Max concurrent browser pages (default: `3`) |
 | `MCP_BROWSER_TIMEOUT_MS` | No | Browser timeout in ms (default: `30000`) |
 | `MCP_RATE_LIMIT_PER_TOOL` | No | MCP tool rate limit per second (default: `30`) |
-| `MCP_LOG_LEVEL` | No | MCP service log level (default: `info`) |
-| `DATABASE_URL` | No | Full PostgreSQL connection string (overrides individual `DATABASE_*` vars) |
+| `MCP_LOG_LEVEL` | No | Shown by `system_config`; filters no messages (default: `info`) |
+| `DATABASE_URL` | No | Full PostgreSQL connection string (overrides the `DATABASE_*` variables below) |
 | `DATABASE_HOST` | No | PostgreSQL host (default: `localhost`) |
+| `DATABASE_PORT` | No | PostgreSQL port (default: `5432`) |
 | `DATABASE_USER` | No | PostgreSQL user |
 | `DATABASE_NAME` | No | PostgreSQL database name |
+| `PGSSLMODE` | No | TLS to PostgreSQL: `disable` or `require`. `sslmode` in `DATABASE_URL` decides first, then this, then `core.database.ssl` |
+| `DATABASE_CA` | No | PEM text of the CA that signed the server's certificate. The TypeScript gateway checks the certificate whenever TLS is on; sy-core only with `sslmode=verify-full` and `PGSSLROOTCERT` |
 | `SECUREYEOMAN_DASHBOARD_DIST` | No | Path to pre-built dashboard SPA dist (overridden by `--dashboard-dist` CLI flag) |
+| `SECUREYEOMAN_TRAINING_DIR` | No | Directory that distillation jobs, curated datasets and exported preference pairs are written to, and that training containers get their data from (gateway; default: `training` in `core.dataDir`) |
 | **Security Toolkit** | | |
 | `MCP_EXPOSE_SECURITY_TOOLS` | No | Enable Kali `sec_*` MCP tools (default: `false`) |
-| `MCP_ALLOWED_TARGETS` | No | Comma-separated CIDRs/hostnames/URLs permitted for security tools. Required when security tools enabled; use `*` for unrestricted CTF/lab mode. |
+| `MCP_ALLOWED_TARGETS` | No | Comma-separated CIDRs/hostnames permitted for security tools. Required when security tools enabled; use `*` for unrestricted CTF/lab mode. |
+| `MCP_ALLOW_BRUTE_FORCE` | No | Also allow `sec_hydra` and nmap's `*-brute` scripts (default: `false`) |
 | `SHODAN_API_KEY` | No | Shodan REST API key — required to enable the `sec_shodan` tool |
 | **Network Tools (Phase 46)** | | |
-| `MCP_EXPOSE_NETWORK_TOOLS` | No | Enable network evaluation & protection tools (default: `false`; also requires `security.allowNetworkTools`) |
+| `MCP_EXPOSE_NETWORK_TOOLS` | No | Enable network evaluation & protection tools (default: `false`; `security.allowNetworkTools` decides whether core lists them) |
 | `MCP_ALLOWED_NETWORK_TARGETS` | No | Comma-separated CIDRs/hostnames for SSH and active probing tools. Empty = active tools blocked. |
 | `NETBOX_URL` | No | NetBox API base URL (e.g. `https://netbox.example.com`) — required for `netbox_*` tools |
 | `NETBOX_TOKEN` | No | NetBox API token — required for `netbox_*` tools |
 | `NVD_API_KEY` | No | NVD REST API key — optional but increases rate limit from 5 to 50 req/30s |
 | **Twingate (Phase 45)** | | |
-| `MCP_EXPOSE_TWINGATE_TOOLS` | No | Enable Twingate MCP tools (default: `false`; also requires `security.allowTwingate`) |
+| `MCP_EXPOSE_TWINGATE_TOOLS` | No | Reserved; has no effect until `twingate_mcp_connect` has a target allowlist |
 | `TWINGATE_API_KEY` | No | Twingate tenant API key for GraphQL management tools |
 | `TWINGATE_NETWORK` | No | Twingate tenant name (e.g. `acme` → calls `acme.twingate.com`) |
+| **Document Tools** | | |
+| `MCP_EXPOSE_PDF` | No | PDF analysis tools (default: `true`) |
+| `MCP_EXPOSE_PDF_ADVANCED` | No | Advanced PDF tools (default: `true`) |
+| `MCP_EXPOSE_CHARTING` | No | Charting tools (default: `true`) |
+| `MCP_EXPOSE_EXCALIDRAW` | No | Excalidraw diagram tools (default: `true`) |
+| **Other MCP tool groups** | | See [CI/CD Tools](#cicd-tools) and [Other Tool Groups](#other-tool-groups) for their addresses and credentials |
+| `MCP_EXPOSE_KNOWLEDGE_BASE` | No | Knowledge base tools (default: `false`) |
+| `MCP_EXPOSE_COGNITIVE_MEMORY` | No | Cognitive memory tools (default: `false`) |
+| `MCP_EXPOSE_EVAL` | No | Agent evaluation tools (default: `false`) |
+| `MCP_EXPOSE_GITHUB_ACTIONS` | No | GitHub Actions tools (default: `false`) |
+| `MCP_EXPOSE_JENKINS` | No | Jenkins tools (default: `false`) |
+| `MCP_EXPOSE_GITLAB_CI` | No | GitLab CI tools (default: `false`) |
+| `MCP_EXPOSE_NORTHFLANK` | No | Northflank tools (default: `false`) |
 | **Markdown for Agents (Phase Tier2-MA)** | | |
 | `MCP_RESPECT_CONTENT_SIGNAL` | No | Refuse content from URLs returning `Content-Signal: ai-input=no` (default: `true`). Set `false` to disable. |
 | **Vault / Secrets (Phase 41-42)** | | |
@@ -1203,7 +1340,7 @@ All security-sensitive values are referenced by environment variable name in the
 | `AGNOSTIC_PATH` | No | Absolute path to the Agnostic Docker Compose project directory (auto-detected when not set) |
 | **Dashboard Dev Server** | | |
 | `VITE_GATEWAY_URL` | No | Gateway URL for Vite dev server proxy (default: `http://127.0.0.1:18789`). Set to `https://core:18789` in `.env.dev` when TLS is enabled. |
-| `MCP_CORE_URL` | No | URL the MCP service uses to reach the core gateway (default: `http://127.0.0.1:18789`). Set to `https://core:18789` in `.env.dev` when TLS is enabled. The MCP client skips hostname verification for HTTPS core connections automatically. |
+| `MCP_CORE_URL` | No | URL the MCP service uses to reach the core gateway (default: `http://127.0.0.1:18789`). Set to `https://core:18789` in `.env.dev` when TLS is enabled. The certificate of core is checked, except with `NODE_ENV=development` or `NODE_TLS_REJECT_UNAUTHORIZED=0`; see [TLS certificates](guides/security/tls-certificates.md#mcp--core-over-https). |
 | `VITE_HOST` | No | Host the Vite dev server binds to (default: `0.0.0.0`) |
 | `VITE_ALLOWED_HOSTS` | No | Comma-separated hostnames the Vite dev server accepts (e.g. `dev.yourdomain.com`). Set in `.env.dev` (gitignored). |
 | `VITE_TLS_CERT` | No | Path to PEM cert for Vite dev server HTTPS, relative to repo root (e.g. `certs/certificate.txt`). Set in `.env.dev`. |

@@ -298,33 +298,23 @@ describe('SQLiteAuditStorage', () => {
   });
 
   describe('enforceRetention', () => {
-    it('deletes old entries and returns count', async () => {
-      mockExecute.mockResolvedValueOnce(5); // age-based deletion
-      mockQueryOne.mockResolvedValueOnce({ cnt: '100' }); // count after
+    it('deletes from the start of the chain and returns the count', async () => {
+      mockExecute.mockResolvedValueOnce(5);
       const deleted = await storage.enforceRetention({ maxAgeDays: 30, maxEntries: 500 });
       expect(deleted).toBe(5);
-    });
-
-    it('deletes excess entries when over maxEntries', async () => {
-      mockExecute.mockResolvedValueOnce(0); // no age-based
-      mockQueryOne.mockResolvedValueOnce({ cnt: '1500' }); // over 1000
-      mockExecute.mockResolvedValueOnce(500); // overflow delete
-      const deleted = await storage.enforceRetention({ maxEntries: 1000 });
-      expect(deleted).toBe(500);
+      expect(mockExecute.mock.lastCall![1]).toEqual([
+        expect.closeTo(Date.now() - 30 * 86_400_000, -4),
+        500,
+      ]);
     });
 
     it('uses defaults (90 days, 1M entries)', async () => {
       mockExecute.mockResolvedValueOnce(0);
-      mockQueryOne.mockResolvedValueOnce({ cnt: '10' });
-      const deleted = await storage.enforceRetention();
-      expect(deleted).toBe(0);
-    });
-
-    it('handles null count row', async () => {
-      mockExecute.mockResolvedValueOnce(0);
-      mockQueryOne.mockResolvedValueOnce(null);
-      const deleted = await storage.enforceRetention();
-      expect(deleted).toBe(0);
+      expect(await storage.enforceRetention()).toBe(0);
+      expect(mockExecute.mock.lastCall![1]).toEqual([
+        expect.closeTo(Date.now() - 90 * 86_400_000, -4),
+        1_000_000,
+      ]);
     });
   });
 

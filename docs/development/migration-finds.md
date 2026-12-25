@@ -10,7 +10,7 @@
 ## Table of Contents
 
 1. [Executive Summary](#executive-summary)
-2. [Baseline: What Worked at 2026.3.19](#baseline-what-worked-at-20263-19)
+2. [Baseline: What Worked at 2026.3.19](#baseline-what-worked-at-2026319)
 3. [What Happened: The 77-Commit Migration](#what-happened-the-77-commit-migration)
 4. [Critical Gap: Middleware Layer](#critical-gap-middleware-layer)
 5. [Missing Dashboard Endpoints (59)](#missing-dashboard-endpoints-59)

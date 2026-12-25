@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   GitBranch,
@@ -9,7 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
 } from 'lucide-react';
-import { executeTerminalCommand } from '../../api/client';
+import { runCommand, shellQuote } from './shared';
 
 interface StatusFile {
   status: string;
@@ -39,6 +39,8 @@ interface Props {
   commitMessage?: string;
   onCommitMessageChange?: (msg: string) => void;
   isGeneratingMessage?: boolean;
+  /** Why the last message could not be generated. */
+  generateError?: string;
   onGenerateMessage?: () => void;
 }
 
@@ -47,6 +49,7 @@ export function GitPanel({
   commitMessage: externalMessage,
   onCommitMessageChange,
   isGeneratingMessage,
+  generateError,
   onGenerateMessage,
 }: Props) {
   const [internalMessage, setInternalMessage] = useState('');
@@ -54,36 +57,27 @@ export function GitPanel({
   const setCommitMessage = onCommitMessageChange ?? setInternalMessage;
 
   const [output, setOutput] = useState('');
+  const [actionError, setActionError] = useState('');
   const [showDiff, setShowDiff] = useState(true);
   const [showLog, setShowLog] = useState(false);
   const [committing, setCommitting] = useState(false);
   const queryClient = useQueryClient();
 
-  const runGit = useCallback(
-    async (args: string) => {
-      const result = await executeTerminalCommand(`git ${args}`, cwd);
-      return result.output || result.error || '';
-    },
-    [cwd]
-  );
-
   // Branch
   const { data: branch } = useQuery({
     queryKey: ['git-branch', cwd],
-    queryFn: async () => {
-      const result = await executeTerminalCommand('git branch --show-current', cwd);
-      return (result.output || '').trim();
-    },
+    queryFn: async () => (await runCommand('git branch --show-current', cwd)).trim(),
     refetchInterval: 10_000,
   });
 
   // Status
-  const { data: statusData, refetch: refetchStatus } = useQuery({
+  const {
+    data: statusData,
+    error: statusError,
+    refetch: refetchStatus,
+  } = useQuery({
     queryKey: ['git-status', cwd],
-    queryFn: async () => {
-      const result = await executeTerminalCommand('git status --porcelain', cwd);
-      return result.output || '';
-    },
+    queryFn: () => runCommand('git status --porcelain', cwd),
     refetchInterval: 10_000,
   });
 
@@ -92,57 +86,49 @@ export function GitPanel({
   const unstagedFiles = files.filter((f) => !f.staged);
 
   // Diff
-  const { data: diffData } = useQuery({
+  const { data: diffData, error: diffError } = useQuery({
     queryKey: ['git-diff', cwd],
-    queryFn: async () => {
-      const staged = await executeTerminalCommand('git diff --cached', cwd);
-      const unstaged = await executeTerminalCommand('git diff', cwd);
-      return { staged: staged.output || '', unstaged: unstaged.output || '' };
-    },
+    queryFn: async () => ({
+      staged: await runCommand('git diff --cached', cwd),
+      unstaged: await runCommand('git diff', cwd),
+    }),
     refetchInterval: 10_000,
     enabled: showDiff,
   });
 
   // Log
-  const { data: logData } = useQuery({
+  const { data: logData, error: logError } = useQuery({
     queryKey: ['git-log', cwd],
-    queryFn: async () => {
-      const result = await executeTerminalCommand('git log --oneline -10', cwd);
-      return result.output || '';
-    },
+    queryFn: () => runCommand('git log --oneline -10', cwd),
     refetchInterval: 30_000,
     enabled: showLog,
   });
 
-  const handleStageFile = async (path: string) => {
-    await runGit(`add "${path}"`);
-    void refetchStatus();
-    void queryClient.invalidateQueries({ queryKey: ['git-diff', cwd] });
-  };
-
-  const handleUnstageFile = async (path: string) => {
-    await runGit(`restore --staged "${path}"`);
-    void refetchStatus();
-    void queryClient.invalidateQueries({ queryKey: ['git-diff', cwd] });
-  };
-
-  const handleStageAll = async () => {
-    await runGit('add -A');
-    void refetchStatus();
-    void queryClient.invalidateQueries({ queryKey: ['git-diff', cwd] });
+  /** Runs a git command that changes something. When it fails, says why and gives null. */
+  const runGit = async (args: string): Promise<string | null> => {
+    setActionError('');
+    setOutput('');
+    try {
+      return await runCommand(`git ${args}`, cwd);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
+      void refetchStatus();
+      void queryClient.invalidateQueries({ queryKey: ['git-diff', cwd] });
+    }
   };
 
   const handleCommit = async () => {
     if (!commitMessage.trim()) return;
     setCommitting(true);
-    const escaped = commitMessage.replace(/"/g, '\\"');
-    const result = await runGit(`commit -m "${escaped}"`);
+    const result = await runGit(`commit -m ${shellQuote(commitMessage)}`);
+    setCommitting(false);
+    // The message is only used up once there is a commit with it
+    if (result === null) return;
     setOutput(result);
     setCommitMessage('');
-    setCommitting(false);
-    void refetchStatus();
     void queryClient.invalidateQueries({ queryKey: ['git-log', cwd] });
-    void queryClient.invalidateQueries({ queryKey: ['git-diff', cwd] });
   };
 
   const activeDiff = diffData?.staged || diffData?.unstaged || '';
@@ -172,7 +158,15 @@ export function GitPanel({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto">
+      {statusError && (
+        <p role="alert" className="px-3 py-2 text-xs text-destructive">
+          {statusError.message}
+        </p>
+      )}
+      <div
+        className="flex-1 overflow-y-auto"
+        hidden={statusData === undefined && statusError !== null}
+      >
         {/* Staged files */}
         <div className="px-3 pt-2 pb-1">
           <div className="flex items-center justify-between mb-1">
@@ -186,7 +180,7 @@ export function GitPanel({
           {stagedFiles.map((f) => (
             <div key={f.path} className="flex items-center gap-1 text-xs py-0.5 group">
               <button
-                onClick={() => void handleUnstageFile(f.path)}
+                onClick={() => void runGit(`restore --staged -- ${shellQuote(f.path)}`)}
                 className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-foreground"
                 title="Unstage"
               >
@@ -206,7 +200,7 @@ export function GitPanel({
             </span>
             {unstagedFiles.length > 0 && (
               <button
-                onClick={() => void handleStageAll()}
+                onClick={() => void runGit('add -A')}
                 className="text-[10px] text-primary hover:underline"
               >
                 Stage All
@@ -219,7 +213,7 @@ export function GitPanel({
           {unstagedFiles.map((f) => (
             <div key={f.path} className="flex items-center gap-1 text-xs py-0.5 group">
               <button
-                onClick={() => void handleStageFile(f.path)}
+                onClick={() => void runGit(`add -- ${shellQuote(f.path)}`)}
                 className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-foreground"
                 title="Stage"
               >
@@ -275,6 +269,11 @@ export function GitPanel({
               Commit
             </button>
           </div>
+          {(actionError || generateError) && (
+            <p role="alert" className="text-xs text-destructive whitespace-pre-wrap">
+              {actionError || generateError}
+            </p>
+          )}
         </div>
 
         {/* Diff section */}
@@ -312,7 +311,9 @@ export function GitPanel({
             </pre>
           )}
           {showDiff && !activeDiff && (
-            <div className="text-[10px] text-muted-foreground/60 py-1 mt-1">No diff to show</div>
+            <div className="text-[10px] text-muted-foreground/60 py-1 mt-1">
+              {diffError ? diffError.message : 'No diff to show'}
+            </div>
           )}
         </div>
 
@@ -334,6 +335,9 @@ export function GitPanel({
             >
               {logData}
             </pre>
+          )}
+          {showLog && logError && (
+            <div className="text-[10px] text-muted-foreground/60 py-1 mt-1">{logError.message}</div>
           )}
         </div>
 

@@ -12,17 +12,28 @@
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { Integration, IntegrationDeps } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
+import { errorToString } from '../../utils/errors.js';
 import path from 'path';
 import fs from 'fs';
 
 // Dynamic import — baileys is optional
+/** Baileys calls every one of these, `trace` even when the level is `debug`. */
+interface BaileysLogger {
+  level: string;
+  child: (bindings: Record<string, unknown>) => BaileysLogger;
+  trace: (msg: string) => void;
+  debug: (msg: string) => void;
+  info: (msg: string) => void;
+  warn: (msg: string) => void;
+  error: (msg: string) => void;
+}
 interface WASocket {
   ev: { on: (event: string, cb: (...args: unknown[]) => void) => void };
   sendMessage: (
     jid: string,
     content: { text: string }
   ) => Promise<{ key: { id?: string } } | undefined>;
-  end: (reason: unknown) => void;
+  end: (reason: unknown) => Promise<void>;
 }
 interface BaileysModule {
   default: (opts: Record<string, unknown>) => WASocket;
@@ -78,17 +89,22 @@ export class WhatsAppIntegration implements Integration {
     const baileys = await loadBaileys();
     const { state, saveCreds } = await baileys.useMultiFileAuthState(this.sessionPath);
 
+    const logger: BaileysLogger = {
+      level: 'debug',
+      child: () => logger,
+      trace: () => {
+        /* below our level */
+      },
+      debug: (msg) => this.logger?.debug(msg),
+      info: (msg) => this.logger?.info(msg),
+      warn: (msg) => this.logger?.warn(msg),
+      error: (msg) => this.logger?.error(msg),
+    };
+
     this.sock = baileys.default({
       auth: state,
       printQRInTerminal: true,
-      logger: {
-        level: 'debug',
-        child: () => ({}),
-        info: (msg: string) => this.logger?.info(msg),
-        warn: (msg: string) => this.logger?.warn(msg),
-        error: (msg: string) => this.logger?.error(msg),
-        debug: (msg: string) => this.logger?.debug(msg),
-      },
+      logger,
     });
 
     this.sock.ev.on('creds.update', saveCreds);
@@ -107,7 +123,9 @@ export class WhatsAppIntegration implements Integration {
             }
           }
         }
-      })();
+      })().catch((err: unknown) => {
+        this.logger?.error({ error: errorToString(err) }, 'onMessage handler failed');
+      });
     });
 
     this.sock.ev.on('connection.update', (update: unknown) => {
@@ -138,8 +156,13 @@ export class WhatsAppIntegration implements Integration {
   async stop(): Promise<void> {
     if (!this.sock || !this.running) return;
     this.running = false;
-    this.sock.end(undefined);
+    const { sock } = this;
     this.sock = null;
+    // end() resolves once the peer has closed too, which can take 30 seconds, so a
+    // shutdown does not wait for it. Unhandled, a failure would end the process.
+    sock.end(undefined).catch((err: unknown) => {
+      this.logger?.warn({ error: errorToString(err) }, 'WhatsApp socket did not close cleanly');
+    });
     this.logger?.info('WhatsApp integration stopped');
   }
 

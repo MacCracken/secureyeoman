@@ -64,6 +64,20 @@ describe('KeybindingsEditor', () => {
     expect(screen.queryByTestId('keycapture-command-palette')).not.toBeInTheDocument();
   });
 
+  it('warns when the keys already do something else', async () => {
+    render(<KeybindingsEditor open={true} onClose={vi.fn()} />);
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId('edit-toggle-chat'));
+    await user.keyboard('{Control>}s{/Control}');
+    expect(screen.getByTestId('keycapture-toggle-chat')).toHaveValue('Ctrl+S');
+    expect(screen.getByText('Conflicts with Save File')).toBeInTheDocument();
+
+    await user.keyboard('{Control>}{ArrowUp}{/Control}');
+    expect(screen.queryByText(/Conflicts/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getByTestId('binding-row-toggle-chat')).toHaveTextContent('Ctrl+Up');
+  });
+
   it('reset all button exists', () => {
     render(<KeybindingsEditor open={true} onClose={vi.fn()} />);
     expect(screen.getByTestId('reset-all')).toBeInTheDocument();

@@ -13,6 +13,13 @@ interface TerminalTab {
   running: boolean;
 }
 
+interface TerminalRun {
+  /** The terminal it was typed in; another one may be active when the command ends. */
+  tabId: string;
+  command: string;
+  cwd: string;
+}
+
 function genTerminalId(): string {
   return Math.random().toString(36).substring(2, 9);
 }
@@ -62,29 +69,28 @@ export function MultiTerminal({ outputRef, onCommandComplete }: MultiTerminalPro
   }, [activeTab.output, outputRef]);
 
   const runMutation = useMutation({
-    mutationFn: ({ command, cwd }: { command: string; cwd: string }) =>
-      executeTerminalCommand(command, cwd),
-    onMutate: ({ command }) => {
+    mutationFn: ({ command, cwd }: TerminalRun) => executeTerminalCommand(command, cwd),
+    onMutate: ({ tabId, command }) => {
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeId ? { ...t, output: [...t.output, `$ ${command}`], running: true } : t
+          t.id === tabId ? { ...t, output: [...t.output, `$ ${command}`], running: true } : t
         )
       );
     },
-    onSuccess: (data, { command }) => {
+    onSuccess: (data, { tabId, command }) => {
       const output = data.output || data.error || '(no output)';
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeId ? { ...t, output: [...t.output, output], input: '', running: false } : t
+          t.id === tabId ? { ...t, output: [...t.output, output], input: '', running: false } : t
         )
       );
       onCommandComplete?.(command, output);
       setTimeout(() => endRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
     },
-    onError: (err) => {
+    onError: (err, { tabId }) => {
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeId
+          t.id === tabId
             ? {
                 ...t,
                 output: [...t.output, `Error: ${err instanceof Error ? err.message : String(err)}`],
@@ -99,7 +105,7 @@ export function MultiTerminal({ outputRef, onCommandComplete }: MultiTerminalPro
   const submit = useCallback(() => {
     const cmd = activeTab.input.trim();
     if (!cmd || activeTab.running) return;
-    runMutation.mutate({ command: cmd, cwd: '/tmp' });
+    runMutation.mutate({ tabId: activeTab.id, command: cmd, cwd: '/tmp' });
   }, [activeTab, runMutation]);
 
   const setInput = (val: string) => {

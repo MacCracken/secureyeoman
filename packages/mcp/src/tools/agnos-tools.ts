@@ -21,6 +21,7 @@ import {
   getToolPrefixesForProfile,
   toolMatchesProfile,
 } from '@secureyeoman/shared';
+import { actingPersonality, type CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
 import {
   wrapToolHandler,
@@ -30,14 +31,18 @@ import {
   registerDisabledStub,
   createHttpClient,
   globalToolRegistry,
+  callRegisteredTool,
 } from './tool-utils.js';
 
 const DISABLED_MSG =
   'AGNOS tools are disabled. Set MCP_EXPOSE_AGNOS_TOOLS=true and optionally AGNOS_RUNTIME_API_KEY / AGNOS_GATEWAY_API_KEY.';
 
+/** A long completion takes minutes. */
+const CHAT_TIMEOUT_MS = 300_000;
+
 // ─── Path safety ──────────────────────────────────────────────────────────────
 
-/** Strip leading slashes, resolve `.`/`..` segments, reject traversal. */
+/** Strip leading slashes, resolve `.`/`..` segments, and encode the names for a URL. */
 function sanitizeAgnosFilePath(raw: string): string {
   const segments = raw
     .replace(/\\/g, '/')
@@ -48,7 +53,7 @@ function sanitizeAgnosFilePath(raw: string): string {
     if (seg === '..') safe.pop();
     else safe.push(seg);
   }
-  const result = safe.join('/');
+  const result = safe.map(encodeURIComponent).join('/');
   if (!result) throw new Error('Invalid file path');
   return result;
 }
@@ -67,10 +72,24 @@ function gatewayHeaders(config: McpServiceConfig): Record<string, string> {
   return h;
 }
 
+// ─── Switches ─────────────────────────────────────────────────────────────────
+
+/**
+ * Whether core would run the tool itself. When core runs the bridge, it sees only the name
+ * of the bridge, so its switches and those of the personality have to be asked about.
+ */
+async function isSwitchedOn(core: CoreApiClient, name: string): Promise<boolean> {
+  const { tools } = await core.get<{ tools: { name: string; serverName: string }[] }>(
+    '/api/v1/mcp/tools'
+  );
+  return tools.some((tool) => tool.name === name && tool.serverName === 'YEOMAN MCP');
+}
+
 // ─── Registration ─────────────────────────────────────────────────────────────
 
 export function registerAgnosTools(
   server: McpServer,
+  core: CoreApiClient,
   config: McpServiceConfig,
   middleware: ToolMiddleware
 ): void {
@@ -359,7 +378,7 @@ export function registerAgnosTools(
         'Send a chat completion request through the AGNOS LLM gateway (OpenAI-compatible). ' +
         'Routes to local or cloud providers with caching, rate limiting, and token accounting.',
       inputSchema: {
-        model: z.string().describe('Model name (e.g. llama3, gpt-4o, claude-3-opus)'),
+        model: z.string().describe('Model name (e.g. llama3, gpt-4o, claude-sonnet-4-6)'),
         messages: z
           .array(
             z.object({
@@ -388,12 +407,16 @@ export function registerAgnosTools(
       if (args.agent_id) headers['x-agent-id'] = args.agent_id;
       const chatClient = createHttpClient(config.agnosGatewayUrl, headers);
 
-      const { ok, status, body } = await chatClient.post('/v1/chat/completions', {
-        model: args.model,
-        messages: args.messages,
-        temperature: args.temperature,
-        max_tokens: args.max_tokens,
-      });
+      const { ok, status, body } = await chatClient.post(
+        '/v1/chat/completions',
+        {
+          model: args.model,
+          messages: args.messages,
+          temperature: args.temperature,
+          max_tokens: args.max_tokens,
+        },
+        CHAT_TIMEOUT_MS
+      );
 
       const err = checkHttpOk({ ok, status, body }, 'AGNOS chat failed');
       if (err) return err;
@@ -705,22 +728,21 @@ export function registerAgnosTools(
         );
       }
 
-      // Look up the tool in the global registry and call it
-      const handler = globalToolRegistry.get(args.tool_name);
-      if (!handler) {
+      const isCalledByCore = actingPersonality.getStore() !== undefined;
+      if (isCalledByCore && !(await isSwitchedOn(core, args.tool_name))) {
         return errorResponse(
-          `Tool "${args.tool_name}" not found in the MCP registry. ` +
-            `It may be disabled or not registered.`
+          `Tool "${args.tool_name}" is switched off in the MCP settings or for the personality.`
         );
       }
 
-      try {
-        return await handler(args.arguments);
-      } catch (err) {
-        return errorResponse(
-          `Bridge call to "${args.tool_name}" failed: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
+      const result = await callRegisteredTool(args.tool_name, args.arguments);
+      return (
+        result ??
+        errorResponse(
+          `Tool "${args.tool_name}" not found in the MCP registry. ` +
+            `It may be disabled or not registered.`
+        )
+      );
     })
   );
 
@@ -786,10 +808,15 @@ export function registerAgnosTools(
       },
     },
     wrapToolHandler('agnos_exec', middleware, async (args) => {
-      const result = await runtime.post(`/v1/agents/${encodeURIComponent(args.agent_id)}/exec`, {
-        command: args.command,
-        timeout_secs: args.timeout_secs,
-      });
+      const result = await runtime.post(
+        `/v1/agents/${encodeURIComponent(args.agent_id)}/exec`,
+        {
+          command: args.command,
+          timeout_secs: args.timeout_secs,
+        },
+        // Leaves AGNOS the time to stop the command itself and say so.
+        ((args.timeout_secs ?? 30) + 10) * 1000
+      );
       return (
         checkHttpOk(result, 'AGNOS exec failed') ??
         labelledResponse(`Exec on ${args.agent_id}`, result.body)

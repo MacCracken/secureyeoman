@@ -9,11 +9,6 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { DlpWidget } from './DlpWidget';
 
-// Mock auth
-vi.mock('../api/client', () => ({
-  getAccessToken: vi.fn(() => 'test-token'),
-}));
-
 function wrapper({ children }: { children: React.ReactNode }) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },

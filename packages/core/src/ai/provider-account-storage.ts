@@ -96,24 +96,34 @@ export class ProviderAccountStorage extends PgBaseStorage {
   ): Promise<ProviderAccount> {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const row = await this.queryOne<ProviderAccountRow>(
-      `INSERT INTO ai.provider_accounts
-         (id, provider, label, secret_name, is_default, base_url, tenant_id, created_by, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
-       RETURNING *`,
-      [
-        id,
-        input.provider,
-        input.label,
-        input.secretName,
-        input.isDefault ?? false,
-        input.baseUrl ?? null,
-        input.tenantId ?? null,
-        input.createdBy ?? null,
-        now,
-      ]
-    );
-    return rowToAccount(row!);
+    return this.withTransaction(async (client) => {
+      // There is one default. The unique index lets two through that belong to no tenant
+      if (input.isDefault) {
+        await client.query(
+          `UPDATE ai.provider_accounts SET is_default = false, updated_at = now()
+           WHERE provider = $1 AND tenant_id IS NOT DISTINCT FROM $2 AND is_default = true`,
+          [input.provider, input.tenantId ?? null]
+        );
+      }
+      const { rows } = await client.query<ProviderAccountRow>(
+        `INSERT INTO ai.provider_accounts
+           (id, provider, label, secret_name, is_default, base_url, tenant_id, created_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+         RETURNING *`,
+        [
+          id,
+          input.provider,
+          input.label,
+          input.secretName,
+          input.isDefault ?? false,
+          input.baseUrl ?? null,
+          input.tenantId ?? null,
+          input.createdBy ?? null,
+          now,
+        ]
+      );
+      return rowToAccount(rows[0]!);
+    });
   }
 
   async getAccount(id: string): Promise<ProviderAccount | null> {
@@ -124,11 +134,15 @@ export class ProviderAccountStorage extends PgBaseStorage {
     return row ? rowToAccount(row) : null;
   }
 
-  async updateAccount(id: string, update: ProviderAccountUpdate): Promise<ProviderAccount | null> {
+  async updateAccount(
+    id: string,
+    update: ProviderAccountUpdate & { secretName?: string }
+  ): Promise<ProviderAccount | null> {
     const { setClause, values, nextIdx } = buildSet([
       { column: 'label', value: update.label },
       { column: 'base_url', value: update.baseUrl },
       { column: 'status', value: update.status },
+      { column: 'secret_name', value: update.secretName },
     ]);
 
     values.push(id);

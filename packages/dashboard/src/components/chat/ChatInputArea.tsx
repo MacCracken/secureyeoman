@@ -8,8 +8,12 @@ import type { usePushToTalk } from '../../hooks/usePushToTalk';
 // ── ChatInputArea ─────────────────────────────────────────────────────────────
 
 export interface ChatInputAreaProps {
-  onSend: (text: string) => void;
+  /** Resolves with false when the text was not sent and has to stay in the input. */
+  onSend: (text: string) => Promise<boolean>;
   isPending: boolean;
+  /** The conversation that is written to is not there yet. */
+  isLoading?: boolean;
+  /** No model could answer. */
   disabled?: boolean;
   editValue: string;
   onCancelEdit: () => void;
@@ -25,6 +29,7 @@ export interface ChatInputAreaProps {
 export const ChatInputArea = memo(function ChatInputArea({
   onSend,
   isPending,
+  isLoading,
   disabled,
   editValue,
   onCancelEdit,
@@ -60,11 +65,10 @@ export const ChatInputArea = memo(function ChatInputArea({
     }
   }, [ptt.transcript]);
 
-  const handleSend = () => {
+  const handleSend = async () => {
     const trimmed = localInput.trim();
     if (!trimmed || isPending) return;
-    onSend(trimmed);
-    setLocalInput('');
+    if (await onSend(trimmed)) setLocalInput('');
   };
 
   const handleCancel = () => {
@@ -75,7 +79,7 @@ export const ChatInputArea = memo(function ChatInputArea({
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      handleSend();
+      void handleSend();
     }
   };
 
@@ -86,7 +90,9 @@ export const ChatInputArea = memo(function ChatInputArea({
         <div className="flex items-center justify-between bg-primary/10 text-primary text-xs px-3 py-1.5 rounded-t-lg border border-b-0 border-primary/20 mb-0">
           <div className="flex items-center gap-1.5">
             <Pencil className="w-3 h-3" />
-            <span>Editing message — history from this point will be replaced</span>
+            <span>
+              Editing message — the chat goes on from here in a new conversation, this one is kept
+            </span>
           </div>
           <button
             onClick={handleCancel}
@@ -116,9 +122,11 @@ export const ChatInputArea = memo(function ChatInputArea({
           placeholder={
             disabled
               ? 'No AI provider keys configured. Add one in Administration > Secrets.'
-              : `Message ${personalityName ?? 'the assistant'}...`
+              : isLoading
+                ? 'Loading the conversation...'
+                : `Message ${personalityName ?? 'the assistant'}...`
           }
-          disabled={isPending || disabled}
+          disabled={isPending || isLoading || disabled}
           rows={3}
           className="flex-1 resize-none rounded-lg border bg-background px-4 py-3 text-sm focus:outline-hidden focus:ring-2 focus:ring-primary disabled:opacity-50 min-h-[80px] max-h-[200px]"
         />
@@ -132,8 +140,8 @@ export const ChatInputArea = memo(function ChatInputArea({
           />
         )}
         <button
-          onClick={handleSend}
-          disabled={!localInput.trim() || isPending || disabled}
+          onClick={() => void handleSend()}
+          disabled={!localInput.trim() || isPending || isLoading || disabled}
           className="btn btn-ghost px-3 py-3 rounded-lg disabled:opacity-50 h-[52px]"
           title={isEditing ? 'Update and resend' : 'Send message'}
         >

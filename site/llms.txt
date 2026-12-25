@@ -16,7 +16,7 @@
 - [Feature Reference](https://github.com/MacCracken/secureyeoman/blob/main/docs/features.md): Complete feature breakdown
 - [REST API](https://github.com/MacCracken/secureyeoman/blob/main/docs/api/rest-api.md): HTTP API reference
 - [WebSocket API](https://github.com/MacCracken/secureyeoman/blob/main/docs/api/websocket-api.md): Real-time WebSocket API
-- [OpenAPI Spec](https://github.com/MacCracken/secureyeoman/blob/main/docs/openapi.yaml): OpenAPI 3.1 specification
+- [OpenAPI Spec](https://github.com/MacCracken/secureyeoman/blob/main/docs/api/openapi.yaml): OpenAPI 3.1 specification
 - [Architecture](https://github.com/MacCracken/secureyeoman/blob/main/docs/development/architecture.md): System architecture overview
 - [Security Model](https://github.com/MacCracken/secureyeoman/blob/main/docs/guides/security/security-model.md): Security architecture and threat model
 - [White Paper](https://github.com/MacCracken/secureyeoman/blob/main/docs/white-paper.md): Architectural sovereignty and agentic governance

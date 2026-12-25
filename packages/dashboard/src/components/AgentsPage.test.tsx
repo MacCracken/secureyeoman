@@ -43,24 +43,13 @@ vi.mock('../api/client', () => ({
   fetchKnowledge: vi.fn(),
   searchSimilar: vi.fn(),
   addMemory: vi.fn(),
+  reindexBrain: vi.fn(),
   deleteMemory: vi.fn(),
   deleteKnowledge: vi.fn(),
-  reindexBrain: vi.fn(),
   // KnowledgeBaseTab dependencies (Phase 82)
   listDocuments: vi.fn().mockResolvedValue({ documents: [], total: 0 }),
   deleteDocument: vi.fn(),
-  uploadDocument: vi.fn(),
-  ingestUrl: vi.fn(),
   ingestText: vi.fn(),
-  ingestGithubWiki: vi.fn(),
-  fetchKnowledgeHealth: vi.fn().mockResolvedValue({
-    totalDocuments: 0,
-    totalChunks: 0,
-    byFormat: {},
-    recentQueryCount: 0,
-    avgTopScore: null,
-    lowCoverageQueries: 0,
-  }),
   getAccessToken: vi.fn().mockReturnValue(null),
 }));
 
@@ -326,5 +315,21 @@ describe('AgentsPage', () => {
     await screen.findByText('Vector Memory');
     await user.click(screen.getByText('Vector Memory'));
     expect((await screen.findAllByText('Semantic Search')).length).toBeGreaterThan(0);
+  });
+
+  it('says why sections are missing when the policy cannot be loaded', async () => {
+    mockFetchSecurityPolicy.mockRejectedValue(new Error('Database not available'));
+    renderComponent();
+    expect(
+      await screen.findByText('Could not load the security policy: Database not available')
+    ).toBeInTheDocument();
+  });
+
+  it('says why the Web section is missing when the personality cannot be loaded', async () => {
+    mockFetchActivePersonality.mockRejectedValue(new Error('Database not available'));
+    renderComponent();
+    expect(
+      await screen.findByText('Could not load the active personality: Database not available')
+    ).toBeInTheDocument();
   });
 });

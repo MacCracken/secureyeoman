@@ -18,7 +18,7 @@ import type { ToolMiddleware } from './index.js';
 import {
   wrapToolHandler,
   jsonResponse,
-  textResponse,
+  errorResponse,
   registerDisabledStub,
   createHttpClient,
 } from './tool-utils.js';
@@ -65,7 +65,7 @@ export function registerPhotisnadiTools(
         'List tasks from Photisnadi task manager. Filter by project, status, or priority. ' +
         'Returns tasks with status, priority, due dates, tags, and dependencies.',
       inputSchema: {
-        project_id: z.string().uuid().optional().describe('Filter by project UUID'),
+        project_id: z.guid().optional().describe('Filter by project UUID'),
         status: z
           .enum(['todo', 'inProgress', 'inReview', 'blocked', 'done'])
           .optional()
@@ -76,7 +76,7 @@ export function registerPhotisnadiTools(
     },
     wrapToolHandler('photisnadi_list_tasks', middleware, async (args) => {
       const sb = getSupabaseConfig();
-      if (!sb) return textResponse(NO_SUPABASE_MSG);
+      if (!sb) return errorResponse(NO_SUPABASE_MSG);
 
       const client = createSupabaseClient(sb);
       const params = [`user_id=eq.${sb.userId}`, 'order=modified_at.desc'];
@@ -105,7 +105,7 @@ export function registerPhotisnadiTools(
       inputSchema: {
         title: z.string().min(1).max(500).describe('Task title'),
         description: z.string().max(5000).optional().describe('Task description'),
-        project_id: z.string().uuid().optional().describe('Project UUID to assign to'),
+        project_id: z.guid().optional().describe('Project UUID to assign to'),
         priority: z
           .enum(['low', 'medium', 'high'])
           .optional()
@@ -120,7 +120,7 @@ export function registerPhotisnadiTools(
     },
     wrapToolHandler('photisnadi_create_task', middleware, async (args) => {
       const sb = getSupabaseConfig();
-      if (!sb) return textResponse(NO_SUPABASE_MSG);
+      if (!sb) return errorResponse(NO_SUPABASE_MSG);
 
       const client = createSupabaseClient(sb);
       const task: Record<string, unknown> = {
@@ -152,7 +152,7 @@ export function registerPhotisnadiTools(
         'Update an existing Photisnadi task. Change status, priority, title, description, ' +
         'due date, or tags by task ID.',
       inputSchema: {
-        task_id: z.string().uuid().describe('Task UUID to update'),
+        task_id: z.guid().describe('Task UUID to update'),
         title: z.string().min(1).max(500).optional().describe('New title'),
         description: z.string().max(5000).optional().describe('New description'),
         status: z
@@ -166,7 +166,7 @@ export function registerPhotisnadiTools(
     },
     wrapToolHandler('photisnadi_update_task', middleware, async (args) => {
       const sb = getSupabaseConfig();
-      if (!sb) return textResponse(NO_SUPABASE_MSG);
+      if (!sb) return errorResponse(NO_SUPABASE_MSG);
 
       const client = createSupabaseClient(sb);
       const updates: Record<string, unknown> = { modified_at: new Date().toISOString() };
@@ -204,7 +204,7 @@ export function registerPhotisnadiTools(
     },
     wrapToolHandler('photisnadi_get_rituals', middleware, async (args) => {
       const sb = getSupabaseConfig();
-      if (!sb) return textResponse(NO_SUPABASE_MSG);
+      if (!sb) return errorResponse(NO_SUPABASE_MSG);
 
       const client = createSupabaseClient(sb);
       const params = [`user_id=eq.${sb.userId}`, 'order=created_at.asc'];
@@ -226,22 +226,28 @@ export function registerPhotisnadiTools(
     {
       description:
         'Get task analytics from Photisnadi: status distribution, priority breakdown, ' +
-        'overdue count, blocked tasks, and tasks completed this week.',
+        'overdue count, blocked tasks, and doneModifiedThisWeek: the done tasks last changed in the ' +
+        'past 7 days. Completion times are not recorded, so an old task edited since counts too.',
       inputSchema: {},
     },
     wrapToolHandler('photisnadi_analytics', middleware, async () => {
       const sb = getSupabaseConfig();
-      if (!sb) return textResponse(NO_SUPABASE_MSG);
+      if (!sb) return errorResponse(NO_SUPABASE_MSG);
 
       const client = createSupabaseClient(sb);
       const res = await client.get(
-        `/tasks?user_id=eq.${sb.userId}&select=status,priority,due_date`
+        `/tasks?user_id=eq.${sb.userId}&select=status,priority,due_date,modified_at`
       );
       if (!res.ok)
         throw new Error(
           `Photisnadi Supabase error (HTTP ${res.status}): ${JSON.stringify(res.body)}`
         );
-      const tasks = res.body as { status: string; priority: string; due_date: string | null }[];
+      const tasks = res.body as {
+        status: string;
+        priority: string;
+        due_date: string | null;
+        modified_at: string;
+      }[];
 
       const now = new Date();
       const weekAgo = new Date(now.getTime() - 7 * 86400000);
@@ -258,8 +264,8 @@ export function registerPhotisnadiTools(
         if (t.due_date && new Date(t.due_date) < now && t.status !== 'done') overdue++;
       }
 
-      const completedThisWeek = tasks.filter(
-        (t) => t.status === 'done' && t.due_date && new Date(t.due_date) >= weekAgo
+      const doneModifiedThisWeek = tasks.filter(
+        (t) => t.status === 'done' && new Date(t.modified_at) >= weekAgo
       ).length;
 
       const analytics = {
@@ -268,7 +274,7 @@ export function registerPhotisnadiTools(
         priorityBreakdown: priorityCounts,
         overdue,
         blocked,
-        completedThisWeek,
+        doneModifiedThisWeek,
       };
 
       return jsonResponse(analytics);

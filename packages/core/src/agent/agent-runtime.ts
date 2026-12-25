@@ -2,21 +2,37 @@
  * AgentRuntime — Streamlined SecureYeoman runtime for autonomous agents (Tier 2.5).
  *
  * Includes: soul, AI, delegation, auth (delegated), security (subset), A2A transport.
- * Excludes: brain/RAG, training, analytics, simulation, dashboard, marketplace, DLP, TEE.
+ * Excludes: brain/RAG, training, analytics, simulation, dashboard, marketplace, TEE.
  *
- * Designed for: <5s boot, 100–200 MB RAM, SQLite storage, headless operation.
+ * Headless, with a PostgreSQL database of its own.
  * Follows the same pattern as EdgeRuntime but adds personality-driven AI capabilities.
  */
 
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import { z } from 'zod';
 import { loadConfig, getSecret, type LoadConfigOptions } from '../config/loader.js';
 import { initializeLogger, type SecureLogger } from '../logging/logger.js';
 import { AuditChain, InMemoryAuditStorage } from '../logging/audit-chain.js';
 import { A2AManager } from '../a2a/manager.js';
 import { A2AStorage } from '../a2a/storage.js';
 import { RemoteDelegationTransport } from '../a2a/transport.js';
+import {
+  isLoopbackHost,
+  peerIdOf,
+  registerWithParent,
+  type ParentRegistration,
+} from '../a2a/parent-registration.js';
+import { TASKS_NOT_ACCEPTED } from '../a2a/types.js';
+import { closeServer } from '../edge/close-server.js';
 import { initPoolFromConfig, closePool } from '../storage/pg-pool.js';
 import { runMigrations } from '../storage/migrations/runner.js';
-import type { Config, AIRequest } from '@secureyeoman/shared';
+import type { Config, AIRequest, Personality } from '@secureyeoman/shared';
+import { secureCompare, sha256 } from '../utils/crypto.js';
+import { errorToString } from '../utils/errors.js';
 import { VERSION } from '../version.js';
 import { ParentAuthDelegate, type ValidatedIdentity } from './parent-auth-delegate.js';
 import { KnowledgeDelegate } from './knowledge-delegate.js';
@@ -37,13 +53,17 @@ export interface AgentRuntimeOptions {
   config?: LoadConfigOptions;
   /** Parent SY instance URL for auth delegation / knowledge queries */
   parentUrl?: string;
-  /** Registration token for authenticating with parent */
+  /** The agent's own API key or session token at the parent */
   registrationToken?: string;
+  /** Token that callers of this agent present (default: SECUREYEOMAN_AGENT_API_TOKEN) */
+  apiToken?: string;
+  /** Address at which the parent reaches this agent (default: SECUREYEOMAN_AGENT_URL) */
+  publicUrl?: string;
   /** Port override */
   port?: number;
   /** Host override */
   host?: string;
-  /** Personality name to load at boot (default: auto-detect first) */
+  /** Personality name to load at boot (default: the active one) */
   personality?: string;
 }
 
@@ -61,6 +81,44 @@ export interface AgentCapabilities {
   tags: string[];
 }
 
+const DEFAULT_PORT = 8099;
+const MAX_BODY_BYTES = 1_048_576;
+
+const KnowledgeQuerySchema = z.object({
+  query: z.string().min(1),
+  personalityId: z.string().optional(),
+  limit: z.number().int().positive().max(100).optional(),
+  types: z.array(z.string()).optional(),
+});
+
+/** What a user of the parent needs there to use a route here: the same as for its counterpart. */
+const ROUTE_PERMISSIONS: Record<string, [resource: string, action: string]> = {
+  'POST /api/v1/agent/chat': ['chat', 'execute'],
+  'POST /api/v1/agent/knowledge': ['brain', 'read'],
+  'GET /api/v1/agent/models': ['model', 'read'],
+  'GET /api/v1/agent/personality': ['soul', 'read'],
+  'POST /api/v1/a2a/receive': ['agents', 'write'],
+  'GET /api/v1/a2a/capabilities': ['agents', 'read'],
+};
+
+/** An answer other than 200, thrown to end the handling of a request. */
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+/** Whether `permission`, such as `chat:read,execute` or `*:*`, covers the action. */
+function covers(permission: string, resource: string, action: string): boolean {
+  const [res, actions = ''] = permission.split(':');
+  return (
+    (res === '*' || res === resource) && actions.split(',').some((a) => a === '*' || a === action)
+  );
+}
+
 // ── AgentRuntime ─────────────────────────────────────────────────────
 
 export class AgentRuntime {
@@ -68,7 +126,7 @@ export class AgentRuntime {
   private logger: SecureLogger | null = null;
   private auditChain: AuditChain | null = null;
   private a2aManager: A2AManager | null = null;
-  private server: import('node:http').Server | null = null;
+  private server: Server | null = null;
   private readonly options: AgentRuntimeOptions;
   private startedAt: number | null = null;
   private shutdownRequested = false;
@@ -85,7 +143,8 @@ export class AgentRuntime {
   private knowledgeDelegate: KnowledgeDelegate | null = null;
   private auditForwarder: AuditForwarder | null = null;
 
-  private activePersonality: string | null = null;
+  private personality: Personality | null = null;
+  private apiToken: string | undefined;
 
   constructor(options: AgentRuntimeOptions = {}) {
     this.options = options;
@@ -100,8 +159,23 @@ export class AgentRuntime {
     this.config = loadConfig(this.options.config);
 
     // Apply overrides
-    if (this.options.port) this.config.gateway.port = this.options.port;
+    if (this.options.port !== undefined) this.config.gateway.port = this.options.port;
     if (this.options.host) this.config.gateway.host = this.options.host;
+
+    const parentUrl = this.options.parentUrl ?? process.env.SECUREYEOMAN_PARENT_URL;
+    const regToken =
+      (this.options.registrationToken ?? process.env.SECUREYEOMAN_AGENT_TOKEN) || undefined;
+    this.apiToken =
+      (this.options.apiToken ?? process.env.SECUREYEOMAN_AGENT_API_TOKEN) || undefined;
+
+    // Whoever reaches the port could spend the owner's model credit.
+    if (!this.apiToken && !parentUrl && !isLoopbackHost(this.config.gateway.host)) {
+      throw new Error(
+        `refusing to answer everyone who reaches ${this.config.gateway.host}: ` +
+          'set SECUREYEOMAN_AGENT_API_TOKEN, which callers then send as a bearer token, ' +
+          'or SECUREYEOMAN_PARENT_URL, whose users may then call, or listen on 127.0.0.1'
+      );
+    }
 
     // Step 2: Logger
     this.logger = initializeLogger(
@@ -114,13 +188,10 @@ export class AgentRuntime {
     );
     this.logger.info({ version: VERSION }, 'SecureYeoman Agent starting');
 
-    // Step 3: Database (optional — agents can run SQLite-only or with PG)
-    const dbConfig = this.config.core?.database;
-    if (dbConfig?.host && dbConfig?.database) {
-      initPoolFromConfig(dbConfig);
-      await runMigrations();
-      this.logger.debug('Database initialized');
-    }
+    // Step 3: Database
+    initPoolFromConfig(this.config.core.database);
+    await runMigrations();
+    this.logger.debug('Database initialized');
 
     // Step 4: Audit chain (in-memory — lightweight for agent mode)
     const auditStorage = new InMemoryAuditStorage();
@@ -134,11 +205,12 @@ export class AgentRuntime {
     this.auditChain = new AuditChain({ storage: auditStorage, signingKey });
     await this.auditChain.initialize();
 
-    // Step 5: Security module (early phase — keyring, secrets)
+    // Step 5: Security module (keyring, secrets, RBAC, rate limiter)
     this.securityMod = new SecurityModule();
     await this.securityMod.init({ config: this.config, logger: this.logger });
     await this.securityMod.initEarly();
-    this.logger.debug('Security module (early) initialized');
+    await this.securityMod.initCore();
+    this.logger.debug('Security module initialized');
 
     // Step 6: Auth module (delegated to parent when parentUrl is set)
     const rbac = this.securityMod.getRBAC();
@@ -171,14 +243,9 @@ export class AgentRuntime {
     });
     await this.soulMod.init({ config: this.config, logger: this.logger });
     // Skip initEarly (OPA intent — not needed for agents)
-    // initCore needs auditChain and brainManager. Agents skip brain,
-    // so we pass null where safe.
-    await this.soulMod.initCore({
-      auditChain: this.auditChain,
-      brainManager: null as any, // Brain not available in agent mode
-    });
-    this.activePersonality = this.options.personality ?? null;
-    this.logger.debug({ personality: this.activePersonality }, 'Soul module initialized');
+    await this.soulMod.initCore({ auditChain: this.auditChain, brainManager: null });
+    this.personality = await this.findPersonality(this.options.personality);
+    this.logger.debug({ personality: this.personality?.name }, 'Soul module initialized');
 
     // Step 9: A2A transport (agent as A2A peer)
     if (this.config.a2a?.enabled) {
@@ -206,9 +273,6 @@ export class AgentRuntime {
     }
 
     // Step 10: Parent delegation subsystems (auth, knowledge, audit)
-    const parentUrl = this.options.parentUrl ?? process.env.SECUREYEOMAN_PARENT_URL;
-    const regToken = this.options.registrationToken ?? process.env.SECUREYEOMAN_AGENT_TOKEN;
-
     if (parentUrl) {
       this.parentAuthDelegate = new ParentAuthDelegate(
         { parentUrl, registrationToken: regToken },
@@ -240,246 +304,184 @@ export class AgentRuntime {
     );
   }
 
+  /** The personality of that name, or the active one. */
+  private async findPersonality(name: string | undefined): Promise<Personality | null> {
+    const soulManager = this.soulMod?.getSoulManager();
+    if (!soulManager) return null;
+    if (!name) return soulManager.getActivePersonality();
+
+    const { personalities } = await soulManager.listPersonalities({ limit: 200 });
+    const match = personalities.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    if (!match) {
+      const names = personalities.map((p) => p.name).join(', ');
+      throw new Error(`there is no personality "${name}", only: ${names}`);
+    }
+    return match;
+  }
+
   // ── HTTP Server ────────────────────────────────────────────────────
 
   private async startServer(): Promise<void> {
-    const { createServer } = await import('node:http');
-    const host = this.config!.gateway.host;
-    const port = this.config!.gateway.port;
+    const { host, port } = this.config!.gateway;
 
-    // eslint-disable-next-line @typescript-eslint/no-misused-promises
-    this.server = createServer(async (req, res) => {
-      const url = req.url ?? '/';
-      const method = req.method ?? 'GET';
-
-      // Health
-      if (url === '/health' && method === 'GET') {
-        this.sendJson(res, 200, {
-          status: 'ok',
-          mode: 'agent',
-          version: VERSION,
-          uptime: this.startedAt ? Date.now() - this.startedAt : 0,
-          personality: this.activePersonality,
-          capabilities: this.getCapabilities(),
+    const server = createServer((req, res) => {
+      this.handle(req)
+        .then((body) => {
+          this.sendJson(res, 200, body);
+        })
+        .catch((err: unknown) => {
+          const status = err instanceof HttpError ? err.status : 500;
+          if (status >= 500) this.logger?.error({ err, url: req.url }, 'Agent request failed');
+          this.sendJson(res, status, { error: errorToString(err) });
         });
-        return;
-      }
+    });
+    this.server = server;
 
-      // Chat (core agent endpoint) — requires auth when parent delegation is active
-      if (url === '/api/v1/agent/chat' && method === 'POST') {
-        if (this.parentAuthDelegate) {
-          const identity = await this.authenticateRequest(req);
-          if (!identity) {
-            this.sendJson(res, 401, { error: 'Unauthorized' });
-            return;
-          }
-        }
-        return this.handleChat(req, res);
-      }
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, resolve);
+    });
+    // Port 0 asks for any free one.
+    this.config!.gateway.port = (server.address() as AddressInfo).port;
+  }
 
-      // Knowledge query (forwarded to parent brain)
-      if (url === '/api/v1/agent/knowledge' && method === 'POST') {
-        if (this.parentAuthDelegate) {
-          const identity = await this.authenticateRequest(req);
-          if (!identity) {
-            this.sendJson(res, 401, { error: 'Unauthorized' });
-            return;
-          }
-        }
-        return this.handleKnowledgeQuery(req, res);
-      }
+  /** Answers a request, or throws an HttpError. */
+  private async handle(req: IncomingMessage): Promise<unknown> {
+    const route = `${req.method} ${req.url}`;
 
-      // Models list
-      if (url === '/api/v1/agent/models' && method === 'GET') {
-        this.sendJson(res, 200, {
+    if (route === 'GET /health') {
+      return {
+        status: 'ok',
+        mode: 'agent',
+        version: VERSION,
+        uptime: this.startedAt ? Date.now() - this.startedAt : 0,
+        personality: this.personality?.name ?? null,
+        capabilities: this.getCapabilities(),
+      };
+    }
+
+    // The parent asks this when the agent registers
+    if (route === 'GET /.well-known/a2a-agent') {
+      return {
+        id: this.getPeerId(),
+        name: os.hostname(),
+        publicKey: '',
+        capabilities: [{ name: 'chat', description: 'Conversational AI', version: '1.0' }],
+      };
+    }
+
+    const permission = ROUTE_PERMISSIONS[route];
+    if (!permission) throw new HttpError(404, 'Not found');
+
+    if (route === 'POST /api/v1/a2a/receive') {
+      const { type } = await this.readBody(req);
+      // The parent has no token for its heartbeats, and learns no more from them than from /health.
+      if (type === 'a2a:heartbeat') return { ok: true, received: type };
+      await this.authorize(req, ...permission);
+      this.logger?.debug({ type }, 'A2A message received');
+      if (type === 'a2a:delegate') throw new HttpError(501, TASKS_NOT_ACCEPTED);
+      return { ok: true, received: type };
+    }
+
+    await this.authorize(req, ...permission);
+    switch (route) {
+      case 'POST /api/v1/agent/chat':
+        return this.chat(await this.readBody(req));
+      case 'POST /api/v1/agent/knowledge':
+        return this.queryKnowledge(await this.readBody(req));
+      case 'GET /api/v1/agent/models':
+        return {
           defaultModel: this.config?.model?.provider ?? 'unknown',
           defaultModelName: this.config?.model?.model ?? 'unknown',
-        });
-        return;
-      }
-
-      // A2A receive
-      if (url === '/api/v1/a2a/receive' && method === 'POST') {
-        if (this.parentAuthDelegate) {
-          const identity = await this.authenticateRequest(req);
-          if (!identity) {
-            this.sendJson(res, 401, { error: 'Unauthorized' });
-            return;
-          }
-        }
-        return this.handleA2AReceive(req, res);
-      }
-
-      // A2A capabilities
-      if (url === '/api/v1/a2a/capabilities' && method === 'GET') {
-        this.sendJson(res, 200, { capabilities: this.getCapabilities() });
-        return;
-      }
-
-      // Personality info
-      if (url === '/api/v1/agent/personality' && method === 'GET') {
-        this.sendJson(res, 200, {
-          personality: this.activePersonality,
+        };
+      case 'GET /api/v1/agent/personality':
+        return {
+          personality: this.personality?.name ?? null,
           soulManager: this.soulMod?.getSoulManager() != null,
           spiritManager: this.soulMod?.getSpiritManager() != null,
-        });
-        return;
-      }
-
-      // 404
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Not found' }));
-    });
-
-    return new Promise<void>((resolve, reject) => {
-      this.server!.listen(port, host, () => {
-        resolve();
-      });
-      this.server!.once('error', reject);
-    });
+        };
+      default:
+        return { capabilities: this.getCapabilities() };
+    }
   }
 
   // ── Chat Handler ───────────────────────────────────────────────────
 
-  private async handleChat(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse
-  ): Promise<void> {
-    try {
-      const body = await this.readBody(req);
-      const { message, conversationId } = body as {
-        message?: string;
-        conversationId?: string;
-      };
+  private async chat(body: Record<string, unknown>): Promise<unknown> {
+    const { message, conversationId } = body;
+    if (!message || typeof message !== 'string') throw new HttpError(400, 'message is required');
 
-      if (!message || typeof message !== 'string') {
-        this.sendJson(res, 400, { error: 'message is required' });
-        return;
-      }
+    const aiClient = this.aiMod?.getAIClient();
+    if (!aiClient) throw new HttpError(503, 'AI client not available');
 
-      const aiClient = this.aiMod?.getAIClient();
-      if (!aiClient) {
-        this.sendJson(res, 503, { error: 'AI client not available' });
-        return;
-      }
+    const systemPrompt = await this.soulMod
+      ?.getSoulManager()
+      ?.composeSoulPrompt(message, this.personality?.id);
 
-      // Build system prompt from active personality if available
-      let systemPrompt = 'You are a helpful assistant.';
-      const soulManager = this.soulMod?.getSoulManager();
-      if (soulManager) {
-        try {
-          const { personalities } = await soulManager.listPersonalities({ limit: 100 });
-          const match = personalities.find(
-            (p: { name: string }) => p.name.toLowerCase() === this.activePersonality?.toLowerCase()
-          );
-          // Personality objects store traits, not a single systemPrompt — use name as context
-          if (match) {
-            systemPrompt = `You are ${match.name}. Be helpful and stay in character.`;
-          }
-        } catch {
-          // Use default
-        }
-      }
+    const chatRequest: AIRequest = {
+      messages: [
+        { role: 'system', content: systemPrompt || 'You are a helpful assistant.' },
+        { role: 'user', content: message },
+      ],
+      stream: false,
+    };
+    const response = await aiClient.chat(chatRequest);
 
-      const chatRequest: AIRequest = {
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: message },
-        ],
-        stream: false,
-      };
-      const response = await aiClient.chat(chatRequest);
-
-      this.sendJson(res, 200, {
-        response: response.content,
-        conversationId: conversationId ?? crypto.randomUUID(),
-        model: response.model,
-        usage: response.usage,
-      });
-      return;
-    } catch (err) {
-      this.logger?.error({ err }, 'Chat handler error');
-      this.sendJson(res, 500, {
-        error: err instanceof Error ? err.message : 'Internal error',
-      });
-      return;
-    }
-  }
-
-  // ── A2A Handler ────────────────────────────────────────────────────
-
-  private async handleA2AReceive(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse
-  ): Promise<void> {
-    try {
-      const body = await this.readBody(req);
-
-      if (!this.a2aManager) {
-        this.sendJson(res, 503, { error: 'A2A not initialized' });
-        return;
-      }
-
-      this.logger?.debug(
-        { type: (body as any).type, from: (body as any).fromPeerId },
-        'A2A message received'
-      );
-      this.sendJson(res, 200, { ok: true, received: (body as any).type });
-      return;
-    } catch (err) {
-      this.logger?.error({ err }, 'A2A receive error');
-      this.sendJson(res, 400, {
-        error: err instanceof Error ? err.message : 'Bad request',
-      });
-      return;
-    }
+    return {
+      response: response.content,
+      conversationId: conversationId ?? crypto.randomUUID(),
+      model: response.model,
+      usage: response.usage,
+    };
   }
 
   // ── Knowledge Handler ──────────────────────────────────────────────
 
-  private async handleKnowledgeQuery(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse
-  ): Promise<void> {
+  private async queryKnowledge(body: Record<string, unknown>): Promise<unknown> {
     if (!this.knowledgeDelegate) {
-      this.sendJson(res, 503, { error: 'Knowledge delegation not configured (no parent URL)' });
-      return;
+      throw new HttpError(503, 'Knowledge delegation not configured (no parent URL)');
     }
+    const options = KnowledgeQuerySchema.safeParse(body);
+    if (!options.success) throw new HttpError(400, z.prettifyError(options.error));
 
     try {
-      const body = await this.readBody(req);
-      const { query, personalityId, limit, types } = body as {
-        query?: string;
-        personalityId?: string;
-        limit?: number;
-        types?: string[];
-      };
-
-      if (!query || typeof query !== 'string') {
-        this.sendJson(res, 400, { error: 'query is required' });
-        return;
-      }
-
-      const result = await this.knowledgeDelegate.query({ query, personalityId, limit, types });
-      this.sendJson(res, 200, result);
+      return await this.knowledgeDelegate.query(options.data);
     } catch (err) {
-      this.logger?.error({ err }, 'Knowledge query handler error');
-      this.sendJson(res, 500, { error: err instanceof Error ? err.message : 'Internal error' });
+      throw new HttpError(502, errorToString(err));
     }
   }
 
   // ── Auth Helper ───────────────────────────────────────────────────
 
-  private async authenticateRequest(
-    req: import('node:http').IncomingMessage
-  ): Promise<ValidatedIdentity | null> {
-    if (!this.parentAuthDelegate) return null;
+  /**
+   * Lets the caller pass with the agent's own token, or as a user of the parent who may do the
+   * same there. Without a token and a parent the agent listens on loopback only (see initialize)
+   * and lets every program of this machine pass, but not the pages in its browsers.
+   */
+  private async authorize(req: IncomingMessage, resource: string, action: string): Promise<void> {
+    if (!this.apiToken && !this.parentAuthDelegate) {
+      if (req.headers.origin) throw new HttpError(403, 'Web pages may not call this agent');
+      return;
+    }
 
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) return null;
+    const { authorization } = req.headers;
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7) : '';
+    if (!token) throw new HttpError(401, 'Unauthorized');
+    // Hashed, as the comparison takes the same time only for the same length
+    if (this.apiToken && secureCompare(sha256(token), sha256(this.apiToken))) return;
 
-    const token = authHeader.slice(7);
-    return this.parentAuthDelegate.validateToken(token);
+    const identity = await this.parentAuthDelegate?.validateToken(token).catch((err: unknown) => {
+      throw new HttpError(503, `The token could not be checked: ${errorToString(err)}`);
+    });
+    if (!identity) throw new HttpError(401, 'Unauthorized');
+    if (!this.mayDo(identity, resource, action)) throw new HttpError(403, 'Forbidden');
+  }
+
+  private mayDo(identity: ValidatedIdentity, resource: string, action: string): boolean {
+    const rbac = this.securityMod?.getRBAC();
+    if (!rbac?.checkPermission(identity.role, { resource, action }).granted) return false;
+    const { permissions } = identity;
+    return permissions.length === 0 || permissions.some((p) => covers(p, resource, action));
   }
 
   // ── Audit Recording ──────────────────────────────────────────────
@@ -510,46 +512,27 @@ export class AgentRuntime {
 
   // ── Registration ───────────────────────────────────────────────────
 
-  async registerWithParent(parentUrl: string, token?: string): Promise<{ peerId: string }> {
-    const capabilities = this.getCapabilities();
-    const port = this.config?.gateway.port ?? 8099;
-    const host = this.config?.gateway.host ?? '0.0.0.0';
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    const response = await fetch(`${parentUrl}/api/v1/a2a/peers/local`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        url: `http://${host}:${port}`,
-        name: capabilities.hostname,
-        capabilities,
-        mode: 'agent',
-      }),
-      signal: AbortSignal.timeout(10_000),
+  /**
+   * Registers the agent that listens on this port with a parent. That can be another process:
+   * this runtime need not be initialized.
+   */
+  async registerWithParent(parentUrl: string, token?: string): Promise<ParentRegistration> {
+    const registration = await registerWithParent({
+      parentUrl,
+      token,
+      publicUrl: this.getPublicUrl(),
+      publicUrlEnv: 'SECUREYEOMAN_AGENT_URL',
+      host: this.config?.gateway.host ?? this.options.host ?? '0.0.0.0',
+      port: this.getPort(),
+      peerId: this.getPeerId(),
     });
-
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Registration failed (${response.status}): ${text}`);
-    }
-
-    const data = (await response.json()) as { peer?: { id: string } };
-    const peerId = data.peer?.id ?? 'unknown';
-
-    this.logger?.info({ parentUrl, peerId }, 'Registered with parent instance');
-    return { peerId };
+    this.logger?.info({ parentUrl, ...registration }, 'Registered with parent instance');
+    return registration;
   }
 
   // ── Capabilities ───────────────────────────────────────────────────
 
   getCapabilities(): AgentCapabilities {
-    const os = require('node:os') as typeof import('node:os');
     return {
       nodeId: this.getNodeId(),
       hostname: os.hostname(),
@@ -559,7 +542,7 @@ export class AgentRuntime {
       cpuCores: os.cpus().length,
       hasGpu: this.detectGpu(),
       mode: 'agent',
-      personality: this.activePersonality,
+      personality: this.personality?.name ?? null,
       aiProvider: this.config?.model?.provider ?? null,
       tags: this.getCapabilityTags(),
     };
@@ -603,6 +586,9 @@ export class AgentRuntime {
 
     this.logger?.info('SecureYeoman Agent shutting down');
 
+    // First, as requests under way need all of the rest
+    if (this.server) await closeServer(this.server);
+
     // Stop audit forwarder (flush remaining events)
     if (this.auditForwarder) {
       await this.auditForwarder.stop();
@@ -629,15 +615,6 @@ export class AgentRuntime {
       await this.securityMod.cleanup();
     }
 
-    // Close HTTP server
-    if (this.server) {
-      await new Promise<void>((resolve) => {
-        this.server!.close(() => {
-          resolve();
-        });
-      });
-    }
-
     // Close database pool
     try {
       await closePool();
@@ -650,31 +627,49 @@ export class AgentRuntime {
 
   // ── Private Helpers ────────────────────────────────────────────────
 
-  private sendJson(res: import('node:http').ServerResponse, status: number, body: unknown): void {
-    res.writeHead(status, { 'Content-Type': 'application/json' });
+  private sendJson(res: ServerResponse, status: number, body: unknown): void {
+    res.writeHead(status, {
+      'Content-Type': 'application/json',
+      // A connection kept open would hold up the shutdown.
+      ...(this.shutdownRequested && { Connection: 'close' }),
+    });
     res.end(JSON.stringify(body));
   }
 
-  private async readBody(
-    req: import('node:http').IncomingMessage,
-    maxBytes = 1_048_576
-  ): Promise<unknown> {
+  private async readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     const chunks: Buffer[] = [];
-    let totalSize = 0;
-    for await (const chunk of req) {
-      totalSize += (chunk as Buffer).length;
-      if (totalSize > maxBytes) {
-        req.destroy();
-        throw new Error('Request body too large');
-      }
-      chunks.push(chunk as Buffer);
+    let size = 0;
+    // Read to the end in any case: whoever still sends does not see an answer.
+    for await (const chunk of req as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size <= MAX_BODY_BYTES) chunks.push(chunk);
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+    if (size > MAX_BODY_BYTES) throw new HttpError(413, 'Request body too large');
+    let body: unknown;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+    } catch {
+      throw new HttpError(400, 'The body is not JSON');
+    }
+    if (typeof body !== 'object' || body === null) {
+      throw new HttpError(400, 'The body is not a JSON object');
+    }
+    return body as Record<string, unknown>;
+  }
+
+  private getPort(): number {
+    return this.config?.gateway.port ?? this.options.port ?? DEFAULT_PORT;
+  }
+
+  private getPublicUrl(): string | undefined {
+    return (this.options.publicUrl ?? process.env.SECUREYEOMAN_AGENT_URL) || undefined;
+  }
+
+  private getPeerId(): string {
+    return peerIdOf(this.getPublicUrl(), this.getNodeId(), this.getPort());
   }
 
   private getNodeId(): string {
-    const os = require('node:os') as typeof import('node:os');
-    const crypto = require('node:crypto') as typeof import('node:crypto');
     const interfaces = os.networkInterfaces();
     let mac = '';
     for (const ifaces of Object.values(interfaces)) {
@@ -686,11 +681,10 @@ export class AgentRuntime {
       }
       if (mac) break;
     }
-    return crypto.createHash('sha256').update(`${os.hostname()}:${mac}`).digest('hex').slice(0, 16);
+    return createHash('sha256').update(`${os.hostname()}:${mac}`).digest('hex').slice(0, 16);
   }
 
   private detectGpu(): boolean {
-    const { existsSync } = require('node:fs') as typeof import('node:fs');
     if (existsSync('/dev/nvidia0')) return true;
     if (existsSync('/dev/dri/renderD128')) return true;
     return false;
@@ -698,7 +692,6 @@ export class AgentRuntime {
 
   private getCapabilityTags(): string[] {
     const tags: string[] = ['agent'];
-    const os = require('node:os') as typeof import('node:os');
 
     if (os.arch() === 'arm64') tags.push('arm64');
     if (os.arch() === 'x64') tags.push('x64');
@@ -719,6 +712,12 @@ export class AgentRuntime {
 
 export async function createAgentRuntime(options?: AgentRuntimeOptions): Promise<AgentRuntime> {
   const runtime = new AgentRuntime(options);
-  await runtime.initialize();
+  try {
+    await runtime.initialize();
+  } catch (err) {
+    // What had started already, such as the heartbeat, would keep the process alive.
+    await runtime.shutdown();
+    throw err;
+  }
   return runtime;
 }

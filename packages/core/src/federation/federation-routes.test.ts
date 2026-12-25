@@ -6,6 +6,9 @@ import Fastify from 'fastify';
 import { registerFederationRoutes } from './federation-routes.js';
 import type { FastifyInstance } from 'fastify';
 
+/** A peer that may search the knowledge base and read the marketplace. */
+const peer = { id: 'p1', features: { knowledge: true, marketplace: true, personalities: false } };
+
 // Mock federation manager
 const mockFederationManager = {
   listPeers: vi.fn(),
@@ -347,7 +350,7 @@ describe('Federation Routes', () => {
     });
 
     it('should return knowledge search results for valid peer secret', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockBrainManager.semanticSearch.mockResolvedValueOnce([{ id: 'k1', content: 'result' }]);
 
       const res = await app.inject({
@@ -359,6 +362,11 @@ describe('Federation Routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.entries).toHaveLength(1);
+      // Not the memories of the personalities here
+      expect(mockBrainManager.semanticSearch).toHaveBeenCalledWith('hello', {
+        limit: 5,
+        type: 'knowledge',
+      });
     });
 
     it('should return 503 when brain manager is not available', async () => {
@@ -372,7 +380,7 @@ describe('Federation Routes', () => {
         federationStorage: mockFederationStorage as any,
       });
 
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
 
       const res = await appNoBrain.inject({
         method: 'GET',
@@ -383,11 +391,33 @@ describe('Federation Routes', () => {
       expect(res.statusCode).toBe(503);
       await appNoBrain.close();
     });
+
+    it('tells the peer that there is no vector memory to search', async () => {
+      const appNoVector = Fastify({ logger: false });
+      registerFederationRoutes(appNoVector, {
+        federationManager: mockFederationManager as any,
+        federationStorage: mockFederationStorage as any,
+        brainManager: {
+          vectorEnabled: false,
+          semanticSearch: () => Promise.reject(new Error('Vector memory is not enabled')),
+        },
+      });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
+
+      const res = await appNoVector.inject({
+        url: '/api/v1/federation/knowledge/search?q=test',
+        headers: { Authorization: 'Bearer valid-secret' },
+      });
+
+      expect(res.statusCode).toBe(503);
+      expect(res.json().message).toContain('no vector memory');
+      await appNoVector.close();
+    });
   });
 
   describe('GET /api/v1/federation/marketplace', () => {
     it('should return marketplace listing for valid peer secret', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.search.mockResolvedValueOnce([{ id: 's1', name: 'Skill' }]);
 
       const res = await app.inject({
@@ -411,7 +441,7 @@ describe('Federation Routes', () => {
 
   describe('GET /api/v1/federation/marketplace/:skillId', () => {
     it('should return skill detail for valid peer secret', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.getSkill.mockResolvedValueOnce({ id: 'skill-1', name: 'TestSkill' });
 
       const res = await app.inject({
@@ -425,7 +455,7 @@ describe('Federation Routes', () => {
     });
 
     it('should return 404 for unknown skill', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.getSkill.mockResolvedValueOnce(null);
 
       const res = await app.inject({
@@ -436,6 +466,40 @@ describe('Federation Routes', () => {
 
       expect(res.statusCode).toBe(404);
       expect(JSON.parse(res.body).message).toContain('Skill not found');
+    });
+  });
+
+  describe('the feature switches of a peer', () => {
+    const paths = {
+      knowledge: ['knowledge/search?q=hello'],
+      marketplace: ['marketplace', 'marketplace/skill-1'],
+    };
+
+    it.each([
+      ['knowledge', paths.knowledge, paths.marketplace],
+      ['marketplace', paths.marketplace, paths.knowledge],
+    ])('close what belongs to %s, and nothing else', async (feature, closed, open) => {
+      mockFederationManager.validateIncomingSecret.mockResolvedValue({
+        ...peer,
+        features: { ...peer.features, [feature]: false },
+      });
+      mockBrainManager.semanticSearch.mockResolvedValue([]);
+      mockMarketplaceManager.search.mockResolvedValue([]);
+      mockMarketplaceManager.getSkill.mockResolvedValue({ id: 'skill-1' });
+      const status = async (path: string) =>
+        (
+          await app.inject({
+            url: `/api/v1/federation/${path}`,
+            headers: { Authorization: 'Bearer valid-secret' },
+          })
+        ).statusCode;
+
+      try {
+        for (const path of closed) expect(await status(path)).toBe(403);
+        for (const path of open) expect(await status(path)).toBe(200);
+      } finally {
+        mockFederationManager.validateIncomingSecret.mockReset();
+      }
     });
   });
 
@@ -640,7 +704,7 @@ describe('Federation Routes', () => {
 
   describe('GET /api/v1/federation/knowledge/search — error catch (Phase 105)', () => {
     it('returns 500 when semanticSearch throws Error', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockBrainManager.semanticSearch.mockRejectedValueOnce(new Error('index corrupt'));
       const res = await app.inject({
         method: 'GET',
@@ -652,7 +716,7 @@ describe('Federation Routes', () => {
     });
 
     it('returns 500 with fallback when semanticSearch throws non-Error', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockBrainManager.semanticSearch.mockRejectedValueOnce(undefined);
       const res = await app.inject({
         method: 'GET',
@@ -667,7 +731,7 @@ describe('Federation Routes', () => {
   describe('GET /api/v1/federation/marketplace — 503 + error catch (Phase 105)', () => {
     it('returns 503 when marketplaceManager not available', async () => {
       const a = buildAppWithoutOptionalManagers();
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       const res = await a.inject({
         method: 'GET',
         url: '/api/v1/federation/marketplace',
@@ -678,7 +742,7 @@ describe('Federation Routes', () => {
     });
 
     it('returns 500 when marketplace search throws Error', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.search.mockRejectedValueOnce(new Error('search down'));
       const res = await app.inject({
         method: 'GET',
@@ -690,7 +754,7 @@ describe('Federation Routes', () => {
     });
 
     it('returns 500 with fallback when marketplace search throws non-Error', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.search.mockRejectedValueOnce(false);
       const res = await app.inject({
         method: 'GET',
@@ -705,7 +769,7 @@ describe('Federation Routes', () => {
   describe('GET /api/v1/federation/marketplace/:skillId — 503 + error catch (Phase 105)', () => {
     it('returns 503 when marketplaceManager not available', async () => {
       const a = buildAppWithoutOptionalManagers();
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       const res = await a.inject({
         method: 'GET',
         url: '/api/v1/federation/marketplace/s1',
@@ -716,7 +780,7 @@ describe('Federation Routes', () => {
     });
 
     it('returns 500 when getSkill throws Error', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.getSkill.mockRejectedValueOnce(new Error('storage fail'));
       const res = await app.inject({
         method: 'GET',
@@ -728,7 +792,7 @@ describe('Federation Routes', () => {
     });
 
     it('returns 500 with fallback when getSkill throws non-Error', async () => {
-      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce({ id: 'p1' });
+      mockFederationManager.validateIncomingSecret.mockResolvedValueOnce(peer);
       mockMarketplaceManager.getSkill.mockRejectedValueOnce(null);
       const res = await app.inject({
         method: 'GET',

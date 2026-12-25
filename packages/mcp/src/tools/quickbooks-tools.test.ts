@@ -118,9 +118,10 @@ describe('quickbooks-tools', () => {
     vi.unstubAllGlobals();
   });
 
-  it('registers tools without throwing when feature is disabled', () => {
-    const config = makeConfig({ exposeQuickBooksTools: false });
-    expect(() => registerQuickBooksTools(server, config, noopMiddleware())).not.toThrow();
+  it('registers only the health check when the feature is disabled', () => {
+    const spy = vi.spyOn(server, 'registerTool');
+    registerQuickBooksTools(server, makeConfig({ exposeQuickBooksTools: false }), noopMiddleware());
+    expect(spy.mock.calls.map(([name]) => name)).toEqual(['qbo_health']);
   });
 
   it('registers tools without throwing when feature is enabled', () => {
@@ -367,23 +368,6 @@ describe('quickbooks-tools', () => {
       const result = await handler({});
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('non-JSON');
-    });
-  });
-
-  describe('disabled stubs', () => {
-    it('disabled entity stubs return error when invoked', async () => {
-      registerQuickBooksTools(
-        server,
-        makeConfig({ exposeQuickBooksTools: false }),
-        noopMiddleware()
-      );
-      // When disabled, the shared disabled handler is registered for all entity tools
-      // It returns a generic error response
-      const handler = globalToolRegistry.get('qbo_account_disabled')!;
-      if (handler) {
-        const result = await handler({});
-        expect(result.isError).toBe(true);
-      }
     });
   });
 });

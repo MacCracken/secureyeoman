@@ -2,7 +2,11 @@
  * FederationManager — manages peer instances, health checks, federated knowledge/marketplace, and personality bundles.
  */
 
+import { z } from 'zod';
+import { PersonalityCreateSchema, type PersonalityCreate } from '@secureyeoman/shared';
+import type { BrainManager } from '../brain/manager.js';
 import { uuidv7 } from '../utils/crypto.js';
+import { errorToString } from '../utils/errors.js';
 import {
   encryptSecret,
   decryptSecret,
@@ -33,16 +37,22 @@ function assertSafeUrl(rawUrl: string): URL {
   return parsed;
 }
 
+const KNOWLEDGE_PAGE = 500;
+const MAX_BUNDLED_KNOWLEDGE = 500;
+
+const BundledKnowledgeSchema = z.object({
+  topic: z.string().min(1),
+  content: z.string().min(1),
+  source: z.string(),
+  confidence: z.number().min(0).max(1),
+});
+type BundledKnowledge = z.infer<typeof BundledKnowledgeSchema>;
+
 export interface FederationManagerOptions {
   storage: FederationStorage;
   masterSecret: string;
   logger: SecureLogger;
-  brainManager?: {
-    semanticSearch(
-      query: string,
-      opts?: { limit?: number; personalityId?: string }
-    ): Promise<unknown[]>;
-  };
+  brainManager?: Pick<BrainManager, 'queryKnowledge' | 'learn'>;
   marketplaceManager?: {
     search(query?: string, opts?: { origin?: string; limit?: number }): Promise<unknown[]>;
     getSkill(id: string): Promise<unknown | null>;
@@ -53,6 +63,48 @@ export interface FederationManagerOptions {
     getPersonality(id: string): Promise<unknown>;
     createPersonality(data: unknown): Promise<unknown>;
   };
+}
+
+/**
+ * A personality of another installation as it may be created here: with its character, but
+ * with no more rights than a new one has. Which tools, servers and data it gets, and which
+ * checks it is spared, is for the administrator of this installation to say.
+ */
+function withoutRights(personality: { body?: Record<string, any> }): PersonalityCreate {
+  const body = personality.body ?? {};
+  // The older list limits it as well, and without any list it could use every integration
+  const integrations = new Set([
+    ...(body.integrationAccess ?? []).map((access: { id: string }) => access.id),
+    ...(body.selectedIntegrations ?? []),
+  ]);
+  const parsed = PersonalityCreateSchema.safeParse({
+    ...personality,
+    // Proactive work, which it would start by itself
+    brainConfig: undefined,
+    body: {
+      ...body,
+      capabilities: [],
+      creationConfig: {},
+      mcpFeatures: {},
+      selectedServers: [],
+      selectedIntegrations: [],
+      omnipresentMind: false,
+      integrationAccess: [...integrations].map((id) => ({ id, mode: 'suggest' })),
+      // Settings that take a protection away. What makes one stricter is kept.
+      resourcePolicy: body.resourcePolicy && { ...body.resourcePolicy, rateLimitConfig: undefined },
+      contentGuardrails: body.contentGuardrails && {
+        ...body.contentGuardrails,
+        piiMode: undefined,
+      },
+      guardrailPipeline: undefined,
+      strictSystemPromptConfidentiality: body.strictSystemPromptConfidentiality || undefined,
+    },
+  });
+  if (!parsed.success) {
+    const problems = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`);
+    throw new Error(`The bundle holds no valid personality: ${problems.join('; ')}`);
+  }
+  return parsed.data;
 }
 
 export class FederationManager {
@@ -293,13 +345,7 @@ export class FederationManager {
     const personality = await this.soulManager.getPersonality(personalityId);
     if (!personality) throw new Error(`Personality not found: ${personalityId}`);
 
-    // Get top 500 knowledge entries
-    let knowledgeEntries: unknown[];
-    try {
-      knowledgeEntries = await this.brainManager.semanticSearch('', { limit: 500, personalityId });
-    } catch {
-      knowledgeEntries = [];
-    }
+    const knowledgeEntries = await this.knowledgeOf(this.brainManager, personalityId);
 
     const bundle = {
       version: '1',
@@ -311,6 +357,26 @@ export class FederationManager {
 
     const encrypted = encryptBundle(bundle, passphrase);
     return Buffer.from(encrypted, 'utf8');
+  }
+
+  /** What the personality knows, the surest first: its own entries and the shared ones. */
+  private async knowledgeOf(
+    brain: Pick<BrainManager, 'queryKnowledge'>,
+    personalityId: string
+  ): Promise<BundledKnowledge[]> {
+    const found: BundledKnowledge[] = [];
+    for (let offset = 0; ; offset += KNOWLEDGE_PAGE) {
+      const page = await brain.queryKnowledge({ limit: KNOWLEDGE_PAGE, offset, personalityId });
+      for (const { topic, content, source, confidence, personalityId: owner } of page) {
+        // While the active personality is omnipresent, the brain answers with everybody's
+        if (owner !== null && owner !== personalityId) continue;
+        // Every installation writes these itself
+        if (source === 'base-knowledge') continue;
+        found.push({ topic, content, source, confidence });
+        if (found.length === MAX_BUNDLED_KNOWLEDGE) return found;
+      }
+      if (page.length < KNOWLEDGE_PAGE) return found;
+    }
   }
 
   async importPersonalityBundle(
@@ -331,48 +397,64 @@ export class FederationManager {
       throw new Error(`Unsupported bundle version: ${bundle?.version}`);
     }
 
-    const { personality, skills = [], knowledgeEntries = [] } = bundle;
+    const { personality, knowledgeEntries } = bundle;
 
-    // Strip sensitive integration access
-    const sanitized = {
+    const sanitized = withoutRights({
       ...personality,
-      id: uuidv7(), // new ID for the imported personality
-      name: opts?.nameOverride ?? personality.name,
-      integrationAccess: Object.fromEntries(
-        Object.entries(personality.integrationAccess ?? {}).map(([k, v]: [string, any]) => [
-          k,
-          { ...v, mode: 'suggest' },
-        ])
-      ),
-    };
+      name: opts?.nameOverride ?? personality?.name,
+    });
 
     const created = await this.soulManager.createPersonality(sanitized);
-
-    // Bulk-insert skills
-    if (this.brainManager && skills.length > 0) {
-      // skills are re-imported as knowledge entries; actual skill creation would need brainManager skill CRUD
-    }
-
-    // Bulk-insert knowledge entries
-    // (In a real implementation, this would call brainManager.createKnowledgeEntry for each;
-    // acknowledged but not fully wired — brain CRUD is complex.)
+    const { id } = created as { id: string };
+    const knowledgeCount = await this.learnBundled(knowledgeEntries, id);
 
     await this.storage
       .logSync({
         peerId: 'local',
         type: 'personality_import',
         status: 'success',
-        metadata: {
-          personalityName: sanitized.name,
-          skillCount: skills.length,
-          knowledgeCount: knowledgeEntries.length,
-        },
+        metadata: { personalityName: sanitized.name, knowledgeCount },
       })
       .catch((e: unknown) => {
         this.logger.debug({ error: String(e) }, 'Federation sync log failed');
       });
 
     return created;
+  }
+
+  /**
+   * Gives a new personality the knowledge of its bundle and returns how many entries it got.
+   * The personality exists by then, so a full or switched off brain does not undo the import.
+   */
+  private async learnBundled(entries: unknown, personalityId: string): Promise<number> {
+    const known = z.array(z.unknown()).max(MAX_BUNDLED_KNOWLEDGE).safeParse(entries);
+    if (!this.brainManager || !known.success) return 0;
+    let learned = 0;
+    let refused: unknown;
+    for (const entry of known.data) {
+      // Bundles up to 0.5.5 hold search hits, which have no topic
+      const { success, data } = BundledKnowledgeSchema.safeParse(entry);
+      if (!success) continue;
+      try {
+        await this.brainManager.learn(
+          data.topic,
+          data.content,
+          data.source,
+          data.confidence,
+          personalityId
+        );
+        learned++;
+      } catch (error) {
+        refused ??= error;
+      }
+    }
+    if (refused !== undefined) {
+      this.logger.warn(
+        { personalityId, learned, of: known.data.length, error: errorToString(refused) },
+        'Not all knowledge of the personality bundle was imported'
+      );
+    }
+    return learned;
   }
 
   // Called by peer-incoming routes to validate the shared secret

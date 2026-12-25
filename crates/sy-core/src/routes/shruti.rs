@@ -8,6 +8,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 
 use crate::state::AppState;
+use crate::types::config::env_value;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -16,7 +17,7 @@ pub fn router() -> Router<AppState> {
 }
 
 fn shruti_url() -> String {
-    std::env::var("SHRUTI_URL").unwrap_or_else(|_| "http://localhost:8050".to_string())
+    env_value("SHRUTI_URL").unwrap_or_else(|| "http://localhost:8050".to_string())
 }
 
 async fn proxy_to_shruti(path: &str, body: serde_json::Value) -> axum::response::Response {

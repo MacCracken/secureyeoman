@@ -7,7 +7,7 @@
  */
 
 import { useState, lazy, Suspense } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Plus, Edit2, Loader2, RefreshCw, Building, Briefcase, Building2 } from 'lucide-react';
 import {
   fetchDepartments,
@@ -22,6 +22,8 @@ import {
   deleteRegisterEntry,
   snapshotDepartment,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
+import type { RegisterEntryFormData } from './risk/RegisterEntryFormModal';
 
 // Lazy-loaded departmental risk components
 const AppetiteRadarChart = lazy(() =>
@@ -85,31 +87,43 @@ export function DepartmentalRiskTab() {
   const [editingDept, setEditingDept] = useState<any>(null);
   const [showEntryModal, setShowEntryModal] = useState(false);
 
-  const { data: deptsData, isLoading: deptsLoading } = useQuery({
+  const {
+    data: deptsData,
+    isLoading: deptsLoading,
+    error: deptsError,
+  } = useQuery({
     queryKey: ['risk-departments'],
-    queryFn: () => fetchDepartments(),
+    queryFn: () => fetchDepartments({ limit: 100 }),
     refetchInterval: 15_000,
   });
 
-  const { data: scorecardData, isLoading: scorecardLoading } = useQuery({
+  const {
+    data: scorecardData,
+    isLoading: scorecardLoading,
+    error: scorecardError,
+  } = useQuery({
     queryKey: ['risk-department-scorecard', selectedDept],
     queryFn: () => (selectedDept ? fetchDepartmentScorecard(selectedDept) : null),
     enabled: !!selectedDept,
   });
 
-  const { data: heatmapData } = useQuery({
+  const { data: heatmapData, error: heatmapError } = useQuery({
     queryKey: ['risk-heatmap'],
     queryFn: () => fetchHeatmap(),
     refetchInterval: 30_000,
   });
 
-  const { data: summaryData } = useQuery({
+  const {
+    data: summaryData,
+    isLoading: summaryLoading,
+    error: summaryError,
+  } = useQuery({
     queryKey: ['risk-summary'],
     queryFn: () => fetchRiskSummary(),
     refetchInterval: 30_000,
   });
 
-  const { data: registerData } = useQuery({
+  const { data: registerData, error: registerError } = useQuery({
     queryKey: ['risk-register', selectedDept],
     queryFn: () =>
       selectedDept ? fetchRegisterEntries({ departmentId: selectedDept, limit: 100 }) : null,
@@ -119,79 +133,57 @@ export function DepartmentalRiskTab() {
   const departments = deptsData?.items ?? [];
   const scorecard = scorecardData?.scorecard;
   const heatmap = heatmapData?.cells ?? [];
-  const summary = summaryData?.summary ?? summaryData;
-  const registerEntries = (registerData as any)?.items ?? [];
+  // Without its department rows this is not the summary the panel can show.
+  const summary = summaryData?.summary?.departments ? summaryData.summary : null;
+  const registerEntries = registerData?.items ?? [];
 
-  const invalidateAll = () => {
-    void qc.invalidateQueries({ queryKey: ['risk-departments'] });
-    void qc.invalidateQueries({ queryKey: ['risk-department-scorecard'] });
-    void qc.invalidateQueries({ queryKey: ['risk-heatmap'] });
-    void qc.invalidateQueries({ queryKey: ['risk-summary'] });
-    void qc.invalidateQueries({ queryKey: ['risk-register'] });
-  };
+  /** Every view here is computed from the departments and their register entries. */
+  const invalidateAll = () =>
+    Promise.all(
+      [
+        'risk-departments',
+        'risk-department-scorecard',
+        'risk-heatmap',
+        'risk-summary',
+        'risk-register',
+        'risk-trend',
+      ].map((key) => qc.invalidateQueries({ queryKey: [key] }))
+    );
 
-  const handleDeptSubmit = async (data: any) => {
-    if (editingDept?.id) {
-      await updateDepartment(editingDept.id, data);
-    } else {
-      await createDepartment(data);
-    }
+  const closeDeptModal = () => {
     setShowDeptModal(false);
     setEditingDept(null);
-    invalidateAll();
+    deptMutation.reset();
   };
 
-  const handleStatusChange = async (id: string, newStatus: string) => {
-    await updateRegisterEntry(id, { status: newStatus });
-    invalidateAll();
+  const deptMutation = useMutation({
+    mutationFn: (data: Parameters<typeof createDepartment>[0]) =>
+      editingDept?.id ? updateDepartment(editingDept.id, data) : createDepartment(data),
+    onSuccess: () => {
+      closeDeptModal();
+      void invalidateAll();
+    },
+  });
+
+  const closeEntryModal = () => {
+    setShowEntryModal(false);
+    entryMutation.reset();
   };
 
-  const handleDeleteEntry = async (id: string) => {
-    await deleteRegisterEntry(id);
-    invalidateAll();
-  };
+  const entryMutation = useMutation({
+    mutationFn: ({ departmentId, ...data }: RegisterEntryFormData & { departmentId: string }) =>
+      createRegisterEntry({ departmentId, ...data }),
+    onSuccess: () => {
+      closeEntryModal();
+      void invalidateAll();
+    },
+  });
 
-  const handleAddEntry = () => {
-    setShowEntryModal(true);
-  };
-
-  const handleEntrySubmit = (data: {
-    title: string;
-    category: string;
-    severity: string;
-    likelihood: number;
-    impact: number;
-    owner?: string;
-    dueDate?: string;
-    description?: string;
-  }) => {
-    if (!selectedDept) return;
-    void createRegisterEntry({
-      departmentId: selectedDept,
-      title: data.title,
-      category: data.category as any,
-      severity: data.severity as any,
-      likelihood: data.likelihood,
-      impact: data.impact,
-      owner: data.owner,
-      description: data.description,
-    }).then(() => {
-      setShowEntryModal(false);
-      invalidateAll();
-    });
-  };
-
-  const handleAppetiteChange = async (appetite: any) => {
-    if (!selectedDept) return;
-    await updateDepartment(selectedDept, { riskAppetite: appetite });
-    invalidateAll();
-  };
-
-  const handleObjectivesChange = async (objectives: any[]) => {
-    if (!selectedDept) return;
-    await updateDepartment(selectedDept, { objectives });
-    invalidateAll();
-  };
+  /** The one-click changes of the detail pane; a failure is shown above it. */
+  const writeMutation = useMutation({
+    mutationFn: (write: () => Promise<unknown>) => write(),
+    onSuccess: () => void invalidateAll(),
+  });
 
   const SUB_TABS: { id: RiskView; label: string; icon: React.ReactNode }[] = [
     { id: 'business', label: 'Business Risks', icon: <Briefcase className="w-4 h-4" /> },
@@ -201,14 +193,14 @@ export function DepartmentalRiskTab() {
   return (
     <div className="space-y-4">
       {/* Sub-tab switcher */}
-      <div className="flex gap-1 border-b border-border">
+      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide">
         {SUB_TABS.map((tab) => (
           <button
             key={tab.id}
             onClick={() => {
               setRiskView(tab.id);
             }}
-            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               riskView === tab.id
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -224,9 +216,13 @@ export function DepartmentalRiskTab() {
       {riskView === 'business' && (
         <div className="space-y-4">
           {/* Executive Summary */}
-          {summary ? (
+          {summaryError && !summary ? (
+            <ErrorNote prefix="The risk summary could not be loaded" error={summaryError} />
+          ) : summaryLoading ? (
+            <Loader2 className="w-5 h-5 animate-spin" />
+          ) : summary ? (
             <Suspense fallback={<Loader2 className="w-5 h-5 animate-spin" />}>
-              <ExecutiveSummaryPanel summary={summary as any} />
+              <ExecutiveSummaryPanel summary={summary} />
             </Suspense>
           ) : (
             <div className="card p-6 text-center text-muted-foreground">
@@ -236,6 +232,9 @@ export function DepartmentalRiskTab() {
           )}
 
           {/* Org-wide Heatmap */}
+          {heatmapError && !heatmapData && (
+            <ErrorNote prefix="The heatmap could not be loaded" error={heatmapError} />
+          )}
           {heatmap.length > 0 && (
             <Suspense fallback={<Loader2 className="w-5 h-5 animate-spin" />}>
               <EnhancedHeatmap
@@ -281,6 +280,7 @@ export function DepartmentalRiskTab() {
                     }`}
                     onClick={() => {
                       setSelectedDept(d.id);
+                      writeMutation.reset();
                     }}
                   >
                     {d.name}
@@ -297,7 +297,10 @@ export function DepartmentalRiskTab() {
                   </button>
                 </div>
               ))}
-              {!deptsLoading && departments.length === 0 && (
+              {deptsError && !deptsData && (
+                <ErrorNote prefix="The departments could not be loaded" error={deptsError} />
+              )}
+              {deptsData && departments.length === 0 && (
                 <p className="text-xs text-muted-foreground">No departments configured.</p>
               )}
             </div>
@@ -333,10 +336,9 @@ export function DepartmentalRiskTab() {
                     </button>
                     <button
                       className="ml-auto text-xs px-2 py-1 border border-border rounded-sm hover:bg-base-200"
+                      disabled={writeMutation.isPending}
                       onClick={() => {
-                        void snapshotDepartment(selectedDept).then(() => {
-                          invalidateAll();
-                        });
+                        writeMutation.mutate(() => snapshotDepartment(selectedDept));
                       }}
                     >
                       <RefreshCw className="w-3 h-3 inline -mt-0.5 mr-1" />
@@ -344,7 +346,11 @@ export function DepartmentalRiskTab() {
                     </button>
                   </div>
 
+                  <ErrorNote prefix="The change was not saved" error={writeMutation.error} />
                   {scorecardLoading && <Loader2 className="w-5 h-5 animate-spin" />}
+                  {scorecardError && !scorecard && (
+                    <ErrorNote prefix="The scorecard could not be loaded" error={scorecardError} />
+                  )}
 
                   {/* Intent view */}
                   {scorecard && deptDetailView === 'intent' && (
@@ -363,12 +369,20 @@ export function DepartmentalRiskTab() {
                         <AppetiteRadarChart
                           department={scorecard.department}
                           latestScore={scorecard.latestScore}
-                          onAppetiteChange={(appetite) => void handleAppetiteChange(appetite)}
+                          onAppetiteChange={(riskAppetite) => {
+                            writeMutation.mutate(() =>
+                              updateDepartment(selectedDept, { riskAppetite })
+                            );
+                          }}
                         />
 
                         <ObjectivesEditor
+                          key={selectedDept}
                           objectives={scorecard.department?.objectives ?? []}
-                          onChange={(objectives) => void handleObjectivesChange(objectives)}
+                          onChange={async (objectives) => {
+                            await updateDepartment(selectedDept, { objectives });
+                            await invalidateAll();
+                          }}
                         />
 
                         <MitigationPlansPanel
@@ -390,12 +404,25 @@ export function DepartmentalRiskTab() {
 
                         <RiskTrendChart departmentId={selectedDept} />
 
-                        <RiskRegisterTable
-                          entries={registerEntries}
-                          onStatusChange={(id, status) => void handleStatusChange(id, status)}
-                          onDelete={(id) => void handleDeleteEntry(id)}
-                          onAdd={handleAddEntry}
-                        />
+                        {registerError && !registerData ? (
+                          <ErrorNote
+                            prefix="The risk register could not be loaded"
+                            error={registerError}
+                          />
+                        ) : (
+                          <RiskRegisterTable
+                            entries={registerEntries}
+                            onStatusChange={(id, status) => {
+                              writeMutation.mutate(() => updateRegisterEntry(id, { status }));
+                            }}
+                            onDelete={(id) => {
+                              writeMutation.mutate(() => deleteRegisterEntry(id));
+                            }}
+                            onAdd={() => {
+                              setShowEntryModal(true);
+                            }}
+                          />
+                        )}
                       </div>
                     </Suspense>
                   )}
@@ -411,25 +438,28 @@ export function DepartmentalRiskTab() {
         <Suspense fallback={null}>
           <DepartmentFormModal
             open={showDeptModal}
-            onClose={() => {
-              setShowDeptModal(false);
-              setEditingDept(null);
+            onClose={closeDeptModal}
+            onSubmit={(data) => {
+              deptMutation.mutate(data);
             }}
-            onSubmit={(data) => void handleDeptSubmit(data)}
             department={editingDept}
+            saving={deptMutation.isPending}
+            error={deptMutation.error?.message}
           />
         </Suspense>
       )}
 
       {/* Register Entry Form Modal */}
-      {showEntryModal && (
+      {showEntryModal && selectedDept && (
         <Suspense fallback={null}>
           <RegisterEntryFormModal
             open={showEntryModal}
-            onClose={() => {
-              setShowEntryModal(false);
+            onClose={closeEntryModal}
+            onSubmit={(data) => {
+              entryMutation.mutate({ departmentId: selectedDept, ...data });
             }}
-            onSubmit={handleEntrySubmit}
+            saving={entryMutation.isPending}
+            error={entryMutation.error?.message}
           />
         </Suspense>
       )}

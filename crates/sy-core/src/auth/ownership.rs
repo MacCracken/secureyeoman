@@ -62,6 +62,8 @@ mod tests {
         AuthContext {
             user_id: user_id.to_string(),
             role: role.to_string(),
+            role_grants: vec![],
+            base_role: role.to_string(),
             permissions: vec![],
             auth_method: AuthMethod::Jwt,
             jti: None,

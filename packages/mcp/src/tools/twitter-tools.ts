@@ -15,7 +15,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, pathSegment } from './tool-utils.js';
 
 export function registerTwitterTools(
   server: McpServer,
@@ -27,7 +27,7 @@ export function registerTwitterTools(
     'twitter_profile',
     {
       description:
-        'Get the authenticated Twitter/X account profile — username, bio, follower counts, and current integration access mode. Requires OAuth 1.0a credentials.',
+        'Get the authenticated Twitter/X account profile — username, bio, follower counts, and current integration access mode. Requires an OAuth 2.0 user access token.',
       inputSchema: {},
     },
     wrapToolHandler('twitter_profile', middleware, async () => {
@@ -74,7 +74,7 @@ export function registerTwitterTools(
       },
     },
     wrapToolHandler('twitter_get_tweet', middleware, async (args) => {
-      const result = await client.get(`/api/v1/twitter/tweets/${args.tweetId}`);
+      const result = await client.get(`/api/v1/twitter/tweets/${pathSegment(args.tweetId)}`);
       return jsonResponse(result);
     })
   );
@@ -84,7 +84,7 @@ export function registerTwitterTools(
     'twitter_get_mentions',
     {
       description:
-        'Get recent tweets that mention the authenticated account. Returns tweets with author info and metrics. Requires OAuth 1.0a credentials.',
+        'Get recent tweets that mention the authenticated account. Returns tweets with author info and metrics. Requires an OAuth 2.0 user access token.',
       inputSchema: {
         maxResults: z
           .number()
@@ -110,7 +110,7 @@ export function registerTwitterTools(
     'twitter_get_timeline',
     {
       description:
-        "Get the authenticated account's home timeline (tweets from followed accounts). Requires OAuth 1.0a credentials.",
+        "Get the authenticated account's home timeline (tweets from followed accounts). Requires an OAuth 2.0 user access token.",
       inputSchema: {
         maxResults: z
           .number()
@@ -142,7 +142,7 @@ export function registerTwitterTools(
       },
     },
     wrapToolHandler('twitter_get_user', middleware, async (args) => {
-      const result = await client.get(`/api/v1/twitter/users/${args.username}`);
+      const result = await client.get(`/api/v1/twitter/users/${pathSegment(args.username)}`);
       return jsonResponse(result);
     })
   );
@@ -152,7 +152,7 @@ export function registerTwitterTools(
     'twitter_post_tweet',
     {
       description:
-        'Post a new tweet. In "auto" mode: posts immediately and returns the tweet ID. In "draft" mode: returns a preview for user review — do NOT post until the user confirms. In "suggest" mode: not permitted. Twitter limit: ~17 tweets/day on free tier. Requires OAuth 1.0a or OAuth 2.0 credentials.',
+        'Post a new tweet. In "auto" mode: posts immediately and returns the tweet ID. In "draft" mode: returns a preview for user review — do NOT post until the user confirms. In "suggest" mode: not permitted. Twitter limit: ~17 tweets/day on free tier. Requires an OAuth 2.0 user access token.',
       inputSchema: {
         text: z.string().max(280).describe('Tweet text (max 280 characters)'),
         replyToTweetId: z.string().optional().describe('Tweet ID to reply to (makes this a reply)'),
@@ -181,7 +181,7 @@ export function registerTwitterTools(
     'twitter_upload_media',
     {
       description:
-        'Upload an image or video to Twitter for attaching to a tweet. Returns a mediaId. Use twitter_post_tweet with mediaIds to attach. Requires OAuth 1.0a credentials and auto mode.',
+        'Upload an image or video to Twitter for attaching to a tweet. Returns a mediaId. Use twitter_post_tweet with mediaIds to attach. Requires auto mode.',
       inputSchema: {
         mimeType: z
           .string()
@@ -212,13 +212,14 @@ export function registerTwitterTools(
   server.registerTool(
     'twitter_like_tweet',
     {
-      description: 'Like a tweet. Only available in "auto" mode. Requires OAuth 1.0a credentials.',
+      description:
+        'Like a tweet. Only available in "auto" mode. Requires an OAuth 2.0 user access token.',
       inputSchema: {
         tweetId: z.string().describe('ID of the tweet to like'),
       },
     },
     wrapToolHandler('twitter_like_tweet', middleware, async (args) => {
-      const result = await client.post(`/api/v1/twitter/tweets/${args.tweetId}/like`);
+      const result = await client.post(`/api/v1/twitter/tweets/${pathSegment(args.tweetId)}/like`);
       return jsonResponse(result);
     })
   );
@@ -228,13 +229,15 @@ export function registerTwitterTools(
     'twitter_retweet',
     {
       description:
-        'Retweet a tweet. Only available in "auto" mode. Requires OAuth 1.0a credentials.',
+        'Retweet a tweet. Only available in "auto" mode. Requires an OAuth 2.0 user access token.',
       inputSchema: {
         tweetId: z.string().describe('ID of the tweet to retweet'),
       },
     },
     wrapToolHandler('twitter_retweet', middleware, async (args) => {
-      const result = await client.post(`/api/v1/twitter/tweets/${args.tweetId}/retweet`);
+      const result = await client.post(
+        `/api/v1/twitter/tweets/${pathSegment(args.tweetId)}/retweet`
+      );
       return jsonResponse(result);
     })
   );
@@ -244,13 +247,15 @@ export function registerTwitterTools(
     'twitter_unretweet',
     {
       description:
-        'Undo a retweet. Only available in "auto" mode. Requires OAuth 1.0a credentials.',
+        'Undo a retweet. Only available in "auto" mode. Requires an OAuth 2.0 user access token.',
       inputSchema: {
         tweetId: z.string().describe('ID of the tweet to un-retweet'),
       },
     },
     wrapToolHandler('twitter_unretweet', middleware, async (args) => {
-      const result = await client.delete(`/api/v1/twitter/tweets/${args.tweetId}/retweet`);
+      const result = await client.delete(
+        `/api/v1/twitter/tweets/${pathSegment(args.tweetId)}/retweet`
+      );
       return jsonResponse(result);
     })
   );

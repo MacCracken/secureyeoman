@@ -11,11 +11,11 @@
  *   secureyeoman health               # Health check
  *   secureyeoman status               # Server overview
  *   secureyeoman init                 # Interactive onboarding
- *   secureyeoman config               # Validate config / check secrets
+ *   secureyeoman config               # Validate config / manage settings
  *   secureyeoman integration          # Manage integrations
  *   secureyeoman role                 # Manage RBAC roles & assignments
  *   secureyeoman extension            # Manage lifecycle hooks
- *   secureyeoman execute              # Sandboxed code execution
+ *   secureyeoman execute              # Code execution (not sandboxed)
  *   secureyeoman a2a                  # A2A protocol management
  *   secureyeoman repl                 # Interactive REPL
  *   secureyeoman browser              # Browser automation sessions
@@ -43,14 +43,18 @@
  *   secureyeoman replay               # Agent replay & trace debugging
  *   secureyeoman pac                  # Policy-as-Code management
  *   secureyeoman iac                  # Infrastructure-as-Code templates
- *   secureyeoman observe              # Observability (costs, SLOs, SIEM)
  *   secureyeoman alert                # Alert rules management
  *   secureyeoman skill                # Marketplace skills
  *   secureyeoman federated            # Federated learning sessions
  *   secureyeoman tenant               # Multi-tenancy management
  */
 
+import { existsSync } from 'node:fs';
 import { createRouter } from './cli/router.js';
+
+// The released binary runs on Bun, which reads .env from the current directory by
+// itself. A variable that is set already wins over the file.
+if (!('Bun' in globalThis) && existsSync('.env')) process.loadEnvFile();
 
 const router = createRouter('start');
 
@@ -75,7 +79,7 @@ router.registerLazy({
 router.registerLazy({
   name: 'status',
   description: 'Show server status overview',
-  usage: 'secureyeoman status [--url URL] [--json]',
+  usage: 'secureyeoman status [--url URL] [--token TOKEN] [--profile] [--json]',
   loader: () => import('./cli/commands/status.js').then((m) => m.statusCommand),
 });
 
@@ -90,7 +94,7 @@ router.registerLazy({
 router.registerLazy({
   name: 'init',
   description: 'Interactive onboarding wizard',
-  usage: 'secureyeoman init [--url URL] [--non-interactive] [--env-only]',
+  usage: 'secureyeoman init [--url URL] [--token TOKEN] [--non-interactive] [--env-only] [--vault]',
   loader: () => import('./cli/commands/init.js').then((m) => m.initCommand),
 });
 
@@ -118,7 +122,7 @@ router.registerLazy({
 
 router.registerLazy({
   name: 'execute',
-  description: 'Sandboxed code execution',
+  description: 'Run code on the server (not sandboxed)',
   usage: 'secureyeoman execute <subcommand> [options]',
   loader: () => import('./cli/commands/execute.js').then((m) => m.executeCommand),
 });
@@ -148,7 +152,7 @@ router.registerLazy({
   name: 'repl',
   aliases: ['shell'],
   description: 'Interactive REPL',
-  usage: 'secureyeoman repl [--url URL]',
+  usage: 'secureyeoman repl [--url URL] [--token TOKEN]',
   loader: () => import('./cli/commands/repl.js').then((m) => m.replCommand),
 });
 
@@ -164,7 +168,8 @@ router.registerLazy({
   name: 'memory',
   aliases: ['mem'],
   description: 'Manage vector memory and brain operations',
-  usage: 'secureyeoman memory <search|memories|knowledge|stats|consolidate>',
+  usage:
+    'secureyeoman memory <search|memories|knowledge|stats|consolidate|reindex|audit|schedule|activation>',
   loader: () => import('./cli/commands/memory.js').then((m) => m.memoryCommand),
 });
 
@@ -180,7 +185,7 @@ router.registerLazy({
   name: 'multimodal',
   aliases: ['mm'],
   description: 'Manage multimodal I/O operations (vision, audio, image generation)',
-  usage: 'secureyeoman multimodal <config|jobs>',
+  usage: 'secureyeoman multimodal <config|jobs|vision-analyze|speak|transcribe|generate>',
   loader: () => import('./cli/commands/multimodal.js').then((m) => m.multimodalCommand),
 });
 
@@ -197,8 +202,6 @@ router.registerLazy({
   usage: 'secureyeoman policy <action> [options]',
   loader: () => import('./cli/commands/policy.js').then((m) => m.policyCommand),
 });
-
-// config-settings merged into config command (validate + get/set)
 
 router.registerLazy({
   name: 'completion',
@@ -217,14 +220,14 @@ router.registerLazy({
 router.registerLazy({
   name: 'mcp-server',
   description: 'Start the MCP (Model Context Protocol) server',
-  usage: 'secureyeoman mcp-server [options]',
+  usage: 'secureyeoman mcp-server [--transport NAME] [--host HOST] [--port PORT]',
   loader: () => import('./cli/commands/mcp-server.js').then((m) => m.mcpServerCommand),
 });
 
 router.registerLazy({
   name: 'migrate',
   description: 'Run database migrations and exit',
-  usage: 'secureyeoman migrate [--help]',
+  usage: 'secureyeoman migrate [-c, --config <path>]',
   loader: () => import('./cli/commands/migrate.js').then((m) => m.migrateCommand),
 });
 
@@ -256,7 +259,7 @@ router.registerLazy({
   name: 'tui',
   aliases: ['dashboard'],
   description: 'Full-screen terminal dashboard',
-  usage: 'secureyeoman tui [--url URL]',
+  usage: 'secureyeoman tui [--url URL] [--token TOKEN]',
   loader: () => import('./cli/commands/tui.js').then((m) => m.tuiCommand),
 });
 
@@ -279,7 +282,7 @@ router.registerLazy({
   name: 'world',
   aliases: ['w'],
   description: 'ASCII animated agent world — watch your personalities come alive',
-  usage: 'secureyeoman world [--url URL] [--fps N]',
+  usage: 'secureyeoman world [--url URL] [--token TOKEN] [--fps N]',
   loader: () => import('./cli/commands/world.js').then((m) => m.worldCommand),
 });
 
@@ -287,7 +290,8 @@ router.registerLazy({
   name: 'crew',
   aliases: ['team'],
   description: 'Manage and run agent teams (dynamic coordinator)',
-  usage: 'secureyeoman crew <list|show|import|export|run|runs> [options]',
+  usage:
+    'secureyeoman crew <list|show|import|export|run|wf:versions|wf:tag|wf:rollback|wf:drift> [options]',
   loader: () => import('./cli/commands/crew.js').then((m) => m.crewCommand),
 });
 
@@ -325,7 +329,7 @@ router.registerLazy({
   name: 'risk',
   aliases: ['rsk'],
   description: 'Departmental risk register management',
-  usage: 'secureyeoman risk <departments|register|heatmap|summary> [options]',
+  usage: 'secureyeoman risk <departments|register|heatmap|summary|report> [options]',
   loader: () => import('./cli/commands/risk.js').then((m) => m.riskCommand),
 });
 
@@ -356,8 +360,9 @@ router.registerLazy({
 router.registerLazy({
   name: 'personality',
   aliases: ['pers'],
-  description: 'Export and import portable personality files',
-  usage: 'secureyeoman personality <list|export|import> [options]',
+  description: 'Manage, export and import personalities',
+  usage:
+    'secureyeoman personality <list|export|import|create|distill|history|tag|rollback|drift|diff> [options]',
   loader: () => import('./cli/commands/personality.js').then((m) => m.personalityCommand),
 });
 
@@ -365,7 +370,7 @@ router.registerLazy({
   name: 'sandbox',
   aliases: ['sbx'],
   description: 'Sandbox artifact scanning and quarantine management',
-  usage: 'secureyeoman sandbox <scan|quarantine|policy|threats|stats> [options]',
+  usage: 'secureyeoman sandbox <scan|quarantine|policy|config|threats|stats> [options]',
   loader: () => import('./cli/commands/sandbox.js').then((m) => m.sandboxCommand),
 });
 
@@ -452,14 +457,6 @@ router.registerLazy({
 });
 
 router.registerLazy({
-  name: 'observe',
-  aliases: ['obs'],
-  description: 'Observability — costs, budgets, SLOs, and SIEM status',
-  usage: 'secureyeoman observe <costs|budgets|slos|siem> [options]',
-  loader: () => import('./cli/commands/observe.js').then((m) => m.observeCommand),
-});
-
-router.registerLazy({
   name: 'alert',
   description: 'Manage alert rules — list, test, and delete',
   usage: 'secureyeoman alert <rules|show|test|delete> [options]',
@@ -493,7 +490,7 @@ router.registerLazy({
   name: 'break-glass',
   aliases: ['bg'],
   description: 'Break-glass emergency access token (enterprise)',
-  usage: 'secureyeoman break-glass [--key <recovery-key>] [--url <url>]',
+  usage: 'secureyeoman break-glass [rotate] [--key <recovery-key>] [--url <url>]',
   loader: () => import('./cli/commands/break-glass.js').then((m) => m.breakGlassCommand),
 });
 
@@ -511,15 +508,14 @@ router.register({
 
 // ── Resolve and run (with user alias expansion) ─────────────────────────────
 
+const name = process.argv[2];
 let resolved = router.resolve(process.argv);
 
-// If the resolved command is the default (start) but argv[2] doesn't look like
-// a start flag, check if it's a user-defined alias before falling through.
-if (resolved.command.name === 'start' && process.argv[2] && !process.argv[2].startsWith('-')) {
+if (!resolved && name) {
   // Lazy-import alias resolution to avoid loading fs on every CLI invocation
   // unless we actually need it.
   const { resolveAlias } = await import('./cli/commands/alias.js');
-  const expansion = resolveAlias(process.argv[2]);
+  const expansion = resolveAlias(name);
   if (expansion) {
     // Re-resolve with the expanded tokens + any trailing args
     const expandedArgv = [
@@ -532,7 +528,20 @@ if (resolved.command.name === 'start' && process.argv[2] && !process.argv[2].sta
   }
 }
 
+if (!resolved) {
+  process.stderr.write(
+    `Unknown command: ${String(name)}\nRun "secureyeoman help" to list the commands.\n`
+  );
+  process.exit(1);
+}
+
 const { command, rest } = resolved;
+
+process.stdout.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code !== 'EPIPE') throw err;
+  // The reader is gone, as in "… list | head -1". Other programs die of SIGPIPE.
+  process.exit(141);
+});
 
 command
   .run({ argv: rest, stdout: process.stdout, stderr: process.stderr })

@@ -17,7 +17,14 @@ const mockSummariser = vi.fn().mockResolvedValue('This is a concise summary of e
 
 describe('getContextWindowSize()', () => {
   it('returns known window size for claude-sonnet', () => {
-    expect(getContextWindowSize('claude-sonnet-4-20250514')).toBe(200_000);
+    expect(getContextWindowSize('claude-sonnet-4-6')).toBe(1_000_000);
+    expect(getContextWindowSize('claude-haiku-4-5')).toBe(200_000);
+  });
+
+  it('does not take a Claude model outside the table for a tiny one', () => {
+    // The dated id is what the Anthropic API lists; the other one is newer than the table.
+    expect(getContextWindowSize('claude-haiku-4-5-20251001')).toBe(200_000);
+    expect(getContextWindowSize('claude-opus-9')).toBe(200_000);
   });
 
   it('returns known window size for gpt-4o', () => {

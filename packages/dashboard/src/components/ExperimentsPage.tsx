@@ -1,95 +1,36 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { FlaskConical, Plus, Play, Square, Trash2, Loader2, X, ShieldAlert } from 'lucide-react';
-import { fetchSecurityPolicy } from '../api/client';
-
-// ── Experiment types & API ────────────────────────────────────────
-
-interface Variant {
-  id: string;
-  name: string;
-  config: Record<string, unknown>;
-  trafficPercent: number;
-}
-
-interface Experiment {
-  id: string;
-  name: string;
-  description: string;
-  status: string;
-  variants: Variant[];
-  createdAt: number;
-  startedAt?: number;
-  stoppedAt?: number;
-}
-
-const API_HEADERS = () => ({
-  'Content-Type': 'application/json',
-  // Token is stored under 'accessToken' (see api/client.ts setAuthTokens).
-  Authorization: `Bearer ${localStorage.getItem('accessToken') ?? ''}`,
-});
-
-async function fetchExperiments(): Promise<{ experiments: Experiment[]; total: number }> {
-  const res = await fetch('/api/v1/experiments', { headers: API_HEADERS() });
-  if (!res.ok) throw new Error('Failed to fetch experiments');
-  return res.json();
-}
-
-async function createExperimentApi(data: {
-  name: string;
-  description: string;
-  variants: Partial<Variant>[];
-}): Promise<{ experiment: Experiment }> {
-  const res = await fetch('/api/v1/experiments', {
-    method: 'POST',
-    headers: API_HEADERS(),
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) throw new Error('Failed to create experiment');
-  return res.json();
-}
-
-async function startExperiment(id: string): Promise<void> {
-  const res = await fetch(`/api/v1/experiments/${id}/start`, {
-    method: 'POST',
-    headers: API_HEADERS(),
-  });
-  if (!res.ok) throw new Error('Failed to start experiment');
-}
-
-async function stopExperiment(id: string): Promise<void> {
-  const res = await fetch(`/api/v1/experiments/${id}/stop`, {
-    method: 'POST',
-    headers: API_HEADERS(),
-  });
-  if (!res.ok) throw new Error('Failed to stop experiment');
-}
-
-async function deleteExperiment(id: string): Promise<void> {
-  const res = await fetch(`/api/v1/experiments/${id}`, {
-    method: 'DELETE',
-    headers: API_HEADERS(),
-  });
-  if (!res.ok) throw new Error('Failed to delete experiment');
-}
+import {
+  fetchSecurityPolicy,
+  fetchExperiments,
+  createExperiment,
+  startExperiment,
+  stopExperiment,
+  deleteExperiment,
+} from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 const EXP_STATUS_STYLES: Record<string, string> = {
   draft: 'bg-blue-500/10 text-blue-500 border-blue-500/20',
   running: 'bg-green-500/10 text-green-500 border-green-500/20',
-  stopped: 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20',
   completed: 'bg-green-500/10 text-green-500 border-green-500/20',
 };
 
 // ── Main Component ────────────────────────────────────────────────
 
 export function ExperimentsPage() {
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
   });
 
   const experimentsEnabled = securityPolicy?.allowExperiments ?? false;
+
+  if (policyError && !securityPolicy) {
+    return <ErrorNote error={policyError} prefix="Could not load the security settings" />;
+  }
 
   if (!experimentsEnabled) {
     return (
@@ -132,7 +73,7 @@ function ExperimentsList() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['experiments'],
     queryFn: fetchExperiments,
   });
@@ -140,7 +81,7 @@ function ExperimentsList() {
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: ['experiments'] });
 
   const createMut = useMutation({
-    mutationFn: createExperimentApi,
+    mutationFn: createExperiment,
     onSuccess: () => {
       invalidate();
       setShowCreate(false);
@@ -158,9 +99,10 @@ function ExperimentsList() {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <p className="text-sm text-muted-foreground">{experiments.length} experiment(s)</p>
+        <p className="text-sm text-muted-foreground">{data && `${data.total} experiment(s)`}</p>
         <button
           onClick={() => {
+            createMut.reset();
             setShowCreate(!showCreate);
           }}
           className="btn btn-ghost flex items-center gap-2 text-sm px-3 py-2"
@@ -207,6 +149,7 @@ function ExperimentsList() {
               placeholder="What this experiment tests"
             />
           </div>
+          <ErrorNote error={createMut.error} prefix="Could not create the experiment" />
           <div className="flex justify-end gap-2">
             <button
               onClick={() => {
@@ -238,10 +181,16 @@ function ExperimentsList() {
         </div>
       )}
 
+      <ErrorNote error={startMut.error} prefix="Could not start the experiment" />
+      <ErrorNote error={stopMut.error} prefix="Could not stop the experiment" />
+      <ErrorNote error={deleteMut.error} prefix="Could not delete the experiment" />
+
       {isLoading ? (
         <div className="flex justify-center py-8">
           <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <ErrorNote error={error} prefix="Could not load the experiments" />
       ) : experiments.length === 0 ? (
         <div className="card p-8 text-center text-muted-foreground">
           <FlaskConical className="w-10 h-10 mx-auto mb-3 opacity-40" />

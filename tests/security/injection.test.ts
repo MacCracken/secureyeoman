@@ -11,6 +11,9 @@ import {
   createTestStack,
   createTestGateway,
   loginAndGetToken,
+  setupTestDb,
+  teardownTestDb,
+  truncateAllTables,
   type TestStack,
 } from './helpers.js';
 
@@ -19,7 +22,9 @@ let app: FastifyInstance;
 let token: string;
 
 beforeAll(async () => {
-  stack = createTestStack();
+  await setupTestDb();
+  await truncateAllTables();
+  stack = await createTestStack();
   await stack.auditChain.initialize();
   app = await createTestGateway(stack);
   const tokens = await loginAndGetToken(app);
@@ -29,13 +34,14 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   stack.cleanup();
+  await teardownTestDb();
 });
 
 describe('SQL Injection', () => {
   const sqlPayloads = [
     "' OR '1'='1",
     "'; DROP TABLE users; --",
-    "1 UNION SELECT * FROM sqlite_master",
+    '1 UNION SELECT * FROM sqlite_master',
     "admin'--",
     "' OR 1=1 --",
     "1; ATTACH DATABASE '/tmp/evil.db' AS evil",
@@ -84,13 +90,7 @@ describe('XSS Prevention', () => {
 });
 
 describe('Command Injection', () => {
-  const cmdPayloads = [
-    '; cat /etc/passwd',
-    '| ls -la',
-    '`whoami`',
-    '$(id)',
-    '&& rm -rf /',
-  ];
+  const cmdPayloads = ['; cat /etc/passwd', '| ls -la', '`whoami`', '$(id)', '&& rm -rf /'];
 
   it.each(cmdPayloads)('should not execute command payload: %s', async (payload) => {
     const res = await app.inject({

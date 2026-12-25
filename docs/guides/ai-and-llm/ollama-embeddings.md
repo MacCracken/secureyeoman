@@ -6,7 +6,7 @@ Use a locally-running Ollama instance as the vector embedding provider for Secur
 
 ## Overview
 
-SecureYeoman's vector memory system converts text into dense embeddings for semantic search and retrieval. By default this can use an external provider (OpenAI, a remote API, etc.), but you can point it at a local Ollama instance instead.
+SecureYeoman's vector memory converts text into dense embeddings, so that memories and knowledge are found by meaning and not only by their words. The embeddings can come from OpenAI, from a hoosh gateway or from a local Ollama instance.
 
 Benefits of using Ollama as the embedding provider:
 
@@ -15,16 +15,18 @@ Benefits of using Ollama as the embedding provider:
 - **Custom models:** You can use fine-tuned embedding models you have trained yourself (see the [Training & ML Guide](./training-ml.md)).
 - **Offline operation:** Works without internet access once the model is pulled.
 
+> **This guide is about `sy-core`**, the Rust server that `Dockerfile` and `docker-compose.yml` in this repository build. The TypeScript gateway, which the released binaries and the published container image contain, can use Ollama too, but is set up in the section [`brain.vector`](../../configuration.md) of its configuration file (`enabled: true`, `provider: api`, `api.provider: ollama`) and needs a Qdrant or Chroma server, or AGNOS, for the vectors.
+
 ---
 
 ## Prerequisites
 
 1. **Install Ollama.** Download and install from [ollama.com](https://ollama.com) or via your package manager.
 
-2. **Pull an embedding model.** The recommended starting model is `nomic-embed-text`:
+2. **Pull an embedding model.** The index holds vectors with 384 numbers, so the model must produce 384 dimensions. `all-minilm` does:
 
    ```bash
-   ollama pull nomic-embed-text
+   ollama pull all-minilm
    ```
 
    Verify it is available:
@@ -45,40 +47,49 @@ Benefits of using Ollama as the embedding provider:
 
 ## Configuration
 
-1. Open **Settings** in the SecureYeoman dashboard.
-2. Navigate to **Brain → Vector Memory**.
-3. Under **API Provider**, select **Ollama**.
-4. Set the **Base URL** to your Ollama instance (default: `http://localhost:11434`).
-5. Set the **Model** field to the model name you pulled (e.g., `nomic-embed-text`).
-6. Click **Save**.
+The embedding provider is chosen from environment variables when `sy-core` starts. The dashboard has no setting for it.
 
-SecureYeoman will immediately start using Ollama for all new embedding operations. Existing indexed vectors are not re-embedded automatically — use the **Re-index** button in the Vector Memory Explorer if you want to reprocess existing entries with the new model.
+```bash
+OLLAMA_HOST=http://localhost:11434
+```
+
+With `docker-compose.yml`, put them into `.env.dev`; inside the container, Ollama on the host is `http://host.docker.internal:11434`.
+
+| Variable | Description |
+|---|---|
+| `OLLAMA_HOST` or `OLLAMA_URL` | Base URL of the Ollama instance. Setting one of them selects Ollama |
+| `OLLAMA_EMBED_MODEL` | The Ollama model for embeddings. Default: `all-minilm` |
+
+The first provider that is configured wins: `OPENAI_API_KEY`, then `OLLAMA_HOST` / `OLLAMA_URL`, then `HOOSH_URL` / `AGNOS_GATEWAY_URL`. If `OPENAI_API_KEY` is set, embeddings go to OpenAI even when Ollama is configured. `EMBEDDING_MODEL` picks the OpenAI model; the default is `text-embedding-3-small`. `sy-core` asks the `text-embedding-3` models for vectors of the width of the index; `text-embedding-ada-002` cannot do that and does not fit.
+
+Restart `sy-core`. New memories and knowledge entries are indexed when they are stored. For those that exist already, open **Agents → Vector Memory** (`/agents`) and click **Reindex**, or call the API:
+
+```bash
+curl -X POST http://127.0.0.1:18789/api/v1/brain/reindex \
+  -H "Authorization: Bearer <token>"
+# {"message":"Reindexing started","memoriesCount":120,"knowledgeCount":45}
+```
+
+The work goes on in the background. It covers the entries that have no vector yet.
 
 ---
 
 ## Supported Models
 
-The following models are tested and known to work well. Dimension sizes matter because they determine the vector index schema — changing the model after indexing data requires re-indexing.
+The vector columns of the database are 384 wide. A model with another width cannot index anything; memories are then found by their words only.
 
-| Model | Dimensions | Notes |
+| Model | Dimensions | Fits |
 |---|---|---|
-| `nomic-embed-text` | 768 | Recommended starting point. Strong retrieval, small size. |
-| `mxbai-embed-large` | 1024 | Higher-quality embeddings, more VRAM required. |
-| `all-minilm` | 384 | Compact and fast; lower recall on complex queries. |
-| Any other model | 768 (default) | Dimension is assumed 768 if the model is not in the known list. |
-
-To pull any of these:
-
-```bash
-ollama pull mxbai-embed-large
-ollama pull all-minilm
-```
+| `all-minilm` | 384 | Yes |
+| `nomic-embed-text` | 768 | No |
+| `mxbai-embed-large` | 1024 | No |
+| `snowflake-arctic-embed`, `bge-m3` | 1024 | No |
 
 ---
 
 ## Using Custom (Fine-Tuned) Models
 
-If you have trained a custom embedding model using sentence-transformers (see the [Training & ML Guide](./training-ml.md)), you can convert and serve it via Ollama.
+If you have trained a custom embedding model using sentence-transformers (see the [Training & ML Guide](./training-ml.md)), you can convert and serve it via Ollama. Start from a base model with 384 dimensions, such as `sentence-transformers/all-MiniLM-L6-v2`.
 
 ### Convert to GGUF
 
@@ -105,33 +116,19 @@ ollama create my-embedding-model -f EmbeddingModelfile
 
 ### Set in SecureYeoman
 
-In **Settings → Brain → Vector Memory**, set the Model field to `my-embedding-model`.
-
-Your domain-specific embedding model will now be used for all memory indexing and retrieval.
+Set `OLLAMA_EMBED_MODEL=my-embedding-model` and restart `sy-core`.
 
 ---
 
 ## API Reference
 
-The Ollama embedding provider is configured via the `VectorConfig` schema extension. The relevant fields when configuring via the API directly:
+`sy-core` calls Ollama's `/api/embed` endpoint (Ollama 0.1.26 or later) for the texts to be indexed or searched.
 
-```json
-{
-  "api": {
-    "provider": "ollama",
-    "baseUrl": "http://localhost:11434",
-    "model": "nomic-embed-text"
-  }
-}
-```
-
-| Field | Type | Description |
+| Method | Path | Description |
 |---|---|---|
-| `api.provider` | `"ollama"` | Selects the Ollama embedding backend |
-| `api.baseUrl` | `string` | Base URL of the Ollama instance. Default: `http://localhost:11434` |
-| `api.model` | `string` | The Ollama model name to use for embeddings |
-
-The system calls Ollama's `/api/embeddings` endpoint for each text to be indexed or queried.
+| `GET` | `/api/v1/brain/search/similar?query=` | Search by meaning only |
+| `GET` | `/api/v1/brain/search?q=` | Search memories by meaning and by words together |
+| `POST` | `/api/v1/brain/reindex` | Embed the entries that have no vector |
 
 ---
 
@@ -139,7 +136,7 @@ The system calls Ollama's `/api/embeddings` endpoint for each text to be indexed
 
 ### Ollama is not reachable
 
-The dashboard shows an offline banner or embedding calls fail with a connection error.
+`/api/v1/brain/search/similar` and `/api/v1/brain/reindex` answer `503` with `Semantic search is not available`, and the log of `sy-core` says `entry not indexed`.
 
 **Check:** Is Ollama running?
 
@@ -148,7 +145,7 @@ ollama serve
 # or on macOS/Linux with launchd/systemd, restart the service
 ```
 
-**Check:** Is the Base URL correct? If Ollama is running inside Docker, `localhost` from the container's perspective is the container itself, not the host. Use your host's Docker bridge IP (commonly `172.17.0.1`) or `host.docker.internal` on Docker Desktop.
+**Check:** Is the base URL correct? If `sy-core` runs inside Docker, `localhost` from the container's perspective is the container itself, not the host. Use your host's Docker bridge IP (commonly `172.17.0.1`) or `host.docker.internal`, which `docker-compose.yml` maps to the host.
 
 ```
 http://host.docker.internal:11434
@@ -161,7 +158,7 @@ Embedding calls fail with a `model not found` or `404` error.
 **Fix:** Pull the model:
 
 ```bash
-ollama pull nomic-embed-text
+ollama pull all-minilm
 ```
 
 Then verify it appears in the list:
@@ -170,17 +167,14 @@ Then verify it appears in the list:
 ollama list
 ```
 
-### Dimension mismatch after changing models
+### Dimension mismatch
 
-If you switch from one embedding model to another with different dimensions (e.g., from `all-minilm` at 384d to `mxbai-embed-large` at 1024d), existing vectors in the index are incompatible with new query vectors.
+`Reindex` answers `503` and names an expected width of 384. The model produces vectors of another width.
 
-**Fix:** After updating the model in settings, go to **Settings → Brain → Vector Memory** and click **Re-index All**. This reprocesses all existing memories and knowledge entries through the new model. Depending on dataset size this may take several minutes.
+**Fix:** Set `OLLAMA_EMBED_MODEL` to a model with 384 dimensions and restart.
+
+If you switch between two models that both have 384 dimensions, existing vectors stay as they are; **Reindex** only adds missing ones.
 
 ### Slow embedding performance
 
-If embedding calls are taking more than a few seconds per request, the model may be too large for available VRAM and is running on CPU.
-
-**Options:**
-- Switch to a smaller model (`all-minilm` or `nomic-embed-text`)
-- Ensure Ollama has access to your GPU (check `ollama ps` during a request)
-- Increase Ollama's GPU layers with `OLLAMA_NUM_GPU` environment variable
+If embedding calls are taking more than a few seconds per request, the model is probably running on CPU. `ollama ps` shows during a request whether it uses your GPU.

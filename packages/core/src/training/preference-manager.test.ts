@@ -42,7 +42,7 @@ describe('PreferenceManager', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    manager = new PreferenceManager({ pool: mockPool, logger: mockLogger });
+    manager = new PreferenceManager({ pool: mockPool, logger: mockLogger, outputRoot: '/data' });
   });
 
   // ── recordAnnotation ────────────────────────────────────────────────────

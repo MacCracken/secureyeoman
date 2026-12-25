@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { sbomCommand } from './sbom.js';
 
@@ -165,6 +168,18 @@ describe('sbom command', () => {
     vi.doUnmock('../../supply-chain/sbom-generator.js');
   });
 
+  it('takes options without a subcommand for options of generate', async () => {
+    const mockGenerate = vi.fn().mockReturnValue({ specVersion: '1.5', components: [] });
+    vi.doMock('../../supply-chain/sbom-generator.js', () => ({ generateSbom: mockGenerate }));
+
+    const { stdout, stderr } = createStreams();
+    const code = await sbomCommand.run({ argv: ['--dir', '/custom/path'], stdout, stderr });
+    expect(code).toBe(0);
+    expect(mockGenerate).toHaveBeenCalledWith(expect.objectContaining({ rootDir: '/custom/path' }));
+
+    vi.doUnmock('../../supply-chain/sbom-generator.js');
+  });
+
   it('generate handles error from sbom generator', async () => {
     vi.doMock('../../supply-chain/sbom-generator.js', () => ({
       generateSbom: vi.fn().mockImplementation(() => {
@@ -239,6 +254,18 @@ describe('sbom command', () => {
     expect(code).toBe(1);
     expect(getStderr()).toContain('Unknown framework');
     expect(getStderr()).toContain('Available:');
+  });
+
+  it('compliance returns 1 for unknown format', async () => {
+    const { stdout, stderr, getStdout, getStderr } = createStreams();
+    const code = await sbomCommand.run({
+      argv: ['compliance', '--format', 'csv'],
+      stdout,
+      stderr,
+    });
+    expect(code).toBe(1);
+    expect(getStderr()).toContain('Unknown format: csv');
+    expect(getStdout()).toBe('');
   });
 
   it('compliance --format json outputs JSON', async () => {
@@ -351,6 +378,50 @@ describe('sbom command', () => {
     expect(parsed.diff.added).toContain('pkg-a');
 
     vi.doUnmock('../../supply-chain/dependency-tracker.js');
+  });
+
+  it('deps --json fails on the same alerts as the text', async () => {
+    vi.doMock('../../supply-chain/dependency-tracker.js', () => ({
+      trackDependencies: vi.fn().mockReturnValue({
+        baselineCreated: false,
+        diff: { added: ['x'], removed: [], versionChanged: [] },
+        alerts: [{ level: 'critical', message: 'Package without integrity hash' }],
+      }),
+    }));
+
+    const { stdout, stderr, getStdout } = createStreams();
+    const code = await sbomCommand.run({ argv: ['deps', '--json'], stdout, stderr });
+    expect(code).toBe(1);
+    expect(JSON.parse(getStdout()).alerts).toHaveLength(1);
+
+    vi.doUnmock('../../supply-chain/dependency-tracker.js');
+  });
+
+  it.each([
+    [[], '✓ Dependency baseline updated\n'],
+    [['--json'], '{ "updated": true }\n'],
+  ])('deps baseline %j writes a first baseline', async (flags, printed) => {
+    const dir = mkdtempSync(join(tmpdir(), 'sy-sbom-'));
+    try {
+      writeFileSync(join(dir, 'package-lock.json'), '{"packages":{}}');
+      const { stdout, stderr, getStdout, getStderr } = createStreams();
+      const argv = ['deps', 'baseline', '--dir', dir, ...flags];
+      const code = await sbomCommand.run({ argv, stdout, stderr });
+      expect(getStderr()).toBe('');
+      expect(code).toBe(0);
+      expect(getStdout()).toBe(printed);
+      const baseline = join(dir, '.secureyeoman', 'dependency-baseline.json');
+      expect(readFileSync(baseline, 'utf-8')).toBe('{"packages":{}}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('deps refuses a subcommand that does not exist', async () => {
+    const { stdout, stderr, getStderr } = createStreams();
+    const code = await sbomCommand.run({ argv: ['deps', 'basline'], stdout, stderr });
+    expect(code).toBe(1);
+    expect(getStderr()).toContain('Unknown subcommand: deps basline');
   });
 
   it('deps shows added, removed, and changed counts', async () => {

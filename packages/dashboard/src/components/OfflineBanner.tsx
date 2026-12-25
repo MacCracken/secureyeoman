@@ -19,21 +19,21 @@ export function OfflineBanner() {
       {!isOnline && <span className="mr-2">You are offline.</span>}
       {pendingCount > 0 && (
         <>
-          <span>
+          <span className="mr-2">
             {pendingCount} pending change{pendingCount !== 1 ? 's' : ''}
           </span>
           {isOnline && (
             <button
               onClick={() => void syncPending()}
               disabled={syncing}
-              className="ml-2 rounded-sm bg-yellow-700 px-2 py-0.5 text-xs hover:bg-yellow-600 disabled:opacity-50"
+              className="rounded-sm bg-yellow-700 px-2 py-0.5 text-xs hover:bg-yellow-600 disabled:opacity-50"
             >
               {syncing ? 'Syncing...' : 'Sync now'}
             </button>
           )}
         </>
       )}
-      {!isOnline && pendingCount === 0 && <span>Changes will sync when back online.</span>}
+      {!isOnline && <span>Changes cannot be saved until the connection is back.</span>}
     </div>
   );
 }

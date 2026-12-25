@@ -33,7 +33,7 @@ function makeMockManager() {
       })(),
       sizeBytes: 1024,
     }),
-    restoreBackup: vi.fn().mockResolvedValue(undefined),
+    restoreBackup: vi.fn().mockResolvedValue([]),
     deleteBackup: vi.fn().mockResolvedValue(undefined),
   };
 }
@@ -105,6 +105,18 @@ describe('Backup Routes', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(manager.restoreBackup).toHaveBeenCalledWith('backup-001');
+  });
+
+  it('POST /api/v1/admin/backups/:id/restore says what it left', async () => {
+    const kept = ['schema "app" already exists'];
+    manager.restoreBackup.mockResolvedValue(kept);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/backups/backup-001/restore',
+      payload: { confirm: 'RESTORE' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ message: 'Restore completed successfully', kept });
   });
 
   it('DELETE /api/v1/admin/backups/:id deletes backup', async () => {

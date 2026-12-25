@@ -52,9 +52,10 @@ export class DriftDetectionManager {
   constructor(private readonly deps: DriftDetectionManagerDeps) {}
 
   /**
-   * Compute a baseline from recent conversation quality scores for a personality.
+   * Take the scores of the personality's conversations as its normal quality.
+   * `null`, storing nothing, if none is scored.
    */
-  async computeBaseline(personalityId: string, threshold = 0.15): Promise<DriftBaseline> {
+  async computeBaseline(personalityId: string, threshold = 0.15): Promise<DriftBaseline | null> {
     const { rows: stats } = await this.deps.pool.query<{
       avg: number;
       stddev: number;
@@ -66,15 +67,13 @@ export class DriftDetectionManager {
          COUNT(*)::text AS count
        FROM training.conversation_quality cq
        JOIN chat.conversations c ON c.id = cq.conversation_id
-       JOIN chat.messages m ON m.conversation_id = c.id
-       WHERE m.personality_id = $1
-       GROUP BY true`,
+       WHERE c.personality_id = $1`,
       [personalityId]
     );
 
-    const mean = stats[0]?.avg ?? 0.5;
-    const stddev = stats[0]?.stddev ?? 0;
     const count = parseInt(stats[0]?.count ?? '0', 10);
+    if (!stats[0] || count === 0) return null;
+    const { avg: mean, stddev } = stats[0];
 
     const { rows } = await this.deps.pool.query<Record<string, unknown>>(
       `INSERT INTO training.drift_baselines
@@ -153,11 +152,9 @@ export class DriftDetectionManager {
          COUNT(*)::text AS count
        FROM training.conversation_quality cq
        JOIN chat.conversations c ON c.id = cq.conversation_id
-       JOIN chat.messages m ON m.conversation_id = c.id
-       WHERE m.personality_id = $1
-         AND cq.scored_at > $2
-       GROUP BY true`,
-      [baseline.personalityId, baseline.computedAt]
+       WHERE c.personality_id = $1
+         AND cq.scored_at > (SELECT computed_at FROM training.drift_baselines WHERE id = $2)`,
+      [baseline.personalityId, baseline.id] // its computedAt has lost the microseconds
     );
 
     if (!stats[0] || parseInt(stats[0].count, 10) < 5) return null;

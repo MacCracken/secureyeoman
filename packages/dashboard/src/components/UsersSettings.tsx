@@ -3,6 +3,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { UserCircle, Plus, Pencil, Trash2, ShieldCheck, Loader2 } from 'lucide-react';
 import { fetchUsers, createUser, updateUser, deleteUser } from '../api/client';
 import type { UserInfo } from '../api/client';
+import { AccountSignInNote } from './common/AccountSignInNote';
+import { ErrorNote } from './common/ErrorNote';
 import { UserRoleAssignments } from './SecuritySettings';
 
 function formatDate(ts: number) {
@@ -13,14 +15,7 @@ function formatDate(ts: number) {
   });
 }
 
-interface CreateForm {
-  email: string;
-  displayName: string;
-  password: string;
-  isAdmin: boolean;
-}
-
-const EMPTY_CREATE: CreateForm = { email: '', displayName: '', password: '', isAdmin: false };
+const EMPTY_CREATE = { email: '', displayName: '' };
 
 export function UsersSettings() {
   const queryClient = useQueryClient();
@@ -30,9 +25,12 @@ export function UsersSettings() {
   const [confirmDelete, setConfirmDelete] = useState<UserInfo | null>(null);
   const [createForm, setCreateForm] = useState(EMPTY_CREATE);
   const [editDisplayName, setEditDisplayName] = useState('');
-  const [editIsAdmin, setEditIsAdmin] = useState(false);
 
-  const { data: usersData, isLoading } = useQuery({
+  const {
+    data: usersData,
+    isLoading,
+    error: usersError,
+  } = useQuery({
     queryKey: ['auth-users'],
     queryFn: fetchUsers,
   });
@@ -42,7 +40,7 @@ export function UsersSettings() {
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: ['auth-users'] });
 
   const createMutation = useMutation({
-    mutationFn: (data: CreateForm) => createUser(data),
+    mutationFn: createUser,
     onSuccess: () => {
       invalidate();
       setShowCreateForm(false);
@@ -51,11 +49,12 @@ export function UsersSettings() {
   });
 
   const updateMutation = useMutation({
-    mutationFn: ({ id, data }: { id: string; data: { displayName?: string; isAdmin?: boolean } }) =>
-      updateUser(id, data),
-    onSuccess: () => {
+    mutationFn: ({ id, displayName }: { id: string; displayName: string }) =>
+      updateUser(id, { displayName }),
+    onSuccess: (_, { id }) => {
       invalidate();
-      setEditingUser(null);
+      // Unless another one was opened for editing meanwhile
+      setEditingUser((open) => (open?.id === id ? null : open));
     },
   });
 
@@ -68,9 +67,9 @@ export function UsersSettings() {
   });
 
   const startEdit = (user: UserInfo) => {
+    updateMutation.reset();
     setEditingUser(user);
     setEditDisplayName(user.displayName);
-    setEditIsAdmin(user.isAdmin);
   };
 
   return (
@@ -86,6 +85,7 @@ export function UsersSettings() {
           {!showCreateForm && !editingUser && (
             <button
               onClick={() => {
+                createMutation.reset();
                 setShowCreateForm(true);
               }}
               className="btn btn-ghost text-sm flex items-center gap-1"
@@ -126,36 +126,9 @@ export function UsersSettings() {
                     placeholder="Jane Doe"
                   />
                 </div>
-                <div>
-                  <label className="text-xs text-muted-foreground block mb-1">Password</label>
-                  <input
-                    type="password"
-                    value={createForm.password}
-                    onChange={(e) => {
-                      setCreateForm((f) => ({ ...f, password: e.target.value }));
-                    }}
-                    className="px-2 py-1 rounded-sm border bg-background text-foreground text-sm w-full focus:outline-hidden focus:ring-2 focus:ring-primary"
-                    placeholder="••••••••"
-                  />
-                </div>
-                <div className="flex items-center gap-2 pt-4">
-                  <input
-                    id="create-isAdmin"
-                    type="checkbox"
-                    checked={createForm.isAdmin}
-                    onChange={(e) => {
-                      setCreateForm((f) => ({ ...f, isAdmin: e.target.checked }));
-                    }}
-                    className="w-4 h-4"
-                  />
-                  <label htmlFor="create-isAdmin" className="text-xs text-muted-foreground">
-                    Admin
-                  </label>
-                </div>
               </div>
-              {createMutation.error && (
-                <p className="text-xs text-destructive">{createMutation.error.message}</p>
-              )}
+              <AccountSignInNote />
+              <ErrorNote error={createMutation.error} />
               <div className="flex gap-2">
                 <button
                   onClick={() => {
@@ -191,6 +164,8 @@ export function UsersSettings() {
               <Loader2 className="w-4 h-4 animate-spin" />
               Loading users...
             </div>
+          ) : usersError ? (
+            <ErrorNote error={usersError} prefix="Could not load the users" className="p-4" />
           ) : users.length === 0 ? (
             <div className="p-4 text-sm text-muted-foreground">No users found.</div>
           ) : (
@@ -199,48 +174,24 @@ export function UsersSettings() {
                 {/* ── Inline edit form ── */}
                 {editingUser?.id === user.id ? (
                   <div className="p-3 rounded-lg bg-muted/30 space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="text-xs text-muted-foreground block mb-1">
-                          Display Name
-                        </label>
-                        <input
-                          type="text"
-                          value={editDisplayName}
-                          onChange={(e) => {
-                            setEditDisplayName(e.target.value);
-                          }}
-                          className="px-2 py-1 rounded-sm border bg-background text-foreground text-sm w-full focus:outline-hidden focus:ring-2 focus:ring-primary"
-                        />
-                      </div>
-                      <div className="flex items-center gap-2 pt-4">
-                        <input
-                          id={`edit-admin-${user.id}`}
-                          type="checkbox"
-                          checked={editIsAdmin}
-                          onChange={(e) => {
-                            setEditIsAdmin(e.target.checked);
-                          }}
-                          className="w-4 h-4"
-                        />
-                        <label
-                          htmlFor={`edit-admin-${user.id}`}
-                          className="text-xs text-muted-foreground"
-                        >
-                          Admin
-                        </label>
-                      </div>
+                    <div>
+                      <label className="text-xs text-muted-foreground block mb-1">
+                        Display Name
+                      </label>
+                      <input
+                        type="text"
+                        value={editDisplayName}
+                        onChange={(e) => {
+                          setEditDisplayName(e.target.value);
+                        }}
+                        className="px-2 py-1 rounded-sm border bg-background text-foreground text-sm w-full focus:outline-hidden focus:ring-2 focus:ring-primary"
+                      />
                     </div>
-                    {updateMutation.error && (
-                      <p className="text-xs text-destructive">{updateMutation.error.message}</p>
-                    )}
+                    <ErrorNote error={updateMutation.error} />
                     <div className="flex gap-2">
                       <button
                         onClick={() => {
-                          updateMutation.mutate({
-                            id: user.id,
-                            data: { displayName: editDisplayName, isAdmin: editIsAdmin },
-                          });
+                          updateMutation.mutate({ id: user.id, displayName: editDisplayName });
                         }}
                         disabled={updateMutation.isPending}
                         className="btn btn-ghost text-sm px-3 py-1"
@@ -269,7 +220,8 @@ export function UsersSettings() {
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-sm font-medium truncate">{user.displayName}</span>
-                          {user.isAdmin && (
+                          {/* The flag of any other account gives it no rights. */}
+                          {user.isAdmin && user.isBuiltin && (
                             <span className="flex items-center gap-1 text-xs text-yellow-400 shrink-0">
                               <ShieldCheck className="w-3 h-3" />
                               Admin
@@ -301,6 +253,7 @@ export function UsersSettings() {
                       {!user.isBuiltin && (
                         <button
                           onClick={() => {
+                            deleteMutation.reset();
                             setConfirmDelete(user);
                           }}
                           className="btn btn-ghost text-xs p-1.5 text-destructive hover:text-destructive"
@@ -319,6 +272,7 @@ export function UsersSettings() {
                     <p className="text-xs text-destructive">
                       Delete user <strong>{user.displayName}</strong>? This cannot be undone.
                     </p>
+                    <ErrorNote error={deleteMutation.error} />
                     <div className="flex gap-2">
                       <button
                         onClick={() => {

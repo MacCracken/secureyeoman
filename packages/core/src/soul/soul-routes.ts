@@ -1112,6 +1112,8 @@ export function registerSoulRoutes(app: FastifyInstance, opts: SoulRoutesOptions
 
   app.get(
     '/api/v1/soul/personalities/:id/avatar',
+    // Browsers load the picture with <img src>, which sends no Authorization header
+    { config: { access: 'public' } },
     async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
       if (!dataDir) return sendError(reply, 503, 'Avatar storage not configured');
       const { id } = request.params;

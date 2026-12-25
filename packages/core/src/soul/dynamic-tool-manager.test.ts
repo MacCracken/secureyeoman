@@ -667,6 +667,19 @@ describe('DynamicToolManager', () => {
       expect(schemas[0]).toEqual({ name: 'add', description: 'Adds numbers', parameters: schema });
     });
 
+    it('offers and knows none once the policy is withdrawn', async () => {
+      const { manager, policy } = makeManager();
+      await manager.register({
+        name: 'my_tool',
+        description: '',
+        parametersSchema: {},
+        implementation: 'return 1;',
+      });
+      policy.allowDynamicTools = false;
+      expect(manager.getSchemas()).toEqual([]);
+      expect(manager.has('my_tool')).toBe(false);
+    });
+
     it('returns one schema per registered tool', async () => {
       const { manager } = makeManager();
       await manager.register({

@@ -24,6 +24,8 @@ import {
 import { WebGLGraph } from './WebGLGraph';
 import type { WebGLGraphNode, WebGLGraphEdge } from './WebGLGraph';
 import { SwarmsPage } from './SwarmsPage';
+import { FailureNote, lastError } from './personality/shared';
+import { ErrorNote } from './common/ErrorNote';
 import {
   fetchAgentProfiles,
   fetchDelegations,
@@ -34,7 +36,6 @@ import {
   createAgentProfile,
   deleteAgentProfile,
   fetchDelegationMessages,
-  fetchAgentConfig,
   fetchSecurityPolicy,
   fetchProfileSkills,
   addProfileSkill,
@@ -42,6 +43,7 @@ import {
   fetchMarketplaceSkills,
   type AgentProfileInfo,
   type DelegationInfo,
+  type DelegationMessage,
   type ActiveDelegationInfo,
 } from '../api/client';
 import type { CatalogSkill } from '../types';
@@ -75,18 +77,17 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
   const [delegateContext, setDelegateContext] = useState('');
   const queryClient = useQueryClient();
 
-  const { data: _configData } = useQuery({
-    queryKey: ['agentConfig'],
-    queryFn: fetchAgentConfig,
-  });
-
-  const { data: securityPolicy } = useQuery({
+  const {
+    data: securityPolicy,
+    isLoading: policyLoading,
+    error: policyError,
+  } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
   });
 
-  const { data: profilesData } = useQuery({
+  const { data: profilesData, error: profilesError } = useQuery({
     queryKey: ['agentProfiles'],
     queryFn: fetchAgentProfiles,
   });
@@ -96,15 +97,29 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
 
   const delegateMut = useMutation({
     mutationFn: delegateTask,
-    onSuccess: () => {
-      setDelegateProfile(profiles[0]?.name ?? 'researcher');
-      setDelegateTaskText('');
-      setDelegateContext('');
-      setShowDelegate(false);
+    onSuccess: ({ status }) => {
+      // What failed keeps the form, with the reason, for another try.
+      if (status === 'completed') {
+        setDelegateProfile(profiles[0]?.name ?? 'researcher');
+        setDelegateTaskText('');
+        setDelegateContext('');
+        setShowDelegate(false);
+        // It has ended, so its result is there and not among the active ones
+        setActiveTab('history');
+      }
+    },
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['activeDelegations'] });
       void queryClient.invalidateQueries({ queryKey: ['delegations'] });
     },
   });
+
+  const outcome = delegateMut.data;
+  const delegateError =
+    delegateMut.error ??
+    (outcome && outcome.status !== 'completed'
+      ? new Error(`Delegation ${outcome.status}${outcome.error ? `: ${outcome.error}` : ''}`)
+      : null);
 
   // Security policy is the single gate — if allowSubAgents is on, delegation is available.
   // Per-personality delegation is controlled separately via creationConfig.subAgents.
@@ -125,6 +140,18 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
       setDelegateProfile(profiles[0].name);
     }
   }, [profiles, delegateProfile]);
+
+  if (!securityPolicy) {
+    return (
+      <div className="space-y-4">
+        {!embedded && <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Sub-Agents</h1>}
+        {policyLoading && (
+          <Loader2 className="w-6 h-6 mx-auto animate-spin text-muted-foreground" />
+        )}
+        <ErrorNote error={policyError} prefix="Could not load the security policy" />
+      </div>
+    );
+  }
 
   if (!enabled) {
     return (
@@ -171,6 +198,8 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
         <div className="flex items-center gap-2">
           <button
             onClick={() => {
+              // While one runs, the form must not take the same task again
+              if (!delegateMut.isPending) delegateMut.reset();
               setShowDelegate(!showDelegate);
             }}
             className="btn btn-ghost flex items-center gap-1.5 text-sm px-3 py-1.5"
@@ -222,6 +251,7 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
           <div>
             <label className="text-sm font-medium block mb-1">Task</label>
             <textarea
+              aria-label="Task"
               value={delegateTaskText}
               onChange={(e) => {
                 setDelegateTaskText(e.target.value);
@@ -241,6 +271,7 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
               placeholder="Additional context..."
             />
           </div>
+          <FailureNote errors={[profilesError, delegateError]} />
           <button
             className="btn btn-ghost"
             disabled={!delegateTaskText.trim() || delegateMut.isPending}
@@ -258,14 +289,14 @@ export function SubAgentsPage({ embedded }: { embedded?: boolean } = {}) {
       )}
 
       {/* Tabs */}
-      <div className="flex gap-1 border-b border-border">
+      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide">
         {tabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => {
               setActiveTab(tab.id);
             }}
-            className={`flex items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            className={`flex items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab.id
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -313,16 +344,19 @@ function ActiveDelegationsTab({
   onDelegate: (profileName: string) => void;
 }) {
   const queryClient = useQueryClient();
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['activeDelegations'],
     queryFn: fetchActiveDelegations,
-    refetchInterval: 2000,
+    // Others start delegations too, so it keeps looking for the first one.
+    refetchInterval: (query) => (query.state.data?.delegations.length ? 2000 : 10_000),
   });
 
   const cancelMut = useMutation({
     mutationFn: cancelDelegation,
-    onSuccess: () => {
+    // Also after a refusal: the delegation has ended then
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['activeDelegations'] });
+      void queryClient.invalidateQueries({ queryKey: ['delegations'] });
     },
   });
 
@@ -335,6 +369,8 @@ function ActiveDelegationsTab({
       </div>
     );
   }
+
+  if (error) return <FailureNote errors={[error]} />;
 
   if (delegations.length === 0) {
     return (
@@ -370,6 +406,7 @@ function ActiveDelegationsTab({
 
   return (
     <div className="space-y-2">
+      <FailureNote errors={[cancelMut.error]} />
       {delegations.map((d: ActiveDelegationInfo) => (
         <div key={d.delegationId} className="card p-4">
           <div className="flex items-start justify-between gap-3">
@@ -417,10 +454,13 @@ function HistoryTab() {
   const [statusFilter, setStatusFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['delegations', statusFilter],
     queryFn: () => fetchDelegations({ status: statusFilter || undefined, limit: 50 }),
-    refetchInterval: 5000,
+    refetchInterval: (query) =>
+      query.state.data?.delegations.some((d) => d.status === 'pending' || d.status === 'running')
+        ? 5000
+        : false,
   });
 
   const delegations = data?.delegations ?? [];
@@ -449,7 +489,9 @@ function HistoryTab() {
         </div>
       )}
 
-      {!isLoading && delegations.length === 0 && (
+      <FailureNote errors={[error]} />
+
+      {!isLoading && !error && delegations.length === 0 && (
         <div className="card p-8 text-center">
           <p className="text-muted-foreground text-sm">No delegations found</p>
         </div>
@@ -495,6 +537,11 @@ function HistoryTab() {
   );
 }
 
+function messageText({ content, toolCalls, toolResult }: DelegationMessage): string {
+  const text = content || JSON.stringify(toolCalls ?? toolResult) || '';
+  return text.length > 500 ? `${text.slice(0, 500)}...` : text;
+}
+
 const DELEGATION_STATUS_COLOR: Record<string, string> = {
   running: '#f59e0b',
   completed: '#10b981',
@@ -507,13 +554,18 @@ const DELEGATION_STATUS_COLOR: Record<string, string> = {
 function DelegationDetail({ delegation }: { delegation: DelegationInfo }) {
   const [showTree, setShowTree] = useState(false);
   const [historyView, setHistoryView] = useState<'list' | 'graph'>('list');
-  const { data: messagesData } = useQuery({
-    queryKey: ['delegationMessages', delegation.id],
+  const { data: messagesData, error: messagesError } = useQuery({
+    // With the status: a delegation that has ended has more to show than while it ran
+    queryKey: ['delegationMessages', delegation.id, delegation.status],
     queryFn: () => fetchDelegationMessages(delegation.id),
   });
 
-  const { data: treeData } = useQuery({
-    queryKey: ['delegationTree', delegation.id],
+  const {
+    data: treeData,
+    isLoading: treeLoading,
+    error: treeError,
+  } = useQuery({
+    queryKey: ['delegationTree', delegation.id, delegation.status],
     queryFn: () => fetchDelegation(delegation.id),
     enabled: showTree,
   });
@@ -587,7 +639,11 @@ function DelegationDetail({ delegation }: { delegation: DelegationInfo }) {
       {showTree && (
         <div className="p-3 rounded-lg bg-muted/20 border border-border/50">
           <p className="text-xs font-medium text-muted-foreground mb-2">Execution Tree</p>
-          {tree.length === 0 ? (
+          {treeError ? (
+            <FailureNote errors={[treeError]} />
+          ) : treeLoading ? (
+            <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
+          ) : tree.length === 0 ? (
             <p className="text-xs text-muted-foreground">No sub-delegations found.</p>
           ) : historyView === 'graph' ? (
             <WebGLGraph
@@ -605,15 +661,16 @@ function DelegationDetail({ delegation }: { delegation: DelegationInfo }) {
         </div>
       )}
 
+      <FailureNote errors={[messagesError]} />
       {messages.length > 0 && (
         <div>
           <p className="text-xs font-medium text-muted-foreground mb-1">
             Conversation ({messages.length} messages)
           </p>
           <div className="space-y-1 max-h-64 overflow-y-auto">
-            {messages.map((msg: Record<string, unknown>, i: number) => (
+            {messages.map((msg) => (
               <div
-                key={i}
+                key={msg.id}
                 className={`text-xs p-2 rounded ${
                   msg.role === 'assistant'
                     ? 'bg-primary/5 border-l-2 border-primary'
@@ -624,11 +681,8 @@ function DelegationDetail({ delegation }: { delegation: DelegationInfo }) {
                         : 'bg-muted/50'
                 }`}
               >
-                <span className="font-medium capitalize">{String(msg.role)}: </span>
-                <span className="whitespace-pre-wrap">
-                  {String(msg.content ?? '').slice(0, 500)}
-                  {String(msg.content ?? '').length > 500 ? '...' : ''}
-                </span>
+                <span className="font-medium capitalize">{msg.role}: </span>
+                <span className="whitespace-pre-wrap">{messageText(msg)}</span>
               </div>
             ))}
           </div>
@@ -738,7 +792,7 @@ function ProfilesTab({
   const [profileBudget, setProfileBudget] = useState(50000);
   const [profileTools, setProfileTools] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['agentProfiles'],
     queryFn: fetchAgentProfiles,
   });
@@ -857,6 +911,7 @@ function ProfilesTab({
               Blank = all tools. Supports prefix wildcards (web_*) and exact names.
             </p>
           </div>
+          <FailureNote errors={[createMut.error]} />
           <button
             className="btn btn-ghost"
             disabled={!profileName.trim() || !profilePrompt.trim() || createMut.isPending}
@@ -884,6 +939,8 @@ function ProfilesTab({
           <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
         </div>
       )}
+
+      <FailureNote errors={[error, deleteMut.error]} />
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {profiles.map((p: AgentProfileInfo) => (
@@ -937,13 +994,17 @@ function ProfileSkillsSection({ profileId }: { profileId: string }) {
   const [showAdd, setShowAdd] = useState(false);
   const queryClient = useQueryClient();
 
-  const { data: skillsData, isLoading } = useQuery({
+  const {
+    data: skillsData,
+    isLoading,
+    error: loadError,
+  } = useQuery({
     queryKey: ['profileSkills', profileId],
     queryFn: () => fetchProfileSkills(profileId),
     enabled: expanded,
   });
 
-  const { data: mpData } = useQuery({
+  const { data: mpData, error: catalogError } = useQuery({
     queryKey: ['marketplace', '', 'all', 0],
     queryFn: () => fetchMarketplaceSkills(undefined, undefined, undefined, undefined, 50, 0),
     enabled: expanded && showAdd,
@@ -978,7 +1039,7 @@ function ProfileSkillsSection({ profileId }: { profileId: string }) {
         }}
       >
         <BookOpen className="w-3 h-3" />
-        Skills ({installedSkills.length})
+        Skills{skillsData ? ` (${installedSkills.length})` : ''}
         {expanded ? (
           <ChevronDown className="w-3 h-3 ml-auto" />
         ) : (
@@ -988,9 +1049,10 @@ function ProfileSkillsSection({ profileId }: { profileId: string }) {
 
       {expanded && (
         <div className="mt-2 space-y-1">
+          <FailureNote errors={[loadError, catalogError, lastError(addMut, removeMut)]} />
           {isLoading ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin text-muted-foreground" />
-          ) : installedSkills.length === 0 ? (
+          ) : loadError ? null : installedSkills.length === 0 ? (
             <p className="text-xs text-muted-foreground">No skills installed</p>
           ) : (
             installedSkills.map((skill: CatalogSkill) => (
@@ -1012,7 +1074,11 @@ function ProfileSkillsSection({ profileId }: { profileId: string }) {
 
           {showAdd ? (
             <div className="space-y-1">
-              {availableSkills.length === 0 ? (
+              {!mpData ? (
+                !catalogError && (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-muted-foreground" />
+                )
+              ) : availableSkills.length === 0 ? (
                 <p className="text-xs text-muted-foreground">No more skills available</p>
               ) : (
                 availableSkills.slice(0, 10).map((s: CatalogSkill) => (

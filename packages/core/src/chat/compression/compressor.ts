@@ -9,7 +9,7 @@
 
 import type { CompressionStorage } from './storage.js';
 import type { HistoryEntry, CompressedContext, HistoryCompressorConfig } from './types.js';
-import { isTopicBoundary, type TopicBoundaryConfig } from './topic-detector.js';
+import { isTopicBoundary } from './topic-detector.js';
 import { countTokens } from './token-counter.js';
 import { summarizeTopic, summarizeBulk, type SummarizerDeps } from './summarizer.js';
 import type { SecureLogger } from '../../logging/logger.js';

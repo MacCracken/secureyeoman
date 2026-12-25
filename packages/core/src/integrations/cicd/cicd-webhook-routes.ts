@@ -18,14 +18,21 @@
  *   Gitea:      X-Gitea-Signature   — HMAC-SHA256 of body, key = GITEA_WEBHOOK_SECRET
  */
 
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import { createHmac } from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { WorkflowManager } from '../../workflow/workflow-manager.js';
 import type { SecureYeoman } from '../../secureyeoman.js';
 import { requiresLicense } from '../../licensing/license-guard.js';
-import { sendError, toErrorMessage } from '../../utils/errors.js';
+import { secureCompare } from '../../utils/crypto.js';
 import { getSecret } from '../../config/loader.js';
 import type { WebhookEventStore } from './webhook-event-store.js';
+import { WebhookDeliveryStorage } from '../webhook-delivery-storage.js';
+import {
+  header,
+  registerWebhook,
+  type WebhookRoute,
+  type WebhookVerdict,
+} from '../webhook-intake.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -45,65 +52,7 @@ export interface CicdWebhookRoutesOptions {
   workflowManager?: WorkflowManager;
   secureYeoman?: SecureYeoman;
   webhookEventStore?: WebhookEventStore;
-}
-
-// ─── Signature Helpers ────────────────────────────────────────────────────────
-
-function hmacSha256(secret: string, body: string): string {
-  return createHmac('sha256', secret).update(body).digest('hex');
-}
-
-function safeCompare(a: string, b: string): boolean {
-  try {
-    const aBuf = Buffer.from(a);
-    const bBuf = Buffer.from(b);
-    if (aBuf.length !== bBuf.length) return false;
-    return timingSafeEqual(aBuf, bBuf);
-  } catch {
-    return false;
-  }
-}
-
-function verifyGithub(
-  secret: string | undefined,
-  rawBody: string,
-  sig: string | undefined
-): 'ok' | 'no_secret' | 'invalid' {
-  if (!secret) return 'no_secret';
-  if (!sig) return 'invalid';
-  const expected = `sha256=${hmacSha256(secret, rawBody)}`;
-  return safeCompare(expected, sig) ? 'ok' : 'invalid';
-}
-
-function verifyHmac(
-  secret: string | undefined,
-  rawBody: string,
-  sig: string | undefined
-): 'ok' | 'no_secret' | 'invalid' {
-  if (!secret) return 'no_secret';
-  if (!sig) return 'invalid';
-  const expected = hmacSha256(secret, rawBody);
-  return safeCompare(expected, sig) ? 'ok' : 'invalid';
-}
-
-function verifyStaticToken(
-  expected: string | undefined,
-  provided: string | undefined
-): 'ok' | 'no_secret' | 'invalid' {
-  if (!expected) return 'no_secret';
-  if (!provided) return 'invalid';
-  return safeCompare(expected, provided) ? 'ok' : 'invalid';
-}
-
-function verifyDelta(
-  secret: string | undefined,
-  rawBody: string,
-  sig: string | undefined
-): 'ok' | 'no_secret' | 'invalid' {
-  if (!secret) return 'no_secret';
-  if (!sig) return 'invalid';
-  const expected = hmacSha256(secret, rawBody);
-  return safeCompare(expected, sig) ? 'ok' : 'invalid';
+  webhookDeliveries?: WebhookRoute['deliveries'];
 }
 
 // ─── Normalizers ─────────────────────────────────────────────────────────────
@@ -344,183 +293,165 @@ function normalizeGitea(eventHeader: string, body: Record<string, unknown>): CiE
   };
 }
 
+// ─── Providers ────────────────────────────────────────────────────────────────
+
+interface CiProvider {
+  name: string;
+  /** Where the secret is configured. */
+  secret: string;
+  /** The header(s) with the proof: an HMAC-SHA256 of the body, or the secret itself. */
+  proof: string[];
+  kind: 'signature' | 'token';
+  /** What stands before the signature. */
+  prefix?: string;
+  normalize(request: FastifyRequest, body: Record<string, unknown>): CiEvent;
+}
+
+const PROVIDERS = new Map<string, CiProvider>([
+  [
+    'github',
+    {
+      name: 'GitHub',
+      secret: 'SECUREYEOMAN_WEBHOOK_SECRET',
+      proof: ['x-hub-signature-256'],
+      kind: 'signature',
+      prefix: 'sha256=',
+      normalize: (request, body) =>
+        normalizeGithub(header(request, 'x-github-event') || 'push', body),
+    },
+  ],
+  [
+    'jenkins',
+    {
+      name: 'Jenkins',
+      secret: 'JENKINS_WEBHOOK_TOKEN',
+      proof: ['x-jenkins-crumb'],
+      kind: 'token',
+      normalize: (_request, body) => normalizeJenkins(body),
+    },
+  ],
+  [
+    'gitlab',
+    {
+      name: 'GitLab',
+      secret: 'GITLAB_WEBHOOK_TOKEN',
+      proof: ['x-gitlab-token'],
+      kind: 'token',
+      normalize: (request, body) =>
+        normalizeGitlab(header(request, 'x-gitlab-event') || 'Pipeline Hook', body),
+    },
+  ],
+  [
+    'northflank',
+    {
+      name: 'Northflank',
+      secret: 'NORTHFLANK_WEBHOOK_SECRET',
+      proof: ['x-northflank-signature'],
+      kind: 'signature',
+      normalize: (_request, body) => normalizeNorthflank(body),
+    },
+  ],
+  [
+    'delta',
+    {
+      name: 'Delta',
+      secret: 'DELTA_WEBHOOK_SECRET',
+      proof: ['x-delta-signature'],
+      kind: 'signature',
+      normalize: (request, body) =>
+        normalizeDelta(header(request, 'x-delta-event') || 'push', body),
+    },
+  ],
+  [
+    'travis',
+    {
+      name: 'Travis CI',
+      secret: 'TRAVIS_WEBHOOK_TOKEN',
+      proof: ['travis-ci-token', 'signature'],
+      kind: 'token',
+      normalize: (_request, body) => normalizeTravis(body),
+    },
+  ],
+  [
+    'bitbucket',
+    {
+      name: 'Bitbucket',
+      secret: 'BITBUCKET_WEBHOOK_SECRET',
+      proof: ['x-hub-signature'],
+      kind: 'signature',
+      prefix: 'sha256=',
+      normalize: (request, body) =>
+        normalizeBitbucket(header(request, 'x-event-key') || 'repo:push', body),
+    },
+  ],
+  [
+    'gitea',
+    {
+      name: 'Gitea',
+      secret: 'GITEA_WEBHOOK_SECRET',
+      proof: ['x-gitea-signature'],
+      kind: 'signature',
+      normalize: (request, body) =>
+        normalizeGitea(header(request, 'x-gitea-event') || 'push', body),
+    },
+  ],
+]);
+
+function providerOf(request: FastifyRequest): CiProvider | undefined {
+  return PROVIDERS.get((request.params as { provider: string }).provider);
+}
+
+function verifyDelivery(request: FastifyRequest, received: Buffer): WebhookVerdict {
+  const provider = providerOf(request);
+  if (!provider) {
+    const { provider: name } = request.params as { provider: string };
+    return { status: 400, message: `Unknown CI provider: ${name}` };
+  }
+  const { name, kind, prefix = '' } = provider;
+  const secret = getSecret(provider.secret);
+  if (!secret) {
+    const what = kind === 'token' ? 'token' : 'secret';
+    return {
+      status: 503,
+      message: `${name} webhook ${what} not configured (${provider.secret})`,
+    };
+  }
+  const expected =
+    kind === 'token'
+      ? secret
+      : prefix + createHmac('sha256', secret).update(received).digest('hex');
+  const proof = provider.proof.map((h) => header(request, h)).find(Boolean) ?? '';
+  return secureCompare(expected, proof)
+    ? 'genuine'
+    : { status: 401, message: `Invalid ${name} webhook ${kind}` };
+}
+
 // ─── Route Registration ───────────────────────────────────────────────────────
 
 export function registerCicdWebhookRoutes(
   app: FastifyInstance,
   opts: CicdWebhookRoutesOptions = {}
 ): void {
-  const { workflowManager, secureYeoman, webhookEventStore } = opts;
+  const {
+    workflowManager,
+    secureYeoman,
+    webhookEventStore,
+    webhookDeliveries = new WebhookDeliveryStorage(),
+  } = opts;
 
   const cicdPreHandlers = secureYeoman
     ? [requiresLicense('cicd_integration', () => secureYeoman.getLicenseManager())]
     : [];
 
   // POST /api/v1/webhooks/ci/:provider
-  // No auth middleware — HMAC / token gate is the access control.
-  app.post<{ Params: { provider: string } }>(
-    '/api/v1/webhooks/ci/:provider',
-    {
-      config: { skipAuth: true },
-      preHandler: cicdPreHandlers,
-    } as Record<string, unknown>,
-    async (request: FastifyRequest<{ Params: { provider: string } }>, reply: FastifyReply) => {
-      const { provider } = request.params;
-      const rawBody = JSON.stringify(request.body);
-      const body = (request.body ?? {}) as Record<string, unknown>;
-
-      const webhookSecret = getSecret('SECUREYEOMAN_WEBHOOK_SECRET');
-
-      let ciEvent: CiEvent;
-
-      try {
-        if (provider === 'github') {
-          const sig = request.headers['x-hub-signature-256'] as string | undefined;
-          const result = verifyGithub(webhookSecret, rawBody, sig);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'GitHub webhook secret not configured (SECUREYEOMAN_WEBHOOK_SECRET)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid GitHub webhook signature');
-          }
-          const eventHeader = (request.headers['x-github-event'] as string | undefined) ?? 'push';
-          ciEvent = normalizeGithub(eventHeader, body);
-        } else if (provider === 'jenkins') {
-          const jenkinsToken = process.env.JENKINS_WEBHOOK_TOKEN;
-          const crumb = request.headers['x-jenkins-crumb'] as string | undefined;
-          const result = verifyStaticToken(jenkinsToken, crumb);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'Jenkins webhook token not configured (JENKINS_WEBHOOK_TOKEN)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid Jenkins crumb token');
-          }
-          ciEvent = normalizeJenkins(body);
-        } else if (provider === 'gitlab') {
-          const gitlabToken = process.env.GITLAB_WEBHOOK_TOKEN;
-          const token = request.headers['x-gitlab-token'] as string | undefined;
-          const result = verifyStaticToken(gitlabToken, token);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'GitLab webhook token not configured (GITLAB_WEBHOOK_TOKEN)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid GitLab webhook token');
-          }
-          const eventHeader =
-            (request.headers['x-gitlab-event'] as string | undefined) ?? 'Pipeline Hook';
-          ciEvent = normalizeGitlab(eventHeader, body);
-        } else if (provider === 'northflank') {
-          const northflankSecret = getSecret('NORTHFLANK_WEBHOOK_SECRET');
-          const sig = request.headers['x-northflank-signature'] as string | undefined;
-          const result = verifyHmac(northflankSecret, rawBody, sig);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'Northflank webhook secret not configured (NORTHFLANK_WEBHOOK_SECRET)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid Northflank webhook signature');
-          }
-          ciEvent = normalizeNorthflank(body);
-        } else if (provider === 'delta') {
-          const deltaSecret = getSecret('DELTA_WEBHOOK_SECRET');
-          const sig = request.headers['x-delta-signature'] as string | undefined;
-          const result = verifyDelta(deltaSecret, rawBody, sig);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'Delta webhook secret not configured (DELTA_WEBHOOK_SECRET)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid Delta webhook signature');
-          }
-          const eventHeader = (request.headers['x-delta-event'] as string | undefined) ?? 'push';
-          ciEvent = normalizeDelta(eventHeader, body);
-        } else if (provider === 'travis') {
-          const travisToken = process.env.TRAVIS_WEBHOOK_TOKEN;
-          const token =
-            (request.headers['travis-ci-token'] as string | undefined) ??
-            (request.headers.signature as string | undefined);
-          const result = verifyStaticToken(travisToken, token);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'Travis CI webhook token not configured (TRAVIS_WEBHOOK_TOKEN)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid Travis CI webhook token');
-          }
-          ciEvent = normalizeTravis(body);
-        } else if (provider === 'bitbucket') {
-          const bitbucketSecret = process.env.BITBUCKET_WEBHOOK_SECRET;
-          const sig = request.headers['x-hub-signature'] as string | undefined;
-          // Bitbucket uses X-Hub-Signature with sha256=<hex> format (same as GitHub)
-          const result = bitbucketSecret
-            ? sig
-              ? (() => {
-                  const expected = `sha256=${hmacSha256(bitbucketSecret, rawBody)}`;
-                  try {
-                    return timingSafeEqual(Buffer.from(expected), Buffer.from(sig ?? ''))
-                      ? 'valid'
-                      : 'invalid';
-                  } catch {
-                    return 'invalid';
-                  }
-                })()
-              : 'invalid'
-            : 'no_secret';
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'Bitbucket webhook secret not configured (BITBUCKET_WEBHOOK_SECRET)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid Bitbucket webhook signature');
-          }
-          const eventHeader = (request.headers['x-event-key'] as string | undefined) ?? 'repo:push';
-          ciEvent = normalizeBitbucket(eventHeader, body);
-        } else if (provider === 'gitea') {
-          const giteaSecret = process.env.GITEA_WEBHOOK_SECRET;
-          const sig = request.headers['x-gitea-signature'] as string | undefined;
-          const result = verifyHmac(giteaSecret, rawBody, sig);
-          if (result === 'no_secret') {
-            return sendError(
-              reply,
-              503,
-              'Gitea webhook secret not configured (GITEA_WEBHOOK_SECRET)'
-            );
-          }
-          if (result === 'invalid') {
-            return sendError(reply, 401, 'Invalid Gitea webhook signature');
-          }
-          const eventHeader = (request.headers['x-gitea-event'] as string | undefined) ?? 'push';
-          ciEvent = normalizeGitea(eventHeader, body);
-        } else {
-          return sendError(reply, 400, `Unknown CI provider: ${provider}`);
-        }
-      } catch (err) {
-        return sendError(reply, 400, `Failed to parse ${provider} webhook: ${toErrorMessage(err)}`);
-      }
+  registerWebhook(app, {
+    url: '/api/v1/webhooks/ci/:provider',
+    preHandler: cicdPreHandlers,
+    deliveries: webhookDeliveries,
+    verify: verifyDelivery,
+    handle: async (request, body) => {
+      const { provider } = request.params as { provider: string };
+      const ciEvent = providerOf(request)!.normalize(request, body);
 
       // Store the event in the timeline
       if (webhookEventStore) {
@@ -555,7 +486,7 @@ export function registerCicdWebhookRoutes(
         }
       }
 
-      return reply.code(200).send({ received: true, provider, event: ciEvent.event });
-    }
-  );
+      return { received: true, provider, event: ciEvent.event };
+    },
+  });
 }

@@ -40,6 +40,7 @@ export class AuthModule extends BaseModule {
         tokenExpirySeconds: this.config.gateway.auth.tokenExpirySeconds,
         refreshTokenExpirySeconds: this.config.gateway.auth.refreshTokenExpirySeconds,
         adminPassword,
+        mcpServiceKey: process.env.MCP_CORE_API_KEY,
       },
       {
         storage: this.authStorage,

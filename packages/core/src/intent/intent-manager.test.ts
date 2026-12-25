@@ -6,7 +6,7 @@
  * No database required — uses mocked IntentStorage.
  */
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { IntentManager } from './manager.js';
 import { OpaClient } from './opa-client.js';
 import type { IntentStorage } from './storage.js';
@@ -1454,11 +1454,6 @@ describe('Phase 50 — syncPoliciesWithOpa', () => {
     const uploadSpy = vi.spyOn(OpaClient.prototype, 'uploadPolicy').mockResolvedValue(undefined);
 
     const opa = new OpaClient('http://opa:8181');
-    const mgr = new IntentManager({
-      storage: makeStorage(),
-      opaClient: opa,
-    });
-
     const record = makeIntent({
       hardBoundaries: [
         {
@@ -1480,7 +1475,11 @@ describe('Phase 50 — syncPoliciesWithOpa', () => {
       ],
     });
 
-    await mgr.syncPoliciesWithOpa(record);
+    const mgr = new IntentManager({
+      storage: makeStorage({ getActiveIntent: vi.fn().mockResolvedValue(record) }),
+      opaClient: opa,
+    });
+    await mgr.initialize();
 
     // boundary_hb1 + policy_p1 + output_compliance (Phase 54)
     expect(uploadSpy).toHaveBeenCalledTimes(3);
@@ -1497,11 +1496,6 @@ describe('Phase 50 — syncPoliciesWithOpa', () => {
   });
 
   it('is a no-op when OPA is not configured', async () => {
-    const mgr = new IntentManager({
-      storage: makeStorage(),
-      opaClient: null,
-    });
-
     const record = makeIntent({
       policies: [
         {
@@ -1514,8 +1508,13 @@ describe('Phase 50 — syncPoliciesWithOpa', () => {
       ],
     });
 
+    const mgr = new IntentManager({
+      storage: makeStorage({ getActiveIntent: vi.fn().mockResolvedValue(record) }),
+      opaClient: null,
+    });
+
     // Should not throw even with no OPA
-    await expect(mgr.syncPoliciesWithOpa(record)).resolves.toBeUndefined();
+    await expect(mgr.reloadActiveIntent()).resolves.toEqual([]);
   });
 
   it('does not throw when uploadPolicy fails (non-fatal)', async () => {
@@ -1523,8 +1522,6 @@ describe('Phase 50 — syncPoliciesWithOpa', () => {
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
     const opa = new OpaClient('http://opa:8181');
-    const mgr = new IntentManager({ storage: makeStorage(), opaClient: opa });
-
     const record = makeIntent({
       policies: [
         {
@@ -1537,8 +1534,100 @@ describe('Phase 50 — syncPoliciesWithOpa', () => {
       ],
     });
 
-    await expect(mgr.syncPoliciesWithOpa(record)).resolves.toBeUndefined();
+    const mgr = new IntentManager({
+      storage: makeStorage({ getActiveIntent: vi.fn().mockResolvedValue(record) }),
+      opaClient: opa,
+    });
+
+    const errors = await mgr.reloadActiveIntent();
+    expect(errors).toContainEqual({ id: 'p1', error: 'OPA unreachable' });
     vi.restoreAllMocks();
+  });
+
+  describe('against an OPA that keeps its policies in memory', () => {
+    /** policy ID → package, as the sidecar holds them. Every package denies. */
+    const policies = new Map<string, string>();
+
+    beforeEach(() => {
+      policies.clear();
+      vi.useFakeTimers({ toFake: ['Date'], now: NOW });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init: RequestInit) => {
+          const [, api, name] = /\/v1\/(policies|data)\/(.+)$/.exec(url)!;
+          const id = decodeURIComponent(name!);
+          if (api === 'data') {
+            const known = [...policies.values()].includes(id.replace(/\/allow$/, ''));
+            return Response.json(known ? { result: false } : {});
+          }
+          if (init.method === 'DELETE') policies.delete(id);
+          else {
+            const declared = /^package (\w+)$/m.exec(init.body as string);
+            if (!declared) return new Response('rego_parse_error', { status: 400 });
+            policies.set(id, declared[1]!);
+          }
+          return Response.json({});
+        })
+      );
+      vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    const guard = (id: string) => ({
+      id,
+      rule: 'only its Rego matches',
+      rego: `package boundary_${id.replaceAll('-', '_')}\ndefault allow := false`,
+      rationale: '',
+    });
+    const managerFor = (...documents: ReturnType<typeof makeIntent>[]) => {
+      const getActiveIntent = vi.fn();
+      for (const document of documents) getActiveIntent.mockResolvedValueOnce(document);
+      return new IntentManager({
+        storage: makeStorage({ getActiveIntent }),
+        opaClient: new OpaClient('http://opa:8181'),
+      });
+    };
+
+    it('applies the policy of an ID with hyphens, from the start on', async () => {
+      const mgr = managerFor(makeIntent({ hardBoundaries: [guard('no-prod-writes')] }));
+      await mgr.initialize();
+      expect((await mgr.checkHardBoundaries('anything')).allowed).toBe(false);
+    });
+
+    it('uploads the policies again after a restart of OPA, but not on every check', async () => {
+      const mgr = managerFor(makeIntent({ hardBoundaries: [guard('hb1')] }));
+      await mgr.initialize();
+      policies.clear();
+      expect((await mgr.checkHardBoundaries('anything')).allowed).toBe(true);
+      expect(policies.size).toBe(0);
+
+      vi.setSystemTime(NOW + 60_000);
+      expect((await mgr.checkHardBoundaries('anything')).allowed).toBe(false);
+    });
+
+    it('removes the policies of the document that was active before', async () => {
+      const mgr = managerFor(
+        makeIntent({ hardBoundaries: [guard('old')] }),
+        makeIntent({ hardBoundaries: [guard('new')] })
+      );
+      await mgr.initialize();
+      expect([...policies.keys()].sort()).toEqual(['boundary_old', 'output_compliance']);
+      await mgr.reloadActiveIntent();
+      expect([...policies.keys()].sort()).toEqual(['boundary_new', 'output_compliance']);
+    });
+
+    it('says which policy OPA refused', async () => {
+      const mgr = managerFor(
+        makeIntent({ hardBoundaries: [{ ...guard('hb1'), rego: 'no package' }, guard('hb2')] })
+      );
+      const errors = await mgr.reloadActiveIntent();
+      expect(errors).toEqual([{ id: 'hb1', error: expect.stringContaining('rego_parse_error') }]);
+    });
   });
 });
 
@@ -1619,9 +1708,12 @@ describe('Phase 54 — checkOutputCompliance', () => {
   it('syncPoliciesWithOpa uploads output_compliance package', async () => {
     const uploadSpy = vi.spyOn(OpaClient.prototype, 'uploadPolicy').mockResolvedValue(undefined);
     const opa = new OpaClient('http://opa:8181');
-    const mgr = new IntentManager({ storage: makeStorage(), opaClient: opa });
     const record = makeIntent({ hardBoundaries: [], policies: [] });
-    await mgr.syncPoliciesWithOpa(record);
+    const mgr = new IntentManager({
+      storage: makeStorage({ getActiveIntent: vi.fn().mockResolvedValue(record) }),
+      opaClient: opa,
+    });
+    await mgr.initialize();
     expect(uploadSpy).toHaveBeenCalledWith(
       'output_compliance',
       expect.stringContaining('package output_compliance')

@@ -16,15 +16,14 @@ describe('manualDiscover', () => {
   });
 
   it('discovers a peer that responds with valid data', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
         id: 'peer-1',
         name: 'Test Peer',
         publicKey: 'pk-abc123',
         capabilities: [{ name: 'chat', description: 'Chat capability', version: '1.0' }],
-      }),
-    } as Response);
+      })
+    );
 
     const peers = await manualDiscover(['https://peer.example.com']);
     expect(peers).toHaveLength(1);
@@ -37,9 +36,7 @@ describe('manualDiscover', () => {
   });
 
   it('skips peers that return non-ok responses', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({
-      ok: false,
-    } as Response);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }));
 
     const peers = await manualDiscover(['https://peer.example.com']);
     expect(peers).toHaveLength(0);
@@ -52,15 +49,14 @@ describe('manualDiscover', () => {
   });
 
   it('handles missing capabilities gracefully (defaults to empty array)', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
+    vi.mocked(fetch).mockResolvedValueOnce(
+      Response.json({
         id: 'peer-2',
         name: 'No Caps Peer',
         publicKey: 'pk-xyz',
         // capabilities omitted
-      }),
-    } as Response);
+      })
+    );
 
     const peers = await manualDiscover(['https://peer.example.com']);
     expect(peers).toHaveLength(1);
@@ -69,14 +65,12 @@ describe('manualDiscover', () => {
 
   it('discovers multiple peers from multiple URLs', async () => {
     vi.mocked(fetch)
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'p1', name: 'Peer 1', publicKey: 'pk1', capabilities: [] }),
-      } as Response)
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'p2', name: 'Peer 2', publicKey: 'pk2', capabilities: [] }),
-      } as Response);
+      .mockResolvedValueOnce(
+        Response.json({ id: 'p1', name: 'Peer 1', publicKey: 'pk1', capabilities: [] })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ id: 'p2', name: 'Peer 2', publicKey: 'pk2', capabilities: [] })
+      );
 
     const peers = await manualDiscover(['https://peer1.com', 'https://peer2.com']);
     expect(peers).toHaveLength(2);
@@ -87,10 +81,9 @@ describe('manualDiscover', () => {
   it('continues after one failed peer', async () => {
     vi.mocked(fetch)
       .mockRejectedValueOnce(new Error('timeout'))
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ id: 'p2', name: 'Peer 2', publicKey: 'pk2', capabilities: [] }),
-      } as Response);
+      .mockResolvedValueOnce(
+        Response.json({ id: 'p2', name: 'Peer 2', publicKey: 'pk2', capabilities: [] })
+      );
 
     const peers = await manualDiscover(['https://bad.com', 'https://good.com']);
     expect(peers).toHaveLength(1);

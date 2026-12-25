@@ -5,8 +5,8 @@
 ## Prerequisites
 
 - API key for at least one AI provider (Anthropic, OpenAI, Google Gemini, OpenCode Zen, or Ollama)
-- For Tier 1 binary or source installs: PostgreSQL 16+
-- For source installs: Node.js 20 LTS, npm, Git
+- PostgreSQL 16+ with the extension pgvector. The server does not start without a database. The Docker image brings its own
+- For source installs: Node.js 24 LTS or later (26 is the default), npm, Git
 
 ---
 
@@ -14,32 +14,40 @@
 
 ### Option 1: Single Binary (Recommended)
 
-No Node.js, npm, or runtime required:
+No Node.js or npm required, but a PostgreSQL database. The setup wizard asks for its address:
 
 ```bash
 curl -fsSL https://secureyeoman.ai/install | bash
 secureyeoman init
+secureyeoman start
 ```
+
+`secureyeoman init` writes `.env` and `secureyeoman.yaml` to the current directory, and `secureyeoman start` reads them there.
 
 Or download directly from [GitHub Releases](https://github.com/MacCracken/secureyeoman/releases):
 
 | Binary | Requires | Platform |
 |--------|----------|----------|
-| `secureyeoman-linux-x64` | PostgreSQL | Linux x64 |
-| `secureyeoman-linux-arm64` | PostgreSQL | Linux arm64 |
-| `secureyeoman-darwin-arm64` | PostgreSQL | macOS Apple Silicon |
-| `secureyeoman-windows-x64.exe` | PostgreSQL | Windows x64 |
-| `secureyeoman-lite-linux-x64` | Nothing (SQLite) | Linux x64 edge/embedded |
-| `secureyeoman-lite-linux-arm64` | Nothing (SQLite) | Linux arm64 edge/embedded |
-| `secureyeoman-lite-windows-x64.exe` | Nothing (SQLite) | Windows x64 edge/embedded |
+| `secureyeoman-<version>-linux-x64` | PostgreSQL | Linux x64 |
+| `secureyeoman-<version>-linux-arm64` | PostgreSQL | Linux arm64 |
+| `secureyeoman-<version>-darwin-arm64` | PostgreSQL | macOS Apple Silicon |
+| `secureyeoman-<version>-windows-x64.exe` | PostgreSQL | Windows x64 |
+
+Releases up to 0.5.5 also have files with `-sqlite-` in their names. They need PostgreSQL as well: SecureYeoman has no storage in SQLite.
+
+Each of them also needs `secureyeoman-<version>-migrations.tar.gz`, unpacked in the directory of the binary, and `secureyeoman-<version>-dashboard.tar.gz` there too if you want the dashboard. The installer does both for you.
 
 ```bash
-# Verify checksum
-sha256sum -c SHA256SUMS
+# Verify the files you downloaded
+sha256sum -c --ignore-missing SHA256SUMS
 
-# Start
+# Tell it where the database is, then start
+export DATABASE_URL="postgresql://<user>:<password>@localhost:5432/<database>"
+export SECUREYEOMAN_ADMIN_PASSWORD="<your admin password>"
 secureyeoman start
 ```
+
+Without `DATABASE_URL` the server uses `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_USER` and `DATABASE_NAME`, by default the database and user `secureyeoman` on `localhost:5432`, with the password in `POSTGRES_PASSWORD`.
 
 The API and dashboard are both available at http://localhost:18789.
 
@@ -51,10 +59,10 @@ cd secureyeoman
 npm install
 
 # Create environment file
-cp .env.example .env
-# Edit .env with your configuration
+cp .env.dev.example .env.dev
+# Edit .env.dev with your configuration
 
-# Start the system
+# Start the system (Docker Compose, profile dev)
 npm run dev
 ```
 
@@ -65,46 +73,43 @@ The API and dashboard will be available at http://localhost:18789.
 ```bash
 git clone https://github.com/MacCracken/secureyeoman.git
 cd secureyeoman
-cp .env.example .env
-# Edit .env with your configuration
+cp .env.dev.example .env.dev
+# Edit .env.dev with your configuration
 
-# Run with Docker Compose (core + PostgreSQL)
-docker compose --env-file .env up
+# Core with embedded PostgreSQL, dashboard dev server and MCP service, built from source
+docker compose --env-file .env.dev --profile dev up -d
 
-# Run with MCP service included
-docker compose --env-file .env --profile mcp up
-
-# Dashboard dev server (hot-reload Vite, for frontend development only)
-docker compose --env-file .env --profile dev up
+# Or the production image, also built from source, with the MCP service
+docker compose --env-file .env.dev --profile prod up -d --build
 ```
 
-> **Important — `--env-file` flag:** Always pass `--env-file <your-env-file>` when running Docker Compose. The `docker-compose.yml` uses `${VAR:-}` substitution for optional credentials (OAuth, GitHub, etc.) in the `environment:` block. Without `--env-file`, Docker Compose can only resolve these from your shell environment — if they aren't exported there, they resolve to empty strings and **override** the values set in `env_file:`. The `--env-file` flag feeds your file into substitution as well, so shell takes priority and the file is the fallback.
->
-> For the dev profile with `.env.dev`:
-> ```bash
-> docker compose --env-file .env.dev --profile dev up -d
-> ```
+> **Important — `--env-file` flag:** Always pass `--env-file <your-env-file>` when running Docker Compose. The `docker-compose.yml` uses `${VAR:-}` substitution for some settings (database password, AGNOS, Agnostic, Photisnadi, etc.) in the `environment:` block. Without `--env-file`, Docker Compose can only resolve these from your shell environment — if they aren't exported there, they resolve to empty strings and **override** the values set in `env_file:`. The `--env-file` flag feeds your file into substitution as well, so shell takes priority and the file is the fallback.
 
 Docker Compose services:
 
 | Service | Port | Profile | Description |
 |---------|------|---------|-------------|
-| `postgres` | 5432 | *(default)* | PostgreSQL with pgvector |
-| `core` | 18789 | *(default)* | Gateway API + agent engine + embedded dashboard |
-| `mcp` | 3001 | `mcp` / `full` / `dev` | MCP protocol server (tools, resources, prompts) |
-| `dashboard-dev` | 3000 | `dev` | Vite dev server for frontend development |
+| `sy-core` | 18789 | `dev`, `full-dev` | Core built from `Dockerfile.dev`: API, dashboard and embedded PostgreSQL |
+| `secureyeoman` | 18789 | `prod` | The same, built from `Dockerfile` |
+| `sy-mcp` | 3001 | `dev`, `prod`, `mcp`, `full`, `full-dev` | MCP protocol server (tools, resources, prompts) |
+| `sy-dashboard-dev` | 3000 | `dev`, `full-dev` | Vite dev server for frontend development |
+| `sy-pg` | 5432 (loopback) | `external-db` | PostgreSQL with pgvector, instead of the embedded one |
+| `sy-agent` | 8099 | `agent`, `full`, `full-dev` | Standalone agent runtime with a database of its own |
+| `sy-opa` | *(none)* | `opa`, `prod`, `full`, `full-dev` | Policy sidecar |
 
-The core service serves the dashboard SPA at `/` and the REST API at `/api/v1/`. The MCP service authenticates to core using an auto-provisioned API key (`sck_…` prefix) — no manual token setup needed. On first boot, core generates the key, stores it encrypted in the database, and exposes it via a localhost-only bootstrap endpoint that MCP polls on startup.
+The core service serves the dashboard SPA at `/` and the REST API at `/api/v1/`. The MCP service signs in to core with `MCP_CORE_API_KEY`. Compose generates that key on first boot and shares it between the two containers, so there is nothing to set up.
 
-#### Production Docker image (binary-based)
+> **Two servers.** The images that you build here contain `sy-core`, the Rust server. The released binaries and the published image `ghcr.io/maccracken/secureyeoman` contain the TypeScript gateway. Both use the same database, dashboard and port, but not everything works in both: `sy-core` answers `501` where something is missing, and the guides say what each server can do.
 
-For a production image, build the binary first (requires [Bun](https://bun.sh)):
+#### Production Docker image
 
 ```bash
-npm run build:binary          # produces dist/secureyeoman-linux-x64
 docker build -t secureyeoman .
-docker run --env-file .env -p 18789:18789 secureyeoman
+docker run --env-file .env.dev -p 18789:18789 \
+  -v pgdata:/var/lib/postgresql/data -v sydata:/home/secureyeoman/.secureyeoman secureyeoman
 ```
+
+The build compiles everything from source and needs no binary first. [Deployment](../../deployment.md) describes the published image, volumes and TLS.
 
 ---
 
@@ -112,26 +117,26 @@ docker run --env-file .env -p 18789:18789 secureyeoman
 
 ### Required Environment Variables
 
-All security keys must be at least 32 characters long. Generate your own -- do not reuse examples.
+Only the admin password is required:
 
 ```bash
-# Required Security Keys
-SECUREYEOMAN_SIGNING_KEY="your-signing-key-at-least-32-characters-long"
-SECUREYEOMAN_TOKEN_SECRET="your-token-secret-at-least-32-characters-long"
-SECUREYEOMAN_ENCRYPTION_KEY="your-encryption-key-at-least-32-characters-long"
-SECUREYEOMAN_ADMIN_PASSWORD="your-admin-password-at-least-32-characters-long"
+SECUREYEOMAN_ADMIN_PASSWORD="<your admin password>"
 ```
 
-| Variable | Purpose |
-|----------|---------|
-| `SECUREYEOMAN_SIGNING_KEY` | HMAC-SHA256 signing for the audit chain |
-| `SECUREYEOMAN_TOKEN_SECRET` | JWT token signing secret |
-| `SECUREYEOMAN_ENCRYPTION_KEY` | AES-256-GCM encryption at rest |
-| `SECUREYEOMAN_ADMIN_PASSWORD` | Admin login password for the dashboard and API |
+These keys are optional. They must be at least 32 characters long. Generate your own -- do not reuse examples.
+
+| Variable | Server | Purpose |
+|----------|--------|---------|
+| `SECUREYEOMAN_SIGNING_KEY` | both | HMAC-SHA256 signing for the audit chain |
+| `SECUREYEOMAN_TOKEN_SECRET` | gateway | JWT token signing secret |
+| `SECUREYEOMAN_ENCRYPTION_KEY` | gateway | AES-256-GCM encryption |
+| `SECUREYEOMAN_JWT_SECRET` | `sy-core` | JWT token signing secret |
+
+The gateway generates the ones that you leave out and stores them in its database, encrypted with the admin password. The Docker images with `sy-core` generate `SECUREYEOMAN_JWT_SECRET`. If you run `sy-core` without Docker, set it yourself: without it every restart signs all users out, and the server refuses to listen on anything but `127.0.0.1`.
 
 ### AI Provider Keys
 
-At least one is required:
+The server starts without one, but chat needs at least one:
 
 ```bash
 ANTHROPIC_API_KEY="sk-ant-..."
@@ -142,7 +147,7 @@ GOOGLE_GENERATIVE_AI_API_KEY="..."
 # or
 OPENCODE_API_KEY="..."
 # or (for local Ollama -- no key needed, just the URL)
-OLLAMA_BASE_URL="http://localhost:11434"
+OLLAMA_HOST="http://localhost:11434"
 ```
 
 ### Optional Variables
@@ -151,12 +156,11 @@ OLLAMA_BASE_URL="http://localhost:11434"
 SECUREYEOMAN_PORT=18789              # Gateway port (dashboard + API)
 SECUREYEOMAN_HOST=127.0.0.1          # Gateway bind address
 SECUREYEOMAN_LOG_LEVEL=info          # trace|debug|info|warn|error
-NODE_ENV=development
 ```
 
 ### Configuration File
 
-For advanced configuration, create `~/.secureyeoman/config.yaml`:
+For advanced configuration of the gateway, create `secureyeoman.yaml` in the directory where you start it, or `~/.secureyeoman/config.yaml`:
 
 ```yaml
 version: "1.0"
@@ -189,39 +193,16 @@ soul:
   enabled: true
   learningMode: [user_authored]
   maxSkills: 50
-  maxPromptTokens: 4096
+  maxPromptTokens: 64000
 ```
 
-See [Configuration Reference](../configuration.md) for all available fields.
+See [Configuration Reference](../../configuration.md) for all available fields.
+
+`sy-core` does not read this file. Its settings are environment variables and an optional `secureyeoman.toml` with `host`, `port`, `database_url`, `environment` and `cors`; see `secureyeoman.example.toml` in the repository.
 
 ### Vector Memory Setup (Optional)
 
-To enable semantic vector memory, add to your config:
-
-```yaml
-brain:
-  vector:
-    enabled: true
-    provider: local          # 'local' for SentenceTransformers, 'api' for OpenAI/Gemini
-    backend: faiss           # 'faiss' (in-process), 'qdrant' (distributed), or 'chroma' (ChromaDB)
-    similarityThreshold: 0.7
-    maxResults: 10
-    local:
-      model: all-MiniLM-L6-v2
-```
-
-For local embeddings, ensure Python 3.9+ with `sentence-transformers` is installed. For API embeddings (OpenAI/Gemini), the corresponding API key must be configured.
-
-For Qdrant backend, start a Qdrant instance:
-```bash
-docker run -p 6333:6333 qdrant/qdrant
-```
-
-For ChromaDB backend, start a ChromaDB instance (no extra npm deps required — uses native fetch):
-```bash
-docker run -p 8000:8000 chromadb/chroma
-```
-Then set `backend: chroma` and optionally configure `chroma.url` / `chroma.collection` in your soul config.
+Semantic search over memories and knowledge needs an embedding model. For `sy-core` see [Ollama Embeddings](../ai-and-llm/ollama-embeddings.md); the gateway also needs a vector store, see [`brain.vector`](../../configuration.md). Without it, both search by keywords.
 
 ---
 
@@ -230,7 +211,10 @@ Then set `backend: chroma` and optionally configure `chroma.url` / `chroma.colle
 ### 1. Start the System
 
 ```bash
-# Start core system (serves dashboard + API at :18789)
+# With the binary
+secureyeoman start
+
+# From a clone of the repository (Docker Compose, serves dashboard + API at :18789)
 npm run dev
 
 # Or start dashboard Vite dev server (hot-reload, requires core running)
@@ -252,16 +236,17 @@ Open your browser and navigate to:
 
 1. Open the dashboard at http://localhost:18789
 2. Use the admin password you set in `SECUREYEOMAN_ADMIN_PASSWORD`
-3. Complete the onboarding wizard to set up your agent personality
+3. Open **Personality** to change your assistant. A new server starts with the personality FRIDAY, and with T.Ron, a security watchdog, as a second one
 
 ### 4. Send Your First Message
 
 ```bash
-# Using the CLI
+# Using the CLI (it needs a token, for example an API key from Administration > Secrets)
+export SECUREYEOMAN_TOKEN="<your token>"
 secureyeoman chat "Hello F.R.I.D.A.Y.!"
 
 # Pipe input from stdin
-echo "Summarize this README" | secureyeoman chat -
+cat README.md | secureyeoman chat "Summarize this:" -
 
 # Using the API
 curl -X POST http://localhost:18789/api/v1/chat \
@@ -274,10 +259,9 @@ curl -X POST http://localhost:18789/api/v1/chat \
 
 ### 5. Monitor in Real-Time
 
-- The **Overview** page shows stat cards (tasks, heartbeat beats, audit entries, memory), a services status panel (core, Postgres, audit chain, MCP servers, uptime, version), and a system flow graph with live connection edges
-- Watch task execution in the dashboard
-- View metrics and resource usage
-- Check security events in the audit log
+- The **Mission Control** page shows stat cards (active agents, heartbeat, tasks, cost, audit entries) and the status of core, database, audit chain and MCP. Its other tabs are **Costs**, **Full Metrics** and **Analytics**
+- Tasks and heartbeats are under **Security > Automations**
+- The audit log is under **Security > Reports & Logs**
 
 ---
 
@@ -292,12 +276,15 @@ curl http://localhost:18789/health
 Expected response:
 ```json
 {
-  "status": "healthy",
-  "timestamp": "2026-02-19T00:00:00.000Z",
-  "version": "2026.2.19",
-  "uptime": 3600
+  "status": "ok",
+  "version": "0.5.5",
+  "uptime": 3600000,
+  "networkMode": "local",
+  "checks": { "database": true, "application": true, "auditChain": true }
 }
 ```
+
+`uptime` is in milliseconds. `sy-core` adds a few fields and has no `application` check.
 
 ### API Test
 
@@ -316,7 +303,8 @@ curl http://localhost:18789/api/v1/metrics \
 
 ```javascript
 // Test WebSocket connection in browser console
-const ws = new WebSocket('ws://localhost:18789/ws/metrics');
+// The token goes into the subprotocol
+const ws = new WebSocket('ws://localhost:18789/ws/metrics', ['token.<accessToken>']);
 ws.onmessage = (event) => console.log(JSON.parse(event.data));
 ws.onopen = () => {
   ws.send(JSON.stringify({
@@ -335,8 +323,8 @@ npm test              # All tests across all packages
 npm test -- --run     # Non-watch mode
 npm test -- --coverage
 
-# Security + chaos tests
-npx vitest run tests/security/ tests/chaos/
+# Security tests (need the PostgreSQL test database)
+npx vitest run --project core:db tests/security
 ```
 
 ---
@@ -347,15 +335,21 @@ The MCP service (`@secureyeoman/mcp`) exposes SecureYeoman's capabilities as MCP
 
 ### 1. Configure Environment
 
-The MCP service authenticates to core via an auto-provisioned API key — no manual token needed. On startup, MCP polls core's internal bootstrap endpoint to retrieve its service API key. Just enable it:
+The MCP service signs in to core with `MCP_CORE_API_KEY`, a key of at least 32 characters that you give to both. Docker Compose generates one on first boot and shares it, so there is nothing to set. Without Compose, generate a key once:
+
+```bash
+openssl rand -hex 32
+```
+
+and put the same value into the environment of core and of the MCP service:
 
 ```bash
 # MCP Service
 MCP_ENABLED=true
-# No shared secret needed — core auto-provisions an API key for MCP on first boot
+MCP_CORE_API_KEY=<the generated key>
 ```
 
-All other MCP variables have sensible defaults. See [Configuration Reference](../configuration.md) for the full list.
+All other MCP variables have sensible defaults. See [Configuration Reference](../../configuration.md) for the full list.
 
 ### 2. Start the MCP Service
 
@@ -368,7 +362,8 @@ npm run dev:mcp
 **Docker:**
 
 ```bash
-docker compose --env-file .env --profile mcp up
+# Adds the service to a core that already runs; the dev and prod profiles start both
+docker compose --env-file .env.dev --profile mcp up -d
 ```
 
 ### 3. Verify
@@ -377,10 +372,10 @@ docker compose --env-file .env --profile mcp up
 # Health check
 curl http://localhost:3001/health
 
-# Should return server status with tool/resource/prompt counts
+# Should return the status and version of the service
 ```
 
-The MCP service auto-registers with core on startup. You'll see it listed in the dashboard's MCP Servers page.
+The MCP service auto-registers with core on startup. You'll see it in the dashboard under **Connections > MCP**.
 
 ### 4. Claude Desktop (stdio)
 
@@ -391,30 +386,32 @@ For Claude Desktop integration, add to your Claude Desktop config:
   "mcpServers": {
     "secureyeoman": {
       "command": "node",
-      "args": ["packages/mcp/dist/cli.js", "--transport", "stdio"],
+      "args": ["/path/to/secureyeoman/packages/mcp/dist/cli.js"],
       "env": {
+        "MCP_TRANSPORT": "stdio",
         "MCP_CORE_URL": "http://127.0.0.1:18789",
-        "SECUREYEOMAN_TOKEN_SECRET": "<your-token-secret>"
+        "MCP_CORE_API_KEY": "<the same key as core>"
       }
     }
   }
 }
 ```
 
-For full MCP configuration details, see the [Integration Setup Guide](integrations.md#mcp-service-secureyeomanmcp).
+For full MCP configuration details, see the [Integration Setup Guide](../integrations/integrations.md#mcp-service-secureyeomanmcp).
 
 ---
 
 ## Security Toolkit (Optional)
 
-The security toolkit exposes a curated set of Kali Linux tools as MCP tools (`sec_nmap`, `sec_gobuster`, `sec_ffuf`, `sec_sqlmap`, `sec_nikto`, `sec_nuclei`, `sec_whatweb`, `sec_wpscan`, `sec_hashcat`, `sec_john`, `sec_theharvester`, `sec_dig`, `sec_whois`, `sec_shodan`) for use in authorized penetration testing, CTF challenges, and security research.
+The security toolkit exposes a curated set of Kali Linux tools as MCP tools (`sec_nmap`, `sec_gobuster`, `sec_ffuf`, `sec_sqlmap`, `sec_nikto`, `sec_nuclei`, `sec_whatweb`, `sec_wpscan`, `sec_hashcat`, `sec_john`, `sec_theharvester`, `sec_dig`, `sec_whois`, `sec_shodan`, and `sec_hydra`, which also needs `MCP_ALLOW_BRUTE_FORCE=true`) for use in authorized penetration testing, CTF challenges, and security research.
 
 **Important:** The `ethical-whitehat-hacker` and `security-researcher` community skills work **independently** of the security toolkit. Skills are prompt instructions — they enhance agent reasoning regardless of whether the execution toolkit is installed. Install them from the marketplace whether or not you run the toolkit.
 
 ### Prerequisites
 
 - Docker (for the recommended docker-exec mode)
-- `MCP_EXPOSE_SECURITY_TOOLS=true` in your `.env`
+- An MCP service that runs on the host, not the one of Docker Compose: it calls `docker exec`, and its container has no Docker client
+- `MCP_EXPOSE_SECURITY_TOOLS=true` in the environment of the MCP service
 - `MCP_ALLOWED_TARGETS` set to your authorized targets
 
 ### Setup
@@ -426,7 +423,7 @@ secureyeoman security setup
 
 This pulls `kalilinux/kali-rolling`, starts a persistent container named `kali-sy-toolkit`, and installs nmap, gobuster, ffuf, nikto, sqlmap, nuclei, whatweb, wpscan, hashcat, john, theHarvester, dig, and whois.
 
-After setup, add to your `.env`:
+After setup, set these variables for the MCP service and restart it:
 
 ```env
 MCP_EXPOSE_SECURITY_TOOLS=true
@@ -460,7 +457,7 @@ Install the security skills from the marketplace to get AI-guided methodology, e
 
 See the [Community Skills Registry](https://github.com/MacCracken/secureyeoman-community-repo) for the full catalogue.
 
-For full security toolkit configuration, see the [Configuration Reference](../configuration.md#security-toolkit).
+For full security toolkit configuration, see the [Configuration Reference](../../configuration.md#security-toolkit).
 
 ---
 
@@ -487,18 +484,22 @@ secureyeoman agnostic start
 secureyeoman agnostic status
 ```
 
-Then add to your `.env`:
+Then add to your `.env.dev`:
 
 ```env
 MCP_EXPOSE_AGNOSTIC_TOOLS=true
 AGNOSTIC_URL=http://127.0.0.1:8000
-AGNOSTIC_EMAIL=<your-email>
-AGNOSTIC_PASSWORD=<your-password>
+AGNOSTIC_API_KEY=<your-key>
+# or, without a key:
+# AGNOSTIC_EMAIL=<your-email>
+# AGNOSTIC_PASSWORD=<your-password>
 ```
+
+This `AGNOSTIC_URL` is for an MCP service that runs on the host. Inside the MCP container of Docker Compose, `127.0.0.1` is the container itself: give an address of the host that the container can reach.
 
 ### Available MCP Tools
 
-Once enabled, these tools are available to YEOMAN agents:
+These are the main ones:
 
 | Tool | Purpose |
 |------|---------|
@@ -524,7 +525,7 @@ secureyeoman agnostic --help            # full usage
 
 The Agnostic UI is available at http://localhost:8000.
 
-For configuration details see the [Configuration Reference](../configuration.md#agnostic-qa-team-bridge) and [ADR 004 — Agents & Orchestration](../adr/004-agents-and-orchestration.md).
+For configuration details see the [Configuration Reference](../../configuration.md#agnostic-qa-team-bridge) and [ADR 004 — Agents & Orchestration](../../adr/004-agents-and-orchestration.md).
 
 ---
 
@@ -544,53 +545,44 @@ export GOOGLE_GENERATIVE_AI_API_KEY="..."
 
 ### Set Up Integrations
 
-Configure messaging platforms via the dashboard or API. See [Integration Setup Guide](integrations.md).
+Configure messaging platforms via the dashboard or API. On the gateway the assistant answers the senders that you name in **Allowed Senders** of the integration. See [Integration Setup Guide](../integrations/integrations.md).
 
 ### Customize Your Agent
 
-Edit personality and skills in the dashboard Soul Manager page.
+Edit personalities on the **Personality** page of the dashboard. Skills are on the **Catalog** page.
 
 ### Explore the Dashboard
 
-- **Metrics View**: Real-time system performance
-- **Task History**: Browse and search past tasks
-- **Security Events**: Monitor security alerts
-- **Soul Manager**: Edit personality and skills
-- **Connections**: Configure platform integrations
+- **Mission Control**: Metrics and costs
+- **Security**: Audit log, tasks and workflows, security settings
+- **Personality**: Edit personalities
+- **Catalog**: Install and edit skills
+- **Connections**: Configure platform integrations and MCP
 - **Chat**: Conversational AI interface with rich content rendering — assistant responses are displayed as full Markdown including syntax-highlighted code blocks (with language label and dark/light theme), interactive Mermaid diagrams (flowcharts, sequence diagrams, etc.), typeset math expressions via KaTeX (`$inline$` and `$$block$$`), GitHub-style alert callouts (`[!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!CAUTION]`, `[!IMPORTANT]`), task list checkboxes, and styled tables
-- **Code Editor**: Monaco-based editor with an AI chat sidebar that also uses the same rich Markdown rendering for assistant responses
+- **Editor** (when the security policy allows it): Monaco-based editor with an AI chat sidebar that also uses the same rich Markdown rendering for assistant responses
 
 ### Configure Extensions
 
-To add lifecycle hooks for custom behavior, create extension files in `~/.secureyeoman/extensions/`:
-
-```bash
-# Create extensions directory
-mkdir -p ~/.secureyeoman/extensions
-
-# Extensions are TypeScript/JavaScript files with numeric prefix ordering
-# Example: ~/.secureyeoman/extensions/_50_custom_logger.ts
-```
-
-Enable extensions in your config:
+The gateway can call webhooks of yours at certain points, for example before and after a sub-agent starts an external program:
 
 ```yaml
 extensions:
   enabled: true
-  directory: ~/.secureyeoman/extensions
   allowWebhooks: true
 ```
 
-See [Configuration Reference](../configuration.md) for all extension options.
+Register the webhooks in the dashboard under **Developers** > **Extensions** or with `POST /api/v1/extensions/webhooks`. Code from an extension file is not run: the gateway only stores its manifest. `sy-core` stores webhooks, but does not call them.
+
+See [Configuration Reference](../../configuration.md) for all extension options.
 
 ### Configure Code Execution
 
-To enable the agent to write and execute code (Python, Node.js, shell) within the sandbox:
+The gateway can run code (Python, Node.js, shell) that is sent to `POST /api/v1/execution/run`:
 
 ```yaml
 execution:
   enabled: true
-  approvalPolicy: first-time    # none | first-time | always
+  approvalPolicy: first-time    # see below
   allowedRuntimes:
     - python
     - node
@@ -599,22 +591,26 @@ execution:
   maxConcurrent: 5
 ```
 
-When `approvalPolicy` is `first-time` (default), each new session requires one approval before execution proceeds. Set `approvalPolicy: none` only in trusted/automated environments.
+> The code runs as an ordinary process with the rights of the server, not in a sandbox. Turn this on in trusted environments only.
+>
+> With the policies `first-time` (default) and `always`, the server answers with an approval request. Approve it, then send the code again, see [Approval Policies](../security/security-model.md#approval-policies).
+
+`sy-core` does not run code and answers `501`.
 
 ### Configure A2A Protocol
 
-To enable cross-instance agent delegation via the Agent-to-Agent protocol:
+The gateway can keep a list of other agent nodes, called peers. No SecureYeoman server carries out a task that a peer sends it, see [Agent Delegation & A2A](../enterprise/a2a-delegation.md).
 
 ```yaml
 a2a:
   enabled: true
-  discoveryMethod: mdns         # manual (static peer list), mdns (LAN), or hybrid
-  port: 18790
-  maxPeers: 10
-  trustedPeers: []              # pre-trusted peer agent IDs
+  trustedPeers:                 # addresses that a search for peers asks
+    - http://192.168.1.20:8099
 ```
 
-For LAN deployments, `mdns` auto-discovers other SecureYeoman instances. For manual or mixed setups, use `manual` or `hybrid`. Peers start as untrusted and can be promoted to verified or trusted via the dashboard or API.
+`POST /api/v1/a2a/discover` asks these addresses and adds the agent and edge nodes (`secureyeoman agent`, `secureyeoman edge`) that answer. You can also add a peer on the A2A tab of the Agents page. Peers start as untrusted and can be promoted to verified or trusted via the dashboard or API. There is no search of the local network: with `discoveryMethod: mdns` nothing is found.
+
+`sy-core` stores peers, but answers `501` to a search and to a delegation.
 
 ---
 
@@ -628,9 +624,9 @@ lsof -i :3000
 # Kill the process or change ports via env vars
 ```
 
-### Database Locked
+### Database Not Reachable
 
-If another instance is running, stop it first. SQLite uses WAL mode and only supports a single writer.
+The server ends its start with an error when it cannot reach PostgreSQL. Check that the database runs and that `DATABASE_URL`, or `DATABASE_HOST` and `POSTGRES_PASSWORD`, are right. `sy-core` without any database settings does start, but answers `503` to everything that needs the database. The error `extension "vector" is not available` means that pgvector is not installed in PostgreSQL.
 
 ### AI Provider Connection Failed
 
@@ -639,24 +635,24 @@ Verify your API key is valid and you have network access to the provider's API e
 ### Debug Mode
 
 ```bash
-LOG_LEVEL=debug npm run dev
+SECUREYEOMAN_LOG_LEVEL=debug secureyeoman start
 ```
 
-For more troubleshooting help, see the [Troubleshooting Guide](../troubleshooting.md).
+For more troubleshooting help, see the [Troubleshooting Guide](../../troubleshooting.md).
 
 ---
 
 ## Production Deployment
 
-For production deployment considerations (systemd, Docker, reverse proxy, monitoring), see the [Deployment Guide](../deployment.md). For Kubernetes deployments, see the [Kubernetes Deployment Guide](kubernetes-deployment.md).
+For production deployment considerations (systemd, Docker, reverse proxy, monitoring), see the [Deployment Guide](../../deployment.md). For Kubernetes deployments, see the [Kubernetes Deployment Guide](../deployment/kubernetes-deployment.md).
 
 ---
 
 ## Related Documentation
 
-- [Configuration Reference](../configuration.md)
-- [API Reference](../api/)
+- [Configuration Reference](../../configuration.md)
+- [API Reference](../../api/)
 - [Security Model](../security/security-model.md)
-- [Deployment Guide](../deployment.md)
-- [Kubernetes Deployment Guide](kubernetes-deployment.md)
-- [Troubleshooting Guide](../troubleshooting.md)
+- [Deployment Guide](../../deployment.md)
+- [Kubernetes Deployment Guide](../deployment/kubernetes-deployment.md)
+- [Troubleshooting Guide](../../troubleshooting.md)

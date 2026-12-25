@@ -1,0 +1,877 @@
+# audit_chain.cyr — sy-core's tamper-evident audit chain, format 1.0.0, on patra.
+#
+# Port of crates/sy-core/src/db/audit.rs, whose format is that of the TypeScript AuditChain:
+#   - an entry's hash is SHA-256 over its canonical JSON: id, correlationId, event, level, message,
+#     userId, taskId, metadata and timestamp, absent fields left out, keys sorted at every depth,
+#     numbers and strings as JavaScript prints them;
+#   - its signature is HMAC-SHA256("<hash>:<previous hash>") under the signing key, and its
+#     previous_hash is the hash of the entry before it (64 zeros for the first).
+# Retention removes the oldest entries and appends a signed record of where the chain now starts;
+# verification accepts that start and no other. The hash does not cover seq, and patra has no UNIQUE, so
+# verification also requires seq to rise from entry to entry, and as many entries as the table has rows.
+# Nothing signs patra's indexes either, and an edited one can lead two statements to different rows. So
+# listings, single entries, verification and retention all read the chain with one function, _page_before_a.
+#
+# What 1.0.0 cannot show, here as in Rust:
+#   - entries removed from the END leave a shorter valid chain;
+#   - version and tenant_id are not covered by the hash;
+#   - retention signs whatever start it finds: on a chain whose start was cut off, which does not verify,
+#     a retention that removes anything makes what is left verify again.
+#
+# Where this differs from the Rust:
+#   - Metadata follows JavaScript, whose format this is, in three places where Rust does not and so
+#     cannot verify a TypeScript entry: numbers from 2^64 up to 1e21 (Rust prints every digit), numbers
+#     halfway between two shortest forms (Rust rounds up, JavaScript to even), and object keys that are
+#     array indexes ("9" comes before "10"; Rust sorts them as text).
+#   - Metadata is stored as its canonical text and hashed as stored; Postgres' JSONB reorders keys,
+#     so Rust has to canonicalize again on every read.
+#   - Retention removes a prefix of the chain, and its record commits with the deletion. Rust deletes
+#     by timestamp, which leaves a hole if the clock was ever set back, and records it afterwards.
+#   - Retention leaves a chain that is exactly at its limit alone. Rust removes its oldest entry to make
+#     room for the record of that, on every run.
+#   - Listings are newest first by position in the chain. Rust sorts by timestamp, which differs after the
+#     clock was set back.
+#   - Asking for one entry checks its signature.
+#   - A "__proto__" key is kept, as in Rust; JavaScript drops it, so a TypeScript entry with one verifies
+#     in neither port.
+#   - patra has no NULL: an empty optional field is an absent one.
+# audit/mod.rs also has an in-memory AuditChain (format 1.1.0). Nothing in sy-core uses it.
+
+include "lib/unicode/utf8.cyr"
+
+var AUDIT_GENESIS = "0000000000000000000000000000000000000000000000000000000000000000";
+var AUDIT_VERSION = "1.0.0";
+var AUDIT_RETENTION_EVENT = "audit_retention_applied";
+var AUDIT_COLUMNS = "seq, id, correlation_id, event, level, message, user_id, task_id, metadata, " +
+    "timestamp, version, signature, previous_hash, tenant_id";
+const AUDIT_PAGE = 200;            # entries read at a time
+const SEQ_END = 0x7FFFFFFFFFFFFFFF;      # past every entry
+
+var g_audit_append_lock = 0;       # one appender at a time: each links to the entry before it
+var g_audit_walk_lock = 0;         # verification and retention exclude each other
+
+struct AuditEntry {
+    seq;
+    id: Str;
+    correlation_id: Str;           # 0 when absent, as are user_id, task_id and metadata
+    event: Str;
+    level: Str;
+    message: Str;
+    user_id: Str;
+    task_id: Str;
+    metadata: Str;                 # canonical JSON text
+    timestamp;                     # Unix ms
+    version: Str;
+    signature: Str;
+    previous_hash: Str;
+    tenant_id: Str;
+    readable;                      # 0 when a cell could not be read
+}
+
+struct Verification {
+    valid;
+    entries_checked;
+    broken_at: Str;                # the entry's id, 0 when valid
+    error: Str;
+    verified_at;                   # Unix ms
+}
+
+fn audit_now_ms(): i64 { return clock_epoch_ns() / 1000000; }
+
+# ── canonical form ──
+
+const F64_1E16 = 0x4341C37937E08000;
+const F64_1E21 = 0x444B1AE4D6E2EF50;
+const F64_1E_5 = 0x3EE4F8B588E368F1;
+const F64_1E_6 = 0x3EB0C6F7A0B5ED8D;
+
+# A float as JavaScript prints it: positional from 1e-6 up to 1e21, else with a signed exponent. The
+# digits are serde_json's, which like JavaScript's take the even one of two equally close; Rust's
+# Display rounds those up (1166063404290001.25 ends in .2 here and .3 there). Above 2^53 no two are
+# equally close, so from 1e16 Display's text serves.
+fn _canon_float(sb, bits): i64 {
+    var buf[64];
+    var mag = bits & 0x7FFFFFFFFFFFFFFF;
+    if (mag == 0) { return str_builder_putc(sb, '0'); }      # also -0
+    if ((mag >= F64_1E16) && (mag < F64_1E21)) {
+        return str_builder_add(sb, str_new(&buf, bayan_f64_to_display(bits, &buf)));
+    }
+    var n = bayan_f64_to_json_serde(bits, &buf);
+    var text = str_new(&buf, n);
+    if ((mag >= F64_1E_6) && (mag < F64_1E_5)) {
+        # "d.ddde-6"
+        if (load8(&buf) == '-') { str_builder_putc(sb, '-'); }
+        str_builder_add_cstr(sb, "0.00000");
+        var i = 0;
+        while (load8(&buf + i) != 'e') {
+            if (load8(&buf + i) >= '0') { str_builder_putc(sb, load8(&buf + i)); }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if (n > 2) { if ((load8(&buf + n - 2) == '.') && (load8(&buf + n - 1) == '0')) { text = str_new(&buf, n - 2); } }
+    return str_builder_add(sb, text);
+}
+
+# The value of a key JavaScript treats as an array index (0 .. 2^32 - 2, no leading zero), or -1.
+fn _array_index(k: Str): i64 {
+    var n = str_len(k);
+    var p = str_data(k);
+    if ((n == 0) || (n > 10)) { return 0 - 1; }
+    if ((n > 1) && (load8(p) == '0')) { return 0 - 1; }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        if ((c < '0') || (c > '9')) { return 0 - 1; }
+        v = v * 10 + c - '0';
+        i = i + 1;
+    }
+    if (v > 4294967294) { return 0 - 1; }
+    return v;
+}
+
+# A UTF-8 byte's rank in UTF-16 order: characters past U+FFFF (lead bytes F0..F4) are surrogate pairs
+# there, and sort below U+E000..U+FFFF (EE, EF).
+fn _utf16_rank(c): i64 {
+    if (c >= 0xF0) { return 0xED * 8 + 1 + c - 0xF0; }
+    return c * 8;
+}
+
+struct Member { key: Str; val; nth; }
+
+# The order JavaScript writes an object's sorted keys in: array indexes by value, then the rest by
+# UTF-16 code unit. Equal keys keep document order.
+fn _member_cmp(a: *Member, b: *Member): i64 {
+    var ia = _array_index(a.key);
+    var ib = _array_index(b.key);
+    if ((ia >= 0) || (ib >= 0)) {
+        if (ib < 0) { return 0 - 1; }
+        if (ia < 0) { return 1; }
+        if (ia != ib) { return ia - ib; }
+        return a.nth - b.nth;
+    }
+    var na = str_len(a.key);
+    var nb = str_len(b.key);
+    var i = 0;
+    while ((i < na) && (i < nb)) {
+        var d = _utf16_rank(load8(str_data(a.key) + i)) - _utf16_rank(load8(str_data(b.key) + i));
+        if (d != 0) { return d; }
+        i = i + 1;
+    }
+    if (na != nb) { return na - nb; }
+    return a.nth - b.nth;
+}
+
+fn _canon(sb, v): i64 {
+    if ((v == 0) || bayan_json_v_is_null(v)) { return str_builder_add_cstr(sb, "null"); }
+    if (bayan_json_v_is_str(v)) { return str_builder_add_json_str(sb, bayan_json_v_str(v)); }
+    if (bayan_json_v_is_float(v)) { return _canon_float(sb, bayan_json_v_float(v)); }
+    var i = 0;
+    if (bayan_json_v_is_arr(v)) {
+        str_builder_putc(sb, '[');
+        while (i < bayan_json_v_arr_len(v)) {
+            if (i > 0) { str_builder_putc(sb, ','); }
+            _canon(sb, bayan_json_v_arr_get(v, i));
+            i = i + 1;
+        }
+        return str_builder_putc(sb, ']');
+    }
+    if (bayan_json_v_is_obj(v)) {
+        var members = vec_new();
+        while (i < bayan_json_v_obj_len(v)) {
+            var m: Member = alloc(sizeof(Member));
+            m.key = bayan_json_v_obj_key(v, i);
+            m.val = bayan_json_v_obj_val(v, i);
+            m.nth = i;
+            vec_push(members, m);
+            i = i + 1;
+        }
+        vec_sort_by(members, &_member_cmp);
+        str_builder_putc(sb, '{');
+        var written = 0;
+        i = 0;
+        while (i < vec_len(members)) {
+            var m: Member = vec_get(members, i);
+            i = i + 1;
+            if (i < vec_len(members)) {
+                var next: Member = vec_get(members, i);
+                if (str_eq(m.key, next.key) == 1) { continue; }      # a repeated key: the last wins
+            }
+            if (written > 0) { str_builder_putc(sb, ','); }
+            written = written + 1;
+            str_builder_add_json_str(sb, m.key);
+            str_builder_putc(sb, ':');
+            _canon(sb, m.val);
+        }
+        return str_builder_putc(sb, '}');
+    }
+    return str_builder_add(sb, json_v_build(v));     # booleans and integers
+}
+
+# JSON.stringify with every object's keys sorted.
+fn audit_canonical_json(v): Str {
+    var sb = str_builder_new();
+    _canon(sb, v);
+    return str_builder_build(sb);
+}
+
+# Whether `metadata` counts as present: the TypeScript chain read a falsy value back as undefined,
+# which leaves it out of the hash.
+fn audit_metadata_present(v): i64 {
+    if ((v == 0) || bayan_json_v_is_null(v)) { return 0; }
+    if (bayan_json_v_is_bool(v)) { return bayan_json_v_bool(v) != 0; }
+    if (bayan_json_v_is_str(v)) { return str_len(bayan_json_v_str(v)) > 0; }
+    if (bayan_json_v_is_float(v)) { return (bayan_json_v_float(v) & 0x7FFFFFFFFFFFFFFF) != 0; }
+    if (bayan_json_v_is_int(v)) { return bayan_json_v_int(v) != 0; }
+    return 1;
+}
+
+# ── hash and signature ──
+# The `_a` forms draw from allocator `a`, so that a walk over the chain can give its memory back.
+
+fn _hex_a(a, digest): Str {
+    var out = alloc_via(a, 64);
+    var i = 0;
+    while (i < 32) {
+        var b = load8(digest + i);
+        store8(out + i * 2, load8("0123456789abcdef" + (b >> 4)));
+        store8(out + i * 2 + 1, load8("0123456789abcdef" + (b & 15)));
+        i = i + 1;
+    }
+    return str_new_a(a, out, 64);
+}
+
+fn _member_a(a, sb, lead, s: Str): i64 {
+    if (s == 0) { return 0; }
+    str_builder_add_cstr_a(a, sb, lead);
+    return str_builder_add_json_str_a(a, sb, s);
+}
+
+# The text an entry's hash covers.
+fn audit_entry_text_a(a, e: *AuditEntry): Str {
+    var sb = str_builder_new_a(a);
+    str_builder_putc_a(a, sb, '{');
+    if (e.correlation_id != 0) {
+        _member_a(a, sb, "\"correlationId\":", e.correlation_id);
+        str_builder_putc_a(a, sb, ',');
+    }
+    _member_a(a, sb, "\"event\":", e.event);
+    _member_a(a, sb, ",\"id\":", e.id);
+    _member_a(a, sb, ",\"level\":", e.level);
+    _member_a(a, sb, ",\"message\":", e.message);
+    if (e.metadata != 0) {
+        str_builder_add_cstr_a(a, sb, ",\"metadata\":");
+        str_builder_add_a(a, sb, e.metadata);
+    }
+    _member_a(a, sb, ",\"taskId\":", e.task_id);
+    str_builder_add_cstr_a(a, sb, ",\"timestamp\":");
+    str_builder_add_int_a(a, sb, e.timestamp);
+    _member_a(a, sb, ",\"userId\":", e.user_id);
+    str_builder_putc_a(a, sb, '}');
+    return str_builder_build_a(a, sb);
+}
+
+# 0 when there is no memory for the text.
+fn audit_entry_hash_a(a, e: *AuditEntry): Str {
+    var text = audit_entry_text_a(a, e);
+    if (text == 0) { return 0; }
+    var digest[32];
+    sha256(str_data(text), str_len(text), &digest);
+    return _hex_a(a, &digest);
+}
+
+fn audit_sign_a(a, hash: Str, previous_hash: Str, key: Str): Str {
+    var sb = str_builder_new_a(a);
+    str_builder_add_a(a, sb, hash);
+    str_builder_putc_a(a, sb, ':');
+    str_builder_add_a(a, sb, previous_hash);
+    var text = str_builder_build_a(a, sb);
+    var mac[32];
+    hmac_sha256(str_data(key), str_len(key), str_data(text), str_len(text), &mac);
+    return _hex_a(a, &mac);
+}
+
+fn audit_entry_hash(e: *AuditEntry): Str { return audit_entry_hash_a(default_alloc(), e); }
+fn audit_sign(hash: Str, previous_hash: Str, key: Str): Str {
+    return audit_sign_a(default_alloc(), hash, previous_hash, key);
+}
+
+# ── rows ──
+
+fn _optional(s: Str): Str {
+    if (s != 0) { if (str_len(s) == 0) { return 0; } }
+    return s;
+}
+
+# A STR or TEXT cell copied into `a`; 0 when patra could not read it back, or it is not UTF-8.
+fn _cell_a(a, rs, row, col): Str {
+    var n = 0;
+    var p = 0;
+    if (patra_result_col_type(rs, col) == COL_TEXT) {
+        n = patra_result_get_text_len(rs, row, col);
+        if (n < 0) { return 0; }
+        p = alloc_via(a, n + 1);
+        if (p == 0) { return 0; }
+        if (patra_result_read_text(0, rs, row, col, p) != PATRA_OK) { return 0; }
+    } else {
+        n = patra_result_get_str_len(rs, row, col);
+        if (n < 0) { return 0; }
+        p = alloc_via(a, n + 1);
+        if (p == 0) { return 0; }
+        memcpy(p, patra_result_get_str(rs, row, col), n);
+    }
+    if (unicode_utf8_valid(p, n) == 0) { return 0; }
+    return str_new_a(a, p, n);
+}
+
+# Column `col` of the row `e` is read from; a cell that cannot be read makes the entry unreadable.
+fn _field_a(a, e: *AuditEntry, rs, i, col): Str {
+    var s = _cell_a(a, rs, i, col);
+    if (s == 0) { e.readable = 0; }
+    return s;
+}
+
+# Row `i` of a query for AUDIT_COLUMNS.
+fn _entry_a(a, rs, i): *AuditEntry {
+    var e: AuditEntry = alloc_via(a, sizeof(AuditEntry));
+    e.readable = 1;
+    e.seq = patra_result_get_int(rs, i, 0);
+    e.id = _field_a(a, e, rs, i, 1);
+    e.correlation_id = _optional(_field_a(a, e, rs, i, 2));
+    e.event = _field_a(a, e, rs, i, 3);
+    e.level = _field_a(a, e, rs, i, 4);
+    e.message = _field_a(a, e, rs, i, 5);
+    e.user_id = _optional(_field_a(a, e, rs, i, 6));
+    e.task_id = _optional(_field_a(a, e, rs, i, 7));
+    e.metadata = _optional(_field_a(a, e, rs, i, 8));
+    e.timestamp = patra_result_get_int(rs, i, 9);
+    e.version = _field_a(a, e, rs, i, 10);
+    e.signature = _field_a(a, e, rs, i, 11);
+    e.previous_hash = _field_a(a, e, rs, i, 12);
+    e.tenant_id = _field_a(a, e, rs, i, 13);
+    return e;
+}
+
+# SELECT AUDIT_COLUMNS with `tail`, a constant clause whose '?'s, two at most, are `m` and `n`.
+fn _select_a(a, d, tail, m, n): i64 {
+    var sb = str_builder_new_a(a);
+    str_builder_add_cstr_a(a, sb, "SELECT ");
+    str_builder_add_cstr_a(a, sb, AUDIT_COLUMNS);
+    str_builder_add_cstr_a(a, sb, " FROM audit_entries ");
+    str_builder_add_cstr_a(a, sb, tail);
+    str_builder_putc_a(a, sb, 0);
+    var stmt = patra_prepare(d, str_data(str_builder_build_a(a, sb)));
+    if (stmt == 0) { return 0; }
+    patra_bind_int(stmt, 0, m);
+    patra_bind_int(stmt, 1, n);
+    var rs = patra_query_prepared(d, stmt);
+    patra_finalize(stmt);
+    return rs;
+}
+
+# The chain's entries before `seq`, newest first, a page of AUDIT_PAGE. patra finds up to 1,024 rows of a range in
+# its index, but reaches any later page by walking from the newest entry, so a range is asked for first. Where that
+# gives less than a page, at a gap in seq or near the chain's start, it does not decide.
+fn _page_before_a(a, d, seq): i64 {
+    var rs = _select_a(a, d, "WHERE seq < ? AND seq >= ? ORDER BY seq DESC LIMIT 200", seq, seq - 1000);
+    if (rs != 0) {
+        if (patra_result_count(rs) == AUDIT_PAGE) { return rs; }
+        patra_result_free(rs);
+    }
+    return _select_a(a, d, "WHERE seq < ? ORDER BY seq DESC LIMIT 200", seq, 0);
+}
+
+# Creates the table and the locks. Runs once, before any worker starts. 0 on a fault.
+fn audit_chain_init(d): i64 {
+    g_audit_append_lock = mutex_new();
+    g_audit_walk_lock = mutex_new();
+    var rc = patra_exec(d, "CREATE TABLE audit_entries (seq INT AUTOINCREMENT, id STR, correlation_id TEXT, " +
+      "event STR, level STR, message TEXT, user_id TEXT, task_id TEXT, metadata TEXT, timestamp INT, " +
+      "version STR, signature STR, previous_hash STR, tenant_id STR)");
+    return (rc == PATRA_OK) || (rc == PATRA_ERR_EXISTS);
+}
+
+# ── appending ──
+
+# Postgres cannot store a NUL, so Rust records U+FFFD in its place, and so does this.
+fn _storable(s: Str): Str {
+    if (s == 0) { return 0; }
+    if (str_index_of(s, 0) < 0) { return s; }
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < str_len(s)) {
+        var c = load8(str_data(s) + i);
+        if (c == 0) { str_builder_add_cstr(sb, "\xEF\xBF\xBD"); } else { str_builder_putc(sb, c); }
+        i = i + 1;
+    }
+    return str_builder_build(sb);
+}
+
+fn _storable_json(v): i64 {
+    var i = 0;
+    if (bayan_json_v_is_str(v)) { return json_v_str_new(_storable(bayan_json_v_str(v))); }
+    if (bayan_json_v_is_arr(v)) {
+        var arr = json_v_arr_new();
+        while (i < bayan_json_v_arr_len(v)) {
+            json_v_arr_push(arr, _storable_json(bayan_json_v_arr_get(v, i))); i = i + 1;
+        }
+        return arr;
+    }
+    if (bayan_json_v_is_obj(v)) {
+        var obj = json_v_obj_new();
+        while (i < bayan_json_v_obj_len(v)) {
+            json_v_obj_set(obj, _storable(bayan_json_v_obj_key(v, i)), _storable_json(bayan_json_v_obj_val(v, i)));
+            i = i + 1;
+        }
+        return obj;
+    }
+    return v;
+}
+
+# The hash of the last entry, genesis for an empty chain, 0 on a fault.
+fn audit_head(d): Str {
+    var a = arena_allocator_growable(65536);
+    var head: Str = 0;
+    var rs = _select_a(a, d, "ORDER BY seq DESC LIMIT 1", 0, 0);
+    if (rs != 0) {
+        head = str_lit(AUDIT_GENESIS);
+        if (patra_result_count(rs) > 0) {
+            var e: *AuditEntry = _entry_a(a, rs, 0);
+            head = 0;
+            if (e.readable == 1) { head = audit_entry_hash_a(a, e); }
+            if (head != 0) { head = str_from(str_cstr(head)); }
+        }
+        patra_result_free(rs);
+    }
+    arena_free(allocator_state(a));
+    return head;
+}
+
+fn _bind_str(stmt, i, s: Str): i64 {
+    if (s == 0) { return patra_bind_text(stmt, i, "", 0); }
+    return patra_bind_text(stmt, i, str_data(s), str_len(s));
+}
+
+fn _append_held(d, key: Str, event: Str, level: Str, message: Str, user_id: Str, task_id: Str, correlation_id: Str,
+  metadata): *AuditEntry {
+    var previous = audit_head(d);
+    if (previous == 0) { return 0; }
+    var e: AuditEntry = alloc(sizeof(AuditEntry));
+    e.id = uuid_v7();
+    e.correlation_id = _optional(_storable(correlation_id));
+    e.event = _storable(event);
+    e.level = _storable(level);
+    e.message = _storable(message);
+    e.user_id = _optional(_storable(user_id));
+    e.task_id = _optional(_storable(task_id));
+    e.metadata = 0;
+    if (audit_metadata_present(metadata) == 1) { e.metadata = audit_canonical_json(_storable_json(metadata)); }
+    e.timestamp = audit_now_ms();
+    e.version = str_lit(AUDIT_VERSION);
+    e.previous_hash = previous;
+    e.tenant_id = str_lit("default");
+    e.readable = 1;
+    # Text that is not UTF-8, or metadata nested past what the parser reads, could never be listed.
+    var text = audit_entry_text_a(default_alloc(), e);
+    if (json_v_parse_buf(str_data(text), str_len(text)) == 0) { return 0; }
+    e.signature = audit_sign(audit_entry_hash(e), previous, key);
+
+    var stmt = patra_prepare(d, "INSERT INTO audit_entries (id, correlation_id, event, level, message, user_id, " +
+      "task_id, metadata, timestamp, version, signature, previous_hash, tenant_id) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    if (stmt == 0) { return 0; }
+    _bind_str(stmt, 0, e.id);
+    _bind_str(stmt, 1, e.correlation_id);
+    _bind_str(stmt, 2, e.event);
+    _bind_str(stmt, 3, e.level);
+    _bind_str(stmt, 4, e.message);
+    _bind_str(stmt, 5, e.user_id);
+    _bind_str(stmt, 6, e.task_id);
+    _bind_str(stmt, 7, e.metadata);
+    patra_bind_int(stmt, 8, e.timestamp);
+    _bind_str(stmt, 9, e.version);
+    _bind_str(stmt, 10, e.signature);
+    _bind_str(stmt, 11, e.previous_hash);
+    _bind_str(stmt, 12, e.tenant_id);
+    var rc = patra_exec_prepared(d, stmt);
+    patra_finalize(stmt);
+    if (rc != PATRA_OK) { return 0; }
+    e.seq = patra_last_insert_id(d);
+    return e;
+}
+
+# Appends an entry linked to the last one, and returns it; 0 when it could not be stored. `metadata`
+# is a JSON value; it and the ids may be 0.
+fn audit_append(d, key: Str, event: Str, level: Str, message: Str, user_id: Str, task_id: Str, correlation_id: Str,
+  metadata): *AuditEntry {
+    mutex_lock(g_audit_append_lock);
+    var e: *AuditEntry = _append_held(d, key, event, level, message, user_id, task_id, correlation_id, metadata);
+    mutex_unlock(g_audit_append_lock);
+    return e;
+}
+
+# ── verification ──
+
+# Is `hash` the one that `e` links to? 0 for an entry that could not be read.
+fn _links_to(e: *AuditEntry, hash: Str): i64 {
+    if ((e.readable == 0) || (hash == 0)) { return 0; }
+    return str_eq(e.previous_hash, hash);
+}
+
+# Records what is wrong with `e`, the `met`th entry from the newest, if anything is.
+fn _judge(v: *Verification, e: *AuditEntry, met, placed, linked, signed): i64 {
+    if ((e.readable == 1) && (placed == 1) && (linked == 1) && (signed == 1)) { return 0; }
+    v.valid = 0;
+    v.entries_checked = met;
+    v.broken_at = str_lit("");
+    if (e.id != 0) { v.broken_at = str_from(str_cstr(e.id)); }
+    if (e.readable == 0) { v.error = str_lit("Entry could not be read"); }
+    elif (placed == 0) { v.error = str_lit("Entry out of place"); }
+    elif (linked == 0) { v.error = str_lit("Chain link broken: previous hash mismatch"); }
+    else { v.error = str_lit("Signature verification failed"); }
+    return 0;
+}
+
+# Reads the chain from its end, and reports the first broken entry counted from its start, as sy-core's walk from
+# the start does. An entry's link can be judged once the one before it is read; until then the entry stays in
+# `b`, the other of the two arenas.
+fn _walk(d, key: Str, a, b): *Verification {
+    var v: Verification = alloc(sizeof(Verification));
+    v.valid = 1;
+    v.broken_at = 0;
+    v.error = 0;
+    var met = 0;
+    var same = 1;                  # do the other queries meet the same rows?
+    var seq = SEQ_END;
+    var newer: *AuditEntry = 0;
+    var newer_placed = 0;
+    var newer_signed = 0;
+    var anchor_id: Str = 0;        # where the latest retention record says the chain starts
+    var anchor_previous: Str = 0;
+    # An entry appended from here on comes after all that this reads; retention waits for the walk.
+    mutex_lock(g_audit_append_lock);
+    var all = audit_count(d);
+    var head = audit_head(d);
+    var rs = _page_before_a(a, d, seq);
+    mutex_unlock(g_audit_append_lock);
+    while ((rs != 0) && (all >= 0)) {
+        var n = patra_result_count(rs);
+        var i = 0;
+        while (i < n) {
+            var e: *AuditEntry = _entry_a(a, rs, i);
+            met = met + 1;
+            var hash: Str = 0;
+            # The hash covers the metadata as it stands. Were it more than one JSON value, the rest could pass for
+            # the fields after it.
+            var metadata = 0;
+            if ((e.readable == 1) && (e.metadata != 0)) {
+                metadata = bayan_json_v_parse_buf_a(a, str_data(e.metadata), str_len(e.metadata));
+                if (metadata == 0) { e.readable = 0; }
+            }
+            if (e.readable == 1) { hash = audit_entry_hash_a(a, e); }
+            if (hash == 0) { e.readable = 0; }
+            var placed = (e.seq > 0) && (e.seq < seq);
+            seq = e.seq;
+            var signed = 0;
+            if (newer != 0) { _judge(v, newer, met - 1, newer_placed, _links_to(newer, hash), newer_signed); }
+            elif ((head == 0) || (hash == 0)) { same = 0; }
+            else { same = str_eq(head, hash); }
+            if (hash != 0) {
+                signed = crypto_secure_compare(e.signature, audit_sign_a(a, hash, e.previous_hash, key));
+                if ((anchor_id == 0) && (metadata != 0) && (str_eq_cstr(e.event, AUDIT_RETENTION_EVENT) == 1)) {
+                    var id = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(metadata, "firstRetainedId"));
+                    var link = bayan_json_v_str(bayan_json_v_obj_get_by_cstr(metadata, "firstRetainedPreviousHash"));
+                    if ((id != 0) && (link != 0)) {
+                        anchor_id = str_from(str_cstr(id));
+                        anchor_previous = str_from(str_cstr(link));
+                    }
+                }
+            }
+            newer = e;
+            newer_placed = placed;
+            newer_signed = signed;
+            var other = b;
+            b = a;
+            a = other;
+            reset_via(a);
+            i = i + 1;
+        }
+        patra_result_free(rs);
+        if ((n < AUDIT_PAGE) || (met > all)) { break; }
+        rs = _page_before_a(a, d, seq);
+    }
+    if ((rs == 0) || (all < 0)) { return 0; }
+    if (newer != 0) {
+        var linked = _links_to(newer, str_lit(AUDIT_GENESIS));
+        if ((linked == 0) && (_links_to(newer, anchor_previous) == 1)) { linked = str_eq(newer.id, anchor_id); }
+        _judge(v, newer, met, newer_placed, linked, newer_signed);
+        if (audit_oldest_timestamp(d) != newer.timestamp) { same = 0; }
+    }
+    if (v.valid == 0) { v.entries_checked = met - v.entries_checked + 1; }
+    else {
+        v.entries_checked = met;
+        if ((met != all) || (same == 0)) {
+            v.valid = 0;
+            v.broken_at = str_lit("");
+            v.error = str_lit("Entries outside the chain");
+        }
+    }
+    v.verified_at = audit_now_ms();
+    return v;
+}
+
+# Reads the whole chain, recomputing every link and signature. 0 when it could not be read.
+fn audit_verify_chain(d, key: Str): *Verification {
+    var a = arena_allocator_growable(65536);
+    var b = arena_allocator_growable(65536);
+    mutex_lock(g_audit_walk_lock);
+    var v: *Verification = _walk(d, key, a, b);
+    mutex_unlock(g_audit_walk_lock);
+    arena_free(allocator_state(a));
+    arena_free(allocator_state(b));
+    return v;
+}
+
+# ── queries ──
+
+struct AuditFilter {
+    since; until;                  # Unix ms, inclusive
+    levels; events;                # vecs of Str; empty matches any
+    user_id: Str; task_id: Str;    # 0 matches any
+}
+
+fn audit_filter_new(): *AuditFilter {
+    var f: AuditFilter = alloc(sizeof(AuditFilter));
+    f.since = 0 - 0x7FFFFFFFFFFFFFFF;
+    f.until = 0x7FFFFFFFFFFFFFFF;
+    f.levels = vec_new();
+    f.events = vec_new();
+    f.user_id = 0;
+    f.task_id = 0;
+    return f;
+}
+
+fn _any_of(v, s: Str): i64 {
+    var i = 0;
+    while (i < vec_len(v)) { if (str_eq(vec_get(v, i), s) == 1) { return 1; } i = i + 1; }
+    return vec_len(v) == 0;
+}
+
+fn _same_or_any(want: Str, s: Str): i64 {
+    if (want == 0) { return 1; }
+    if (s == 0) { return 0; }
+    return str_eq(want, s);
+}
+
+fn _matches(f: *AuditFilter, e: *AuditEntry): i64 {
+    if ((e.timestamp < f.since) || (e.timestamp > f.until)) { return 0; }
+    if ((_any_of(f.levels, e.level) == 0) || (_any_of(f.events, e.event) == 0)) { return 0; }
+    return (_same_or_any(f.user_id, e.user_id) == 1) && (_same_or_any(f.task_id, e.task_id) == 1);
+}
+
+# Matching entries in `a`, newest first, and how many match in all: (vec, total), or (0, -1) on a fault,
+# which an entry that cannot be read is too.
+fn audit_list_a(a, d, f: *AuditFilter, limit, offset) {
+    var scan = arena_allocator_growable(65536);
+    var found = vec_new_a(a);
+    var total = 0;
+    var before = SEQ_END;
+    while (total >= 0) {
+        var rs = _page_before_a(scan, d, before);
+        if (rs == 0) { total = 0 - 1; break; }
+        var n = patra_result_count(rs);
+        var i = 0;
+        while (i < n) {
+            var e: *AuditEntry = _entry_a(scan, rs, i);
+            before = e.seq;
+            if (e.readable == 0) { total = 0 - 1; break; }
+            if (_matches(f, e) == 1) {
+                if ((total >= offset) && (vec_len(found) < limit)) { vec_push_a(a, found, _entry_a(a, rs, i)); }
+                total = total + 1;
+            }
+            reset_via(scan);
+            i = i + 1;
+        }
+        patra_result_free(rs);
+        if (n < AUDIT_PAGE) { break; }
+    }
+    arena_free(allocator_state(scan));
+    if (total < 0) { return (0, 0 - 1); }
+    return (found, total);
+}
+
+# An entry in `a`: (entry, 1), (0, 0) when there is none by that id, (0, -1) on a fault or when it cannot be
+# read, or (entry, -2) when its signature is not that of its contents.
+fn audit_get_a(a, d, key: Str, id: Str) {
+    var scan = arena_allocator_growable(65536);
+    var e: *AuditEntry = 0;
+    var before = SEQ_END;
+    var rs = _page_before_a(scan, d, before);
+    while (rs != 0) {
+        var n = patra_result_count(rs);
+        var i = 0;
+        while ((i < n) && (e == 0)) {
+            var its = _cell_a(scan, rs, i, 1);
+            if (its != 0) { if (str_eq(its, id) == 1) { e = _entry_a(a, rs, i); } }
+            before = patra_result_get_int(rs, i, 0);
+            i = i + 1;
+        }
+        patra_result_free(rs);
+        if ((n < AUDIT_PAGE) || (e != 0)) { break; }
+        reset_via(scan);
+        rs = _page_before_a(scan, d, before);
+    }
+    arena_free(allocator_state(scan));
+    if (rs == 0) { return (0, 0 - 1); }
+    if (e == 0) { return (0, 0); }
+    if (e.readable == 0) { return (0, 0 - 1); }
+    var hash = audit_entry_hash_a(a, e);
+    if (hash == 0) { return (0, 0 - 1); }
+    if (crypto_secure_compare(e.signature, audit_sign_a(a, hash, e.previous_hash, key)) == 0) { return (e, 0 - 2); }
+    return (e, 1);
+}
+
+# How many entries there are, or -1 on a fault.
+fn audit_count(d): i64 { return db_int(d, "SELECT COUNT(*) FROM audit_entries"); }
+
+# The first entry's timestamp, or -1 when there is none.
+fn audit_oldest_timestamp(d): i64 { return db_int(d, "SELECT timestamp FROM audit_entries ORDER BY seq LIMIT 1"); }
+
+# ── retention ──
+
+# Deletes the entries before `seq`. The number deleted, or -1.
+fn _delete_before(d, seq): i64 {
+    if (db_exec_int(d, "DELETE FROM audit_entries WHERE seq < ?", seq) != PATRA_OK) { return 0 - 1; }
+    return patra_rows_affected(d);
+}
+
+# Appends the signed record of a retention that removed the `deleted` entries before the seq `first`. 1, or 0 on
+# a fault.
+fn _record_retention(d, key: Str, first, deleted, max_age_days, max_entries, applied_by: Str): i64 {
+    var rs = _page_before_a(default_alloc(), d, first + 1);
+    if (rs == 0) { return 0; }
+    var first_id = bayan_json_v_null();
+    var first_previous = bayan_json_v_null();
+    if (patra_result_count(rs) > 0) {
+        var e: *AuditEntry = _entry_a(default_alloc(), rs, 0);
+        if (e.readable == 0) { patra_result_free(rs); return 0; }
+        first_id = json_v_str_new(e.id);
+        first_previous = json_v_str_new(e.previous_hash);
+    } elif (audit_count(d) != 0) { patra_result_free(rs); return 0; }
+    patra_result_free(rs);
+    var m = json_v_obj_new();
+    json_v_obj_set(m, str_lit("deleted"), json_v_int_new(deleted));
+    json_v_obj_set(m, str_lit("maxAgeDays"), json_v_int_new(max_age_days));
+    json_v_obj_set(m, str_lit("maxEntries"), json_v_int_new(max_entries));
+    json_v_obj_set(m, str_lit("firstRetainedId"), first_id);
+    json_v_obj_set(m, str_lit("firstRetainedPreviousHash"), first_previous);
+    var message = str_cat(str_cat(str_lit("Audit retention removed "), str_from_int(deleted)), str_lit(" entries"));
+    return _append_held(d, key, str_lit(AUDIT_RETENTION_EVENT), str_lit("info"), message, applied_by, 0, 0, m) != 0;
+}
+
+# Removes the entries before the seq `first`, which must be `n`, and records it. `n`, or -1 with nothing changed.
+fn _remove_before(d, key: Str, first, n, max_age_days, max_entries, applied_by: Str): i64 {
+    var deleted = 0 - 1;
+    mutex_lock(g_audit_append_lock);
+    if (patra_begin(d) == PATRA_OK) {
+        if (_delete_before(d, first) == n) {
+            if (_record_retention(d, key, first, n, max_age_days, max_entries, applied_by) == 1) { deleted = n; }
+        }
+        if (deleted < 0) { patra_rollback(d); }
+        elif (patra_commit(d) != PATRA_OK) { deleted = 0 - 1; }
+    }
+    mutex_unlock(g_audit_append_lock);
+    return deleted;
+}
+
+# Removes the entries that `max_age_days` and `max_entries` do not keep. The number removed, or -1.
+fn _retain(d, key: Str, max_age_days, max_entries, applied_by: Str): i64 {
+    var days = max_age_days;
+    if (days > 1000000) { days = 1000000; }          # past any entry's age, and safe to multiply
+    var since = audit_now_ms() - days * 86400000;
+    var keep = max_entries - 1;                      # where entries go, one place is for the record of that
+    if (keep < 0) { keep = 0; }
+
+    # What stays is counted from the newest entry. What is appended after this first page stays as well.
+    var a = arena_allocator_growable(65536);
+    mutex_lock(g_audit_append_lock);
+    var all = audit_count(d);
+    var rs = _page_before_a(a, d, SEQ_END);
+    mutex_unlock(g_audit_append_lock);
+    var met = 0;
+    var newest = 0;
+    var young = 0;                                   # up to the oldest entry that is young enough
+    var young_first = 0;                             # and that one's seq
+    var keep_first = 0;                              # the seq of the oldest of the newest `keep`
+    while (rs != 0) {
+        var n = patra_result_count(rs);
+        var seq = 0;
+        for (var i = 0; i < n; i = i + 1) {
+            seq = patra_result_get_int(rs, i, 0);
+            met = met + 1;
+            if (met == 1) { newest = seq; }
+            if (met == keep) { keep_first = seq; }
+            if (patra_result_get_int(rs, i, 9) >= since) { young = met; young_first = seq; }
+        }
+        patra_result_free(rs);
+        if ((n < AUDIT_PAGE) || (met > all)) { break; }
+        reset_via(a);
+        rs = _page_before_a(a, d, seq);
+    }
+    arena_free(allocator_state(a));
+    if ((rs == 0) || (met != all)) { return 0 - 1; }
+
+    var kept = young;
+    var first = young_first;
+    if ((young > max_entries) || ((young < all) && (young > keep))) { kept = keep; first = keep_first; }
+    if (kept == all) { return 0; }
+    if (kept == 0) { first = newest + 1; }
+    return _remove_before(d, key, first, all - kept, max_age_days, max_entries, applied_by);
+}
+
+# Removes entries older than `max_age_days`, then the oldest beyond `max_entries`, and appends the
+# signed record of where the chain now starts, all or nothing. (deleted, remaining), or (-1, -1) on a fault,
+# which a chain with rows that no listing shows is too.
+fn audit_enforce_retention(d, key: Str, max_age_days, max_entries, applied_by: Str): (i64, i64) {
+    mutex_lock(g_audit_walk_lock);
+    var deleted = _retain(d, key, max_age_days, max_entries, applied_by);
+    mutex_unlock(g_audit_walk_lock);
+    if (deleted < 0) { return (0 - 1, 0 - 1); }
+    return (deleted, audit_count(d));
+}
+
+# ── wire form ──
+
+fn _str_or_null_a(a, s: Str): i64 {
+    if (s == 0) { return bayan_json_v_null_a(a); }
+    return bayan_json_v_str_new_a(a, s);
+}
+fn _str_or_null(s: Str): i64 { return _str_or_null_a(default_alloc(), s); }
+
+# An entry as the API sends it: the dashboard's flat fields and the TypeScript `integrity` object.
+fn audit_entry_json_a(a, e: *AuditEntry): i64 {
+    var metadata = 0;
+    if (e.metadata != 0) { metadata = bayan_json_v_parse_buf_a(a, str_data(e.metadata), str_len(e.metadata)); }
+    if (metadata == 0) { metadata = bayan_json_v_null_a(a); }
+    var o = bayan_json_v_obj_new_a(a);
+    put_a(a, o, "id", bayan_json_v_str_new_a(a, e.id));
+    put_a(a, o, "sequence", bayan_json_v_int_new_a(a, e.seq));
+    put_a(a, o, "correlationId", _str_or_null_a(a, e.correlation_id));
+    put_a(a, o, "event", bayan_json_v_str_new_a(a, e.event));
+    put_a(a, o, "level", bayan_json_v_str_new_a(a, e.level));
+    put_a(a, o, "message", bayan_json_v_str_new_a(a, e.message));
+    put_a(a, o, "userId", _str_or_null_a(a, e.user_id));
+    put_a(a, o, "taskId", _str_or_null_a(a, e.task_id));
+    put_a(a, o, "metadata", metadata);
+    put_a(a, o, "timestamp", bayan_json_v_int_new_a(a, e.timestamp));
+    put_a(a, o, "tenantId", bayan_json_v_str_new_a(a, e.tenant_id));
+    put_a(a, o, "signature", bayan_json_v_str_new_a(a, e.signature));
+    put_a(a, o, "previousHash", bayan_json_v_str_new_a(a, e.previous_hash));
+    var integrity = bayan_json_v_obj_new_a(a);
+    put_a(a, integrity, "version", bayan_json_v_str_new_a(a, e.version));
+    put_a(a, integrity, "signature", bayan_json_v_str_new_a(a, e.signature));
+    put_a(a, integrity, "previousEntryHash", bayan_json_v_str_new_a(a, e.previous_hash));
+    put_a(a, o, "integrity", integrity);
+    return o;
+}

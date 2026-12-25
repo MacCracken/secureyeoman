@@ -7,8 +7,16 @@
 import pg from 'pg';
 import { getPool } from './pg-pool.js';
 import { getLogger, createNoopLogger } from '../logging/logger.js';
+import type { PublishEvent } from '../events/types.js';
 
 export class PgBaseStorage {
+  /** Tells the event subscriptions what was stored. Only a running server has it. */
+  protected publish: PublishEvent | null = null;
+
+  setEventPublisher(publish: PublishEvent): void {
+    this.publish = publish;
+  }
+
   protected getPool(): pg.Pool {
     return getPool();
   }

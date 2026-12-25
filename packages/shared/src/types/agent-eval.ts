@@ -233,6 +233,6 @@ export const AgentEvalConfigSchema = z
     /** Retention period for run results in days. */
     retentionDays: z.number().int().min(1).default(90),
   })
-  .default({});
+  .prefault({});
 
 export type AgentEvalConfig = z.infer<typeof AgentEvalConfigSchema>;

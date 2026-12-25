@@ -59,17 +59,17 @@ export interface DetailedCostAnalysis extends CostAnalysis {
   forecast: CostForecast;
 }
 
-// ── Premium/Fast model classification ──────────────────────────────────────
-
-const _PREMIUM_MODELS = new Set(['claude-opus-4-20250514', 'gpt-4-turbo', 'o1', 'o1-mini', 'o3']);
+// ── Fast alternatives ──────────────────────────────────────────────────────
 
 const FAST_MODEL_ALTERNATIVES: Record<string, { model: string; provider: string }> = {
-  'claude-opus-4-20250514': { model: 'claude-haiku-3-5-20241022', provider: 'anthropic' },
+  'claude-opus-5-6': { model: 'claude-haiku-4-5', provider: 'anthropic' },
+  'claude-opus-4-6': { model: 'claude-haiku-4-5', provider: 'anthropic' },
   'gpt-4-turbo': { model: 'gpt-4o-mini', provider: 'openai' },
   o1: { model: 'o3-mini', provider: 'openai' },
   'o1-mini': { model: 'gpt-4o-mini', provider: 'openai' },
   o3: { model: 'o3-mini', provider: 'openai' },
-  'claude-sonnet-4-20250514': { model: 'claude-haiku-3-5-20241022', provider: 'anthropic' },
+  'claude-sonnet-5-6': { model: 'claude-haiku-4-5', provider: 'anthropic' },
+  'claude-sonnet-4-6': { model: 'claude-haiku-4-5', provider: 'anthropic' },
   'gpt-4o': { model: 'gpt-4o-mini', provider: 'openai' },
   'grok-3': { model: 'grok-3-mini', provider: 'grok' },
   'deepseek-reasoner': { model: 'deepseek-chat', provider: 'deepseek' },

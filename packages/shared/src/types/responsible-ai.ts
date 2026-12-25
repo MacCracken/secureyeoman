@@ -179,7 +179,7 @@ export const ProvenanceSummarySchema = z.object({
   redacted: z.number().int(),
   uniqueUsers: z.number().int(),
   uniqueConversations: z.number().int(),
-  filterReasons: z.record(z.number().int()),
+  filterReasons: z.record(z.string(), z.number().int()),
 });
 export type ProvenanceSummary = z.infer<typeof ProvenanceSummarySchema>;
 
@@ -196,18 +196,20 @@ export const ModelCardSchema = z.object({
   limitations: z.string(),
   /** Ethical considerations */
   ethicalConsiderations: z.string().optional(),
-  /** Training data summary */
-  trainingDataSummary: z.object({
-    datasetId: z.string().nullable().optional(),
-    sampleCount: z.number().int().nonnegative(),
-    dateRange: z
-      .object({
-        from: z.string().nullable().optional(),
-        to: z.string().nullable().optional(),
-      })
-      .optional(),
-    sourceBreakdown: z.record(z.number().int()).optional(),
-  }),
+  /** Training data summary; absent when nobody entered one */
+  trainingDataSummary: z
+    .object({
+      datasetId: z.string().nullable().optional(),
+      sampleCount: z.number().int().nonnegative(),
+      dateRange: z
+        .object({
+          from: z.string().nullable().optional(),
+          to: z.string().nullable().optional(),
+        })
+        .optional(),
+      sourceBreakdown: z.record(z.string(), z.number().int()).optional(),
+    })
+    .optional(),
   /** Evaluation results summary */
   evaluationResults: z
     .object({
@@ -225,7 +227,7 @@ export const ModelCardSchema = z.object({
     .object({
       reportId: z.string().nullable().optional(),
       protectedAttributes: z.array(z.string()).optional(),
-      disparateImpactRatios: z.record(z.number()).optional(),
+      disparateImpactRatios: z.record(z.string(), z.number()).optional(),
       passesThreshold: z.boolean().optional(),
     })
     .optional(),

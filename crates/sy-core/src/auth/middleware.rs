@@ -13,8 +13,9 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use serde_json::json;
 
-use crate::auth::jwt::validate_token;
-use crate::auth::permissions::{check_permission, check_permission_strings, resolve_permission};
+use crate::auth::jwt::TokenClaims;
+use crate::auth::permissions::{check_permission_strings, resolve_permission, role_allows};
+use crate::auth::principal::{self, Principal, Refusal};
 use crate::state::AppState;
 
 /// Routes that bypass authentication entirely.
@@ -32,6 +33,7 @@ const PUBLIC_ROUTES: &[&str] = &[
     "/api/v1/auth/oauth/config",
     "/api/v1/auth/oauth/claim",
     "/api/v1/auth/sso/exchange", // OIDC login completion (pre-auth)
+    "/api/v1/auth/break-glass",  // The recovery key in the body is the credential
 ];
 
 /// Parameterised routes that bypass auth, matched on the route *template*
@@ -66,12 +68,54 @@ pub const SELF_SERVICE_ROUTES: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct AuthContext {
     pub user_id: String,
+    /// The role the user acts with now, which need not be the token's: see
+    /// `auth::principal`.
     pub role: String,
+    /// What a custom role grants, or the MCP service's key on top of its role;
+    /// empty for everybody else.
+    pub role_grants: Vec<String>,
+    /// The role of the token or key itself. A token made for the user carries
+    /// this one: with `role` it would keep an assigned role for good.
+    pub base_role: String,
     pub permissions: Vec<String>,
     pub auth_method: AuthMethod,
     pub jti: Option<String>,
     /// Token expiry (Unix seconds) for JWT principals; `None` for API keys.
     pub exp: Option<u64>,
+}
+
+impl AuthContext {
+    /// Of an access token that [`principal::authenticate`] accepted.
+    pub fn of_token(claims: TokenClaims, principal: Principal) -> Self {
+        Self {
+            user_id: claims.sub,
+            role: principal.role,
+            role_grants: principal.role_grants,
+            base_role: claims.role,
+            permissions: claims.permissions,
+            auth_method: AuthMethod::Jwt,
+            jti: Some(claims.jti),
+            exp: Some(claims.exp),
+        }
+    }
+
+    /// Whether this request may do `resource:action`.
+    pub fn can(&self, resource: &str, action: &str) -> bool {
+        role_allows(&self.role, &self.role_grants, resource, action)
+            && self.in_scope(resource, action)
+    }
+
+    /// Whether the scope leaves `resource:action` to the role. An empty scope
+    /// limits nothing.
+    pub fn in_scope(&self, resource: &str, action: &str) -> bool {
+        self.permissions.is_empty() || check_permission_strings(&self.permissions, resource, action)
+    }
+
+    /// An administrator whose scope holds nothing back: the only caller who may
+    /// hand out more than they hold in this request.
+    pub fn is_unlimited_admin(&self) -> bool {
+        self.role == "admin" && self.in_scope("*", "*")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,59 +150,43 @@ pub async fn require_auth(
 
     // 3. Try Bearer token
     if let Some(token) = extract_bearer(req.headers()) {
-        let jwt_config = state.jwt_config();
-        match validate_token(jwt_config, token) {
-            Ok(claims) if claims.token_type == "access" => {
-                match state.is_token_revoked(&claims.jti).await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            axum::Json(
-                                json!({"error": "Token has been revoked", "statusCode": 401}),
-                            ),
-                        )
-                            .into_response();
-                    }
-                    // Fail closed: without the revocation list a logged-out
-                    // token cannot be told apart from a live one.
-                    Err(_) => {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            axum::Json(json!({
-                                "error": "Token revocation status is unavailable",
-                                "statusCode": 503,
-                            })),
-                        )
-                            .into_response();
-                    }
-                }
-                req.extensions_mut().insert(AuthContext {
-                    user_id: claims.sub,
-                    role: claims.role,
-                    permissions: claims.permissions,
-                    auth_method: AuthMethod::Jwt,
-                    jti: Some(claims.jti),
-                    exp: Some(claims.exp),
-                });
+        match principal::authenticate(&state, token).await {
+            Ok((claims, principal)) => {
+                req.extensions_mut()
+                    .insert(AuthContext::of_token(claims, principal));
                 return next.run(req).await;
             }
-            _ => {}
+            Err(Refusal::Invalid(_)) => {}
+            Err(refusal) => return refused(refusal),
         }
     }
 
     // 4. Try API key
-    if let Some(api_key) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok())
-        && let Some(ctx) = state.validate_api_key(api_key).await
-    {
-        req.extensions_mut().insert(ctx);
-        return next.run(req).await;
+    if let Some(api_key) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
+        match state.validate_api_key(api_key).await {
+            Ok(ctx) => {
+                req.extensions_mut().insert(ctx);
+                return next.run(req).await;
+            }
+            Err(Refusal::Invalid(_)) => {}
+            Err(refusal) => return refused(refusal),
+        }
     }
 
     // 5. No valid auth
     (
         StatusCode::UNAUTHORIZED,
         axum::Json(json!({"error": "Missing authentication credentials", "statusCode": 401})),
+    )
+        .into_response()
+}
+
+/// The answer to credentials that are right in themselves, but not accepted.
+fn refused(refusal: Refusal) -> Response<Body> {
+    let status = refusal.status();
+    (
+        status,
+        axum::Json(json!({ "error": refusal.message(), "statusCode": status.as_u16() })),
     )
         .into_response()
 }
@@ -220,7 +248,7 @@ pub async fn enforce_rbac(
     match resolve_permission(&method, &route) {
         Some(perm) => {
             // 1. The role must grant this resource:action.
-            if !check_permission(&auth.role, perm.resource, perm.action) {
+            if !role_allows(&auth.role, &auth.role_grants, perm.resource, perm.action) {
                 audit_denial(&state, &auth, &method, &route, Some(&perm));
                 return (
                     StatusCode::FORBIDDEN,
@@ -238,9 +266,7 @@ pub async fn enforce_rbac(
             //    explicit permission scope, it must ALSO grant this action (a scope
             //    can restrict below the role, never expand it). An empty scope means
             //    "inherit the role" (backward compatible with unscoped tokens).
-            if !auth.permissions.is_empty()
-                && !check_permission_strings(&auth.permissions, perm.resource, perm.action)
-            {
+            if !auth.in_scope(perm.resource, perm.action) {
                 audit_denial(&state, &auth, &method, &route, Some(&perm));
                 return (
                     StatusCode::FORBIDDEN,
@@ -257,10 +283,7 @@ pub async fn enforce_rbac(
         None => {
             // Unmapped route: admin only. A scope cannot name an unmapped
             // route, so a scoped key needs the full `*:*` to reach one.
-            if auth.role != "admin"
-                || (!auth.permissions.is_empty()
-                    && !check_permission_strings(&auth.permissions, "*", "*"))
-            {
+            if !auth.is_unlimited_admin() {
                 audit_denial(&state, &auth, &method, &route, None);
                 return (
                     StatusCode::FORBIDDEN,
@@ -324,6 +347,9 @@ mod tests {
         // must not make a future route under them public by accident.
         assert!(!is_public("/api/v1/federation/marketplace/x"));
         assert!(!is_public("/api/v1/federation/knowledge/search"));
+        assert!(!is_public("/api/v1/internal/secrets/resolve"));
+        // It gave the MCP service's key to whoever asked from a private
+        // address, which is every client of a reverse proxy.
         assert!(!is_public("/api/v1/internal/mcp-bootstrap"));
     }
 

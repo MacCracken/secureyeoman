@@ -1,30 +1,39 @@
 # Unified Editor Guide
 
-The **Editor** (`/editor`) is SecureYeoman's primary development workspace -- Monaco code editor, AI chat, multi-tab terminal, memory, model switching, and agent world, all in one page. It is accessible to every user without any policy flags.
+The **Editor** (`/editor`) is SecureYeoman's development workspace -- Monaco code editor, AI chat, terminal, Git, memory, model switching, and agent world, all in one page. The sidebar shows the entry **Editor** when **Code Editor** is switched on under **Administration -> Security**, see [Security Policy Flags](#security-policy-flags). It is greyed out until an AI provider is set up.
+
+The editor runs commands on the server. `sy-core` has no sandbox to run them in, so these parts work only with the TypeScript gateway:
+
+| Part | Gateway | `sy-core` |
+|---|---|---|
+| Code editor, chat, model selector, Agent World | Yes | Yes |
+| Terminal, file explorer, Git tab | Yes, together at most 10 commands a minute | "Not available: this server has no sandbox to run commands in." |
+| Search and replace in files | Yes, for the role `admin` | Not available |
+| **Run** button | Not yet, see [Running Code](#running-code) | Not available |
+| Terminal and Git Panel on the canvas | Yes, in the folder the gateway runs in, see [Terminal Widget](#terminal-widget) | Not available |
+| [Notebook Mode](#notebook-mode----long-context-windowing) | Yes | The setting is stored, but not used |
 
 For the infinite-canvas widget desktop, see the [Canvas Workspace](#canvas-workspace) section below (`/editor/advanced`).
 
-For long-context knowledge grounding, see the [Notebook Mode](#notebook-mode--long-context-windowing) section below.
+For long-context knowledge grounding, see the [Notebook Mode](#notebook-mode----long-context-windowing) section below.
 
 ---
 
 ## Layout
 
 ```
-+-------------------------------------------------------------+
-| Toolbar: [Run]  [Watch]  [Canvas Mode]  [Mem]  [CPU]  [World] |
-+-------------------------------+---------------------------------+
-|                               |  Chat panel                     |
-|   Monaco editor               |  (AI stream, tool calls,        |
-|   (multi-file tabs,           |   thinking blocks)              |
-|   split panes)                |                                 |
-|                               |  Personality selector           |
-|                               |  Voice / push-to-talk           |
-+-------------------------------+---------------------------------+
-| Agent World panel (collapsible, Globe icon)                     |
 +-----------------------------------------------------------------+
-| Bottom panel:  [Terminal]  [Sessions]  [History]                |
-|   MultiTerminal / Sessions / Execution History                  |
+| Toolbar: file tabs ... [Run] [Send to Chat] [Mem] [CPU] [Git]   |
+|          [Chat] [World]                                         |
++-------------------------------+---------------------------------+
+| Explorer | Monaco editor      |  Chat panel                     |
+| (Folder  | (file tabs,        |  (AI stream, tool calls,        |
+|  icon)   |  split view)       |   thinking blocks)              |
+|          |                    |                                 |
+|          |                    |  Personality selector           |
+|          |                    |  Voice / push-to-talk           |
++-------------------------------+---------------------------------+
+| [Terminal] [Sessions] [History] [Git] | Agent World (optional)  |
 +-----------------------------------------------------------------+
 ```
 
@@ -34,12 +43,18 @@ For long-context knowledge grounding, see the [Notebook Mode](#notebook-mode--lo
 
 | Button | Action |
 |---|---|
-| **Run** | Executes the editor's selected code via `POST /api/v1/terminal/execute` |
-| **Watch** | Feeds terminal output into the AI chat context (vision mode) |
-| **Canvas Mode** | Opens the Canvas workspace at `/editor/advanced` |
-| **Mem** | Toggles auto-memory. When on (highlighted), each completed terminal command is saved to the active personality's episodic memory |
-| **CPU / model name** | Opens the model selector popup. Click to switch the inference model without leaving the editor |
-| **World** | Toggles the Agent World panel below the main row |
+| **Folder icon** | Shows or hides the file explorer |
+| **Search icon** | Opens the command palette |
+| **Gear icon** | Font size, tab size, minimap, word wrap, line numbers |
+| **Keyboard icon** | Shows the keyboard shortcuts and lets you change them |
+| **Split icon** | Shows the file a second time beside the editor, read-only |
+| **Run** | Is meant to run the selected code, or the whole file. Not available yet, see [Running Code](#running-code) |
+| **Send to Chat** | Puts the selected code, or the whole file, into the chat input |
+| **Mem** | Turns memory for this page on or off, see [Memory Toggle](#memory-toggle) |
+| **CPU / model name** | Opens the model selector |
+| **Git** | Shows the Git tab of the bottom panel |
+| **Chat** | Shows or hides the chat panel |
+| **World** | Shows or hides the Agent World panel |
 
 ---
 
@@ -47,14 +62,20 @@ For long-context knowledge grounding, see the [Notebook Mode](#notebook-mode--lo
 
 The left pane is a full Monaco instance with:
 
-- **Multi-file tabs** -- open multiple files simultaneously; middle-click or x to close; dirty indicator on unsaved files
-- **Split panes** -- vertical and horizontal splits; each pane has its own tab stack
-- **Language detection** -- syntax highlighting, auto-complete, and error squiggles based on file extension
-- **File explorer** -- CWD input at the top of the left sidebar; file list below
+- **Multi-file tabs** -- open several files; x closes a tab, a double-click on its name renames it; a dot marks unsaved text
+- **Split view** -- a second, read-only view of the same file
+- **Language detection** -- syntax highlighting by file extension; completion and error marks for TypeScript, JavaScript, JSON, CSS and HTML
+- **AI suggestions** -- half a second after you stop typing, the text around the cursor is sent to the model and its suggestion appears as grey text; **Tab** accepts it. There is no switch for this on the page; set `editor:inlineCompletion` to `false` in the local storage of the browser to turn it off
+- **File explorer** -- the folder is in the field at the top; type another one and press Enter. Right-click an entry to rename or delete it, or to create a file or folder in it
+- **Search in files** -- `Ctrl+Shift+F` searches the folder of the explorer and can replace the matches in the files you select
+
+The editor starts in `/tmp`. The folders it can open are the ones under [Terminal](#terminal).
+
+Files opened from the explorer are not written back. **Save** (`Ctrl+S`) downloads the text to your computer. Unsaved tabs are lost when you leave the page.
 
 ### Running Code
 
-Click **Run** or use the run button in the toolbar. The result appears in the Terminal tab of the bottom panel. The CWD displayed in the Sessions tab reflects the last completed command's working directory.
+The **Run** button does not work yet with either server. The gateway answers "Command is not allowed for security reasons", because the button sends the code in a form that the terminal does not allow. `sy-core` cannot run commands at all.
 
 ---
 
@@ -62,54 +83,58 @@ Click **Run** or use the run button in the toolbar. The result appears in the Te
 
 The right panel is a full AI chat stream:
 
-- **Personality selector** -- switch personalities mid-session; the model auto-switches if the selected personality has a `defaultModel` configured
-- **Streaming responses** -- token-by-token output with thinking-block collapsing and inline tool-call cards
-- **Watch mode** -- when enabled (Watch in toolbar), the most recent terminal output is injected into the AI's context automatically on each message send
-- **Voice input** -- microphone button (if voice is supported in the browser) transcribes speech to text; push-to-talk also supported
-- **Memory** -- messages and tool results feed the personality's recall automatically per the personality's memory settings
+- **Personality selector** -- switch personalities at any time. A personality with a default model of its own answers with that model
+- **Streaming responses** -- token-by-token output with thinking blocks and the names of the tools in use
+- **Insert at Cursor** -- puts the first code block of an answer into the editor
+- **Watch** -- the eye button next to the input, shown for personalities with the capability **Vision**. It is meant to give the AI the output of the terminal. It has no effect yet: the gateway ignores the text, and `sy-core` has no terminal
+- **Voice input** -- the microphone button, if the browser supports it, transcribes speech and reads the answers aloud; push-to-talk with `Ctrl+Shift+V`
+- **Memory** -- the answers use the memories and the knowledge of the personality, unless [Mem](#memory-toggle) is off
 
 ---
 
 ## Memory Toggle
 
-Click the Brain icon in the toolbar to enable or disable auto-memory for the editor session.
+Click **Mem** (the brain icon) in the toolbar. It is on by default.
 
-When **enabled** (highlighted):
-- After each terminal command completes, the command and its output are saved as an episodic memory: `"Command: <cmd>\nOutput: <output>"`
+When **on** (highlighted):
+- After each command in the terminal, the command and its output are saved as an episodic memory: `"Command: <cmd>\nOutput: <output>"`
 - Saved via `POST /api/v1/brain/memories` with `type: 'episodic'`, `source: 'workspace'`, `importance: 0.5`
-- Memory is scoped to the active personality
-- State persists in `localStorage('editor:memoryEnabled')`
+- The memory has no owner, whichever personality is selected. On the gateway, only personalities with [Omnipresent Mind](../ai-and-llm/knowledge-memory.md#omnipresent-mind-shared-pool) recall such memories
+- The chat on this page uses memories and knowledge
 
-When **disabled**: commands run normally with no memory side-effect.
+When **off**: commands are not saved, and the chat on this page answers without memories and knowledge.
 
-> Use memory mode during exploratory sessions where you want the AI to recall what you ran. Disable it for bulk scripts or automated commands you don't want cluttering the memory store.
+The browser remembers the choice (`editor:memoryEnabled` in the local storage).
+
+> Leave it on while you explore and want the AI to recall what you ran. Turn it off for commands whose output you do not want in the memory.
 
 ---
 
 ## Model Selector (CPU)
 
-The CPU icon in the toolbar shows the currently active model (truncated). Click it to open `ModelWidget`:
+The CPU icon in the toolbar shows the model in use. Click it to open the list:
 
-- Lists all configured AI providers and their available models
-- Click a model to switch immediately (calls `POST /api/v1/ai/switch-model`)
-- Selecting a personality with a `defaultModel` field auto-switches the model automatically
+- Lists the AI providers that are set up, with their models and prices
+- Click a model to switch immediately (calls `POST /api/v1/model/switch`). This changes the model for all chats, not only for the editor
+- A personality with a default model of its own keeps using that one, whatever you choose here; the list says so
+- For Ollama, you can download and remove models here
 
-The toolbar label updates after switching. To change providers or add new models, see **Settings -> AI Providers**.
+API keys are set under **Administration -> Secrets**, see [AI Providers](../ai-and-llm/ai-providers.md).
 
 ---
 
 ## Agent World Panel
 
-Click the Globe icon to show or hide the Agent World panel. It sits between the main editor/chat row and the bottom terminal panel.
+Click **World** (the globe icon) to show or hide the Agent World panel. It sits to the right of the terminal and shows up to eight personalities.
 
 | Control | Description |
 |---|---|
-| **Grid** | Compact card grid showing agent name, last activity, and status chip |
-| **Map** | Spatial layout showing agent relationships and delegation lines |
-| **Large** | Expanded cards with full status details |
-| **x** | Closes the panel (also updates `localStorage`) |
+| **Grid** | One small card per personality, with an animated figure and its state |
+| **Map** | The rooms Workspace, Meeting Room, Break Room and Server Room with the personalities in them |
+| **Large** | The same rooms with full cards |
+| **x** | Closes the panel |
 
-The panel polls the same data source as the Mission Control Agent World widget. Click an agent card to navigate to that personality's detail page.
+The panel is the same as the Agent World card of Mission Control. Click a personality to open it for editing; with unsaved tabs, the page asks first.
 
 State persists in `localStorage`:
 - `editor:showWorld` -- `'true'` / `'false'`
@@ -117,34 +142,45 @@ State persists in `localStorage`:
 
 ---
 
-## MultiTerminal
+## Terminal
 
-The **Terminal** tab in the bottom panel is a multi-tab terminal supporting up to 4 simultaneous named tabs.
+The **Terminal** tab of the bottom panel has up to 4 terminals side by side. It works only with the gateway.
 
 | Action | How |
 |---|---|
-| New tab | Click **+** in the tab bar (up to 4) |
-| Close tab | Click **x** on the tab label |
-| Command history | Up/Down arrow keys cycle through previous commands per-tab |
-| Clear output | `clear` command or the Clear button in the tab header |
+| New terminal | Click **+** in the tab bar (up to 4) |
+| Close terminal | Click **x** on the tab |
 
-Each tab is an independent shell session. CWD is tracked per-tab. Tab labels are editable (double-click).
+It is not a full shell. Each command runs on its own, and always in `/tmp`; `cd` has no effect on the next command. The gateway also limits what can run:
 
-When **memory is enabled**, `onCommandComplete` fires after each command and saves the command + output to the personality's episodic memory.
+- No chaining, redirection or substitution: `;`, `&`, `>`, `<`, `` ` ``, `$(...)` and `${...}` are refused. A pipe may only lead to `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `less`, `more`, `cat`, `cut` or `tr`
+- Some dangerous commands are refused, for example `shutdown` or `rm -rf /`
+- The folder must be `/home`, `/tmp`, `/var/tmp`, the folder the server runs in, or a folder below one of these
+- A command is stopped after 30 seconds, and its output may be at most 1 MB
+- At most 10 commands a minute from one address. The file explorer and the Git tab count too
+
+Commands run with the rights of the server process, not in a sandbox. They need the permission to execute (`execution:execute`), which the roles `admin` and `operator` have. When **Code Execution** is off under **Administration -> Security**, every command is refused.
+
+When **Mem** is on, each command is saved with its output to the memory.
+
+---
+
+## Git Tab
+
+The **Git** tab shows the branch, the changed files, the diff and the last commits of the folder set in the file explorer. You can stage and unstage files and commit; **Generate** lets the AI write the commit message from the staged changes.
+
+The tab asks the server for new data every 10 seconds, with several commands each time. After a short while this is more than the 10 commands a minute that the gateway allows; the tab then shows "Rate limit exceeded" until the minute is over.
 
 ---
 
 ## Sessions & History Panels
 
-The bottom panel has three tabs:
-
 | Tab | Contents |
 |---|---|
-| **Terminal** | MultiTerminal (described above) |
-| **Sessions** | Active execution sessions (runtime, status, age). Terminate sessions via the x button. Requires `allowExecution: true` in security policy. |
-| **History** | Recent code execution records: exit code, duration, stdout/stderr. Paginated. |
+| **Sessions** | Sessions of code execution (runtime, status, last activity). End a session with the bin button |
+| **History** | The last 50 code executions: exit code, duration, output. Can be filtered by session |
 
-Both Sessions and History respect the `allowExecution` security policy flag -- if execution is disabled, these tabs show a "Code Execution Not Enabled" message.
+They list code that was run through the execution API (`POST /api/v1/execution/run`), not the commands of the terminal. As long as code execution is switched off, both show "Code Execution Not Enabled". `sy-core` does not run code; it only shows what is in the database.
 
 ---
 
@@ -153,21 +189,30 @@ Both Sessions and History respect the `allowExecution` security policy flag -- i
 | Shortcut | Action |
 |---|---|
 | `Enter` (in terminal) | Run command |
-| `Up` / `Down` (in terminal) | Navigate command history |
-| `Ctrl+P` | Open file (Monaco native) |
-| `Ctrl+Shift+P` | Command palette (Monaco native) |
-| `` Ctrl+` `` | Focus terminal (Monaco native) |
+| `Ctrl+K` | Command palette |
+| `Ctrl+S` | Download the file |
+| `Ctrl+Shift+N` | New file |
+| `Ctrl+W` | Close tab |
+| `Ctrl+B` | Show or hide the explorer |
+| `Ctrl+Shift+F` | Search in files |
+| `Ctrl+\` | Split view |
+| `Ctrl+Shift+C` | Show or hide the chat |
+| `Ctrl+Shift+G` | Git tab |
+| `` Ctrl+` `` | Terminal tab |
+| `Ctrl+,` | Editor settings |
+| `Ctrl+Shift+T` | Add the selected code to the training data |
+
+All except `Enter`, `Ctrl+Shift+F` and `Ctrl+Shift+T` can be changed with the keyboard icon in the toolbar. The changes are kept in this browser.
 
 ---
 
 ## Security Policy Flags
 
-| Flag | Effect on Editor |
-|---|---|
-| `allowCodeEditor: true` | Required to show the editor page at all |
-| `allowExecution: true` | Enables Sessions + History tabs; terminal commands execute |
-| `allowAdvancedEditor: true` | Redirects `EditorPage` to the Canvas workspace |
-| `allowMultimodal: true` | Required for Watch mode (vision context injection) |
+| Flag | Switch under **Administration -> Security** | Effect on Editor |
+|---|---|---|
+| `allowCodeEditor` | **Code Editor** | Shows **Editor** in the sidebar. Off by default. The page itself also opens without it by its address |
+| `allowAdvancedEditor` | **Advanced Editor Mode** | `/editor` shows the Canvas workspace instead |
+| `allowExecution` | **Code Execution** | Enables the Sessions and History tabs. When it is off, the gateway runs no commands either: the terminal, the file explorer and the Git tab do not work |
 
 ---
 
@@ -175,66 +220,71 @@ Both Sessions and History respect the `allowExecution` security policy flag -- i
 
 # Canvas Workspace
 
-The **Canvas Workspace** (`/editor/advanced`) is an infinite desktop where you compose your own development control room from draggable, resizable widget windows. Arrange terminals next to code editors, overlay training charts on an agent world view, and pin output snapshots from the commands that matter -- all in a layout that persists between sessions.
+The **Canvas Workspace** (`/editor/advanced`) is an infinite desktop where you compose your own development control room from draggable, resizable widget windows. Put code editors, chats, a whiteboard, workflow runs and cards of Mission Control next to each other. The layout is kept in the browser between sessions.
 
 ---
 
 ## Getting Started
 
-Navigate to **Editor -> Canvas Mode** in the sidebar, or click the "Canvas Mode" button in the basic editor toolbar. The canvas opens at `/editor/advanced`.
+The editor has no button for it. Open the address `/editor/advanced`, or switch on **Advanced Editor Mode** under **Administration -> Security**: then the sidebar entry **Editor** opens the canvas.
 
-The canvas opens with an empty workspace. Use **+ Add Widget** in the top toolbar to open the widget catalog.
+The canvas opens with an empty workspace. Use **Add Widget** in the top toolbar to open the widget catalog, or choose a preset from the **Layouts** menu.
 
 ---
 
 ## Canvas Toolbar
 
 ```
-[Canvas]  [+ Add Widget]  ────────────────────────  [Save]  [Basic Editor]
+[Canvas]  [+ Add Widget]  [Layouts v]  ─────────────  [Save]  [Basic Editor]
 ```
 
 | Button | Action |
 |---|---|
-| **+ Add Widget** | Opens the widget catalog drawer |
+| **Add Widget** | Opens the widget catalog drawer |
+| **Layouts** | Loads a preset (**Dev**, **Ops**, **Chat**) or a saved layout, saves the current one under a name, exports it to or imports it from a JSON file |
 | **Save** | Manually saves layout to browser storage |
-| **Basic Editor** | Returns to `/editor` (basic Monaco + terminal) |
+| **Basic Editor** | Goes to `/editor`. With **Advanced Editor Mode** on, that is the canvas again |
 
 ---
 
 ## Widget Catalog
 
-Click **+ Add Widget** to open a slide-in drawer. Widgets are grouped by category:
+Click **Add Widget** to open a slide-in drawer. Widgets are grouped by category:
 
 ### Development Tools
 
 | Widget | Description |
 |---|---|
-| **Terminal** | Shell execution with tech-stack detection, command history (Up/Down arrows), and "Pin Output" action |
-| **Code Editor** | Monaco editor with file path input and dirty-state indicator |
-| **Pinned Output** | Read-only snapshot of a previous terminal command's output |
+| **Terminal** | Runs commands on the server (gateway only), see [Terminal Widget](#terminal-widget) |
+| **Code Editor** | Monaco editor. The file path only chooses the syntax highlighting: no file is opened or saved, and the text is lost when the page is reloaded |
+| **Pinned Output** | Read-only copy of the output of a terminal command. It is filled by **Pin Output** in the terminal |
+| **Excalidraw** | Whiteboard with the views Draw, JSON and SVG. The drawing is kept with the layout |
 
 ### AI & Agents
 
 | Widget | Description |
 |---|---|
-| **Agent World** | Live ASCII personality activity view (zoom and fullscreen supported) |
-| **Chat** | Inline AI chat assistant |
-| **Task Kanban** | Stage-aware board showing tasks across Planning -> Executing -> Validating -> Done / Failed |
+| **Agent World** | Live ASCII view of what the personalities are doing |
+| **The Entity** | An animation |
+| **Chat** | Chat with the default personality |
+| **Task Kanban** | Tasks in the columns Planning, Executing, Validating, Done and Failed |
 
 ### Monitoring
 
 | Widget | Description |
 |---|---|
-| **Training Live** | Real-time loss and reward charts via SSE, throughput/agreement KPIs, "Score Now" button |
-| **Mission Card** | Any self-fetching Mission Control section (Active Tasks, Resource Monitoring, Security Events, Audit Stream) |
+| **Training Live** | Throughput and agreement of a running distillation (gateway only), and a "Score Now" button for the quality of conversations. The loss chart stays empty: no server sends loss values |
+| **Mission Card** | Any card of Mission Control, for example Active Tasks, Resource Monitoring, Security Events or Audit Stream |
 
 ### Pipelines
 
 | Widget | Description |
 |---|---|
-| **Git Panel** | git status, stage-all, diff, log, and one-click commit |
-| **Pipeline Viewer** | Live workflow run DAG; polls while running, select from recent runs |
-| **CI/CD Monitor** | CI/CD pipeline event board (GitHub Actions, Jenkins, GitLab, Northflank) |
+| **Git Panel** | Changed files, diff and last commits of the folder the gateway runs in, and buttons to stage all files and to commit (gateway only) |
+| **Pipeline Viewer** | The steps of a workflow run and their state; choose one of the 20 most recent runs. It is updated while the run is active |
+| **CI/CD Monitor** | Does not work yet: its request is refused by the gateway, and `sy-core` cannot call MCP tools |
+
+The catalog also lists **Advanced Training**, **Hyperparam Search**, **Batch Inference**, **TEE Status** and **Continual Learning**. These widgets show only their name.
 
 ---
 
@@ -244,71 +294,56 @@ Click **+ Add Widget** to open a slide-in drawer. Widgets are grouped by categor
 
 Each widget has a **title bar** that provides:
 - **Drag**: click and drag the title bar to reposition
-- **Rename**: double-click the title text to edit inline
-- **Minimize**: collapses to title bar only; click again to expand
-- **Fullscreen**: opens the widget in an overlay covering the full viewport; press Escape or double-click the title to exit
+- **Rename**: double-click the title text to edit inline. The new title is lost when the page is reloaded
+- **Minimize**: hides the content; click again to show it
+- **Fullscreen**: opens the widget over the full window; click the button again to return
 - **Close** (x): removes the widget from the canvas
 
 ### Resize
 
-Hover over a widget to reveal resize handles (blue outline). Drag any edge or corner to resize.
+Click a widget to select it, then drag any edge or corner. The `Delete` key removes the selected widget.
 
 ### Panning and Zooming the Canvas
 
 | Action | How |
 |---|---|
-| Pan | Space + drag, or middle-mouse drag |
-| Zoom | Scroll wheel |
-| Fit view | Controls panel (bottom-left) -> fit button |
-| Reset zoom | Controls panel -> 1:1 |
+| Pan | Drag the empty canvas |
+| Zoom | Scroll wheel, or + and - in the controls (bottom-left) |
+| Fit view | Fit button in the controls |
+
+### Keyboard Shortcuts
+
+| Shortcut (`Cmd` on a Mac) | Action |
+|---|---|
+| `Ctrl+1` to `Ctrl+9` | Select a widget by its position |
+| `Ctrl+N` | Open or close the widget catalog |
+| `Ctrl+W` | Close the selected widget |
+| `Ctrl+S` | Save the layout |
 
 ---
 
 ## Terminal Widget
 
-### Tech-Stack Hint Strip
+The terminal widget starts in the folder the gateway runs in. The rules and limits of the [Terminal](#terminal) apply, but here `cd` works: the next command runs in the new folder. If there are [worktrees](#git-worktrees), a list above the output lets you change to one. **Pin Output** below an answer puts a copy of it on the canvas.
 
-When a terminal is created, it auto-detects the tech stack of the working directory:
+The Git Panel always works in the folder the gateway runs in, so that folder has to be a git repository. It asks for the changed files every 10 seconds, which counts towards the 10 commands a minute.
 
-```
-Detected: node, docker | Allowed: npm, node, bun, docker, git, ls, cat, ...
-```
-
-Commands outside the allowed set are blocked:
-
-```
-Warning: 'make' is not in the allowed command set for this workspace. [Run anyway]
-```
-
-Click **Run anyway** to override and execute with an audit log entry.
-
-### Pin Output
-
-After a command completes, a **Pin Output** button appears next to its result. Clicking it creates a **Pinned Output** widget adjacent to the terminal, preserving the command, output, and exit code as a permanent read-only snapshot.
-
-### Worktree Selector
-
-If git worktrees have been created, a dropdown at the top of the terminal lets you switch the working directory to any worktree.
+With `sy-core`, both show that the server has no sandbox to run commands in.
 
 ---
 
 ## Git Worktrees
 
-Create a git worktree from the **Git Panel** widget or via the API:
+A git worktree is a second working copy of a repository with its own branch. The gateway can create and remove them through the API; the dashboard has no form for it, and `sy-core` answers `501`. The folder in which the gateway runs must be a git repository.
 
 ```bash
-# Via API
-POST /api/v1/terminal/worktrees
-{ "name": "feature-auth" }
-
-# Via curl
-curl -X POST https://localhost:18789/api/v1/terminal/worktrees \
+curl -X POST http://localhost:18789/api/v1/terminal/worktrees \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"name":"feature-auth"}'
 ```
 
-Worktrees are created at `.worktrees/<name>/` and tracked as a branch of the same name.
+Worktrees are created at `.worktrees/<name>/` in that folder, on a new branch of the same name. Names may have letters, digits, `-` and `_`.
 
 ```
 GET    /api/v1/terminal/worktrees        -> { worktrees: WorktreeInfo[] }
@@ -316,24 +351,27 @@ POST   /api/v1/terminal/worktrees        -> WorktreeInfo (201)
 DELETE /api/v1/terminal/worktrees/:id   -> 204
 ```
 
+> **Warning**: `DELETE` removes the worktree with everything that is not committed, and also deletes its branch.
+
 ---
 
 ## Canvas Layout Persistence
 
-Your canvas layout is **auto-saved to browser local storage** one second after any node is moved or resized. It is also saved when you click **Save** in the toolbar.
+Your canvas layout is **auto-saved to browser local storage** one second after the last change of a widget. It is also saved when you click **Save** in the toolbar.
 
 The layout includes:
-- Node positions, sizes, and widget configurations
+- Widget positions, sizes, and settings
 - Viewport position and zoom level
-- Widget titles (including renamed ones)
 
-To reset the layout, open your browser's DevTools -> Application -> Local Storage -> delete `canvas:workspace`.
+Minimized widgets and changed titles are not saved. The layout stays in this browser. To take it to another one, use **Export as JSON** and **Import from JSON** in the **Layouts** menu.
 
-> **Note:** Layout sync across browsers and devices is planned for a future release.
+To reset the layout, open your browser's DevTools -> Application -> Local Storage -> delete `canvas:workspace`. Layouts saved under a name are in `canvas:layouts`.
 
 ---
 
 ## Canvas API Reference
+
+Both routes exist only on the gateway; `sy-core` answers `501`.
 
 ### Tech Stack Detection
 
@@ -344,10 +382,12 @@ GET /api/v1/terminal/tech-stack?cwd=/path/to/project
 Response:
 ```json
 {
-  "stacks": ["node", "docker", "git"],
-  "allowedCommands": ["npm", "npx", "node", "yarn", "pnpm", "bun", "tsc", "vitest", "jest", "eslint", "docker", "docker-compose", "git", "ls", "cat", "..."]
+  "stacks": ["node", "docker", "git", "common"],
+  "allowedCommands": ["ls", "cat", "head", "...", "npm", "npx", "node", "...", "docker", "docker-compose", "docker compose", "git"]
 }
 ```
+
+The answer is a suggestion; the server does not limit commands to this list. Without `cwd`, it looks at the folder the server runs in; a relative `cwd` starts there.
 
 ### Terminal Execute (with allowlist)
 
@@ -355,19 +395,18 @@ Response:
 POST /api/v1/terminal/execute
 {
   "command": "make build",
-  "cwd": "/workspace",
-  "allowedCommands": ["npm", "node", "git", "ls"],
-  "override": false
+  "cwd": "/tmp/project",
+  "allowedCommands": ["npm", "node", "git", "ls"]
 }
 ```
 
-If `override: false` (default) and `make` is not in `allowedCommands`:
+`allowedCommands` is optional. When it is given and the command is not in it, the answer is:
 ```json
 HTTP 403
-{ "error": "Command blocked: not in allowed set for this workspace", "command": "make", "blocked": true }
+{ "error": "Forbidden", "message": "Command blocked: make is not in allowed set for this workspace", "statusCode": 403 }
 ```
 
-If `override: true`: executes and logs a `terminal_override` audit event.
+Otherwise the command runs under the rules in [Terminal](#terminal), and the answer is `{ output, error, exitCode, cwd }`. A command that fails also answers `200`, with an `exitCode` other than 0.
 
 ---
 
@@ -375,11 +414,7 @@ If `override: true`: executes and logs a `terminal_override` audit event.
 
 **Widget disappeared after closing**: Widgets are permanently removed when closed. Re-add from the catalog.
 
-**Tech-stack detection shows wrong stacks**: The detection runs against the terminal's current working directory. After `cd`-ing to a subdirectory, re-open the terminal widget from that directory.
-
-**CI/CD Monitor shows no events**: Ensure CI/CD providers are configured in **Connections -> CI/CD Platforms** and the corresponding MCP tools are enabled.
-
-**Canvas feels sluggish with many widgets**: Close widgets you're not actively using (they can be re-added). Each widget owns its own queries and subscriptions.
+**Canvas feels sluggish with many widgets**: Close widgets you're not actively using (they can be re-added). Each widget asks the server for its own data.
 
 ---
 
@@ -387,9 +422,11 @@ If `override: true`: executes and logs a `terminal_override` audit event.
 
 # Notebook Mode -- Long Context Windowing
 
-> [ADR 007 — Dashboard & Editor](../adr/007-dashboard-and-editor.md) | NotebookLM-style source grounding
+> [ADR 007 — Dashboard & Editor](../../adr/007-dashboard-and-editor.md) | NotebookLM-style source grounding
 
-Notebook Mode loads your entire Knowledge Base corpus into the AI's context window at inference time -- every document, every chunk, fully visible. No retrieval step; no missed context. Think of it as the AI reading all your notes before answering, rather than searching for relevant snippets.
+Notebook Mode puts the documents of your knowledge base into the prompt as a whole, instead of searching for the passages that fit the question. Think of it as the AI reading all your notes before answering, rather than looking up snippets.
+
+> **Gateway only.** `sy-core` stores the setting, but always works like **RAG**.
 
 ---
 
@@ -397,58 +434,60 @@ Notebook Mode loads your entire Knowledge Base corpus into the AI's context wind
 
 | Mode | Mechanism | Best for |
 |------|-----------|----------|
-| **RAG** (default) | Top-K hybrid retrieval (FTS + vector RRF) | Large knowledge bases; fast inference |
-| **Notebook** | Full corpus loaded into context window | < ~200K tokens; deep cross-document reasoning |
-| **Hybrid** | Notebook first; falls back to RAG if corpus exceeds budget | Best of both: quality + safety net |
+| **RAG** (default) | Up to 5 knowledge entries and 5 memories that contain words of your message | Large knowledge bases; short prompts |
+| **Notebook** | All documents in the prompt | Small knowledge bases; questions across several documents |
+| **Hybrid** | Notebook if the documents fit the budget, otherwise RAG | Knowledge bases that grow |
 
 ### The "Flashlight" Problem with RAG
 
-Standard RAG retrieves the top 5-10 chunks most similar to your query. If the answer requires connecting information across many documents, or the query doesn't perfectly surface the right chunks, retrieval can miss critical context.
+RAG gives the AI only a few passages. If the answer needs information from many documents, or your message does not contain the words of the right passages, something important can be missing.
 
-Notebook Mode eliminates this: all source material is present. The AI never needs to guess what to retrieve.
+In Notebook Mode this cannot happen, as long as all documents fit the token budget.
 
 ---
 
 ## Enabling Notebook Mode
 
-### Per Personality (Recommended)
+### Per Personality
 
-Open a personality in the editor -> **Brain** tab -> **Knowledge Mode** section.
+Open a personality for editing under **Personality** -> **Brain - Intellect** -> **Knowledge Retrieval Mode**.
 
 Choose one of:
-- **RAG** -- fast, scalable, default
-- **Notebook** -- full corpus every turn
-- **Hybrid** -- notebook if corpus fits, RAG fallback otherwise
+- **RAG** -- default
+- **Notebook** -- all documents in every message
+- **Hybrid** -- all documents if they fit, RAG otherwise
 
 ### Token Budget
 
-Notebook Mode reserves **65% of the model's context window** for the corpus by default. Remaining 35% is for the system prompt, tools, and conversation.
+Notebook Mode uses up to **65% of the model's context window** for the documents. The rest is for the system prompt, tools, and conversation.
 
-| Model | Context Window | Notebook Budget |
+| Default model of the personality | Context Window | Notebook Budget |
 |-------|---------------|-----------------|
-| Gemini 2.0 Flash | 1,000,000 | 650,000 tokens |
-| Claude 3 / 4 | 200,000 | 130,000 tokens |
+| Claude Opus 5.6, Sonnet 5.6, Haiku 5.5 | 1,000,000 | 650,000 tokens |
+| Gemini 2.0 Flash, Gemini 3 Flash | 1,000,000 | 650,000 tokens |
+| Claude Haiku 4.5 | 200,000 | 130,000 tokens |
 | GPT-4o | 128,000 | 83,200 tokens |
+| None, or a model the gateway does not know, such as most Ollama models | 8,192 | 5,324 tokens |
 
-You can set a custom token budget per personality (Advanced settings) to override the default.
+> **Set a default model.** The gateway looks only at the default model of the personality. A personality without one gets the small budget of the last row, whatever model answers.
+
+To set the budget yourself, switch on **Override token budget** below the mode (10,000 to 900,000 tokens).
 
 ---
 
 ## Source Grounding
 
-When Notebook Mode is active, the system prompt is extended with a `[NOTEBOOK -- SOURCE LIBRARY]` block listing every document and its full text. The AI is instructed to:
+When Notebook Mode is active, the system prompt is extended with a `[NOTEBOOK — SOURCE LIBRARY]` block with the title and full text of every document. The AI is instructed to:
 
-1. Prioritise source documents over general training
-2. Quote directly from sources where possible
-3. Clearly note when asked questions that go beyond source material
-
-This mirrors NotebookLM's "grounded generation" behaviour.
+1. Prioritise the source documents over its general training
+2. Cite the source document by its title
+3. Say clearly when a question cannot be answered from the sources
 
 ---
 
 ## Source Guide
 
-Every time a document is ingested, SecureYeoman automatically generates (or refreshes) a **Source Guide** -- a compact metadata map stored in the knowledge base:
+Every time a document is ingested, the gateway writes a **Source Guide** -- a list of the documents, stored as an entry of the knowledge base:
 
 ```
 KNOWLEDGE BASE OVERVIEW -- 3 documents, 47 total chunks
@@ -458,7 +497,7 @@ KNOWLEDGE BASE OVERVIEW -- 3 documents, 47 total chunks
 - "Meeting Notes Q1" (txt): 7 chunks
 ```
 
-The Source Guide is always available in RAG mode (retrieved by topic match), so the AI always knows what documents exist even when not in Notebook Mode.
+In RAG mode the guide is found like every other entry: when it contains a word of your message. There is only one guide. It lists the documents of the personality for which a document was ingested last, or all documents if it was ingested for no personality. Deleting a document does not update it.
 
 ---
 
@@ -466,99 +505,50 @@ The Source Guide is always available in RAG mode (retrieved by topic match), so 
 
 Hybrid Mode works as follows:
 
-1. Load the corpus and calculate total token count
-2. If `totalTokens <= budget` -> use Notebook mode (full corpus)
-3. If `totalTokens > budget` -> fall back to RAG (top-K retrieval)
-
-This is the recommended setting for production use: you get NotebookLM-quality responses when the corpus is small, and efficient RAG when it grows.
+1. Load the documents and estimate their number of tokens
+2. If they fit the budget -> use Notebook mode (all documents)
+3. If they do not -> fall back to RAG
 
 ---
 
-## Knowledge Health Panel
+## How Large Is the Knowledge Base?
 
-The **Knowledge Base -> Health** tab shows a **Notebook Mode Corpus Estimate** card with:
-
-- Estimated token count for the current corpus
-- Whether it fits within each major model's notebook budget
-- Visual indicators (green = fits, amber/red = exceeds)
-
-This helps you decide when to switch from Notebook to Hybrid/RAG mode.
+The dashboard does not show the number of tokens. For an estimate, open **Agents -> Vector Memory -> Documents -> Health**: it shows the number of documents and chunks. A chunk has at most about 800 tokens.
 
 ---
 
-## Notebook API
+## Programmatic Usage
 
-### Get Notebook Corpus
-
-```http
-GET /api/v1/brain/notebook/corpus?personalityId=<id>&tokenBudget=130000
-```
-
-Returns:
-```json
-{
-  "documents": [
-    {
-      "docId": "01924678-...",
-      "title": "Architecture RFC",
-      "format": "md",
-      "chunkCount": 22,
-      "text": "# Architecture RFC\n\n...",
-      "estimatedTokens": 3800
-    }
-  ],
-  "totalTokens": 3800,
-  "fitsInBudget": true,
-  "budget": 130000
-}
-```
-
-### Generate / Refresh Source Guide
-
-```http
-POST /api/v1/brain/notebook/source-guide
-Content-Type: application/json
-
-{ "personalityId": null }
-```
-
-Called automatically after every successful document ingest. Can be triggered manually to refresh after bulk changes.
-
----
-
-## Programmatic Usage (MCP)
-
-Use the `kb_search` tool in RAG mode, or enable Notebook Mode on the personality to have the full corpus loaded automatically. The MCP layer itself is transparent -- mode selection is per-personality.
+The mode is set per personality, in `body.knowledgeMode` (`rag`, `notebook` or `hybrid`) and `body.notebookTokenBudget`. There is no route that returns the assembled documents, and none that writes the Source Guide. The MCP tools search the knowledge base; they do not load it as a whole.
 
 ---
 
 ## Notebook Limitations
 
-- **Token budget**: Very large knowledge bases (> 650K tokens with Gemini, > 130K tokens with Claude) cannot use Notebook Mode. Use Hybrid or RAG instead.
-- **Cost**: Notebook Mode sends the full corpus on every turn, which can significantly increase token usage and cost.
-- **Oversized documents**: Documents with no sentence/paragraph boundaries (e.g., continuous streams of text) are automatically sub-chunked into <= 3,200-character pieces to stay within storage limits.
-- **Latency**: Loading a large corpus adds measurable latency vs. RAG retrieval.
+- **Token budget**: If the documents exceed the budget, **Notebook** loads as many as fit, the smallest first, and tells the AI how many were left out. If not even one fits, it works like RAG. **Hybrid** goes to RAG at once.
+- **Cost**: Notebook Mode sends the documents with every message, which can significantly increase token usage and cost.
+- **Oversized documents**: Text without sentence or paragraph boundaries is split into pieces of at most 3,200 characters.
+- **Memory switch**: In the chat of the editor, Notebook Mode is off while [Mem](#memory-toggle) is off.
 
 ---
 
 ## Notebook Troubleshooting
 
 **Notebook Mode not activating**
-- Check the personality's Knowledge Mode setting (default is RAG)
-- Check the Knowledge Health panel to see if the corpus exceeds the token budget
-- In Hybrid mode, if budget is exceeded, it silently falls back to RAG
+- Check that the server is the gateway; `sy-core` always uses RAG
+- Check the personality's Knowledge Retrieval Mode (default is RAG)
+- Check that the personality has a default model, or override the token budget (see [Token Budget](#token-budget))
+- In Hybrid mode, if the budget is exceeded, it silently falls back to RAG
 
 **Source Guide not updating**
-- Source guide is regenerated after every successful document ingest
-- Manually trigger via `POST /api/v1/brain/notebook/source-guide` if needed
+- It is written after a document has been ingested, not after one has been deleted
 
-**Chunks returning 0 results**
-- Documents must be in `status: 'ready'` for Notebook Mode to include them
-- Error-status documents are excluded; check `GET /api/v1/brain/documents` for error messages
+**A document is missing**
+- Only documents with `status: 'ready'` are included. Check `GET /api/v1/brain/documents` for the status and `errorMessage` of the others
 
 ---
 
 ## Related
 
-- [Knowledge & Memory](knowledge-memory.md) -- document ingestion, RAG retrieval, MCP tools
-- [ADR 007 — Dashboard & Editor](../adr/007-dashboard-and-editor.md)
+- [Knowledge & Memory](../ai-and-llm/knowledge-memory.md) -- document ingestion, RAG retrieval, MCP tools
+- [ADR 007 — Dashboard & Editor](../../adr/007-dashboard-and-editor.md)

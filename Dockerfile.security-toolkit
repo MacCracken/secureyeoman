@@ -1,16 +1,49 @@
+# Dockerfile.security-toolkit — MCP server on Kali with the security tools
+#
+#   docker build -f Dockerfile.security-toolkit -t security-toolkit .
+#   docker run --rm -i -e MCP_CORE_URL=... -e MCP_CORE_API_KEY=... -e MCP_ALLOWED_TARGETS=... security-toolkit
+#
+# MCP_CORE_API_KEY has to be the key that is set on the core; the service exits without one.
+
+# Build args (must be before FROM to be usable in FROM lines)
+ARG NODE_IMAGE=node:26-alpine
 # Pin: update digest with: docker manifest inspect kalilinux/kali-rolling | jq -r '.manifests[0].digest'
 # Last verified: 2026-03-12
 ARG KALI_IMAGE=kalilinux/kali-rolling
+
+# ---- builder ----
+# Same steps as docker/Dockerfile.mcp
+FROM ${NODE_IMAGE} AS builder
+
+WORKDIR /app
+
+COPY .npmrc package.json package-lock.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/mcp/package.json packages/mcp/
+
+RUN npm ci --ignore-scripts --workspace=@secureyeoman/shared --workspace=@secureyeoman/mcp
+
+COPY tsconfig.json ./
+COPY packages/shared/ packages/shared/
+COPY packages/mcp/ packages/mcp/
+
+RUN npm run build --workspace=@secureyeoman/shared && \
+    npm run build --workspace=@secureyeoman/mcp
+
+# Leave only what the service needs at runtime
+RUN npm ci --ignore-scripts --omit=dev --workspace=@secureyeoman/shared --workspace=@secureyeoman/mcp
+
+# ---- runtime ----
 FROM ${KALI_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    nodejs npm nmap gobuster ffuf nikto sqlmap nuclei whatweb \
+    nodejs nmap gobuster ffuf nikto sqlmap nuclei whatweb \
     wpscan hydra hashcat john theharvester dnsutils whois && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY packages/mcp ./mcp
-COPY packages/shared ./shared
-RUN cd mcp && npm ci --omit=dev
+COPY --from=builder /app/package.json ./
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/packages ./packages
 ENV MCP_EXPOSE_SECURITY_TOOLS=true \
     MCP_SECURITY_TOOLS_MODE=native \
     MCP_TRANSPORT=stdio
-CMD ["node", "mcp/dist/cli.js"]
+CMD ["node", "packages/mcp/dist/cli.js"]

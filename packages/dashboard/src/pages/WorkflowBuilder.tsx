@@ -6,20 +6,24 @@
 
 import { useState, useCallback, useEffect, lazy, Suspense } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { useQuery, useMutation } from '@tanstack/react-query';
-import ReactFlow, {
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import {
   addEdge,
   Background,
   Controls,
+  Handle,
   MiniMap,
+  Position,
+  ReactFlow,
   useNodesState,
   useEdgesState,
   type Node,
+  type NodeProps,
   type Edge,
   type Connection,
   type NodeTypes,
-} from 'reactflow';
-import 'reactflow/dist/style.css';
+} from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
 import {
   Save,
   Play,
@@ -58,6 +62,17 @@ import {
 const WorkflowVersionHistory = lazy(() => import('../components/workflow/WorkflowVersionHistory'));
 
 // ── Step type metadata ────────────────────────────────────────────────
+
+/**
+ * What a new step starts with. The server runs these types; the others below can come with a stored
+ * definition, but a run stops at them, so the palette does not offer them.
+ */
+const RUNNABLE: Record<string, Record<string, unknown>> = {
+  agent: { profile: 'assistant', taskTemplate: '' },
+  condition: { expression: '' },
+  transform: { outputTemplate: '' },
+  delay: { durationMs: 1000 },
+};
 
 const STEP_TYPES = [
   { type: 'agent', label: 'Agent', icon: Bot, color: 'bg-blue-100 text-blue-800' },
@@ -104,13 +119,24 @@ const STEP_TYPES = [
   },
 ] as const;
 
+const PALETTE = STEP_TYPES.filter(({ type }) => type in RUNNABLE);
+
 function stepTypeColor(type: string): string {
   return STEP_TYPES.find((s) => s.type === type)?.color ?? 'bg-gray-100 text-gray-800';
 }
 
 // ── Custom node ───────────────────────────────────────────────────────
 
-function StepNode({ data }: { data: { label: string; type: string; selected?: boolean } }) {
+type StepNodeType = Node<{
+  label: string;
+  type: string;
+  selected?: boolean;
+  stepData?: Partial<WorkflowStep>;
+  /** The config as it was typed; while it is being edited it need not be valid JSON. */
+  configText?: string;
+}>;
+
+function StepNode({ data }: NodeProps<StepNodeType>) {
   const colorClass = stepTypeColor(data.type);
   return (
     <div
@@ -118,6 +144,9 @@ function StepNode({ data }: { data: { label: string; type: string; selected?: bo
         data.selected ? 'border-primary' : 'border-border'
       }`}
     >
+      {/* React Flow draws an edge only between handles. */}
+      <Handle type="target" position={Position.Left} />
+      <Handle type="source" position={Position.Right} />
       <div
         className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm text-xs font-medium mb-1 ${colorClass}`}
       >
@@ -135,15 +164,24 @@ const nodeTypes: NodeTypes = { step: StepNode };
 function definitionToFlow(
   steps: WorkflowStep[],
   edges: WorkflowEdge[]
-): { nodes: Node[]; edges: Edge[] } {
-  const nodes: Node[] = steps.map((step, i) => ({
+): { nodes: StepNodeType[]; edges: Edge[] } {
+  const nodes: StepNodeType[] = steps.map((step, i) => ({
     id: step.id,
     type: 'step',
     position: { x: (i % 4) * 200, y: Math.floor(i / 4) * 120 },
     data: { label: step.name, type: step.type, stepData: step },
   }));
 
-  const rfEdges: Edge[] = edges.map((e, i) => ({
+  // The engine follows `dependsOn`. A definition from outside the builder may have that alone, and
+  // saving derives it from the edges again, so a dependency without an edge gets one here.
+  const hasEdge = new Set(edges.map((e) => `${e.source}\n${e.target}`));
+  const dependencies = steps.flatMap((step) =>
+    (step.dependsOn ?? [])
+      .filter((source) => !hasEdge.has(`${source}\n${step.id}`))
+      .map((source): WorkflowEdge => ({ source, target: step.id }))
+  );
+
+  const rfEdges: Edge[] = [...edges, ...dependencies].map((e, i) => ({
     id: `e-${i}-${e.source}-${e.target}`,
     source: e.source,
     target: e.target,
@@ -154,26 +192,70 @@ function definitionToFlow(
   return { nodes, edges: rfEdges };
 }
 
+type Order = Pick<Edge, 'source' | 'target'>;
+
+/** Whether a new edge would close a cycle, which the engine refuses to run. */
+function closesCycle(source: string, target: string, edges: Order[]): boolean {
+  const reachable = new Set([target]);
+  // A Set also visits what is added while it is being iterated.
+  for (const step of reachable) {
+    for (const e of edges) if (e.source === step) reachable.add(e.target);
+  }
+  return reachable.has(source);
+}
+
+/** The step that runs when this one fails, unless it is gone. */
+function fallbackOf(node: StepNodeType, nodes: StepNodeType[]): string | undefined {
+  const { onError, fallbackStepId } = node.data.stepData ?? {};
+  return onError === 'fallback' && nodes.some((n) => n.id === fallbackStepId)
+    ? fallbackStepId
+    : undefined;
+}
+
+/** What decides which step comes first: the edges, and that a fallback follows its step. */
+function stepOrder(nodes: StepNodeType[], edges: Edge[]): Order[] {
+  return nodes.reduce<Order[]>((order, node) => {
+    const target = fallbackOf(node, nodes);
+    return target ? [...order, { source: node.id, target }] : order;
+  }, edges);
+}
+
+/** The JSON object in `text`, or null when there is none. */
+function parseConfig(text: string): Record<string, unknown> | null {
+  try {
+    const value = JSON.parse(text) as unknown;
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function flowToDefinition(
-  nodes: Node[],
+  nodes: StepNodeType[],
   edges: Edge[],
   name: string,
   description?: string
 ): Partial<WorkflowDefinition> {
   const steps: WorkflowStep[] = nodes.map((n) => {
-    const existing = (n.data.stepData as WorkflowStep) ?? {};
+    const existing = n.data.stepData ?? {};
     const dependsOn = edges.filter((e) => e.target === n.id).map((e) => e.source);
+    const typed = n.data.configText;
+    const config = typed === undefined ? (existing.config ?? {}) : parseConfig(typed);
+    if (config === null) {
+      throw new Error(`Step "${n.data.label}": the config is not a JSON object`);
+    }
     return {
+      // Keeps the fields the builder has no control for, such as triggerMode.
+      ...existing,
       id: n.id,
       type: existing.type ?? 'agent',
       name: n.data.label ?? n.id,
-      description: existing.description,
-      config: existing.config ?? {},
+      config,
       dependsOn,
       onError: existing.onError ?? 'fail',
-      retryPolicy: existing.retryPolicy,
-      fallbackStepId: existing.fallbackStepId,
-      condition: existing.condition,
+      fallbackStepId: fallbackOf(n, nodes),
     };
   });
 
@@ -191,37 +273,57 @@ function flowToDefinition(
 export function WorkflowBuilder() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const isNew = !id || id === 'new';
 
   const [wfName, setWfName] = useState('Untitled Workflow');
   const [wfDescription, setWfDescription] = useState('');
   const [isEnabled, setIsEnabled] = useState(true);
-  const [selectedNode, setSelectedNode] = useState<Node | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
 
-  const [nodes, setNodes, onNodesChange] = useNodesState([]);
-  const [edges, setEdges, onEdgesChange] = useEdgesState([]);
+  const [nodes, setNodes, onNodesChange] = useNodesState<StepNodeType>([]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
+  const selectedNode = nodes.find((n) => n.id === selectedId);
 
-  // Load existing definition
-  const { data: existingData, isLoading } = useQuery({
+  // The canvas is filled once per workflow, and only from a fresh answer: a later refetch would
+  // discard what was edited since, and saving an outdated copy would revert the newer version.
+  const [loadedId, setLoadedId] = useState<string | null>(null);
+  const isLoaded = isNew || loadedId === id;
+  const {
+    data: existingData,
+    error: loadError,
+    refetch,
+  } = useQuery({
     queryKey: ['workflow', id],
     queryFn: () => fetchWorkflow(id!),
-    enabled: !isNew,
+    enabled: !isLoaded,
+    gcTime: 0,
   });
 
   useEffect(() => {
-    if (existingData?.definition) {
-      const def = existingData.definition;
-      setWfName(def.name);
-      setWfDescription(def.description ?? '');
-      setIsEnabled(def.isEnabled);
-      const { nodes: n, edges: e } = definitionToFlow(def.steps, def.edges);
-      setNodes(n);
-      setEdges(e);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [existingData]);
+    if (isLoaded || !existingData) return;
+    const def = existingData.definition;
+    setWfName(def.name);
+    setWfDescription(def.description ?? '');
+    setIsEnabled(def.isEnabled);
+    const { nodes: n, edges: e } = definitionToFlow(def.steps, def.edges);
+    setNodes(n);
+    setEdges(e);
+    setLoadedId(id ?? null);
+  }, [isLoaded, existingData, id, setNodes, setEdges]);
+
+  const handleRollback = () => {
+    void queryClient.resetQueries({ queryKey: ['workflow', id] });
+    setLoadedId(null);
+  };
+
+  const updateStep = (stepId: string, change: Partial<StepNodeType['data']>) => {
+    setNodes((nds) =>
+      nds.map((n) => (n.id === stepId ? { ...n, data: { ...n.data, ...change } } : n))
+    );
+  };
 
   const onConnect = useCallback(
     (connection: Connection) => {
@@ -243,7 +345,10 @@ export function WorkflowBuilder() {
     },
     onSuccess: (result) => {
       setToast('Saved successfully');
+      void queryClient.invalidateQueries({ queryKey: ['workflows'] });
       if (isNew && result.definition?.id) {
+        // The canvas already shows this workflow.
+        setLoadedId(result.definition.id);
         void navigate(`/workflows/${result.definition.id}/builder`, { replace: true });
       }
       setTimeout(() => {
@@ -278,7 +383,7 @@ export function WorkflowBuilder() {
   // Add a new step node by dragging from palette
   function addStepNode(type: string, label: string) {
     const newId = `${type}-${Date.now()}`;
-    const newNode: Node = {
+    const newNode: StepNodeType = {
       id: newId,
       type: 'step',
       position: { x: 100 + nodes.length * 20, y: 100 + nodes.length * 20 },
@@ -289,7 +394,7 @@ export function WorkflowBuilder() {
           id: newId,
           type,
           name: label,
-          config: {},
+          config: RUNNABLE[type] ?? {},
           dependsOn: [],
           onError: 'fail',
         },
@@ -298,7 +403,21 @@ export function WorkflowBuilder() {
     setNodes((nds) => [...nds, newNode]);
   }
 
-  if (isLoading) {
+  if (!isLoaded && loadError) {
+    return (
+      <div role="alert" className="flex flex-col items-center justify-center h-64 gap-3 text-sm">
+        <p>The workflow could not be loaded: {loadError.message}</p>
+        <button
+          onClick={() => void refetch()}
+          className="px-3 py-1.5 rounded-md border hover:bg-muted/50 transition-colors"
+        >
+          Try again
+        </button>
+      </div>
+    );
+  }
+
+  if (!isLoaded) {
     return (
       <div className="flex items-center justify-center h-64">
         <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
@@ -306,12 +425,24 @@ export function WorkflowBuilder() {
     );
   }
 
+  const configText =
+    selectedNode?.data.configText ??
+    JSON.stringify(selectedNode?.data.stepData?.config ?? {}, null, 2);
+  const configIsValid = parseConfig(configText) !== null;
+
+  // Not a step that this one waits for: the server refuses a workflow that goes in a circle.
+  const others = nodes.filter((n) => n.id !== selectedId);
+  const fallbackChoices = selectedNode
+    ? others.filter((n) => !closesCycle(selectedNode.id, n.id, stepOrder(others, edges)))
+    : [];
+
   return (
-    <div className="flex flex-col h-[calc(100vh-4rem)]">
+    <div className="flex flex-col h-[calc(100vh-100px)] sm:h-[calc(100vh-140px)]">
       {/* Top bar */}
-      <div className="flex items-center gap-3 px-4 py-3 border-b bg-card shrink-0">
+      <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b bg-card shrink-0">
         <button
           onClick={() => void navigate('/workflows')}
+          aria-label="Back to the workflows"
           className="p-1.5 rounded-md hover:bg-muted/50 transition-colors"
         >
           <ChevronLeft className="w-4 h-4" />
@@ -323,6 +454,7 @@ export function WorkflowBuilder() {
           }}
           className="flex-1 max-w-xs px-3 py-1.5 rounded-md border bg-background text-sm font-medium focus:outline-hidden focus:ring-2 focus:ring-primary"
           placeholder="Workflow name"
+          aria-label="Workflow name"
         />
         <label className="flex items-center gap-2 text-sm text-muted-foreground">
           <input
@@ -388,7 +520,7 @@ export function WorkflowBuilder() {
           <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
             Step Types
           </p>
-          {STEP_TYPES.map(({ type, label, icon: Icon, color }) => (
+          {PALETTE.map(({ type, label, icon: Icon, color }) => (
             <button
               key={type}
               onClick={() => {
@@ -412,14 +544,16 @@ export function WorkflowBuilder() {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            isValidConnection={(c) => !closesCycle(c.source, c.target, stepOrder(nodes, edges))}
             onNodeClick={(_, node) => {
-              setSelectedNode(node);
+              setSelectedId(node.id);
             }}
             onPaneClick={() => {
-              setSelectedNode(null);
+              setSelectedId(null);
             }}
             nodeTypes={nodeTypes}
             fitView
+            nodeDragThreshold={0}
           >
             <Background />
             <Controls />
@@ -434,8 +568,9 @@ export function WorkflowBuilder() {
               <h3 className="font-medium text-sm">Step Config</h3>
               <button
                 onClick={() => {
-                  setSelectedNode(null);
+                  setSelectedId(null);
                 }}
+                aria-label="Close"
                 className="p-1 rounded-sm hover:bg-muted/50"
               >
                 <X className="w-3.5 h-3.5" />
@@ -458,72 +593,54 @@ export function WorkflowBuilder() {
               </div>
 
               <div>
-                <label className="text-xs font-medium text-muted-foreground">Name</label>
+                <label htmlFor="step-name" className="text-xs font-medium text-muted-foreground">
+                  Name
+                </label>
                 <input
+                  id="step-name"
                   value={selectedNode.data.label ?? ''}
                   onChange={(e) => {
-                    setNodes((nds) =>
-                      nds.map((n) =>
-                        n.id === selectedNode.id
-                          ? { ...n, data: { ...n.data, label: e.target.value } }
-                          : n
-                      )
-                    );
-                    setSelectedNode((prev) =>
-                      prev ? { ...prev, data: { ...prev.data, label: e.target.value } } : null
-                    );
+                    updateStep(selectedNode.id, { label: e.target.value });
                   }}
                   className="mt-1 w-full px-2 py-1.5 rounded-sm border bg-background text-sm focus:outline-hidden focus:ring-1 focus:ring-primary"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-medium text-muted-foreground">Config (JSON)</label>
+                <label htmlFor="step-config" className="text-xs font-medium text-muted-foreground">
+                  Config (JSON)
+                </label>
                 <textarea
+                  id="step-config"
                   rows={6}
-                  value={JSON.stringify(selectedNode.data.stepData?.config ?? {}, null, 2)}
+                  value={configText}
+                  aria-invalid={!configIsValid}
                   onChange={(e) => {
-                    try {
-                      const parsed = JSON.parse(e.target.value);
-                      setNodes((nds) =>
-                        nds.map((n) =>
-                          n.id === selectedNode.id
-                            ? {
-                                ...n,
-                                data: {
-                                  ...n.data,
-                                  stepData: { ...(n.data.stepData ?? {}), config: parsed },
-                                },
-                              }
-                            : n
-                        )
-                      );
-                    } catch {
-                      // ignore invalid JSON while typing
-                    }
+                    updateStep(selectedNode.id, { configText: e.target.value });
                   }}
                   className="mt-1 w-full px-2 py-1.5 rounded-sm border bg-background text-xs font-mono focus:outline-hidden focus:ring-1 focus:ring-primary resize-none"
                 />
+                {!configIsValid && (
+                  <p role="alert" className="mt-1 text-xs text-destructive">
+                    Not a JSON object
+                  </p>
+                )}
               </div>
 
               <div>
-                <label className="text-xs font-medium text-muted-foreground">On Error</label>
+                <label
+                  htmlFor="step-on-error"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  On Error
+                </label>
                 <select
+                  id="step-on-error"
                   value={selectedNode.data.stepData?.onError ?? 'fail'}
                   onChange={(e) => {
-                    setNodes((nds) =>
-                      nds.map((n) =>
-                        n.id === selectedNode.id
-                          ? {
-                              ...n,
-                              data: {
-                                ...n.data,
-                                stepData: { ...(n.data.stepData ?? {}), onError: e.target.value },
-                              },
-                            }
-                          : n
-                      )
-                    );
+                    updateStep(selectedNode.id, {
+                      stepData: { ...selectedNode.data.stepData, onError: e.target.value },
+                    });
                   }}
                   className="mt-1 w-full px-2 py-1.5 rounded-sm border bg-background text-sm focus:outline-hidden focus:ring-1 focus:ring-primary"
                 >
@@ -534,13 +651,47 @@ export function WorkflowBuilder() {
                 </select>
               </div>
 
+              {selectedNode.data.stepData?.onError === 'fallback' && (
+                <div>
+                  <label
+                    htmlFor="step-fallback"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    Fallback Step
+                  </label>
+                  <select
+                    id="step-fallback"
+                    value={fallbackOf(selectedNode, nodes) ?? ''}
+                    onChange={(e) => {
+                      updateStep(selectedNode.id, {
+                        stepData: {
+                          ...selectedNode.data.stepData,
+                          fallbackStepId: e.target.value || undefined,
+                        },
+                      });
+                    }}
+                    className="mt-1 w-full px-2 py-1.5 rounded-sm border bg-background text-sm focus:outline-hidden focus:ring-1 focus:ring-primary"
+                  >
+                    <option value="">None (the workflow fails)</option>
+                    {fallbackChoices.map((n) => (
+                      <option key={n.id} value={n.id}>
+                        {n.data.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    It runs only when a step falls back to it.
+                  </p>
+                </div>
+              )}
+
               <button
                 onClick={() => {
                   setNodes((nds) => nds.filter((n) => n.id !== selectedNode.id));
                   setEdges((eds) =>
                     eds.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id)
                   );
-                  setSelectedNode(null);
+                  setSelectedId(null);
                 }}
                 className="w-full px-3 py-1.5 rounded-md border border-destructive text-destructive text-sm hover:bg-destructive/10 transition-colors"
               >
@@ -557,7 +708,7 @@ export function WorkflowBuilder() {
           <Suspense
             fallback={<div className="text-sm text-muted-foreground">Loading history...</div>}
           >
-            <WorkflowVersionHistory workflowId={id} />
+            <WorkflowVersionHistory workflowId={id} onRollback={handleRollback} />
           </Suspense>
         </div>
       )}

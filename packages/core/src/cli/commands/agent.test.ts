@@ -1,132 +1,196 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { hostname } from 'node:os';
+import Fastify from 'fastify';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { registerA2ARoutes } from '../../a2a/a2a-routes.js';
+import type { A2AManager } from '../../a2a/manager.js';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { agentCommand } from './agent.js';
-import type { CommandContext } from '../router.js';
 
-// Mock the agent runtime — we don't want to start real servers
-vi.mock('../../agent/agent-runtime.js', () => ({
-  createAgentRuntime: vi.fn().mockResolvedValue({
-    registerWithParent: vi.fn().mockResolvedValue({ peerId: 'peer-123' }),
-    shutdown: vi.fn().mockResolvedValue(undefined),
-  }),
-  AgentRuntime: class {
-    getCapabilities() {
-      return {
-        nodeId: 'node-abc',
-        hostname: 'test-host',
-        arch: 'x64',
-        platform: 'linux',
-        totalMemoryMb: 8192,
-        cpuCores: 4,
-        hasGpu: false,
-        personality: null,
-        aiProvider: null,
-        tags: [],
-      };
-    }
-  },
+const runtime = vi.hoisted(() => ({
+  options: vi.fn(),
+  initialize: vi.fn(async () => undefined),
+  shutdown: vi.fn(async () => undefined),
 }));
-
-function makeCtx(argv: string[] = []): CommandContext & { stdoutData: string; stderrData: string } {
-  let stdoutData = '';
-  let stderrData = '';
+// The real one, but it opens no database and no port.
+vi.mock('../../agent/agent-runtime.js', async (original) => {
+  const { AgentRuntime } = await original<typeof import('../../agent/agent-runtime.js')>();
   return {
-    argv,
-    stdout: {
-      write: (data: string) => {
-        stdoutData += data;
-        return true;
-      },
-      isTTY: false,
-    } as any,
-    stderr: {
-      write: (data: string) => {
-        stderrData += data;
-        return true;
-      },
-    } as any,
-    get stdoutData() {
-      return stdoutData;
-    },
-    get stderrData() {
-      return stderrData;
+    AgentRuntime: class extends AgentRuntime {
+      constructor(options?: ConstructorParameters<typeof AgentRuntime>[0]) {
+        super(options);
+        runtime.options(options);
+      }
+      override initialize = runtime.initialize;
+      override shutdown = runtime.shutdown;
     },
   };
+});
+
+const addTrustedLocalPeer = vi.fn(async (peer: { id: string; url: string; name: string }) => peer);
+let parent: Answer;
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  for (const name of ['PARENT_URL', 'AGENT_TOKEN', 'AGENT_URL', 'TOKEN']) {
+    vi.stubEnv(`SECUREYEOMAN_${name}`, undefined);
+  }
+  const app = Fastify();
+  registerA2ARoutes(app, { a2aManager: { addTrustedLocalPeer } as unknown as A2AManager });
+  // What the running agent says of itself.
+  app.get('/.well-known/a2a-agent', () => ({ id: 'peer-1', name: 'my-agent', publicKey: '' }));
+  await app.ready();
+  parent = servedBy(app);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+const agent = (...argv: string[]) => runCommand(agentCommand, argv, parent);
+
+/** Runs "agent start" until it says `shown`, and stops it as Ctrl+C does. */
+async function start(shown: string, ...argv: string[]) {
+  const before = process.listeners('SIGINT');
+  const running = agent('start', ...argv);
+  const stop = await vi.waitFor(() => {
+    const [listener] = process.listeners('SIGINT').filter((l) => !before.includes(l));
+    expect(listener).toBeDefined();
+    return listener!;
+  });
+  stop('SIGINT');
+  const result = await running;
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.removeListener(signal, process.listeners(signal).at(-1)!);
+  }
+  expect(result.out + result.err).toContain(shown);
+  return result;
 }
 
-describe('agent command', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it('has correct metadata', () => {
-    expect(agentCommand.name).toBe('agent');
-    expect(agentCommand.description).toBeTruthy();
-    expect(agentCommand.usage).toBeTruthy();
-  });
-
-  it('shows help with --help flag', async () => {
-    const ctx = makeCtx(['--help']);
-    const code = await agentCommand.run(ctx);
+describe('agent', () => {
+  it.each([[], ['--help'], ['-h']])('shows help (%#)', async (...argv) => {
+    const { code, out } = await agent(...argv);
     expect(code).toBe(0);
-    expect(ctx.stdoutData).toContain('Usage: secureyeoman agent');
-    expect(ctx.stdoutData).toContain('start');
-    expect(ctx.stdoutData).toContain('register');
-    expect(ctx.stdoutData).toContain('status');
+    expect(out).toContain('Usage: secureyeoman agent');
+    expect(out).toContain('SECUREYEOMAN_AGENT_TOKEN');
   });
 
-  it('shows help with -h flag', async () => {
-    const ctx = makeCtx(['-h']);
-    const code = await agentCommand.run(ctx);
-    expect(code).toBe(0);
-    expect(ctx.stdoutData).toContain('Usage:');
-  });
-
-  it('shows help when no subcommand given', async () => {
-    const ctx = makeCtx([]);
-    const code = await agentCommand.run(ctx);
-    expect(code).toBe(0);
-    expect(ctx.stdoutData).toContain('Usage:');
-  });
-
-  it('returns 1 for unknown subcommand', async () => {
-    const ctx = makeCtx(['unknown']);
-    const code = await agentCommand.run(ctx);
+  it('refuses an unknown subcommand', async () => {
+    const { code, err } = await agent('nope');
     expect(code).toBe(1);
-    expect(ctx.stderrData).toContain('Unknown agent subcommand: unknown');
+    expect(err).toContain('Unknown agent subcommand: nope');
   });
 
-  describe('status subcommand', () => {
-    it('displays node capabilities', async () => {
-      const ctx = makeCtx(['status']);
-      const code = await agentCommand.run(ctx);
+  it('shows the capabilities of this machine', async () => {
+    const { code, out } = await agent('status');
+    expect(code).toBe(0);
+    expect(out).toContain(hostname());
+    expect(out).toMatch(/Memory: +\d+ MB/);
+    expect(out).toMatch(/Tags: +agent, /);
+  });
+
+  describe('register', () => {
+    it('needs a parent and a valid port', async () => {
+      expect(await agent('register')).toMatchObject({
+        code: 1,
+        err: expect.stringContaining('--parent <url> is required'),
+      });
+      for (const command of [['register', '--parent', 'http://localhost:3999'], ['start']]) {
+        const { code, err, requests } = await agent(...command, '--port', 'x');
+        expect(code).toBe(1);
+        expect(err).toContain('--port must be a number');
+        expect(requests).toEqual([]);
+      }
+      expect(runtime.options).not.toHaveBeenCalled();
+    });
+
+    it('registers the running agent, without starting another one', async () => {
+      const { code, out, requests } = await agent('register', '--parent', 'http://localhost:3999/');
+      expect(requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+        'GET /.well-known/a2a-agent',
+        'POST /api/v1/a2a/peers/local',
+      ]);
+      expect(addTrustedLocalPeer).toHaveBeenCalledWith({
+        id: 'peer-1',
+        name: 'my-agent',
+        url: 'http://127.0.0.1:8099',
+      });
       expect(code).toBe(0);
-      expect(ctx.stdoutData).toContain('node-abc');
-      expect(ctx.stdoutData).toContain('test-host');
-      expect(ctx.stdoutData).toContain('x64');
-      expect(ctx.stdoutData).toContain('8192');
-      expect(ctx.stdoutData).toContain('4');
+      expect(out).toContain('Peer ID: peer-1');
+      expect(runtime.initialize).not.toHaveBeenCalled();
+
+      await agent('register', '--parent', 'http://localhost:3999', '-p', '9000', '-H', 'localhost');
+      expect(addTrustedLocalPeer).toHaveBeenLastCalledWith(
+        expect.objectContaining({ url: 'http://localhost:9000' })
+      );
+    });
+
+    it('sends the token', async () => {
+      const argv = ['register', '--parent', 'http://localhost:3999'];
+      expect((await agent(...argv, '--token', 'jwt')).requests[1]!.headers.Authorization).toBe(
+        'Bearer jwt'
+      );
+      vi.stubEnv('SECUREYEOMAN_AGENT_TOKEN', 'sck_1');
+      expect((await agent(...argv)).requests[1]!.headers['X-API-Key']).toBe('sck_1');
+    });
+
+    it('shows why it failed', async () => {
+      const register = (answer: Answer) =>
+        runCommand(agentCommand, ['register', '--parent', 'http://localhost:3999'], answer);
+      const refused = await register((request) =>
+        request.path.startsWith('/api')
+          ? gatewayError(401, 'Unauthorized', 'Missing authentication credentials')
+          : parent(request)
+      );
+      expect(refused.code).toBe(1);
+      expect(refused.err).toContain('Registration failed: the parent refused');
+      expect(refused.err).toContain('Missing authentication credentials');
+      const remote = await agent('register', '--parent', 'http://sy.test');
+      expect(remote).toMatchObject({ code: 1, requests: [] });
+      expect(remote.err).toContain('Set SECUREYEOMAN_AGENT_URL to an address');
+      const unreachable = await register((request) => {
+        if (!request.path.startsWith('/api')) return parent(request);
+        const cause = new Error('getaddrinfo ENOTFOUND sy');
+        throw new TypeError('fetch failed', { cause });
+      });
+      expect(unreachable.code).toBe(1);
+      expect(unreachable.err).toBe('Registration failed: getaddrinfo ENOTFOUND sy\n');
     });
   });
 
-  describe('register subcommand', () => {
-    it('requires --parent flag', async () => {
-      const oldEnv = process.env.SECUREYEOMAN_PARENT_URL;
-      delete process.env.SECUREYEOMAN_PARENT_URL;
+  describe('start', () => {
+    it('starts the runtime and stops it on a signal', async () => {
+      const { code, out, requests } = await start(
+        'Agent shutdown complete',
+        '--port',
+        '9000',
+        '--personality',
+        'FRIDAY'
+      );
+      expect(code).toBe(0);
+      expect(runtime.options).toHaveBeenCalledWith(
+        expect.objectContaining({ port: 9000, host: '0.0.0.0', personality: 'FRIDAY' })
+      );
+      expect(out).toContain('http://0.0.0.0:9000/health');
+      expect(requests).toEqual([]);
+    });
 
-      const ctx = makeCtx(['register']);
-      const code = await agentCommand.run(ctx);
+    it('registers itself with an address that the parent accepts', async () => {
+      vi.stubEnv('SECUREYEOMAN_PARENT_URL', 'http://localhost:3999');
+      await start('Registered with parent: http://localhost:3999 (peer: peer-1)');
+      expect(addTrustedLocalPeer).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'http://127.0.0.1:8099' })
+      );
+      // It runs on without the parent.
+      parent = () => gatewayError(403, 'Forbidden', 'Not allowed');
+      const { code } = await start('Failed to register with parent http://localhost:3999');
+      expect(code).toBe(0);
+    });
+
+    it('ends what it has started when the start fails', async () => {
+      runtime.initialize.mockRejectedValueOnce(new Error('no database'));
+      const { code, err } = await agent('start');
       expect(code).toBe(1);
-      expect(ctx.stderrData).toContain('--parent');
-
-      if (oldEnv) process.env.SECUREYEOMAN_PARENT_URL = oldEnv;
-    });
-
-    it('registers with parent when --parent provided', async () => {
-      const ctx = makeCtx(['register', '--parent', 'http://parent:3000']);
-      const code = await agentCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.stdoutData).toContain('Registered');
-      expect(ctx.stdoutData).toContain('peer-123');
+      expect(err).toBe('Failed to start agent runtime: no database\n');
+      expect(runtime.shutdown).toHaveBeenCalledOnce();
     });
   });
 });

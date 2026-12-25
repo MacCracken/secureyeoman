@@ -24,7 +24,7 @@ const { _mockPool, MockPool, mockRunMigrations } = vi.hoisted(() => ({
 vi.mock('pg', () => ({
   default: {
     Pool: MockPool,
-    types: { setTypeParser: vi.fn() },
+    types: { setTypeParser: vi.fn(), builtins: { INT8: 20 } },
   },
 }));
 

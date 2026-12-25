@@ -18,6 +18,7 @@ import { DesktopTrainingBridge } from '../body/desktop-training-bridge.js';
 import { LlmJudgeManager } from '../training/llm-judge-manager.js';
 import { PreferenceManager } from '../training/preference-manager.js';
 import { DatasetCuratorManager } from '../training/dataset-curator.js';
+import { CURATED_DATASETS_DIR, trainingDir } from '../training/output-path.js';
 import { ExperimentRegistryManager } from '../training/experiment-registry.js';
 import { ModelVersionManager } from '../training/model-version-manager.js';
 import { AbTestManager } from '../training/ab-test-manager.js';
@@ -76,11 +77,13 @@ export class TrainingModule extends BaseModule {
 
   protected async doInit(): Promise<void> {
     const pool = getPool();
+    const outputRoot = trainingDir(this.config.core.dataDir);
 
     // Step 6h: DistillationManager
     this.distillationManager = new DistillationManager(
       pool,
       this.logger.child({ component: 'DistillationManager' }),
+      outputRoot,
       this.deps.getAlertManager
     );
     this.logger.debug('DistillationManager initialized');
@@ -92,7 +95,8 @@ export class TrainingModule extends BaseModule {
       undefined,
       undefined,
       this.deps.getAlertManager,
-      this.deps.getIfranManager
+      this.deps.getIfranManager,
+      [outputRoot, CURATED_DATASETS_DIR]
     );
     this.logger.debug('FinetuneManager initialized');
 
@@ -154,10 +158,12 @@ export class TrainingModule extends BaseModule {
     this.preferenceManager = new PreferenceManager({
       pool,
       logger: this.logger.child({ component: 'PreferenceManager' }),
+      outputRoot,
     });
     this.datasetCuratorManager = new DatasetCuratorManager({
       pool,
       logger: this.logger.child({ component: 'DatasetCuratorManager' }),
+      outputRoot,
     });
     this.experimentRegistryManager = new ExperimentRegistryManager({
       pool,
@@ -217,6 +223,7 @@ export class TrainingModule extends BaseModule {
       this.pipelineLineageStorage.close();
       this.pipelineLineageStorage = null;
     }
+    await this.distillationManager?.stop();
     this.distillationManager = null;
     this.finetuneManager = null;
     this.dataCurationManager = null;

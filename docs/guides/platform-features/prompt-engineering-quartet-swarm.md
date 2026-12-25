@@ -5,17 +5,19 @@ The `prompt-engineering-quartet` is a builtin swarm template that runs four spec
 ## The Pipeline
 
 ```
-Task ──► intent-engineer ──► context-engineer ──► prompt-crafter ──► spec-engineer ──► Deliverable
+Task ──► prompt-crafter ──► context-engineer ──► intent-engineer ──► spec-engineer ──► Deliverable
 ```
 
 | Stage | Agent | Output |
 |---|---|---|
-| 1 | **Intent Engineer** | Clarified goal with resolved dimensions (audience, format, scope, constraints) and surfaced implicit sub-goals |
+| 1 | **Prompt Crafter** | Diagnosis of weaknesses + rewritten prompt with technique selection rationale |
 | 2 | **Context Engineer** | Context window architecture — what to retrieve, compress, and include — with token budget breakdown |
-| 3 | **Prompt Crafter** | Diagnosis of weaknesses + fully rewritten prompt with technique selection rationale |
+| 3 | **Intent Engineer** | Clarified goal with resolved dimensions (audience, format, scope, constraints) and surfaced implicit sub-goals |
 | 4 | **Spec Engineer** | Formal contract: self-contained problem statement, enumerated acceptance criteria, tiered constraints, decomposition map |
 
-Each agent receives the previous agent's output as additional context — the chain accumulates understanding as it progresses.
+Each agent receives the output of all agents before it as additional context.
+
+The outputs described here, and the example at the end, come from the detailed instructions that the profiles have on the TypeScript gateway. The profiles that `sy-core` creates in a new database (`Prompt Crafter`, `Context Engineer`, `Intent Engineer` and `Spec Engineer`) have only a short description as their prompt, so the answers there follow no fixed format. You can create profiles of your own with more detailed prompts.
 
 ## When to Use It
 
@@ -32,7 +34,9 @@ Do **not** use it for:
 
 ## Invoking the Swarm
 
-### Via the `create_swarm` MCP tool (in a personality conversation)
+### In a Conversation (gateway only)
+
+Ask the personality for it. It calls the tool `create_swarm`:
 
 ```
 create_swarm(
@@ -47,6 +51,7 @@ create_swarm(
 
 ```bash
 curl -X POST http://localhost:18789/api/v1/agents/swarms \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "templateId": "prompt-engineering-quartet",
@@ -58,27 +63,28 @@ curl -X POST http://localhost:18789/api/v1/agents/swarms \
 
 ### Via the Dashboard
 
-1. Navigate to **Agents → Swarms**
-2. Click **New Swarm Run**
-3. Select **prompt-engineering-quartet** from the template list
-4. Enter your task and optional context
-5. Click **Run**
+1. Open **Agents → Swarm → Swarms**
+2. Click **Launch** on **prompt-engineering-quartet**
+3. Enter your task and optional context
+4. Click **Launch** below the form
 
 ## Reading the Results
 
-The swarm returns a `SwarmRun` with four `SwarmMember` entries — one per agent. Each member's `result` field contains that stage's full output:
+`GET /api/v1/agents/swarms/<run-id>` returns the run with four members — one per agent. Each member's `result` field contains that stage's full output:
 
 ```json
 {
-  "id": "run-...",
-  "status": "completed",
-  "result": "...(spec-engineer's final spec)...",
-  "members": [
-    { "role": "intent-engineer",   "result": "### Interpreted Goal\n..." },
-    { "role": "context-engineer",  "result": "### Context Audit\n..." },
-    { "role": "prompt-crafter",    "result": "### Diagnosis\n..." },
-    { "role": "spec-engineer",     "result": "### Problem Statement\n..." }
-  ]
+  "run": {
+    "id": "...",
+    "status": "completed",
+    "result": "...(spec-engineer's final spec)...",
+    "members": [
+      { "role": "prompt-crafter", "result": "### Diagnosis\n..." },
+      { "role": "context-engineer", "result": "### Context Audit\n..." },
+      { "role": "intent-engineer", "result": "### Interpreted Goal\n..." },
+      { "role": "spec-engineer", "result": "### Problem Statement\n..." }
+    ]
+  }
 }
 ```
 
@@ -86,49 +92,33 @@ The top-level `result` is the spec-engineer's final output. Inspect individual m
 
 ## Token Budget Guidance
 
-The four agents allocate their budgets internally:
+The `tokenBudget` of the run (500,000 unless given) is divided equally among the four agents. The budget of an agent's profile applies when it is lower than its share:
 
-| Agent | Default Budget |
-|---|---|
-| intent-engineer | 40,000 |
-| context-engineer | 50,000 |
-| prompt-crafter | 50,000 |
-| spec-engineer | 60,000 |
+| Agent | Budget on the gateway | Budget on `sy-core` |
+|---|---|---|
+| prompt-crafter | 50,000 | 30,000 |
+| context-engineer | 50,000 | 50,000 |
+| intent-engineer | 40,000 | 20,000 |
+| spec-engineer | 60,000 | 50,000 |
 
-When specifying `tokenBudget` for the swarm run, the manager splits the budget across agents proportionally. For most tasks, **200,000 tokens** is sufficient. For very complex prompts or long context windows, use **400,000**.
+More than 240,000 tokens for the run therefore change nothing.
 
 ## Prerequisites
 
-Swarms must be enabled at both the global and personality level:
+1. **Administration → Security**: switch on **Sub-Agent Delegation** and, below it, **Agent Swarms**.
+2. To let a personality start the swarm itself (gateway only): in the personality editor under **Body - Endowments → Resources → Orchestration**, switch on **Sub-Agent Delegation** and **Agent Swarms**.
 
-1. **Global**: Settings → Security → Sub-Agents → Enable Swarms
-2. **Personality**: Personality Editor → Creation Settings → Allow Swarms
-
-See the [A2A Delegation guide](./a2a-delegation.md) for setup details.
+See the [Swarms guide](swarms.md) for more about runs and profiles.
 
 ## Agent Profiles
 
-The four profiles used by this template are all **reasoning-only** — they have no filesystem, git, or web tool access. They operate purely on provided context plus memory/knowledge base lookups. This is intentional: prompt engineering is a reasoning task, not a data-gathering task.
+The four profiles have no filesystem, git, or web tool access. On the gateway they can look things up in the memory and the knowledge base; on `sy-core` they have no tools at all and work only with the task and the context you give them.
 
-If your task requires researching the problem domain first, run a `research-and-code` swarm (or a simple `delegate_task` to the `researcher` profile) before invoking the quartet.
+If your task requires researching the problem domain first, delegate that to the `researcher` profile (**Agents → Swarm → Delegate Task**) and give the result to the quartet as context.
 
 ## Example Output
 
 **Task**: *"Engineer a prompt for a customer support triage agent that classifies inbound tickets by urgency and routes them to the correct team."*
-
----
-
-**Intent Engineer output** (excerpt):
-> ### Interpreted Goal
-> Design a classification + routing prompt for a support triage AI that reads inbound tickets and outputs: urgency level (P1/P2/P3/P4), team assignment (Engineering/Billing/Product/General), and a one-sentence reason.
->
-> ### Resolved Dimensions
-> | Dimension | Value | How Resolved |
-> |-----------|-------|--------------|
-> | Goal | Classify urgency + route to team | stated |
-> | Audience | Support triage system (not human) | inferred from "agent" |
-> | Format | Structured JSON output | inferred from machine-to-machine routing use case |
-> | Scope | Inbound tickets only — no reply drafting | assumed, flagged |
 
 ---
 
@@ -149,6 +139,20 @@ If your task requires researching the problem domain first, run a `research-and-
 > P4 — question or feedback (respond in <72h)
 > ...
 > ```
+
+---
+
+**Intent Engineer output** (excerpt):
+> ### Interpreted Goal
+> Design a classification + routing prompt for a support triage AI that reads inbound tickets and outputs: urgency level (P1/P2/P3/P4), team assignment (Engineering/Billing/Product/General), and a one-sentence reason.
+>
+> ### Resolved Dimensions
+> | Dimension | Value | How Resolved |
+> |-----------|-------|--------------|
+> | Goal | Classify urgency + route to team | stated |
+> | Audience | Support triage system (not human) | inferred from "agent" |
+> | Format | Structured JSON output | inferred from machine-to-machine routing use case |
+> | Scope | Inbound tickets only — no reply drafting | assumed, flagged |
 
 ---
 

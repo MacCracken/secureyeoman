@@ -172,6 +172,26 @@ describe('useAiCommitMessage', () => {
     expect(result.current.isGenerating).toBe(false);
   });
 
+  it('keeps what was typed and says why when nothing could be generated', async () => {
+    const { result } = renderHook(() => useAiCommitMessage('/tmp'));
+    act(() => result.current.setMessage('fix: typed'));
+
+    const ok = { output: 'diff', error: '', exitCode: 0, cwd: '/tmp' };
+    mockExec.mockResolvedValue(ok);
+    mockSend.mockRejectedValue(new Error('No provider is set'));
+    await act(() => result.current.generate());
+    expect(result.current.message).toBe('fix: typed');
+    expect(result.current.error).toBe('No provider is set');
+
+    mockExec.mockResolvedValue({ ...ok, output: '', error: 'not a git repository', exitCode: 128 });
+    await act(() => result.current.generate());
+    expect(result.current.message).toBe('fix: typed');
+    expect(result.current.error).toBe('not a git repository');
+
+    act(() => result.current.setMessage('fix: typed again'));
+    expect(result.current.error).toBe('');
+  });
+
   it('allows manual message setting', () => {
     const { result } = renderHook(() => useAiCommitMessage('/tmp'));
     act(() => result.current.setMessage('manual message'));

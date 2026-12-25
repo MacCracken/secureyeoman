@@ -133,7 +133,10 @@ describe('google-workspace-tools', () => {
     const handler = globalToolRegistry.get('gdrive_delete_file')!;
     const result = await handler({ fileId: 'file-1' });
     expect(result.isError).toBeFalsy();
-    expect(client.delete).toHaveBeenCalledWith('/api/v1/integrations/gdrive/files/file-1');
+    expect(client.delete).toHaveBeenCalledWith(
+      '/api/v1/integrations/gdrive/files/file-1',
+      undefined
+    );
   });
 
   it('gdrive_share_file calls POST with body', async () => {

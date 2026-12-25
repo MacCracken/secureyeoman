@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -46,121 +47,48 @@ function makeConfig(overrides?: Partial<McpServiceConfig>): McpServiceConfig {
 }
 
 describe('filesystem-tools', () => {
-  it('should register all 4 filesystem tools', () => {
+  async function call(
+    tool: string,
+    args: Record<string, unknown>,
+    overrides?: Partial<McpServiceConfig>
+  ) {
     const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerFilesystemTools(server, makeConfig(), noopMiddleware())).not.toThrow();
-  });
-
-  it('should not register when exposeFilesystem is false', () => {
-    // This is handled by the tools/index.ts registry, not the function itself
-    expect(true).toBe(true);
-  });
+    registerFilesystemTools(server, makeConfig(overrides), noopMiddleware());
+    const { globalToolRegistry } = await import('./tool-utils.js');
+    return globalToolRegistry.get(tool)!(args);
+  }
 
   describe('path validation', () => {
-    it('should reject paths outside allowed directories', () => {
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(
-        server,
-        makeConfig({ allowedPaths: ['/nonexistent'] }),
-        noopMiddleware()
-      );
-      // The tool would throw PathValidationError at call time
-      expect(true).toBe(true);
-    });
-
-    it('should accept paths within allowed directories', () => {
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig(), noopMiddleware());
-      expect(true).toBe(true);
-    });
-
-    it('should prevent directory traversal via ../', () => {
-      // Path resolution would resolve ../etc/passwd to /etc/passwd
-      // which is outside allowed paths
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig(), noopMiddleware());
-      expect(true).toBe(true);
-    });
-  });
-
-  describe('symlink protection', () => {
-    it('should follow symlinks and validate the real path', async () => {
-      // Create a symlink inside allowed path pointing outside
-      const symlinkPath = path.join(tmpDir, 'evil-link');
-      try {
-        await fs.symlink('/etc/passwd', symlinkPath);
-        // The tool's validateRealPath would resolve the symlink
-        // and check the real path against allowedPaths
-        expect(true).toBe(true);
-      } catch {
-        // symlink creation might fail in some environments
-        expect(true).toBe(true);
+    it('refuses paths outside the allowed directories, however they are written', async () => {
+      await fs.symlink('/etc/passwd', path.join(tmpDir, 'evil-link'));
+      for (const target of ['/etc/passwd', `${tmpDir}/../../etc/passwd`, `${tmpDir}/evil-link`]) {
+        const result = await call('fs_read', { path: target });
+        expect(result.isError, target).toBe(true);
+        expect(result.content[0].text, target).toContain('outside allowed paths');
       }
     });
-  });
 
-  describe('size limits', () => {
-    it('should enforce 10MB read limit', () => {
-      // The constant MAX_READ_SIZE is set to 10MB
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig(), noopMiddleware());
-      expect(true).toBe(true);
-    });
-
-    it('should enforce 1MB write limit', () => {
-      // The constant MAX_WRITE_SIZE is set to 1MB
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig(), noopMiddleware());
-      expect(true).toBe(true);
+    it('refuses everything while no path is allowed, and accepts any of several', async () => {
+      const file = path.join(tmpDir, 'test.txt');
+      const refused = await call('fs_read', { path: file }, { allowedPaths: [] });
+      expect(refused.isError).toBe(true);
+      const read = await call('fs_read', { path: file }, { allowedPaths: ['/nowhere', tmpDir] });
+      expect(read.content[0].text).toBe('hello world');
     });
   });
 
-  describe('disabled by default', () => {
-    it('should require explicit enablement via config', () => {
-      const config = makeConfig({ exposeFilesystem: false });
-      expect(config.exposeFilesystem).toBe(false);
-      // The tools/index.ts only calls registerFilesystemTools when exposeFilesystem=true
-    });
-  });
-
-  describe('admin-only enforcement', () => {
-    it('should require admin role for filesystem access', () => {
-      // RBAC enforcement is done at the transport/auth layer
-      // The tool itself requires MCP_EXPOSE_FILESYSTEM=true and valid auth
-      expect(true).toBe(true);
-    });
-  });
-
-  describe('multiple allowed paths', () => {
-    it('should support multiple allowed paths', () => {
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      const config = makeConfig({ allowedPaths: [tmpDir, '/tmp'] });
-      registerFilesystemTools(server, config, noopMiddleware());
-      expect(true).toBe(true);
-    });
-  });
-
-  describe('empty allowed paths', () => {
-    it('should reject all paths when allowedPaths is empty', () => {
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig({ allowedPaths: [] }), noopMiddleware());
-      // Any path will fail validation since no paths are allowed
-      expect(true).toBe(true);
-    });
+  it('limits the size of what is read and written', async () => {
+    const file = path.join(tmpDir, 'large');
+    await fs.writeFile(file, '');
+    await fs.truncate(file, 10 * 1024 * 1024 + 1);
+    expect((await call('fs_read', { path: file })).content[0].text).toContain('too large');
+    const content = 'x'.repeat(1024 * 1024 + 1);
+    expect((await call('fs_write', { path: file, content })).content[0].text).toContain(
+      'too large'
+    );
   });
 
   describe('handlers', () => {
-    async function call(
-      tool: string,
-      args: Record<string, unknown>,
-      overrides?: Partial<McpServiceConfig>
-    ) {
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig(overrides), noopMiddleware());
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      return globalToolRegistry.get(tool)!(args);
-    }
-
     it('reads and writes inside the allowed path', async () => {
       const read = await call('fs_read', { path: path.join(tmpDir, 'test.txt') });
       expect(read.isError).toBeUndefined();
@@ -219,11 +147,100 @@ describe('filesystem-tools', () => {
     });
   });
 
+  describe('git directories', () => {
+    const git = (cwd: string, ...args: string[]) => {
+      const identity = ['-c', 'user.name=Test', '-c', 'user.email=test@example.com'];
+      execFileSync('git', [...identity, ...args], { cwd, stdio: 'ignore' });
+    };
+
+    it('writes to the work tree of a repository but never to its git directory', async () => {
+      const repo = path.join(tmpDir, 'repo');
+      await fs.mkdir(repo);
+      git(repo, 'init');
+      git(repo, 'commit', '--allow-empty', '-m', 'first');
+      git(repo, 'worktree', 'add', '../linked');
+      git(tmpDir, 'clone', '--bare', repo, 'bare');
+      git(tmpDir, 'init', '--separate-git-dir', 'data', 'separate');
+      git(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '../bare', 'sub');
+      await fs.symlink(path.join(repo, '.git', 'hooks'), path.join(tmpDir, 'innocent'));
+
+      const refused = [
+        'repo/.git/config',
+        'repo/.git/hooks/pre-commit',
+        'repo/.git/worktrees/linked/config.worktree',
+        'repo/.git/modules/sub/config',
+        'repo/sub/.git',
+        'linked/.git',
+        'bare/config',
+        'bare/hooks/pre-commit',
+        'data/config',
+        'innocent/pre-commit',
+        // a new .git file would make the directory a repository
+        'subdir/.git',
+      ];
+      for (const file of refused) {
+        const result = await call('fs_write', { path: path.join(tmpDir, file), content: 'x' });
+        expect(result.isError, file).toBe(true);
+        expect(result.content[0].text, file).toContain('not writable');
+      }
+      for (const file of ['repo/a.txt', 'repo/.gitignore', 'linked/a.txt', 'repo/sub/a.txt']) {
+        const result = await call('fs_write', { path: path.join(tmpDir, file), content: 'x' });
+        expect(result.isError, file).toBeUndefined();
+      }
+    });
+  });
+
   describe('glob search', () => {
-    it('should register fs_search tool with glob support', () => {
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerFilesystemTools(server, makeConfig(), noopMiddleware());
-      expect(true).toBe(true);
+    /** What fs_search answers, with paths relative to the base directory. */
+    async function search(pattern: string) {
+      const { matches, ...rest } = JSON.parse(
+        (await call('fs_search', { pattern, path: tmpDir })).content[0].text
+      ) as { matches: string[]; truncated: boolean; unreadable: string[] };
+      return { ...rest, matches: matches.map((file) => path.relative(tmpDir, file)).sort() };
+    }
+
+    beforeEach(async () => {
+      await fs.mkdir(path.join(tmpDir, 'subdir', 'deep'));
+      await fs.writeFile(path.join(tmpDir, 'subdir', 'deep', 'more.txt'), '');
+    });
+
+    it.each([
+      ['*.txt', ['subdir/deep/more.txt', 'subdir/nested.txt', 'test.txt']],
+      ['subdir/*.txt', ['subdir/nested.txt']],
+      ['**/*.txt', ['subdir/deep/more.txt', 'subdir/nested.txt', 'test.txt']],
+      ['subdir/**/more.txt', ['subdir/deep/more.txt']],
+      ['subdir/**', ['subdir/deep/more.txt', 'subdir/nested.txt']],
+      ['subdir/????.txt', []],
+      ['test?txt', ['test.txt']],
+      ['t.*', []],
+    ])('%s finds %j', async (pattern, expected) => {
+      expect(await search(pattern)).toEqual({
+        matches: expected,
+        truncated: false,
+        unreadable: [],
+      });
+    });
+
+    it('goes on after a directory it may not read, and says so', async () => {
+      const closed = path.join(tmpDir, 'subdir', 'deep');
+      await fs.chmod(closed, 0o000);
+      try {
+        expect(await search('*.txt')).toEqual({
+          matches: ['subdir/nested.txt', 'test.txt'],
+          truncated: false,
+          unreadable: [closed],
+        });
+      } finally {
+        await fs.chmod(closed, 0o700);
+      }
+    });
+
+    it('says when there are more matches than it returns', async () => {
+      const names = Array.from({ length: 101 }, (_, i) => path.join(tmpDir, `${i}.log`));
+      await Promise.all(names.map((name) => fs.writeFile(name, '')));
+      const result = await search('*.log');
+      expect(result.matches).toHaveLength(100);
+      expect(result.truncated).toBe(true);
     });
   });
 });

@@ -1,21 +1,24 @@
 /**
- * SandboxConfigPanel — Editable sandbox settings for Admin > Security.
+ * SandboxConfigPanel — the sandbox of this server, for Admin > Security.
  *
- * Shows available sandbox technologies ranked by isolation strength,
- * active technology with health status, and configuration controls.
+ * Shows the sandbox technologies the host offers, which one is active, and the host's health.
+ * The technology can only be switched where the server runs a sandbox at all.
  */
 
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Shield,
   ShieldCheck,
   ShieldAlert,
+  ShieldOff,
   RefreshCw,
   CheckCircle,
   XCircle,
   AlertTriangle,
+  HelpCircle,
 } from 'lucide-react';
 import * as api from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 function StrengthBar({ strength }: { strength: number }) {
   const color = strength >= 70 ? 'bg-green-500' : strength >= 40 ? 'bg-yellow-500' : 'bg-red-500';
@@ -29,32 +32,54 @@ function StrengthBar({ strength }: { strength: number }) {
   );
 }
 
+function HealthBadge({ healthy, durationMs }: { healthy?: boolean; durationMs?: number }) {
+  const [Icon, label, color] =
+    healthy === true
+      ? [CheckCircle, 'Healthy', 'text-green-500']
+      : healthy === false
+        ? [XCircle, 'Degraded', 'text-red-500']
+        : [HelpCircle, 'Unknown', 'text-muted-foreground'];
+  return (
+    <span className={`flex items-center gap-1 text-[10px] ${color}`}>
+      <Icon className="w-3 h-3" />
+      {label}
+      {durationMs !== undefined && <span className="text-muted-foreground">({durationMs}ms)</span>}
+    </span>
+  );
+}
+
 export default function SandboxConfigPanel() {
   const queryClient = useQueryClient();
 
-  const { data: capabilities } = useQuery({
+  const { data: capabilities, error: capabilitiesError } = useQuery({
     queryKey: ['sandbox-capabilities'],
     queryFn: () => api.fetchSandboxCapabilities(),
     refetchInterval: 60_000,
   });
 
-  const { data: status } = useQuery({
+  const { data: status, error: statusError } = useQuery({
     queryKey: ['sandbox-status'],
     queryFn: () => api.fetchSandboxStatus(),
   });
 
-  const { data: health, refetch: refetchHealth } = useQuery({
+  const {
+    data: health,
+    error: healthError,
+    refetch: refetchHealth,
+  } = useQuery({
     queryKey: ['sandbox-health'],
     queryFn: () => api.fetchSandboxHealth(),
     refetchInterval: 120_000,
   });
 
-  const switchTechnology = async (tech: string) => {
-    await api.switchSandboxTechnology(tech);
-    void queryClient.invalidateQueries({ queryKey: ['sandbox-status'] });
-    void queryClient.invalidateQueries({ queryKey: ['sandbox-capabilities'] });
-    void queryClient.invalidateQueries({ queryKey: ['sandbox-health'] });
-  };
+  const switchMutation = useMutation({
+    mutationFn: (technology: string) => api.switchSandboxTechnology(technology),
+    onSuccess: () => {
+      for (const key of ['sandbox-status', 'sandbox-capabilities', 'sandbox-health']) {
+        void queryClient.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
 
   return (
     <div className="space-y-4">
@@ -65,18 +90,11 @@ export default function SandboxConfigPanel() {
           <h3 className="text-sm font-semibold">Sandbox Isolation</h3>
         </div>
         <div className="flex items-center gap-2">
-          {health && (
-            <span
-              className={`flex items-center gap-1 text-[10px] ${health.healthy ? 'text-green-500' : 'text-red-500'}`}
-            >
-              {health.healthy ? (
-                <CheckCircle className="w-3 h-3" />
-              ) : (
-                <XCircle className="w-3 h-3" />
-              )}
-              {health.healthy ? 'Healthy' : 'Degraded'}
-              <span className="text-muted-foreground">({health.checkDurationMs}ms)</span>
-            </span>
+          {/* The last answer says nothing once the check itself fails */}
+          {healthError ? (
+            <HealthBadge />
+          ) : (
+            health && <HealthBadge healthy={health.healthy} durationMs={health.checkDurationMs} />
           )}
           <button
             onClick={() => {
@@ -90,8 +108,22 @@ export default function SandboxConfigPanel() {
         </div>
       </div>
 
+      <ErrorNote prefix="The health check failed" error={healthError} />
+      {!status && <ErrorNote prefix="The sandbox status could not be loaded" error={statusError} />}
+      <ErrorNote prefix="The technology was not switched" error={switchMutation.error} />
+
+      {status && !status.enabled && (
+        <div className="flex items-start gap-2 p-3 rounded-lg border border-warning/40 bg-warning/10 text-xs">
+          <ShieldOff className="w-4 h-4 text-warning shrink-0" />
+          <span>
+            No sandbox is active: this server does not run code in one. The list shows what the host
+            offers.
+          </span>
+        </div>
+      )}
+
       {/* Active technology */}
-      {status && (
+      {status?.enabled && (
         <div className="p-3 rounded-lg border border-primary/30 bg-primary/5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -113,6 +145,9 @@ export default function SandboxConfigPanel() {
         <h4 className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
           Available Technologies
         </h4>
+        {!capabilities && (
+          <ErrorNote prefix="The technologies could not be loaded" error={capabilitiesError} />
+        )}
         {(capabilities?.technologies ?? []).map((tech) => (
           <div
             key={tech.technology}
@@ -120,14 +155,9 @@ export default function SandboxConfigPanel() {
               tech.technology === capabilities?.activeTechnology
                 ? 'border-primary/30 bg-primary/5'
                 : tech.available
-                  ? 'border-border bg-card hover:bg-muted/50 cursor-pointer'
+                  ? 'border-border bg-card'
                   : 'border-border bg-card opacity-50'
             }`}
-            onClick={() => {
-              if (tech.available && tech.technology !== capabilities?.activeTechnology) {
-                void switchTechnology(tech.technology);
-              }
-            }}
           >
             <div className="flex items-center gap-2 min-w-0">
               {tech.available ? (
@@ -144,7 +174,22 @@ export default function SandboxConfigPanel() {
                 )}
               </div>
             </div>
-            <StrengthBar strength={tech.strength} />
+            <div className="flex items-center gap-2">
+              {status?.enabled &&
+                tech.available &&
+                tech.technology !== capabilities?.activeTechnology && (
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    disabled={switchMutation.isPending}
+                    onClick={() => {
+                      switchMutation.mutate(tech.technology);
+                    }}
+                  >
+                    Use
+                  </button>
+                )}
+              <StrengthBar strength={tech.strength} />
+            </div>
           </div>
         ))}
       </div>

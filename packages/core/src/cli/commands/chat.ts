@@ -4,43 +4,51 @@
  * Supports Unix-style piping: reads from stdin when not a TTY, writes clean
  * output to stdout when piped. Enables composable workflows:
  *   cat report.txt | secureyeoman chat -p friday
- *   secureyeoman chat -p friday "Analyze this" | secureyeoman chat -p t-ron "Summarize"
+ *   secureyeoman chat -p friday "Analyze this" | secureyeoman chat -p t-ron "Summarize:" -
  */
 
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execSync } from 'node:child_process';
 import { platform } from 'node:os';
+import type { ReasoningStrategy } from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractFlag,
   extractBoolFlag,
   extractCommonFlags,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  findPersonality,
+  handleLicenseError,
+  LONG_TIMEOUT_MS,
   Spinner,
+  isTerminal,
 } from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman chat [options] [message]
 
-Send a message to a personality and receive a response. Reads from stdin
-when input is piped (not a TTY).
+Send a message to a personality and receive a response. Without a message the
+piped input is sent; a "-" in the message stands for the piped input.
 
 Options:
   -p, --personality <name|id>   Personality to chat with (default: active)
   --strategy <slug>             Reasoning strategy to apply
-  --dry-run                     Preview the composed prompt without sending
+  --dry-run                     Preview the system prompt without sending
   -o, --output <path>           Write response to file
   -c, --copy                    Copy response to system clipboard
   --format <fmt>                Output format: markdown (default), json, plain
-  --url <url>                   Server URL (default: http://127.0.0.1:3000)
-  --token <token>               Auth token
+  --json                        Same as --format json
+  --url <url>                   Server URL (default: http://127.0.0.1:18789)
+  --token <token>               Auth token (default: SECUREYEOMAN_TOKEN)
   -h, --help                    Show this help
 
 Examples:
   secureyeoman chat -p friday "What is STRIDE?"
   cat report.txt | secureyeoman chat -p friday
+  cat report.txt | secureyeoman chat -p friday "Summarize:" -
   secureyeoman chat -p friday --dry-run "Test prompt"
   secureyeoman chat -p friday -o response.md "Analyze this threat"
   secureyeoman chat -p friday --format json "Hello"
@@ -70,18 +78,22 @@ function readStdin(): Promise<string> {
 }
 
 function copyToClipboard(text: string): boolean {
+  // xclip stays in the background, and would keep an output pipe open until the next copy.
+  const run = (command: string): void => {
+    execSync(command, { input: text, stdio: ['pipe', 'ignore', 'ignore'] });
+  };
   try {
     const os = platform();
     if (os === 'darwin') {
-      execSync('pbcopy', { input: text });
+      run('pbcopy');
     } else if (os === 'win32') {
-      execSync('clip', { input: text });
+      run('clip');
     } else {
       // Linux: try xclip first, fall back to xsel
       try {
-        execSync('xclip -selection clipboard', { input: text });
+        run('xclip -selection clipboard');
       } catch {
-        execSync('xsel --clipboard --input', { input: text });
+        run('xsel --clipboard --input');
       }
     }
     return true;
@@ -105,6 +117,17 @@ function stripMarkdown(text: string): string {
     .replace(/^>\s+/gm, ''); // blockquotes
 }
 
+async function findStrategy(
+  baseUrl: string,
+  token: string | undefined,
+  slug: string
+): Promise<ReasoningStrategy> {
+  const path = `/api/v1/soul/strategies/slug/${encodeURIComponent(slug)}`;
+  const res = await apiCall(baseUrl, path, { token });
+  if (!res.ok) throw new Error(`Strategy "${slug}": ${apiErrorMessage(res)}`);
+  return res.data as ReasoningStrategy;
+}
+
 export const chatCommand: Command = {
   name: 'chat',
   description: 'Send a message to a personality',
@@ -112,7 +135,7 @@ export const chatCommand: Command = {
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
-    const isTTY = (ctx.stdout as NodeJS.WriteStream).isTTY;
+    const isTTY = isTerminal(ctx.stdout);
     const { green, dim, red, bold } = colorContext(ctx.stdout);
 
     // Help
@@ -124,10 +147,9 @@ export const chatCommand: Command = {
     argv = helpResult.rest;
 
     // Common flags
-    const { baseUrl, token, rest: argvRest } = extractCommonFlags(argv);
+    const { baseUrl, token, json, rest: argvRest } = extractCommonFlags(argv);
     argv = argvRest;
 
-    // Remove --json (extractCommonFlags consumes it but we don't use it directly)
     // Chat-specific flags
     const personalityResult = extractFlag(argv, 'personality', 'p');
     argv = personalityResult.rest;
@@ -152,7 +174,7 @@ export const chatCommand: Command = {
     const dryRun = dryRunResult.value;
     const outputPath = outputResult.value;
     const copyToClip = copyResult.value;
-    const format = formatResult.value ?? 'markdown';
+    const format = json ? 'json' : (formatResult.value ?? 'markdown');
 
     if (!['markdown', 'json', 'plain'].includes(format)) {
       ctx.stderr.write(`Invalid format: ${format}. Must be markdown, json, or plain\n`);
@@ -160,9 +182,13 @@ export const chatCommand: Command = {
     }
 
     // Collect message: remaining argv joined, or stdin if not a TTY
+    if (argv.includes('-')) {
+      const input = await readStdin();
+      argv = argv.map((arg) => (arg === '-' ? input : arg));
+    }
     let message = argv.join(' ').trim();
 
-    if (!message && typeof process !== 'undefined' && process.stdin && !process.stdin.isTTY) {
+    if (!message && !process.stdin.isTTY) {
       message = await readStdin();
     }
 
@@ -173,29 +199,32 @@ export const chatCommand: Command = {
     }
 
     try {
+      // The server ignores a name in place of an ID, and answers without a word about it.
+      const personalityId = personality && (await findPersonality(baseUrl, token, personality)).id;
+      const chosen = strategy ? await findStrategy(baseUrl, token, strategy) : undefined;
+
       // Dry run: show the composed prompt without sending
       if (dryRun) {
-        const params = new URLSearchParams();
-        if (personality) params.set('personalityId', personality);
-        if (strategy) params.set('strategyId', strategy);
-        params.set('message', message);
-
-        const result = await apiCall(baseUrl, `/api/v1/chat/preview?${params.toString()}`, {
-          token,
-        });
-
+        const query = personalityId ? `?personalityId=${encodeURIComponent(personalityId)}` : '';
+        const result = await apiCall(baseUrl, `/api/v1/soul/prompt/preview${query}`, { token });
         if (!result.ok) {
-          // Fallback: just show the message with metadata
-          if (isTTY) ctx.stdout.write(bold('--- DRY RUN ---\n'));
-          if (personality) ctx.stdout.write(`${dim('Personality:')} ${personality}\n`);
-          if (strategy) ctx.stdout.write(`${dim('Strategy:')} ${strategy}\n`);
-          ctx.stdout.write(`${dim('Message:')}\n${message}\n`);
-          if (isTTY) ctx.stdout.write(bold('--- END DRY RUN ---\n'));
-        } else {
-          const data = result.data as { prompt?: string };
-          ctx.stdout.write(data.prompt ?? JSON.stringify(data, null, 2));
-          ctx.stdout.write('\n');
+          ctx.stderr.write(`Failed to preview the prompt: ${apiErrorMessage(result)}\n`);
+          return 1;
         }
+        const { prompt, estimatedTokens } = result.data as {
+          prompt: string;
+          estimatedTokens: number;
+        };
+        if (format === 'json') {
+          const preview = { prompt, estimatedTokens, strategy: chosen?.promptPrefix, message };
+          ctx.stdout.write(JSON.stringify(preview, null, 2) + '\n');
+          return 0;
+        }
+        ctx.stdout.write(`${bold('--- SYSTEM PROMPT ---')}\n${prompt}\n`);
+        if (chosen) {
+          ctx.stdout.write(`${bold(`--- STRATEGY: ${chosen.name} ---`)}\n${chosen.promptPrefix}\n`);
+        }
+        ctx.stdout.write(`${bold('--- MESSAGE ---')}\n${message}\n`);
         return 0;
       }
 
@@ -203,46 +232,32 @@ export const chatCommand: Command = {
       const spinner = new Spinner(ctx.stderr);
       if (isTTY) spinner.start('Thinking...');
 
-      const body: Record<string, unknown> = { message };
-      if (personality) body.personalityId = personality;
-      if (strategy) body.strategyId = strategy;
-
       const startTime = Date.now();
       const result = await apiCall(baseUrl, '/api/v1/chat', {
         method: 'POST',
-        body,
+        body: { message, personalityId, strategyId: chosen?.id },
         token,
+        timeoutMs: LONG_TIMEOUT_MS,
       });
       const elapsed = Date.now() - startTime;
 
       if (!result.ok) {
         if (isTTY) spinner.stop('Failed', false);
-
-        // Enterprise license guard
-        if (result.status === 402) {
-          const data = result.data as { error?: string; feature?: string };
-          ctx.stderr.write(
-            `This command requires an Enterprise license (feature: ${data.feature ?? 'unknown'}).\n` +
-              'Run `secureyeoman license status` to check your current tier.\n'
-          );
-          return 1;
-        }
-
-        const data = result.data as { message?: string };
-        ctx.stderr.write(`Chat failed (${result.status}): ${data.message ?? 'Unknown error'}\n`);
+        if (handleLicenseError(result, ctx.stderr)) return 1;
+        ctx.stderr.write(`Chat failed: ${apiErrorMessage(result)}\n`);
         return 1;
       }
 
       if (isTTY) spinner.stop('Done', true);
 
       const data = result.data as {
-        response: string;
+        content: string;
         conversationId?: string;
         model?: string;
-        tokensUsed?: { input?: number; output?: number };
+        tokensUsed?: number;
       };
 
-      const responseText = data.response ?? '';
+      const responseText = data.content;
 
       // Format output
       let output: string;
@@ -269,34 +284,31 @@ export const chatCommand: Command = {
           output = responseText;
       }
 
+      if (!output.endsWith('\n')) output += '\n';
+
       // Write to stdout
       ctx.stdout.write(output);
-      if (!output.endsWith('\n')) ctx.stdout.write('\n');
 
       // Write to file if requested
       if (outputPath) {
-        writeFileSync(resolve(outputPath), output + '\n', 'utf-8');
+        writeFileSync(resolve(outputPath), output, 'utf-8');
         if (isTTY) ctx.stderr.write(`${dim('Written to')} ${green(outputPath)}\n`);
       }
 
       // Copy to clipboard if requested
       if (copyToClip) {
-        const copied = copyToClipboard(output);
-        if (isTTY) {
-          ctx.stderr.write(
-            copied
-              ? `${dim('Copied to clipboard')}\n`
-              : `${red('Failed to copy to clipboard — install xclip or xsel')}\n`
-          );
+        if (!copyToClipboard(output)) {
+          ctx.stderr.write(`${red('Failed to copy to clipboard — install xclip or xsel')}\n`);
+          return 1;
         }
+        if (isTTY) ctx.stderr.write(`${dim('Copied to clipboard')}\n`);
       }
 
       // Show metadata on TTY
       if (isTTY && format !== 'json') {
         const parts: string[] = [];
         if (data.model) parts.push(`model: ${data.model}`);
-        if (data.tokensUsed?.input) parts.push(`in: ${data.tokensUsed.input}`);
-        if (data.tokensUsed?.output) parts.push(`out: ${data.tokensUsed.output}`);
+        if (data.tokensUsed) parts.push(`tokens: ${data.tokensUsed}`);
         parts.push(`${elapsed}ms`);
         ctx.stderr.write(dim(`  [${parts.join(' | ')}]\n`));
       }

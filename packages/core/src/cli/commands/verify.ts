@@ -17,17 +17,29 @@ Arguments:
 
 Options:
   --sums <file>       Path to SHA256SUMS file (default: SHA256SUMS in same dir)
-  --cosign            Also verify Sigstore cosign signature
-  --identity <id>     Certificate identity for cosign verification
-  --issuer <url>      OIDC issuer for cosign verification
+  --cosign            Also verify the Sigstore signature in <binary>.sigstore.json (needs cosign)
+  --identity <id>     Certificate identity for cosign verification (default: the release
+                      workflow of SecureYeoman, for the version in the name of the binary)
+  --issuer <url>      OIDC issuer for cosign verification (default: GitHub Actions)
   --json              Output raw JSON
   -h, --help          Show this help
 
 Examples:
-  secureyeoman verify secureyeoman-linux-x64
-  secureyeoman verify secureyeoman-linux-x64 --sums dist/SHA256SUMS
-  secureyeoman verify secureyeoman-linux-x64 --cosign
+  secureyeoman verify secureyeoman-1.2.3-linux-x64
+  secureyeoman verify secureyeoman-1.2.3-linux-x64 --sums dist/SHA256SUMS
+  secureyeoman verify secureyeoman-1.2.3-linux-x64 --cosign
 `;
+
+const ISSUER = 'https://token.actions.githubusercontent.com';
+
+/** Who signed the release that the file belongs to: the workflow that runs for its tag. */
+function releaseIdentity(fileName: string): string | undefined {
+  const version = /^secureyeoman-(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)[.\d]*)?)-/.exec(fileName)?.[1];
+  return (
+    version &&
+    `https://github.com/MacCracken/secureyeoman/.github/workflows/release-binary.yml@refs/tags/${version}`
+  );
+}
 
 export const verifyCommand: Command = {
   name: 'verify',
@@ -61,7 +73,8 @@ export const verifyCommand: Command = {
       return 1;
     }
 
-    const { verifyRelease } = await import('../../supply-chain/release-verifier.js');
+    const { verifyChecksum, verifyRelease } =
+      await import('../../supply-chain/release-verifier.js');
     const pathMod = await import('node:path');
     const fsMod = await import('node:fs');
 
@@ -82,12 +95,23 @@ export const verifyCommand: Command = {
       return 1;
     }
 
+    // cosign refuses to check a signature without the identity that it should have.
+    const certificateIdentity =
+      identityResult.value ?? releaseIdentity(pathMod.basename(binaryPath));
+    if (cosignResult.value && !certificateIdentity) {
+      ctx.stderr.write(
+        `Error: ${binaryPath} does not have the name of a release. Specify who signed it with --identity\n`
+      );
+      return 1;
+    }
     const cosignOptions = cosignResult.value
-      ? { certificateIdentity: identityResult.value, certificateOidcIssuer: issuerResult.value }
+      ? { certificateIdentity, certificateOidcIssuer: issuerResult.value ?? ISSUER }
       : undefined;
 
     try {
       const result = await verifyRelease(binaryPath, sha256sumsPath, cosignOptions);
+      // Nothing was compared: this throws the reason, which verifyRelease leaves out.
+      if (!result.checksum?.actualHash) await verifyChecksum(binaryPath, sha256sumsPath);
 
       if (jsonResult.value) {
         ctx.stdout.write(JSON.stringify(result, null, 2) + '\n');

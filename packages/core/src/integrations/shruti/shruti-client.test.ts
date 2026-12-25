@@ -17,13 +17,9 @@ describe('ShrutiClient', () => {
   });
 
   function mockFetch(body: unknown, status = 200) {
-    return vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: status >= 200 && status < 300,
-      status,
-      headers: new Headers({ 'content-type': 'application/json' }),
-      json: () => Promise.resolve(body),
-      text: () => Promise.resolve(JSON.stringify(body)),
-    } as Response);
+    return vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => Response.json(body, { status }));
   }
 
   describe('health', () => {
@@ -368,12 +364,9 @@ describe('ShrutiClient', () => {
 
   describe('error handling', () => {
     it('throws on non-ok response', async () => {
-      vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-        ok: false,
-        status: 500,
-        headers: new Headers(),
-        text: () => Promise.resolve('Internal Server Error'),
-      } as Response);
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('Internal Server Error', { status: 500 })
+      );
 
       await expect(client.health()).rejects.toThrow('Shruti API 500: Internal Server Error');
     });

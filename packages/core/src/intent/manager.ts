@@ -96,6 +96,23 @@ export interface PolicyCheckResult {
   violated?: Policy;
 }
 
+// ─── OPA policies ─────────────────────────────────────────────────────────────
+
+/** A policy that OPA did not take. Until it does, the rule's own text is matched instead. */
+export interface PolicyUploadError {
+  /** Of the boundary or policy in the intent document. */
+  id: string;
+  error: string;
+}
+
+/** How long after an upload a policy without an answer is not worth another one. */
+const OPA_RESYNC_INTERVAL_MS = 60_000;
+
+/** The package a boundary or policy has to declare: a Rego name has no hyphens. */
+function regoPackage(kind: 'boundary' | 'policy', id: string): string {
+  return `${kind}_${id.replace(/[^A-Za-z0-9_]/g, '_')}`;
+}
+
 // ─── IntentManager ────────────────────────────────────────────────────────────
 
 export class IntentManager {
@@ -111,6 +128,9 @@ export class IntentManager {
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   /** In-memory snapshot of last-known goal active states. goalId → isActive */
   private goalSnapshot = new Map<string, boolean>();
+  /** What the last upload left in OPA, by OPA policy ID. */
+  private opaPolicyIds = new Set<string>();
+  private lastOpaSyncAt = 0;
 
   constructor(deps: IntentManagerDeps) {
     this.storage = deps.storage;
@@ -126,16 +146,22 @@ export class IntentManager {
   /** Load active intent and start background signal refresh. */
   async initialize(): Promise<void> {
     this.activeIntent = await this.storage.getActiveIntent();
+    await this.syncPoliciesWithOpa();
     await this._seedGoalSnapshot();
     this._startSignalRefresh();
   }
 
-  /** Reload the active intent from the DB (called after activation changes). */
-  async reloadActiveIntent(): Promise<void> {
+  /**
+   * Reload the active intent from the DB (called after activation changes).
+   * Returns the Rego policies that OPA refused.
+   */
+  async reloadActiveIntent(): Promise<PolicyUploadError[]> {
     // Clear cached signals so stale data from the previous intent doesn't linger
     this.signalCache.clear();
     this.activeIntent = await this.storage.getActiveIntent();
+    const policyErrors = await this.syncPoliciesWithOpa();
     await this._diffGoals();
+    return policyErrors;
   }
 
   /**
@@ -489,7 +515,7 @@ export class IntentManager {
   ): Promise<boolean> {
     if (this.opa && boundary.rego) {
       try {
-        const result = await this.opa.evaluate(`boundary_${boundary.id}/allow`, {
+        const result = await this._evaluateRego(regoPackage('boundary', boundary.id), {
           action: actionDescription,
           tool: mcpTool ?? null,
         });
@@ -656,7 +682,7 @@ export class IntentManager {
   ): Promise<boolean> {
     if (this.opa && policy.rego) {
       try {
-        const result = await this.opa.evaluate(`policy_${policy.id}/allow`, {
+        const result = await this._evaluateRego(regoPackage('policy', policy.id), {
           action: actionDescription,
           tool: mcpTool ?? null,
         });
@@ -672,25 +698,40 @@ export class IntentManager {
   // ── OPA policy sync ───────────────────────────────────────────────────────────
 
   /**
-   * Synchronises the `hardBoundaries[]` and `policies[]` from the given intent
-   * record with the OPA sidecar service.
+   * The package's `allow`, or null when OPA has no answer. OPA keeps policies in memory only, so
+   * after a restart of the sidecar, or when it came up later than this process, it has none:
+   * upload them again before giving up.
+   */
+  private async _evaluateRego(
+    packageName: string,
+    input: Record<string, unknown>
+  ): Promise<boolean | null> {
+    const result = await this.opa!.evaluate(`${packageName}/allow`, input);
+    if (result !== null || Date.now() - this.lastOpaSyncAt < OPA_RESYNC_INTERVAL_MS) return result;
+    await this.syncPoliciesWithOpa();
+    return this.opa!.evaluate(`${packageName}/allow`, input);
+  }
+
+  /**
+   * Makes the policies in the OPA sidecar those of the active intent document.
    *
    * - Any boundary/policy with a `rego` field is uploaded via `PUT /v1/policies/{id}`.
-   * - Any previously-known ID that is no longer in the document is deleted via
+   * - Any uploaded ID that is no longer in the document is deleted via
    *   `DELETE /v1/policies/{id}`.
    *
-   * No-op if OPA is not configured. Safe to call on every intent save.
+   * No-op if OPA is not configured. Never throws; returns what OPA did not take.
    */
-  async syncPoliciesWithOpa(record: OrgIntentRecord): Promise<void> {
-    if (!this.opa) return;
+  async syncPoliciesWithOpa(): Promise<PolicyUploadError[]> {
+    if (!this.opa || !this.activeIntent) return [];
+    this.lastOpaSyncAt = Date.now();
 
-    const toUpload: { id: string; rego: string }[] = [];
+    const toUpload: { id: string; itemId: string; rego: string }[] = [];
 
-    for (const b of record.hardBoundaries ?? []) {
-      if (b.rego) toUpload.push({ id: `boundary_${b.id}`, rego: b.rego });
+    for (const b of this.activeIntent.hardBoundaries ?? []) {
+      if (b.rego) toUpload.push({ id: `boundary_${b.id}`, itemId: b.id, rego: b.rego });
     }
-    for (const p of record.policies ?? []) {
-      if (p.rego) toUpload.push({ id: `policy_${p.id}`, rego: p.rego });
+    for (const p of this.activeIntent.policies ?? []) {
+      if (p.rego) toUpload.push({ id: `policy_${p.id}`, itemId: p.id, rego: p.rego });
     }
 
     // Upload output_compliance package (Phase 54)
@@ -706,16 +747,35 @@ deny contains reason if {
 }
 allow := false if count(deny) > 0
 `;
-    toUpload.push({ id: 'output_compliance', rego: outputComplianceRego });
+    toUpload.push({
+      id: 'output_compliance',
+      itemId: 'output_compliance',
+      rego: outputComplianceRego,
+    });
 
-    // Upload all policies with rego (errors are non-fatal — logged to stderr)
+    // Old ones first: two policies of the same package, as after switching documents, conflict.
+    const wanted = new Set(toUpload.map(({ id }) => id));
     await Promise.all(
-      toUpload.map(({ id, rego }) =>
+      [...this.opaPolicyIds]
+        .filter((id) => !wanted.has(id))
+        .map((id) =>
+          this.opa!.deletePolicy(id).catch((err: unknown) => {
+            process.stderr.write(`[intent] OPA deletePolicy(${id}) error: ${String(err)}\n`);
+          })
+        )
+    );
+    this.opaPolicyIds = wanted;
+
+    const errors: PolicyUploadError[] = [];
+    await Promise.all(
+      toUpload.map(({ id, itemId, rego }) =>
         this.opa!.uploadPolicy(id, rego).catch((err: unknown) => {
           process.stderr.write(`[intent] OPA uploadPolicy(${id}) error: ${String(err)}\n`);
+          errors.push({ id: itemId, error: err instanceof Error ? err.message : String(err) });
         })
       )
     );
+    return errors;
   }
 
   /**

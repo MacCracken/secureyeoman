@@ -1,63 +1,45 @@
-/**
- * E2E: Sidebar Navigation
- *
- * Tests sidebar visibility, navigation link activation,
- * and page transitions.
- */
+/** The sidebar. */
 
-import { test, expect } from '@playwright/test';
-import { loginViaUI, waitForDashboard } from './helpers';
+import { test, expect, title } from './helpers';
 
-test.describe('Sidebar', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginViaUI(page);
-    await waitForDashboard(page);
-  });
+test('each link opens its page and is marked while it is open', async ({ dashboard }) => {
+  await dashboard.goto('/mission-control');
+  const nav = dashboard.getByRole('navigation');
+  for (const [link, heading] of [
+    ['Security', 'Security'],
+    ['Personality', 'Personalities'],
+    ['Catalog', 'Catalog'],
+    ['Connections', 'Connections'],
+    ['Administration', 'Administration'],
+    ['Mission Control', 'Mission Control'],
+  ]) {
+    await nav.getByRole('link', { name: link, exact: true }).click();
+    await expect(title(dashboard)).toHaveText(heading);
+    await expect(nav.locator('[aria-current="page"]')).toHaveText(link);
+  }
+});
 
-  test('sidebar shows navigation links', async ({ page }) => {
-    const nav = page.locator('[data-testid="sidebar"], nav, [role="navigation"]').first();
-    await expect(nav).toBeVisible();
+test('stays folded, and its links keep their names', async ({ dashboard }) => {
+  await dashboard.goto('/security');
+  await dashboard.getByRole('button', { name: 'Collapse sidebar' }).click();
+  await dashboard.reload();
+  await expect(dashboard.getByRole('button', { name: 'Expand sidebar' })).toBeVisible();
+  await dashboard.getByRole('link', { name: 'Catalog' }).click();
+  await expect(title(dashboard)).toHaveText('Catalog');
+});
 
-    // Should have multiple nav links
-    const links = nav.locator('a[href]');
-    const count = await links.count();
-    expect(count).toBeGreaterThanOrEqual(3);
-  });
-
-  test('clicking a nav link changes the route', async ({ page }) => {
-    const nav = page.locator('[data-testid="sidebar"], nav, [role="navigation"]').first();
-    // Find a link to /security
-    const securityLink = nav.locator('a[href="/security"]').first();
-    if (await securityLink.isVisible()) {
-      await securityLink.click();
-      await expect(page).toHaveURL(/\/security/);
-    }
-  });
-
-  test('active nav link is visually distinguished', async ({ page }) => {
-    await page.goto('/metrics');
-    const nav = page.locator('[data-testid="sidebar"], nav, [role="navigation"]').first();
-    const metricsLink = nav.locator('a[href="/metrics"]').first();
-
-    if (await metricsLink.isVisible()) {
-      // Active link should have a distinct class or aria attribute
-      const classes = await metricsLink.getAttribute('class');
-      const ariaCurrent = await metricsLink.getAttribute('aria-current');
-      // At least one distinguishing attribute should be present
-      expect(
-        classes?.includes('active') || ariaCurrent === 'page' || classes?.includes('bg-')
-      ).toBeTruthy();
-    }
-  });
-
-  test('navigating between pages preserves sidebar state', async ({ page }) => {
-    const nav = page.locator('[data-testid="sidebar"], nav, [role="navigation"]').first();
-    await expect(nav).toBeVisible();
-
-    await page.goto('/security');
-    await expect(nav).toBeVisible();
-
-    await page.goto('/personality');
-    await expect(nav).toBeVisible();
-  });
+test('leaves out what the security policy does not allow', async ({ dashboard, api }) => {
+  const { allowSimulation } = await api<{ allowSimulation: boolean }>('GET', '/security/policy');
+  const link = dashboard.getByRole('link', { name: 'Simulation' });
+  try {
+    await api('PATCH', '/security/policy', { allowSimulation: false });
+    await dashboard.goto('/security');
+    await expect(dashboard.getByRole('link', { name: 'Security', exact: true })).toBeVisible();
+    await expect(link).toHaveCount(0);
+    await api('PATCH', '/security/policy', { allowSimulation: true });
+    await dashboard.reload();
+    await expect(link).toBeVisible();
+  } finally {
+    await api('PATCH', '/security/policy', { allowSimulation });
+  }
 });

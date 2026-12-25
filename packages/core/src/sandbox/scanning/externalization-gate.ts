@@ -114,6 +114,7 @@ export class ExternalizationGate {
         sandboxResult: {
           ...sandboxResult,
           success: false,
+          result: undefined,
           error: new Error('Artifact blocked: exceeds size limit'),
         },
         scanReport: { scanResult, redacted: false, gateDecision: 'block' },
@@ -185,6 +186,7 @@ export class ExternalizationGate {
           sandboxResult: {
             ...sandboxResult,
             success: false,
+            result: undefined,
             error: new Error(
               `Artifact quarantined (${quarantineId ?? 'no-store'}): ${scanResult.findings.length} findings`
             ),
@@ -225,6 +227,7 @@ export class ExternalizationGate {
           sandboxResult: {
             ...sandboxResult,
             success: false,
+            result: undefined,
             error: new Error(
               `Artifact blocked: critical threat detected (${scanResult.findings.length} findings)`
             ),
@@ -261,10 +264,13 @@ export class ExternalizationGate {
     result: SandboxResult<T>,
     secretsScanner: SecretsScanner
   ): SandboxResult<T> {
-    if (typeof result.result === 'string') {
-      return { ...result, result: secretsScanner.redact(result.result) as T };
-    }
-    return result;
+    const redact = (value: unknown): unknown => {
+      if (typeof value === 'string') return secretsScanner.redact(value);
+      if (Array.isArray(value)) return value.map(redact);
+      if (value === null || typeof value !== 'object' || Buffer.isBuffer(value)) return value;
+      return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, redact(inner)]));
+    };
+    return { ...result, result: redact(result.result) as T };
   }
 
   private async recordAndAudit(scanResult: ScanResult, artifact: SandboxArtifact): Promise<void> {

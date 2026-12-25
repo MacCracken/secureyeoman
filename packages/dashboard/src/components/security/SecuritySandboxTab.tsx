@@ -26,6 +26,7 @@ import {
   fetchThreatIntelligence,
   fetchSandboxPolicy,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 // ── Stat Card ────────────────────────────────────────────────────────────────
 
@@ -144,6 +145,8 @@ export function SandboxTab() {
   });
 
   const stats = statsQuery.data?.stats;
+  // A verdict without scans is missing from the statistics
+  const count = (verdict: string) => (stats ? (stats.byVerdict?.[verdict] ?? 0) : '—');
   const scans = scansQuery.data;
   const quarantineItems = quarantineQuery.data?.items ?? [];
   const threats = threatsQuery.data;
@@ -151,28 +154,26 @@ export function SandboxTab() {
 
   return (
     <div className="space-y-6">
+      {!statsQuery.data && (
+        <ErrorNote prefix="The scan statistics could not be loaded" error={statsQuery.error} />
+      )}
+
       {/* Stats Cards */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <StatCard label="Total Scans" value={stats?.total ?? 0} icon={Shield} />
+        <StatCard label="Total Scans" value={stats?.total ?? '—'} icon={Shield} />
         <StatCard
           label="Quarantined"
-          value={stats?.byVerdict?.quarantine ?? 0}
+          value={count('quarantine')}
           icon={AlertTriangle}
           color="text-orange-500"
         />
-        <StatCard
-          label="Blocked"
-          value={stats?.byVerdict?.block ?? 0}
-          icon={XCircle}
-          color="text-red-500"
-        />
-        <StatCard
-          label="Passed"
-          value={stats?.byVerdict?.pass ?? 0}
-          icon={CheckCircle}
-          color="text-green-500"
-        />
+        <StatCard label="Blocked" value={count('block')} icon={XCircle} color="text-red-500" />
+        <StatCard label="Passed" value={count('pass')} icon={CheckCircle} color="text-green-500" />
       </div>
+
+      {!policy && (
+        <ErrorNote prefix="The scan policy could not be loaded" error={policyQuery.error} />
+      )}
 
       {/* Policy Banner */}
       {policy && (
@@ -195,15 +196,36 @@ export function SandboxTab() {
       {/* Quarantine Table */}
       <div className="bg-card rounded-lg border border-border">
         <div className="px-4 py-3 border-b border-border flex items-center justify-between">
-          <h3 className="font-medium text-sm">Quarantined Artifacts ({quarantineItems.length})</h3>
+          <h3 className="font-medium text-sm">
+            Quarantined Artifacts{quarantineQuery.data && ` (${quarantineItems.length})`}
+          </h3>
           <button
             onClick={() => void quarantineQuery.refetch()}
+            aria-label="Refresh"
             className="text-xs text-muted-foreground hover:text-foreground"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
         </div>
-        {quarantineItems.length === 0 ? (
+        <ErrorNote
+          className="px-4 py-2"
+          prefix="The artifact was not released"
+          error={approveMut.error}
+        />
+        <ErrorNote
+          className="px-4 py-2"
+          prefix="The artifact was not deleted"
+          error={deleteMut.error}
+        />
+        {!quarantineQuery.data ? (
+          <div className="px-4 py-6 text-center">
+            {quarantineQuery.error ? (
+              <ErrorNote error={quarantineQuery.error} />
+            ) : (
+              <Loader2 className="w-5 h-5 animate-spin mx-auto text-muted-foreground" />
+            )}
+          </div>
+        ) : quarantineItems.length === 0 ? (
           <div className="px-4 py-6 text-sm text-muted-foreground text-center">
             No quarantined artifacts.
           </div>
@@ -244,6 +266,10 @@ export function SandboxTab() {
           </div>
         )}
       </div>
+
+      {!threats && (
+        <ErrorNote prefix="The threat patterns could not be loaded" error={threatsQuery.error} />
+      )}
 
       {/* Threat Intelligence Panel */}
       {threats && (
@@ -304,7 +330,9 @@ export function SandboxTab() {
           <div className="px-4 py-6 text-center">
             <Loader2 className="w-5 h-5 animate-spin mx-auto text-muted-foreground" />
           </div>
-        ) : (scans?.rows?.length ?? 0) === 0 ? (
+        ) : !scans ? (
+          <ErrorNote className="px-4 py-6 text-center" error={scansQuery.error} />
+        ) : (scans.rows?.length ?? 0) === 0 ? (
           <div className="px-4 py-6 text-sm text-muted-foreground text-center">
             No scan records found.
           </div>
@@ -321,7 +349,7 @@ export function SandboxTab() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {(scans?.rows ?? []).map((row: any) => (
+              {scans.rows.map((row: any) => (
                 <tr key={row.id} className="hover:bg-muted/50">
                   <td className="px-4 py-2 font-mono text-xs">{row.id?.slice(0, 8)}</td>
                   <td className="px-4 py-2">{row.source_context ?? row.sourceContext}</td>

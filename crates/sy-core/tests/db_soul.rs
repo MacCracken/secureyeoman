@@ -1,5 +1,6 @@
-//! Database-backed soul tests: agent name, soul config and the skills API,
-//! against the shipped schema. Skipped unless `SY_TEST_DATABASE_URL` is set
+//! Database-backed soul tests: agent name, soul config, the skills API,
+//! personalities, reasoning strategies and the spirit lists, against the
+//! shipped schema. Skipped unless `SY_TEST_DATABASE_URL` is set
 //! (see `common::db_state`).
 
 #[allow(dead_code)]
@@ -7,6 +8,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{authed_request as req, json, send};
+use serde_json::Value;
 use sy_core::server::build_router;
 
 fn unique(prefix: &str) -> String {
@@ -410,4 +412,287 @@ async fn personality_state_follows_the_ts_gateway() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// Send as admin and parse the answer (`null` when it has no body).
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let admin = common::test_token("admin");
+    let body = body.map(|b| b.to_string());
+    let (status, bytes) = send(app.clone(), req(method, path, &admin, body.as_deref())).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        json(&bytes)
+    };
+    (status, value)
+}
+
+#[tokio::test]
+async fn a_personality_keeps_every_field_it_is_given() {
+    let Some(state) = common::db_state().await else {
+        return;
+    };
+    let app = build_router(state);
+    let all = "/api/v1/soul/personalities";
+    let full = serde_json::json!({
+        "name": unique("Full"),
+        "description": "d",
+        "systemPrompt": "You are thorough.",
+        "traits": {"humor": "dry"},
+        "sex": "non-binary",
+        "voice": "alloy",
+        "voiceProfileId": "vp-1",
+        "preferredLanguage": "fr",
+        "defaultModel": {"provider": "anthropic", "model": "m"},
+        "modelFallbacks": [{"provider": "openai", "model": "n"}],
+        "includeArchetypes": false,
+        "injectDateTime": true,
+        "empathyResonance": true,
+        "avatarUrl": "/a.png",
+        "body": {"enabled": true, "capabilities": ["vision"], "custom": {"deep": 1}},
+        "brainConfig": {"exclusiveKnowledge": true},
+    });
+    let (status, created) = call(&app, "POST", all, Some(full.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["personality"]["id"].as_str().unwrap().to_string();
+    let one = format!("{all}/{id}");
+    let (_, stored) = call(&app, "GET", &one, None).await;
+    for (field, want) in full.as_object().unwrap() {
+        assert_eq!(&created["personality"][field], want, "created {field}");
+        assert_eq!(&stored[field], want, "stored {field}");
+    }
+
+    // An update changes what it names, whatever the field, and nothing else.
+    let change = serde_json::json!({
+        "traits": {"warmth": "very"},
+        "voiceProfileId": "vp-2",
+        "modelFallbacks": [],
+        "injectDateTime": false,
+        "body": {"enabled": false},
+        "brainConfig": {},
+        "voice": "",
+    });
+    let (status, updated) = call(&app, "PUT", &one, Some(change.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    for (field, before) in full.as_object().unwrap() {
+        let want = change.get(field).unwrap_or(before);
+        assert_eq!(&updated["personality"][field], want, "{field}");
+    }
+
+    // `null` clears what can be empty.
+    let clear =
+        serde_json::json!({"defaultModel": null, "voiceProfileId": null, "avatarUrl": null});
+    let (_, updated) = call(&app, "PUT", &one, Some(clear)).await;
+    for field in ["defaultModel", "voiceProfileId", "avatarUrl"] {
+        assert_eq!(updated["personality"][field], Value::Null, "{field}");
+    }
+    assert_eq!(updated["personality"]["preferredLanguage"], "fr");
+
+    // What the schema does not allow is refused and changes nothing.
+    for bad in [
+        serde_json::json!({"name": " "}),
+        serde_json::json!({"sex": "robot"}),
+        serde_json::json!({"defaultModel": {"provider": "x"}}),
+        serde_json::json!({"systemPrompt": "x".repeat(8001)}),
+        serde_json::json!({"traits": {"a": 1}}),
+    ] {
+        let (status, _) = call(&app, "PUT", &one, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (status, _) = call(&app, "POST", all, Some(serde_json::json!({"voice": "x"}))).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a name is needed to create"
+    );
+    let (_, stored) = call(&app, "GET", &one, None).await;
+    assert_eq!(stored["name"], full["name"]);
+    assert_eq!(stored["sex"], "non-binary");
+    let (status, _) = call(&app, "PUT", &format!("{all}/nope"), Some(change)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // One with only a name gets the defaults, and no rights.
+    let only = serde_json::json!({"name": unique("Bare")});
+    let (_, bare) = call(&app, "POST", all, Some(only)).await;
+    assert_eq!(bare["personality"]["includeArchetypes"], true);
+    assert_eq!(bare["personality"]["body"]["enabled"], false);
+    let bare = format!("{all}/{}", bare["personality"]["id"].as_str().unwrap());
+    for path in [one, bare] {
+        let (status, _) = call(&app, "DELETE", &path, None).await;
+        assert!(status.is_success(), "{path}: {status}");
+    }
+}
+
+#[tokio::test]
+async fn strategies_are_stored_and_the_built_in_ones_fixed() {
+    let Some(state) = common::db_state().await else {
+        return;
+    };
+    let app = build_router(state);
+    let all = "/api/v1/soul/strategies";
+
+    // The eight the migration seeds, before any custom one.
+    let (status, list) = call(&app, "GET", all, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let items = list["items"].as_array().unwrap();
+    assert!(items.len() >= 8 && list["total"].as_u64().unwrap() >= 8);
+    assert!(items[..8].iter().all(|s| s["isBuiltin"] == true));
+    let by_slug = format!("{all}/slug/chain-of-thought");
+    let (status, builtin) = call(&app, "GET", &by_slug, None).await;
+    assert_eq!(status, StatusCode::OK, "{builtin}");
+    assert_eq!(builtin["category"], "chain_of_thought");
+    assert!(!builtin["promptPrefix"].as_str().unwrap().is_empty());
+
+    let slug = unique("mine");
+    let mine = serde_json::json!({
+        "name": "Mine", "slug": slug, "promptPrefix": "Think twice.", "category": "reflexion",
+    });
+    let (status, created) = call(&app, "POST", all, Some(mine.clone())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["isBuiltin"], false);
+    assert_eq!(created["description"], "");
+    let one = format!("{all}/{}", created["id"].as_str().unwrap());
+    let (status, _) = call(&app, "POST", all, Some(mine)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, list) = call(
+        &app,
+        "GET",
+        &format!("{all}?category=reflexion&limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert!(list["total"].as_u64().unwrap() >= 2, "{list}");
+
+    let change = serde_json::json!({"name": "Renamed"});
+    let (status, updated) = call(&app, "PUT", &one, Some(change.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["name"], "Renamed");
+    assert_eq!(updated["promptPrefix"], "Think twice.");
+
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"name": "a", "slug": "Not A Slug", "promptPrefix": "", "category": "standard"}),
+        serde_json::json!({"name": "a", "slug": "a", "promptPrefix": "", "category": "vibes"}),
+    ] {
+        let (status, _) = call(&app, "POST", all, Some(bad.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let builtin = format!("{all}/{}", builtin["id"].as_str().unwrap());
+    let (status, _) = call(&app, "PUT", &builtin, Some(change.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&app, "DELETE", &builtin, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = call(&app, "DELETE", &one, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    for (method, body) in [("GET", None), ("PUT", Some(change)), ("DELETE", None)] {
+        let (status, _) = call(&app, method, &one, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn the_spirit_lists_can_be_edited() {
+    let Some(state) = common::db_state().await else {
+        return;
+    };
+    let app = build_router(state);
+    for (list, item, title, level) in [
+        ("passions", "passion", "name", "intensity"),
+        ("inspirations", "inspiration", "source", "impact"),
+        ("pains", "pain", "trigger", "severity"),
+    ] {
+        let all = format!("/api/v1/spirit/{list}");
+        let body = serde_json::json!({title: "Music", "description": "d", level: 0.25});
+        let (status, created) = call(&app, "POST", &all, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{list}: {created}");
+        let entry = &created[item];
+        assert_eq!(entry[title], "Music", "{created}");
+        assert_eq!(entry[level], 0.25);
+        assert_eq!(entry["isActive"], true);
+        let id = entry["id"].as_str().unwrap().to_string();
+        let one = format!("{all}/{id}");
+
+        let change = serde_json::json!({level: 0.5, "isActive": false});
+        let (status, updated) = call(&app, "PUT", &one, Some(change.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{list}: {updated}");
+        assert_eq!(updated[item][level], 0.5);
+        assert_eq!(updated[item]["isActive"], false);
+        assert_eq!(updated[item][title], "Music", "untouched");
+        let (_, listed) = call(&app, "GET", &all, None).await;
+        let found = listed[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("{list}: {listed}"));
+        assert_eq!(found[title], "Music");
+        assert_eq!(found[level], 0.5);
+
+        for bad in [
+            serde_json::json!({"description": "no title"}),
+            serde_json::json!({title: "x", level: 1.5}),
+        ] {
+            let (status, _) = call(&app, "POST", &all, Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{list} {bad}");
+        }
+        let (status, _) = call(&app, "DELETE", &one, None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        for (method, body) in [("PUT", Some(change)), ("DELETE", None)] {
+            let (status, _) = call(&app, method, &one, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {list}");
+        }
+    }
+
+    // Each list is bounded.
+    let all = "/api/v1/spirit/passions";
+    let (_, before) = call(&app, "GET", all, None).await;
+    let held = before["passions"].as_array().unwrap().len();
+    let mut added = Vec::new();
+    for n in held..20 {
+        let body = serde_json::json!({"name": format!("p{n}")});
+        let (status, created) = call(&app, "POST", all, Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{n}: {created}");
+        added.push(created["passion"]["id"].as_str().unwrap().to_string());
+    }
+    let (status, full) = call(&app, "POST", all, Some(serde_json::json!({"name": "p20"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(full["error"], "Maximum passion limit reached (20)");
+    for id in added {
+        call(&app, "DELETE", &format!("{all}/{id}"), None).await;
+    }
+}
+
+/// No database needed: nothing can read a bundle yet, and saying "queued"
+/// made the dashboard report an import that never happened.
+#[tokio::test]
+async fn importing_a_personality_bundle_says_it_cannot() {
+    let (status, body) = call(
+        &common::test_app(),
+        "POST",
+        "/api/v1/federation/personalities/import",
+        Some(serde_json::json!({"data": "AAAA", "passphrase": "p"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("not supported"));
+}
+
+#[tokio::test]
+async fn saving_a_personality_without_a_database_says_why_it_cannot() {
+    for (method, path) in [
+        ("POST", "/api/v1/soul/personalities"),
+        ("PUT", "/api/v1/soul/personalities/some-id"),
+    ] {
+        let body = serde_json::json!({"name": "N"});
+        let (status, answer) = call(&common::test_app(), method, path, Some(body)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert_eq!(answer["error"], "Database not available", "{method}");
+    }
 }

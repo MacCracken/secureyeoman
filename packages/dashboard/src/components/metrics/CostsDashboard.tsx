@@ -2,7 +2,7 @@
  * Cost analytics tabs: CostsTab (parent), CostSummaryTab, CostHistoryTab.
  */
 
-import { useState } from 'react';
+import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { DollarSign, TrendingUp, BarChart3, Zap, Loader2, RotateCcw, X } from 'lucide-react';
 import {
@@ -14,6 +14,7 @@ import {
 } from '../../api/client';
 import type { CostBreakdownResponse, CostHistoryParams } from '../../api/client';
 import type { MetricsSnapshot, Personality } from '../../types';
+import { figure } from '../../utils/figure';
 import { CostSummaryCard, RecommendationCard } from './shared';
 
 // ── CostsTab ──────────────────────────────────────────────────────────
@@ -50,18 +51,37 @@ export function CostsTab() {
   );
 }
 
+const usd = (v: number) => `$${v.toFixed(4)}`;
+const whole = (v: number) => v.toLocaleString();
+
+function FailureNote({ children }: { children: React.ReactNode }) {
+  return (
+    <p role="alert" className="py-4 text-center text-sm text-destructive">
+      {children}
+    </p>
+  );
+}
+
 // ── CostSummaryTab ────────────────────────────────────────────────────
 
 function CostSummaryTab() {
   const queryClient = useQueryClient();
 
-  const { data: metrics, isLoading: metricsLoading } = useQuery<MetricsSnapshot>({
+  const {
+    data: metrics,
+    isLoading: metricsLoading,
+    error: metricsError,
+  } = useQuery<MetricsSnapshot>({
     queryKey: ['metrics'],
     queryFn: fetchMetrics,
     refetchInterval: 30_000,
   });
 
-  const { data: breakdown, isLoading: breakdownLoading } = useQuery<CostBreakdownResponse>({
+  const {
+    data: breakdown,
+    isLoading: breakdownLoading,
+    error: breakdownError,
+  } = useQuery<CostBreakdownResponse>({
     queryKey: ['costs-breakdown'],
     queryFn: fetchCostBreakdown,
     refetchInterval: 60_000,
@@ -74,37 +94,41 @@ function CostSummaryTab() {
     },
   });
 
-  const isLoading = metricsLoading || breakdownLoading;
   const resources = metrics?.resources;
   const providers = breakdown?.byProvider ?? {};
   const recommendations = breakdown?.recommendations ?? [];
 
   return (
     <>
+      {metricsError && (
+        <FailureNote>The metrics could not be loaded: {metricsError.message}</FailureNote>
+      )}
+      {resetMutation.error && <FailureNote>Not reset: {resetMutation.error.message}</FailureNote>}
+
       {/* Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <CostSummaryCard
           icon={<DollarSign className="w-5 h-5 text-success" />}
           label="Cost Today"
-          value={`$${(resources?.costUsdToday ?? 0).toFixed(4)}`}
+          value={figure(resources?.costUsdToday, usd)}
           loading={metricsLoading}
         />
         <CostSummaryCard
           icon={<TrendingUp className="w-5 h-5 text-primary" />}
           label="Cost This Month"
-          value={`$${(resources?.costUsdMonth ?? 0).toFixed(4)}`}
+          value={figure(resources?.costUsdMonth, usd)}
           loading={metricsLoading}
         />
         <CostSummaryCard
           icon={<BarChart3 className="w-5 h-5 text-primary" />}
           label="Total API Calls"
-          value={(resources?.apiCallsTotal ?? 0).toLocaleString()}
+          value={figure(resources?.apiCallsTotal, whole)}
           loading={metricsLoading}
         />
         <CostSummaryCard
           icon={<Zap className="w-5 h-5 text-warning" />}
           label="Avg Latency"
-          value={`${(resources?.apiLatencyAvgMs ?? 0).toFixed(0)} ms`}
+          value={figure(resources?.apiLatencyAvgMs, (v) => `${v.toFixed(0)} ms`)}
           loading={metricsLoading}
           onReset={() => {
             resetMutation.mutate('latency');
@@ -121,12 +145,12 @@ function CostSummaryTab() {
             {metricsLoading ? (
               <Loader2 className="w-4 h-4 animate-spin inline" />
             ) : (
-              (resources?.tokensUsedToday ?? 0).toLocaleString()
+              figure(resources?.tokensUsedToday, whole)
             )}
           </p>
           <p className="text-xs text-muted-foreground mt-1">
-            {(resources?.inputTokensToday ?? 0).toLocaleString()} in /{' '}
-            {(resources?.outputTokensToday ?? 0).toLocaleString()} out
+            {figure(resources?.inputTokensToday, whole)} in /{' '}
+            {figure(resources?.outputTokensToday, whole)} out
           </p>
         </div>
         <div className="p-4 rounded-lg bg-muted/30">
@@ -135,7 +159,7 @@ function CostSummaryTab() {
             {metricsLoading ? (
               <Loader2 className="w-4 h-4 animate-spin inline" />
             ) : (
-              (resources?.tokensCachedToday ?? 0).toLocaleString()
+              figure(resources?.tokensCachedToday, whole)
             )}
           </p>
         </div>
@@ -162,7 +186,7 @@ function CostSummaryTab() {
             {metricsLoading ? (
               <Loader2 className="w-4 h-4 animate-spin inline" />
             ) : (
-              (resources?.apiErrorsTotal ?? 0).toLocaleString()
+              figure(resources?.apiErrorsTotal, whole)
             )}
           </p>
         </div>
@@ -175,10 +199,12 @@ function CostSummaryTab() {
           <p className="card-description">Cost and usage by AI provider</p>
         </div>
         <div className="card-content">
-          {isLoading ? (
+          {breakdownLoading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
             </div>
+          ) : breakdownError ? (
+            <FailureNote>The costs could not be loaded: {breakdownError.message}</FailureNote>
           ) : Object.keys(providers).length === 0 ? (
             <div className="text-center py-12 text-sm text-muted-foreground">
               No provider data available yet.
@@ -271,9 +297,11 @@ function CostSummaryTab() {
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
             </div>
+          ) : breakdownError ? (
+            <FailureNote>The recommendations could not be loaded.</FailureNote>
           ) : recommendations.length === 0 ? (
             <div className="text-center py-12 text-sm text-muted-foreground">
-              No recommendations at this time. Your usage looks efficient.
+              No recommendations at this time.
             </div>
           ) : (
             <div className="space-y-4">
@@ -309,7 +337,7 @@ function CostHistoryTab() {
   });
   const personalities = personalitiesData?.personalities ?? [];
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['costs-history', appliedFilters],
     queryFn: () => {
       const params: CostHistoryParams = {};
@@ -318,7 +346,8 @@ function CostHistoryTab() {
       }
       if (appliedFilters.to) {
         const d = new Date(appliedFilters.to);
-        d.setHours(23, 59, 59, 999);
+        // The server groups by UTC days, and a date without a time is UTC too.
+        d.setUTCHours(23, 59, 59, 999);
         params.to = String(d.getTime());
       }
       if (appliedFilters.provider) params.provider = appliedFilters.provider;
@@ -370,6 +399,7 @@ function CostHistoryTab() {
               onChange={(e) => {
                 setFilters((f) => ({ ...f, from: e.target.value }));
               }}
+              aria-label="From"
               className="w-full h-9 px-3 rounded-md border border-input bg-background text-sm"
             />
           </div>
@@ -381,6 +411,7 @@ function CostHistoryTab() {
               onChange={(e) => {
                 setFilters((f) => ({ ...f, to: e.target.value }));
               }}
+              aria-label="To"
               className="w-full h-9 px-3 rounded-md border border-input bg-background text-sm"
             />
           </div>
@@ -469,6 +500,8 @@ function CostHistoryTab() {
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
             </div>
+          ) : error ? (
+            <FailureNote>The usage could not be loaded: {error.message}</FailureNote>
           ) : records.length === 0 ? (
             <div className="text-center py-12 text-sm text-muted-foreground">
               No usage records found for the selected filters.

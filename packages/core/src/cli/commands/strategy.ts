@@ -14,7 +14,9 @@ import {
   extractBoolFlag,
   extractCommonFlags,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
   formatTable,
 } from '../utils.js';
 
@@ -28,13 +30,14 @@ Subcommands:
   delete <id>           Delete a custom strategy (by ID)
 
 Options:
-  --url <url>           Server URL (default: http://127.0.0.1:3000)
-  --token <token>       Auth token
+  --url <url>           Server URL (default: http://127.0.0.1:18789)
+  --token <token>       Auth token (default: SECUREYEOMAN_TOKEN)
   --json                Output raw JSON
-  --category <cat>      Filter by category (list subcommand)
+  --category <cat>      Filter by category (list) or category of the new strategy (create)
   --name <name>         Strategy name (create subcommand)
   --slug <slug>         Strategy slug (create subcommand)
   --prompt-prefix <txt> Prompt prefix text (create subcommand)
+  --description <txt>   Description, optional (create subcommand)
   -h, --help            Show this help
 `;
 
@@ -66,18 +69,22 @@ export const strategyCommand: Command = {
 
         case 'list': {
           const catResult = extractFlag(argv.slice(1), 'category');
-          const qs = catResult.value ? `?category=${encodeURIComponent(catResult.value)}` : '';
+          const category = catResult.value
+            ? `&category=${encodeURIComponent(catResult.value)}`
+            : '';
 
-          const res = await apiCall(baseUrl, `/api/v1/soul/strategies${qs}`, { token });
+          const res = await apiCall(baseUrl, `/api/v1/soul/strategies?limit=100${category}`, {
+            token,
+          });
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
             return 0;
           }
-          const { items } = res.data as {
+          const { items, total } = res.data as {
             items: {
               id: string;
               name: string;
@@ -91,15 +98,17 @@ export const strategyCommand: Command = {
             ctx.stdout.write('No strategies found.\n');
             return 0;
           }
+          ctx.stdout.write(`Strategies: ${formatCount(items.length, total)}\n`);
           ctx.stdout.write(
             formatTable(
               items.map((s) => ({
+                ID: s.id,
                 SLUG: s.slug,
                 NAME: s.name,
                 CATEGORY: s.category,
                 BUILTIN: s.isBuiltin ? 'yes' : 'no',
               })),
-              ['SLUG', 'NAME', 'CATEGORY', 'BUILTIN']
+              ['ID', 'SLUG', 'NAME', 'CATEGORY', 'BUILTIN']
             ) + '\n'
           );
           return 0;
@@ -119,7 +128,7 @@ export const strategyCommand: Command = {
             { token }
           );
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
@@ -186,7 +195,7 @@ export const strategyCommand: Command = {
             },
           });
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
@@ -211,10 +220,12 @@ export const strategyCommand: Command = {
             token,
           });
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
-          ctx.stdout.write('Strategy deleted.\n');
+          ctx.stdout.write(
+            jsonOutput ? JSON.stringify({ deleted: true, id }) + '\n' : 'Strategy deleted.\n'
+          );
           return 0;
         }
 

@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, registerApiProxyTool, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, registerApiProxyTool, jsonResponse, pathSegment } from './tool-utils.js';
 import { encryptSshKey } from '../utils/ssh-crypto.js';
 
 // ── SSH key generation (pure Node 20 crypto, no external binary) ──────────────
@@ -104,6 +104,27 @@ export function registerGithubApiTools(
   middleware: ToolMiddleware,
   tokenSecret?: string
 ): void {
+  /** Keep an encrypted copy of a private key in core. The key works without it. */
+  async function storeKey(
+    secretName: string,
+    privateKey: string
+  ): Promise<{ stored: boolean; note: string }> {
+    let reason = 'no token secret is configured';
+    if (tokenSecret) {
+      try {
+        const value = encryptSshKey(privateKey, tokenSecret);
+        await client.put(`/api/v1/secrets/${pathSegment(secretName)}`, { value });
+        return {
+          stored: true,
+          note: `An encrypted copy is in SecretsManager as ${secretName}.`,
+        };
+      } catch (err) {
+        reason = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return { stored: false, note: `It was NOT copied to SecretsManager (${reason}).` };
+  }
+
   // ── github_profile ───────────────────────────────────────────
   registerApiProxyTool(server, client, middleware, {
     name: 'github_profile',
@@ -156,7 +177,8 @@ export function registerGithubApiTools(
       owner: z.string().describe('Repository owner (username or organization)'),
       repo: z.string().describe('Repository name'),
     },
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}`,
   });
 
   // ── github_list_prs ──────────────────────────────────────────
@@ -180,7 +202,8 @@ export function registerGithubApiTools(
         .describe('Results per page (1–100, default 30)'),
       page: z.number().int().min(1).optional().describe('Page number'),
     },
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/pulls`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/pulls`,
     buildQuery: (args) => {
       const q: Record<string, string> = {};
       if (args.state) q.state = args.state as string;
@@ -200,7 +223,8 @@ export function registerGithubApiTools(
       repo: z.string().describe('Repository name'),
       number: z.number().int().min(1).describe('Pull request number'),
     },
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/pulls/${args.number}`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/pulls/${pathSegment(args.number)}`,
   });
 
   // ── github_list_issues ───────────────────────────────────────
@@ -225,7 +249,8 @@ export function registerGithubApiTools(
         .describe('Results per page (1–100, default 30)'),
       page: z.number().int().min(1).optional().describe('Page number'),
     },
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/issues`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/issues`,
     buildQuery: (args) => {
       const q: Record<string, string> = {};
       if (args.state) q.state = args.state as string;
@@ -246,7 +271,8 @@ export function registerGithubApiTools(
       repo: z.string().describe('Repository name'),
       number: z.number().int().min(1).describe('Issue number'),
     },
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/issues/${args.number}`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/issues/${pathSegment(args.number)}`,
   });
 
   // ── github_create_issue ──────────────────────────────────────
@@ -263,7 +289,8 @@ export function registerGithubApiTools(
       assignees: z.array(z.string()).optional().describe('GitHub usernames to assign'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/issues`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/issues`,
     buildBody: (args) => ({
       title: args.title,
       body: args.body,
@@ -287,7 +314,8 @@ export function registerGithubApiTools(
       draft: z.boolean().optional().describe('Create as a draft PR on GitHub'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/pulls`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/pulls`,
     buildBody: (args) => ({
       title: args.title,
       head: args.head,
@@ -310,7 +338,7 @@ export function registerGithubApiTools(
     },
     method: 'post',
     buildPath: (args) =>
-      `/api/v1/github/repos/${args.owner}/${args.repo}/issues/${args.number}/comments`,
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/issues/${pathSegment(args.number)}/comments`,
     buildBody: (args) => ({ body: args.body }),
   });
 
@@ -354,7 +382,7 @@ export function registerGithubApiTools(
       },
     },
     wrapToolHandler('github_delete_ssh_key', middleware, async (args) => {
-      const result = await client.delete(`/api/v1/github/ssh-keys/${args.key_id}`);
+      const result = await client.delete(`/api/v1/github/ssh-keys/${pathSegment(args.key_id)}`);
       return jsonResponse(result ?? { deleted: true, key_id: args.key_id });
     })
   );
@@ -442,27 +470,17 @@ export function registerGithubApiTools(
         )
       );
 
-      // Encrypt and store private key in SecretsManager via core (fire-and-forget; warn on error)
-      if (tokenSecret) {
-        try {
-          const encrypted = encryptSshKey(privateKey, tokenSecret);
-          await client.put(`/api/v1/secrets/${secretName}`, { value: encrypted });
-        } catch (err) {
-          process.stderr.write(
-            `[github_setup_ssh] Failed to persist encrypted key to SecretsManager: ${err instanceof Error ? err.message : String(err)}\n`
-          );
-        }
-      }
+      const backup = await storeKey(secretName, privateKey);
 
       return jsonResponse({
         success: true,
         githubKeyId,
         keyPath,
-        secretName,
+        ...(backup.stored ? { secretName } : {}),
         publicKey,
         message:
           `SSH key registered with GitHub (id: ${githubKeyId}). ` +
-          `Private key written to ${keyPath} and encrypted in SecretsManager as ${secretName}. ` +
+          `Private key written to ${keyPath}. ${backup.note} ` +
           `~/.ssh/config updated for github.com. ` +
           `Git can now push/pull via SSH. ` +
           `Run: git remote set-url origin git@github.com:<owner>/<repo>.git`,
@@ -528,7 +546,7 @@ export function registerGithubApiTools(
         'no old key ID available — old key left in GitHub (remove manually via github_list_ssh_keys + github_delete_ssh_key)';
       if (oldKeyId) {
         try {
-          await client.delete(`/api/v1/github/ssh-keys/${oldKeyId}`);
+          await client.delete(`/api/v1/github/ssh-keys/${pathSegment(oldKeyId)}`);
           revokeNote = `old key ${oldKeyId} revoked from GitHub`;
         } catch (e) {
           revokeNote = `revoke of key ${oldKeyId} failed: ${(e as Error).message}`;
@@ -567,25 +585,14 @@ export function registerGithubApiTools(
         )
       );
 
-      // Encrypt and store new key; delete old secret from SecretsManager
-      let secretNote = '';
-      if (tokenSecret) {
+      const backup = await storeKey(newSecretName, privateKey);
+      let secretNote = backup.note;
+      if (tokenSecret && oldSecretName && oldSecretName !== newSecretName) {
         try {
-          const encrypted = encryptSshKey(privateKey, tokenSecret);
-          await client.put(`/api/v1/secrets/${newSecretName}`, { value: encrypted });
-          secretNote += ` New key encrypted in SecretsManager as ${newSecretName}.`;
-        } catch (err) {
-          process.stderr.write(
-            `[github_rotate_ssh_key] Failed to persist encrypted key: ${err instanceof Error ? err.message : String(err)}\n`
-          );
-        }
-        if (oldSecretName && oldSecretName !== newSecretName) {
-          try {
-            await client.delete(`/api/v1/secrets/${oldSecretName}`);
-            secretNote += ` Old secret ${oldSecretName} removed from SecretsManager.`;
-          } catch {
-            /* old secret may not exist — ignore */
-          }
+          await client.delete(`/api/v1/secrets/${pathSegment(oldSecretName)}`);
+          secretNote += ` Old secret ${oldSecretName} removed from SecretsManager.`;
+        } catch {
+          /* old secret may not exist — ignore */
         }
       }
 
@@ -594,9 +601,9 @@ export function registerGithubApiTools(
         newKeyId,
         revokeNote,
         keyPath,
-        secretName: newSecretName,
+        ...(backup.stored ? { secretName: newSecretName } : {}),
         publicKey,
-        message: `SSH key rotated. New key id: ${newKeyId}. ${revokeNote}.${secretNote}`,
+        message: `SSH key rotated. New key id: ${newKeyId}. ${revokeNote}. ${secretNote}`,
       });
     })
   );
@@ -626,53 +633,22 @@ export function registerGithubApiTools(
   );
 
   // ── github_sync_fork ─────────────────────────────────────────
-  server.registerTool(
-    'github_sync_fork',
-    {
-      description:
-        'Sync a fork branch with its upstream repository by merging upstream changes into the specified branch. ' +
-        'Uses the GitHub Merges API (POST /repos/{owner}/{repo}/merges). ' +
-        'Returns 201 with the merge commit when a merge is performed, or indicates the branch is already up-to-date (204). ' +
-        'In "draft" mode returns a preview without syncing. Blocked in "suggest" mode. ' +
-        'Requires "auto" mode for write access.',
-      inputSchema: {
-        owner: z.string().describe('Owner of your fork (usually your GitHub username)'),
-        repo: z.string().describe('Name of your fork repository'),
-        base: z
-          .string()
-          .describe('Branch in your fork to receive upstream changes (e.g. "main" or "master")'),
-        head: z
-          .string()
-          .optional()
-          .describe(
-            'Upstream branch to merge in — use "upstream:main" notation or just the branch name (defaults to the upstream default branch)'
-          ),
-        commit_message: z
-          .string()
-          .optional()
-          .describe('Custom commit message for the merge commit (optional)'),
-      },
+  registerApiProxyTool(server, client, middleware, {
+    name: 'github_sync_fork',
+    description:
+      'Bring a branch of a fork up to date with the branch of the same name in its upstream repository. ' +
+      'GitHub answers whether it merged, fast-forwarded or had nothing to do, and refuses when there are conflicts. ' +
+      'In "draft" mode returns a preview without syncing. Blocked in "suggest" mode.',
+    inputSchema: {
+      owner: z.string().describe('Owner of your fork (usually your GitHub username)'),
+      repo: z.string().describe('Name of your fork repository'),
+      base: z.string().describe('Branch to bring up to date (e.g. "main" or "master")'),
     },
-    wrapToolHandler('github_sync_fork', middleware, async (args) => {
-      const result = await client.post(
-        `/api/v1/github/repos/${args.owner}/${args.repo}/sync-fork`,
-        {
-          base: args.base,
-          head: args.head,
-          commit_message: args.commit_message,
-        }
-      );
-      // 204 No Content means already up-to-date; core returns null/empty in that case
-      if (result === null || result === undefined) {
-        return jsonResponse({
-          status: 'up_to_date',
-          message:
-            'The fork branch is already up-to-date with the upstream — no merge was necessary.',
-        });
-      }
-      return jsonResponse(result);
-    })
-  );
+    method: 'post',
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/sync-fork`,
+    buildBody: (args) => ({ base: args.base }),
+  });
 
   // ── github_fork_repo ─────────────────────────────────────────
   registerApiProxyTool(server, client, middleware, {
@@ -696,7 +672,8 @@ export function registerGithubApiTools(
         .describe('Only copy the default branch (default: false — all branches)'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/github/repos/${args.owner}/${args.repo}/forks`,
+    buildPath: (args) =>
+      `/api/v1/github/repos/${pathSegment(args.owner)}/${pathSegment(args.repo)}/forks`,
     buildBody: (args) => ({
       organization: args.organization,
       name: args.name,

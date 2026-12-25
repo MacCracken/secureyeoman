@@ -4,11 +4,13 @@
  * Requires `git` on PATH. GitHub tools additionally require `gh` CLI
  * authenticated via `gh auth login`.
  *
- * Operations are restricted to repositories under MCP_ALLOWED_PATHS; with no
- * paths configured every git tool is refused. Refs and file arguments can
- * never be read as git options, and repository-controlled hooks and helpers
- * (fsmonitor, hooks, external diff and textconv drivers) are switched off, so
- * a repository's own config cannot run commands through these tools.
+ * Operations are restricted to repositories under MCP_ALLOWED_PATHS, their git
+ * directory and work tree included; with no paths configured every git tool is
+ * refused. Refs and file arguments can
+ * never be read as git options. A repository's own config cannot run commands
+ * through these tools: hooks, fsmonitor, external diff and textconv drivers are
+ * switched off, and a repository that configures filter or signing programs is
+ * refused.
  */
 
 import { execFile } from 'node:child_process';
@@ -18,26 +20,32 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, textResponse } from './tool-utils.js';
+import { wrapToolHandler, textResponse, errorResponse, type ToolResult } from './tool-utils.js';
 import { isAllowedPath } from '../utils/path-guard.js';
 
 const MAX_OUTPUT = 100_000; // truncate output at 100KB
+const MAX_BUFFER = 5 * 1024 * 1024;
+const TIMEOUT_MS = 30_000;
 
-function getAllowedPaths(config: McpServiceConfig): string[] {
-  return config.allowedPaths;
+/** A directory that passed {@link validateCwd}, and the paths its repository must stay in. */
+interface WorkDir {
+  path: string;
+  allowed: string[];
 }
 
-function validateCwd(cwd: string, config: McpServiceConfig): string {
-  const allowed = getAllowedPaths(config);
+function outside(p: string, allowed: string[]): Error {
+  return new Error(`Path "${p}" is outside allowed git paths: ${allowed.join(', ')}`);
+}
+
+function validateCwd(cwd: string, config: McpServiceConfig): WorkDir {
+  const allowed = config.allowedPaths;
   if (allowed.length === 0) {
     throw new Error(
       'Git tools are disabled: set MCP_ALLOWED_PATHS to the repositories they may use'
     );
   }
-  const outside = (p: string) =>
-    new Error(`Path "${p}" is outside allowed git paths: ${allowed.join(', ')}`);
   const lexical = path.resolve(cwd);
-  if (!isAllowedPath(lexical, allowed)) throw outside(lexical);
+  if (!isAllowedPath(lexical, allowed)) throw outside(lexical, allowed);
   // Resolve symlinks too, so a link inside an allowed path cannot lead outside it.
   let real: string;
   try {
@@ -45,8 +53,8 @@ function validateCwd(cwd: string, config: McpServiceConfig): string {
   } catch {
     throw new Error(`Path "${lexical}" does not exist`);
   }
-  if (!isAllowedPath(real, allowed)) throw outside(real);
-  return real;
+  if (!isAllowedPath(real, allowed)) throw outside(real, allowed);
+  return { path: real, allowed };
 }
 
 /**
@@ -63,45 +71,183 @@ function assertNotOption(value: string, what: string): string {
 /**
  * Settings that keep a repository's own config from running commands: the
  * fsmonitor hook runs on most commands, and hooks run on commit and checkout.
+ * A diff inside a submodule would be made without {@link NO_DIFF_DRIVERS}, and a
+ * recursive checkout enters submodules that {@link checkRepository} cannot see yet.
  */
-const SAFE_GIT_CONFIG = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+const SAFE_SETTINGS = [
+  ['core.fsmonitor', 'false'],
+  ['core.hooksPath', '/dev/null'],
+  ['diff.submodule', 'short'],
+  ['submodule.recurse', 'false'],
+] as const;
+
+const SAFE_GIT_CONFIG = SAFE_SETTINGS.flatMap(([key, value]) => ['-c', `${key}=${value}`]);
+
+/** The same settings for the git commands that gh runs, after any the environment has. */
+function safeGitEnv(): Record<string, string> {
+  const first = Number(process.env.GIT_CONFIG_COUNT ?? 0);
+  return Object.fromEntries([
+    ['GIT_CONFIG_COUNT', String(first + SAFE_SETTINGS.length)],
+    ...SAFE_SETTINGS.flatMap(([key, value], i) => [
+      [`GIT_CONFIG_KEY_${first + i}`, key],
+      [`GIT_CONFIG_VALUE_${first + i}`, value],
+    ]),
+  ]) as Record<string, string>;
+}
+
+/** Programs that the commands here would run. No switch turns all of them off. */
+const PROGRAM_KEYS = [
+  'filter\\..*\\.(clean|smudge|process)',
+  'hook\\..*\\.command', // since git 2.54, whatever core.hooksPath says
+  'gc\\.recentobjectshook', // a commit can start gc
+  'gpg\\.(.*\\.)?program',
+  'gpg\\.ssh\\.defaultkeycommand',
+].join('|');
+/** Programs that git runs, or allows, to reach a remote; a partial clone does so on any command. */
+const TRANSPORT_KEYS = [
+  'core\\.(sshcommand|gitproxy|askpass|alternaterefscommand)',
+  'credential\\.(.*\\.)?helper',
+  'remote\\..*\\.(uploadpack|receivepack|vcs)',
+  'protocol\\.(.*\\.)?allow',
+].join('|');
 
 /** Flags for commands that render diffs: no external diff or textconv drivers. */
 const NO_DIFF_DRIVERS = ['--no-ext-diff', '--no-textconv'];
 
-function exec(
+interface CommandResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  /** More output than `maxBuffer`; the rest is missing. */
+  overflowed: boolean;
+}
+
+function run(
   cmd: string,
   args: string[],
-  cwd: string
-): Promise<{ stdout: string; stderr: string }> {
+  cwd: string,
+  { env = {}, maxBuffer = MAX_BUFFER }: { env?: Record<string, string>; maxBuffer?: number } = {}
+): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
     execFile(
       cmd,
       cmd === 'git' ? [...SAFE_GIT_CONFIG, ...args] : args,
-      { cwd, maxBuffer: 5 * 1024 * 1024, timeout: 30_000 },
-      (error: Error | null, stdout, stderr) => {
-        if (error && !stdout && !stderr) {
-          reject(error);
+      { cwd, maxBuffer, timeout: TIMEOUT_MS, env: { ...process.env, ...env } },
+      (error, stdout, stderr) => {
+        const code = error?.code as string | number | null | undefined;
+        const overflowed = code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        if (error && typeof code !== 'number' && !overflowed) {
+          const reason = error.killed ? `stopped after ${TIMEOUT_MS / 1000} s` : error.message;
+          reject(new Error(`${cmd} ${args[0]}: ${reason}\n${formatResult(stdout, stderr)}`));
           return;
         }
-        // Many git commands write to stderr for informational output
-        // so we resolve even if there's an error code, returning both streams
-        resolve({
-          stdout:
-            stdout.length > MAX_OUTPUT ? stdout.slice(0, MAX_OUTPUT) + '\n...[truncated]' : stdout,
-          stderr:
-            stderr.length > MAX_OUTPUT ? stderr.slice(0, MAX_OUTPUT) + '\n...[truncated]' : stderr,
-        });
+        resolve({ stdout, stderr, exitCode: typeof code === 'number' ? code : 0, overflowed });
       }
     );
   });
 }
 
+/**
+ * Refuse a repository that lies elsewhere than the directory it was found from:
+ * a `.git` file, a symlink, `core.worktree` or `objects/info/alternates` can point anywhere.
+ */
+async function checkLocation({ path: cwd, allowed }: WorkDir): Promise<void> {
+  const ask = (...args: string[]) =>
+    run('git', ['rev-parse', '--path-format=absolute', ...args], cwd);
+  const data = await ask('--git-dir', '--git-common-dir', '--git-path', 'objects');
+  // Outside a repository `git diff` compares any two files of the system.
+  if (data.exitCode !== 0) throw new Error(formatResult('', data.stderr));
+  const workTree = await ask('--show-toplevel'); // fails in a bare repository
+  // Other object directories that this one reads from, and theirs.
+  const objects = await run('git', ['count-objects', '-v'], cwd);
+  const alternates = [...objects.stdout.matchAll(/^alternate: (.*)$/gm)].map(([, dir]) => dir!);
+  for (const place of [
+    ...`${data.stdout}${workTree.stdout}`.trimEnd().split('\n'),
+    ...alternates,
+  ]) {
+    const real = fs.realpathSync(place);
+    if (!isAllowedPath(real, allowed)) throw outside(real, allowed);
+  }
+}
+
+/**
+ * Refuse a repository whose own config names programs that git would run. Those
+ * in the user's or the system's config are trusted. Submodules are included: git
+ * runs its commands inside them too.
+ *
+ * @returns the environment to run the actual command with
+ */
+async function checkRepository(dir: WorkDir): Promise<Record<string, string>> {
+  await checkLocation(dir);
+  const cwd = dir.path;
+  const pattern = `^(${PROGRAM_KEYS}|${TRANSPORT_KEYS})$`;
+  const settings = await run(
+    'git',
+    ['config', '--includes', '--show-scope', '--name-only', '--get-regexp', pattern],
+    cwd
+  );
+  // 1: no such setting
+  if (settings.exitCode > 1) throw new Error(formatResult(settings.stdout, settings.stderr));
+  const own = settings.stdout
+    .split('\n')
+    .filter((line) => /^(local|worktree)\t/.test(line))
+    .map((line) => line.slice(line.indexOf('\t') + 1)); // a key can contain tabs too
+  const program = own.find((key) => new RegExp(`^(${PROGRAM_KEYS})$`, 'i').test(key));
+  if (program) {
+    throw new Error(
+      `Refused: the config of the repository ${cwd} sets "${program}", a program that git would run. ` +
+        'If you trust it, move the setting to your global git config.'
+    );
+  }
+
+  const env: Record<string, string> = own.length > 0 ? { GIT_ALLOW_PROTOCOL: 'none' } : {};
+  for (const submodule of await listSubmodules(cwd)) {
+    Object.assign(env, await checkRepository({ ...dir, path: submodule }));
+  }
+  return env;
+}
+
+/** Checked-out submodules of the repository, from its index: .gitmodules may omit some. */
+async function listSubmodules(cwd: string): Promise<string[]> {
+  const root = await run('git', ['rev-parse', '--show-toplevel'], cwd);
+  if (root.exitCode !== 0) return []; // no work tree
+  const top = root.stdout.trimEnd();
+  const listing = ['ls-files', '--stage', '-z', '--full-name', '--', ':/'];
+  const index = await run('git', listing, cwd, { maxBuffer: 50 * MAX_BUFFER });
+  if (index.exitCode !== 0 || index.overflowed) {
+    throw new Error(`Cannot list the files of ${top}: ${truncate(index.stderr) || 'too many'}`);
+  }
+  return index.stdout
+    .split('\0')
+    .filter((entry) => entry.startsWith('160000 '))
+    .map((entry) => path.join(top, entry.slice(entry.indexOf('\t') + 1)))
+    .filter((dir) => fs.existsSync(path.join(dir, '.git')));
+}
+
+async function exec(cmd: 'git' | 'gh', args: string[], dir: WorkDir): Promise<CommandResult> {
+  const env = await checkRepository(dir);
+  if (cmd === 'gh') Object.assign(env, safeGitEnv());
+  return run(cmd, args, dir.path, { env });
+}
+
+function truncate(output: string): string {
+  return output.length > MAX_OUTPUT ? output.slice(0, MAX_OUTPUT) + '\n...[truncated]' : output;
+}
+
 function formatResult(stdout: string, stderr: string): string {
   const parts: string[] = [];
-  if (stdout.trim()) parts.push(stdout.trim());
-  if (stderr.trim()) parts.push(`stderr:\n${stderr.trim()}`);
+  if (stdout.trim()) parts.push(truncate(stdout).trim());
+  if (stderr.trim()) parts.push(`stderr:\n${truncate(stderr).trim()}`);
   return parts.join('\n\n') || '(no output)';
+}
+
+/** None of the commands here uses a non-zero exit for a normal outcome. */
+async function execTool(cmd: 'git' | 'gh', args: string[], cwd: WorkDir): Promise<ToolResult> {
+  const { stdout, stderr, exitCode } = await exec(cmd, args, cwd);
+  const output = formatResult(stdout, stderr);
+  return exitCode === 0
+    ? textResponse(output)
+    : errorResponse(`${cmd} ${args[0]} failed with exit code ${exitCode}\n${output}`);
 }
 
 export function registerGitTools(
@@ -124,8 +270,7 @@ export function registerGitTools(
       const cwd = validateCwd(args.cwd, config);
       const gitArgs = ['status'];
       if (args.short) gitArgs.push('--short');
-      const { stdout, stderr } = await exec('git', gitArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('git', gitArgs, cwd);
     })
   );
 
@@ -145,8 +290,7 @@ export function registerGitTools(
       const gitArgs = ['log', ...NO_DIFF_DRIVERS, `--max-count=${String(args.maxCount)}`];
       if (args.oneline) gitArgs.push('--oneline');
       if (args.branch) gitArgs.push(assertNotOption(args.branch, 'branch'));
-      const { stdout, stderr } = await exec('git', gitArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('git', gitArgs, cwd);
     })
   );
 
@@ -175,8 +319,7 @@ export function registerGitTools(
         gitArgs.push('--');
         gitArgs.push(args.path);
       }
-      const { stdout, stderr } = await exec('git', gitArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('git', gitArgs, cwd);
     })
   );
 
@@ -193,8 +336,7 @@ export function registerGitTools(
       const cwd = validateCwd(args.cwd, config);
       const gitArgs = ['branch', '-v'];
       if (args.all) gitArgs.push('-a');
-      const { stdout, stderr } = await exec('git', gitArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('git', gitArgs, cwd);
     })
   );
 
@@ -208,27 +350,25 @@ export function registerGitTools(
         files: z
           .array(z.string())
           .default([])
-          .describe('Files to stage (empty = use current staging area)'),
+          .describe('Files to stage and commit, and only those (empty = use current staging area)'),
         all: z.boolean().default(false).describe('Stage all modified/deleted tracked files (-a)'),
       },
     },
     wrapToolHandler('git_commit', middleware, async (args) => {
       const cwd = validateCwd(args.cwd, config);
-      const results: string[] = [];
-
-      // Stage specific files if provided
       if (args.files.length > 0) {
-        const { stdout, stderr } = await exec('git', ['add', '--', ...args.files], cwd);
-        if (stdout.trim() || stderr.trim()) results.push(formatResult(stdout, stderr));
+        const added = await execTool('git', ['add', '--', ...args.files], cwd);
+        if (added.isError) return added;
       }
 
-      // Commit
       const commitArgs = ['commit', '-m', args.message];
-      if (args.all) commitArgs.push('-a');
-      const { stdout, stderr } = await exec('git', commitArgs, cwd);
-      results.push(formatResult(stdout, stderr));
-
-      return textResponse(results.join('\n\n'));
+      if (args.all) {
+        commitArgs.push('-a');
+      } else if (args.files.length > 0) {
+        // Without the paths, whatever else is staged would be committed as well.
+        commitArgs.push('--', ...args.files);
+      }
+      return execTool('git', commitArgs, cwd);
     })
   );
 
@@ -247,8 +387,7 @@ export function registerGitTools(
       const gitArgs = ['checkout'];
       if (args.create) gitArgs.push('-b');
       gitArgs.push(assertNotOption(args.ref, 'ref'));
-      const { stdout, stderr } = await exec('git', gitArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('git', gitArgs, cwd);
     })
   );
 
@@ -267,8 +406,7 @@ export function registerGitTools(
       const gitArgs = ['show', ...NO_DIFF_DRIVERS];
       if (args.stat) gitArgs.push('--stat');
       gitArgs.push(assertNotOption(args.ref, 'ref'));
-      const { stdout, stderr } = await exec('git', gitArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('git', gitArgs, cwd);
     })
   );
 
@@ -294,8 +432,7 @@ export function registerGitTools(
       const ghArgs = ['pr', 'list', '--state', args.state, '--limit', String(args.limit)];
       if (args.author) ghArgs.push('--author', args.author);
       if (args.label) ghArgs.push('--label', args.label);
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -313,8 +450,7 @@ export function registerGitTools(
       const cwd = validateCwd(args.cwd, config);
       const ghArgs = ['pr', 'view', String(args.number)];
       if (args.comments) ghArgs.push('--comments');
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -339,8 +475,7 @@ export function registerGitTools(
       for (const label of args.label) {
         ghArgs.push('--label', label);
       }
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -356,8 +491,7 @@ export function registerGitTools(
     wrapToolHandler('github_pr_diff', middleware, async (args) => {
       const cwd = validateCwd(args.cwd, config);
       const ghArgs = ['pr', 'diff', String(args.number)];
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -378,8 +512,7 @@ export function registerGitTools(
       const ghArgs = ['issue', 'list', '--state', args.state, '--limit', String(args.limit)];
       if (args.assignee) ghArgs.push('--assignee', args.assignee);
       if (args.label) ghArgs.push('--label', args.label);
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -397,8 +530,7 @@ export function registerGitTools(
       const cwd = validateCwd(args.cwd, config);
       const ghArgs = ['issue', 'view', String(args.number)];
       if (args.comments) ghArgs.push('--comments');
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -423,8 +555,7 @@ export function registerGitTools(
       for (const assignee of args.assignee) {
         ghArgs.push('--assignee', assignee);
       }
-      const { stdout, stderr } = await exec('gh', ghArgs, cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ghArgs, cwd);
     })
   );
 
@@ -438,8 +569,7 @@ export function registerGitTools(
     },
     wrapToolHandler('github_repo_view', middleware, async (args) => {
       const cwd = validateCwd(args.cwd, config);
-      const { stdout, stderr } = await exec('gh', ['repo', 'view'], cwd);
-      return textResponse(formatResult(stdout, stderr));
+      return execTool('gh', ['repo', 'view'], cwd);
     })
   );
 }

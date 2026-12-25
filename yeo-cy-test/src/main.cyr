@@ -1,114 +1,51 @@
-# yeo-cy-test — full-stack slice backend.
+# yeo-cy-test — full-stack slice backend: the routes, the notes resource and startup.
 #
-# This file owns the route handlers + the patra persistence for /api/notes. The
-# HTTP layer is entirely sandhi (1.6.13, folded into cyrius 6.3.0): routes are
-# registered on sandhi's Conn-aware router (sandhi_router_*) and served by BOTH
-# sandhi_server_run_pooled (plaintext :8080, via router_handler_cp) and
-# sandhi_server_run_pooled_tls (HTTPS :8443, via router_handler_c) — one handler
-# set, two transports. The probe's hand-rolled Conn seam / TLS accept loop /
-# route table are RETIRED now that sandhi ships server-side TLS (1.6.10) + ALPN
-# (cyrius 6.2.22) — its own filed findings. src/httpd.cyr is just response-framing
-# + body-accessor glue over sandhi. Handlers use sandhi's route-handler signature
+# HTTP is sandhi: one route table served by sandhi_server_run_pooled (plaintext, :8080) and
+# sandhi_server_run_pooled_tls (TLS 1.3 and 1.2, :8443), both on loopback. A handler is
 #   fn(app_ctx, conn, req_buf, req_len, params): i64
-# reading the body via http_body_* and path params via sandhi_route_param_int.
+# and reads its body with req_body_* and its path parameters with sandhi_route_param_*. sandhi's
+# router has no middleware, so each protected handler starts with auth_require().
 #
-# Persistence (patra 1.12.7): note bodies are a TEXT column written through a
-# prepared statement with a bound `?` parameter (patra_bind_text) — stored as
-# bytes, never reparsed as SQL (injection-safe), no length cap. Ids are patra
-# AUTOINCREMENT (schema `id INT AUTOINCREMENT`, column-list INSERT, echoed via
-# patra_last_insert_id); PUT/DELETE return a real 404 via patra_rows_affected.
+# sandhi answers HEAD with 405, where axum serves it on every GET route, and refuses a request over
+# 64 KiB, headers included, with 413 (sy-core allows bodies of 1 MB).
 #
-# Concurrency: patra's model is CONNECTION-PER-THREAD — each worker on its OWN
-# handle (own fd + DB_HDR), so reads don't share an fd offset and last_insert_id /
-# rows_affected are per-handle. The probe follows it: each sandhi worker opens its
-# own handle, lazily cached in a thread-local slot (db()). patra 1.12.7 moved the
-# old process-global table-lookup cache (_tbl_lp_idx / _tbl_lp_page) INTO the
-# handle, closing that race.
+# Notes are a patra TEXT column written through bound parameters, which are never parsed as SQL.
+# An id is given out once, also when its note is deleted: a page that still shows that note would
+# otherwise change or delete the one that got the id after it.
 #
-# g_db_lock is GONE as of the patra 1.12.9 bump. It had been kept for one last
-# reason — patra's TEXT/BLOB readback used to escape the query's flock window:
-# patra_query snapshotted only the row's byte-REFERENCE (page + len), released the
-# shared flock, then patra_result_read_text read the payload pages LAZILY and
-# UNLOCKED, so a concurrent writer on another handle could free/overwrite those
-# pages between query and readback → a torn/stale body. The probe filed this;
-# patra 1.12.8's _rs_materialize now snapshots every TEXT/BYTES payload into an
-# owned heap buffer WHILE the shared flock is held, so patra_result_read_text is a
-# pure memcpy, safe against any later writer. With that + per-handle table cache +
-# per-handle last_insert_id/rows_affected + patra's per-fd write flock, every op is
-# safe on this worker's own handle with NO external lock → genuinely lock-free
-# parallel reads (patra's connection-per-thread promise, finally delivered).
-# (See FINDINGS.)
-#
-# Stdlib + deps (patra, sakshi) auto-included via cyrius.cyml; thread-local slots
-# via lib/thread_local.cyr (patra owns slots 0-4; the probe's handle uses slot 15).
+# patra handles belong to the thread that opened them. Each worker opens its own on first use
+# (db(), thread-local slot 15) and nothing here locks around reads: patra copies TEXT values out
+# while it still holds the file lock.
 
 include "src/httpd.cyr"
 include "src/tee.cyr"
 include "src/crypto.cyr"
+include "src/permissions.cyr"
+include "src/db.cyr"
+include "src/jwt.cyr"
+include "src/revocation.cyr"
 include "src/auth.cyr"
+include "src/audit_chain.cyr"
 include "src/audit.cyr"
 include "src/hwprobe.cyr"
+include "src/sandbox.cyr"
+include "src/privacy.cyr"
+include "src/security.cyr"
 
 var PORT     = 8080;
 var TLS_PORT = 8443;
-# DB path as a top-level string-literal global. The name matters: an earlier probe
-# named it `DB_PATH`, which SILENTLY collided with patra's exported
-# `enum DbOff { DB_PATH = 16 }` (lib/patra.cyr). cyrius resolved the symbol to the
-# LAST registration, so patra_open's `store64(db + DB_PATH, wpath)` used this
-# string pointer as an ABI offset → wild store → SIGSEGV (misdiagnosed at the time
-# as a "string-literal-global-at-scale" codegen bug — it wasn't). cyrius 6.3.24
-# root-caused it and made a non-int-literal var that shadows an enum constant a
-# HARD ERROR ("variable 'X' shadows an enum constant"). So the fix is just to not
-# collide: `g_dbpath` is unique, builds clean, and the full suite is green.
-var g_dbpath = "yeo.patra";
-# Thread-local slot for THIS worker's patra handle (patra owns TLS slots 0-4 for
-# its parse scratch + page slab; 5-15 are free — see lib/thread_local.cyr's
-# 16-slot namespace). Worker threads spawned via lib/thread.cyr get a fresh TLS
-# block free (CLONE_SETTLS), so the slot reads 0 until db() lazily opens.
-var TLS_DB = 15;
 
-# ── database ──
+# ── the frontend ──
 
-# This worker thread's patra handle (connection-per-thread). Opened lazily on
-# first use and cached in TLS_DB, so every sandhi worker reads/writes on its own
-# fd + DB_HDR — patra 1.12.7's parallel-read model. Returns 0 only on open
-# failure. patra's per-thread parse scratch self-seeds (sql.cyr _sql_ensure) on
-# the first query, so a worker needs nothing beyond its own open.
-fn db(): i64 {
-    var h = thread_local_get(TLS_DB);
-    if (h == 0) {
-        h = patra_open(g_dbpath);
-        thread_local_set(TLS_DB, h);
-    }
-    return h;
-}
-
-# One-time process init (main thread): global patra mutexes + main-thread TLS via
-# patra_init, then create the schema on disk through a throwaway handle. Must run
-# before any worker spawns (the global mutexes it makes are used by the workers).
-fn db_init(): i64 {
-    fl_init();
-    patra_init();
-    var h = patra_open(g_dbpath);
-    if (h == 0) { return 0; }
-    # id is AUTOINCREMENT (patra 1.10.1): patra assigns the next id on an INSERT
-    # that omits it, so the app no longer tracks/seeds g_next_id. NB patra
-    # AUTOINCREMENT is derive-from-MAX, so an id can be REUSED after the highest
-    # row is deleted (not strict-monotonic) — see FINDINGS.
-    patra_exec(h, "CREATE TABLE notes (id INT AUTOINCREMENT, body TEXT, created INT)");
-    return 1;
-}
-
-# ── route handlers (signature: fn(app_ctx, conn, req_buf, req_len, params): i64 —
-# write via resp_*(conn,...) [the transport seam: works over HTTP + HTTPS], body
-# via http_body_*, path params via sandhi_route_param_int) ──
+var g_index: Str = 0;       # web/index.html and web/app.js, read once at startup
+var g_appjs: Str = 0;
 
 fn handle_index(ctx, conn, buf, blen, params): i64 {
-    return resp_file(conn, "web/index.html", "text/html; charset=utf-8");
+    return resp_raw(conn, "200 OK", "text/html; charset=utf-8", g_index);
 }
 
 fn handle_appjs(ctx, conn, buf, blen, params): i64 {
-    return resp_file(conn, "web/app.js", "text/javascript; charset=utf-8");
+    return resp_raw(conn, "200 OK", "text/javascript; charset=utf-8", g_appjs);
 }
 
 fn handle_health(ctx, conn, buf, blen, params): i64 {
@@ -119,89 +56,107 @@ fn handle_health(ctx, conn, buf, blen, params): i64 {
     return resp_json(conn, "200 OK", o);
 }
 
-# GET /api/audit — the libro-backed audit chain's length, head hash, and live
-# verification status. `verified` is chain_verify: true iff no past entry was
-# altered (the tamper-evidence guarantee). See src/audit.cyr.
-fn handle_audit(ctx, conn, buf, blen, params): i64 {
-    return resp_json(conn, "200 OK", audit_json());
+# ── sandbox (routes/sandbox.rs: the two routes that need no other service) ──
+
+var g_sandbox: *SandboxCapabilities = 0;      # detected once at startup, read-only after
+
+fn _sandbox_kernel_json(o): i64 {
+    json_v_obj_set(o, str_lit("seccomp"), json_v_bool_new(g_sandbox.seccomp_available));
+    json_v_obj_set(o, str_lit("landlock"), json_v_bool_new(g_sandbox.landlock_available));
+    json_v_obj_set(o, str_lit("cgroupV2"), json_v_bool_new(g_sandbox.cgroup_v2));
+    return o;
 }
 
+fn handle_sandbox_capabilities(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "GET", "/api/v1/sandbox/capabilities") == 0) { return 0; }
+    var o = _sandbox_kernel_json(json_v_obj_new());
+    json_v_obj_set(o, str_lit("namespaces"), json_v_bool_new(g_sandbox.namespaces_available));
+    return resp_json(conn, "200 OK", o);
+}
+
+fn handle_sandbox_health(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "GET", "/api/v1/sandbox/health") == 0) { return 0; }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("status"), json_v_str_new(str_lit("ok")));
+    return resp_json(conn, "200 OK", _sandbox_kernel_json(o));
+}
+
+# Records a note mutation: who made it, and which note.
+fn note_event(event, message, auth: *AuthContext, id): i64 {
+    var m = json_v_obj_new();
+    json_v_obj_set(m, str_lit("noteId"), json_v_int_new(id));
+    return audit_event(event, "info", str_lit(message), auth.user_id, m);
+}
+
+fn _notes_fault(conn): i64 {
+    println("error: the notes could not be read");
+    return resp_json_err(conn, "500 Internal Server Error", "query failed");
+}
+
+fn _notes_write_fault(conn, what): i64 {
+    println("error: a change to the notes could not be stored");
+    return resp_json_err(conn, "500 Internal Server Error", what);
+}
+
+# GET /api/notes — every note; there is no paging.
 fn handle_list_notes(ctx, conn, buf, blen, params): i64 {
-    # On THIS worker's own handle (db()) — no external lock. patra 1.12.8
-    # materializes TEXT payloads into the result set under the query's flock, so
-    # note_row_json's patra_result_read_text is a safe memcpy even if another worker
-    # writes concurrently (see header/FINDINGS). Reads run fully in parallel.
     var rs = patra_query(db(), "SELECT id, body, created FROM notes ORDER BY id");
-    var arr = json_v_arr_new();
-    if (rs != 0) {
-        var c = patra_result_count(rs);
-        var i = 0;
-        while (i < c) {
-            json_v_arr_push(arr, note_row_json(rs, i));
-            i = i + 1;
-        }
-        patra_result_free(rs);
+    if (rs == 0) { return _notes_fault(conn); }
+    var a = mem_new();
+    var arr = bayan_json_v_arr_new_a(a);
+    var c = patra_result_count(rs);
+    var i = 0;
+    while (i < c) {
+        var o = note_row_json_a(a, rs, i);
+        if (o == 0) { break; }
+        bayan_json_v_arr_push_a(a, arr, o);
+        i = i + 1;
     }
-    return resp_json(conn, "200 OK", arr);
+    patra_result_free(rs);
+    var rc = 0;
+    if (i < c) { rc = _notes_fault(conn); } else { rc = resp_json_a(a, conn, "200 OK", arr); }
+    mem_free(a);
+    return rc;
 }
 
 fn handle_create_note(ctx, conn, buf, blen, params): i64 {
-    # RBAC: creating a note requires an authenticated session (any role). The auth
-    # module verifies the Bearer JWT; 0 → no/invalid/expired token → 401. Reads stay
-    # public; writes are gated. (See src/auth.cyr auth_req_claims.)
-    if (auth_req_claims(buf, blen) == 0) { return resp_json_err(conn, "401 Unauthorized", "authentication required"); }
+    # A note stands in for a brain memory: writing one needs brain:write. Reads stay public.
+    var auth: *AuthContext = auth_require(conn, buf, blen, "POST", "/api/v1/brain/memories");
+    if (auth == 0) { return 0; }
     var bptr = req_body_ptr(buf, blen);
     var bln = req_body_len(buf, blen);
     if (bptr == 0 || bln <= 0) { return resp_json_err(conn, "400 Bad Request", "missing request body"); }
 
-    var v = json_v_parse_buf(bptr, bln);
+    var v = bayan_json_v_parse_buf_a(request_mem(), bptr, bln);
     if (v == 0) { return resp_json_err(conn, "400 Bad Request", "invalid JSON"); }
 
-    var bstr = json_v_str(json_v_obj_get(v, "body"));
+    var bstr = json_v_str(bayan_json_v_obj_get_by_cstr(v, "body"));
     if (bstr == 0) { return resp_json_err(conn, "400 Bad Request", "missing string field 'body'"); }
 
     var ts = clock_epoch_secs();
 
-    # Column-list INSERT (patra 1.11) omitting the AUTOINCREMENT id, so patra
-    # assigns it. The body is bound as text (stored as bytes, never reparsed as
-    # SQL → metacharacters are safe). patra serializes the write internally via a
-    # per-fd exclusive flock (v1.11.0+), and last_insert_id is per-handle, so the
-    # exec + its readback need no external lock on this worker's own handle.
-    var d = db();
-    var stmt = patra_prepare(d, "INSERT INTO notes (body, created) VALUES (?, ?)");
-    if (stmt == 0) {
-        return resp_json_err(conn, "500 Internal Server Error", "prepare failed");
-    }
-    patra_bind_text(stmt, 0, str_data(bstr), str_len(bstr));
-    patra_bind_int(stmt, 1, ts);
-    var rc = patra_exec_prepared(d, stmt);
-    var id = patra_last_insert_id(d);
-    patra_finalize(stmt);
-    if (rc != PATRA_OK) {
-        return resp_json_err(conn, "500 Internal Server Error", "insert failed");
-    }
+    var id = note_insert(db(), bstr, ts);
+    if (id < 0) { return _notes_write_fault(conn, "insert failed"); }
 
     # Echo the created note back (with the original body).
     var o = json_v_obj_new();
     json_v_obj_set(o, str_lit("id"),      json_v_int_new(id));
     json_v_obj_set(o, str_lit("body"),    json_v_str_new(bstr));
     json_v_obj_set(o, str_lit("created"), json_v_int_new(ts));
-    audit_log("notes", "create", str_from_int(id));
+    note_event("note_created", "Note created", auth, id);
     return resp_json(conn, "201 Created", o);
 }
 
-# Build a note JSON object from result-set row `row` of `rs` (cols: id, body,
-# created). The body is a TEXT column read by length. Shared by the single-note
-# read path.
-fn note_row_json(rs, row): i64 {
-    var o = json_v_obj_new();
-    json_v_obj_set(o, str_lit("id"), json_v_int_new(patra_result_get_int(rs, row, 0)));
-    var blen = patra_result_get_text_len(rs, row, 1);
-    if (blen < 0) { blen = 0; }
-    var bbuf = alloc(blen + 1);
-    patra_result_read_text(db(), rs, row, 1, bbuf);
-    json_v_obj_set(o, str_lit("body"), json_v_str_new(str_new(bbuf, blen)));
-    json_v_obj_set(o, str_lit("created"), json_v_int_new(patra_result_get_int(rs, row, 2)));
+# Row `row` of a query for id, body and created, as JSON in `a`; 0 when the body cannot be read.
+fn note_row_json_a(a, rs, row): i64 {
+    var n = patra_result_get_text_len(rs, row, 1);
+    if (n < 0) { return 0; }
+    var body = alloc_via(a, n + 1);
+    if (patra_result_read_text(db(), rs, row, 1, body) != PATRA_OK) { return 0; }
+    var o = bayan_json_v_obj_new_a(a);
+    put_a(a, o, "id", bayan_json_v_int_new_a(a, patra_result_get_int(rs, row, 0)));
+    put_a(a, o, "body", bayan_json_v_str_new_a(a, str_new_a(a, body, n)));
+    put_a(a, o, "created", bayan_json_v_int_new_a(a, patra_result_get_int(rs, row, 2)));
     return o;
 }
 
@@ -212,36 +167,37 @@ fn handle_get_note(ctx, conn, buf, blen, params): i64 {
     if (id < 0) { return resp_json_err(conn, "400 Bad Request", "invalid id"); }
     var d = db();
     var stmt = patra_prepare(d, "SELECT id, body, created FROM notes WHERE id = ?");
-    if (stmt == 0) {
-        return resp_json_err(conn, "500 Internal Server Error", "prepare failed");
-    }
+    if (stmt == 0) { return _notes_fault(conn); }
     patra_bind_int(stmt, 0, id);
     var rs = patra_query_prepared(d, stmt);
     patra_finalize(stmt);
-    if (rs == 0) { return resp_json_err(conn, "500 Internal Server Error", "query failed"); }
+    if (rs == 0) { return _notes_fault(conn); }
     if (patra_result_count(rs) <= 0) {
         patra_result_free(rs);
         return resp_json_err(conn, "404 Not Found", "note not found");
     }
-    var o = note_row_json(rs, 0);
+    var a = mem_new();
+    var o = note_row_json_a(a, rs, 0);
     patra_result_free(rs);
-    return resp_json(conn, "200 OK", o);
+    var rc = 0;
+    if (o == 0) { rc = _notes_fault(conn); } else { rc = resp_json_a(a, conn, "200 OK", o); }
+    mem_free(a);
+    return rc;
 }
 
 # PUT /api/notes/:id — replace a note's body. {"body": "..."} in the request
 # body; the new body is a bound text param, the id a bound WHERE param.
 fn handle_update_note(ctx, conn, buf, blen, params): i64 {
-    # RBAC: editing a note requires an authenticated session (any role) — same gate
-    # as create. Reads remain public; this write is protected.
-    if (auth_req_claims(buf, blen) == 0) { return resp_json_err(conn, "401 Unauthorized", "authentication required"); }
+    var auth: *AuthContext = auth_require(conn, buf, blen, "PUT", "/api/v1/brain/memories/{id}");
+    if (auth == 0) { return 0; }
     var id = sandhi_route_param_int(params, 0);
     if (id < 0) { return resp_json_err(conn, "400 Bad Request", "invalid id"); }
     var bptr = req_body_ptr(buf, blen);
     var bln = req_body_len(buf, blen);
     if (bptr == 0 || bln <= 0) { return resp_json_err(conn, "400 Bad Request", "missing request body"); }
-    var v = json_v_parse_buf(bptr, bln);
+    var v = bayan_json_v_parse_buf_a(request_mem(), bptr, bln);
     if (v == 0) { return resp_json_err(conn, "400 Bad Request", "invalid JSON"); }
-    var bstr = json_v_str(json_v_obj_get(v, "body"));
+    var bstr = json_v_str(bayan_json_v_obj_get_by_cstr(v, "body"));
     if (bstr == 0) { return resp_json_err(conn, "400 Bad Request", "missing string field 'body'"); }
 
     # `?` placeholders bind in occurrence order: SET body=? is slot 0, WHERE id=?
@@ -249,15 +205,13 @@ fn handle_update_note(ctx, conn, buf, blen, params): i64 {
     # is per-handle, so no external lock is needed on this worker's own handle.
     var d = db();
     var stmt = patra_prepare(d, "UPDATE notes SET body = ? WHERE id = ?");
-    if (stmt == 0) {
-        return resp_json_err(conn, "500 Internal Server Error", "prepare failed");
-    }
+    if (stmt == 0) { return _notes_write_fault(conn, "prepare failed"); }
     patra_bind_text(stmt, 0, str_data(bstr), str_len(bstr));
     patra_bind_int(stmt, 1, id);
     var rc = patra_exec_prepared(d, stmt);
     var affected = patra_rows_affected(d);
     patra_finalize(stmt);
-    if (rc != PATRA_OK) { return resp_json_err(conn, "500 Internal Server Error", "update failed"); }
+    if (rc != PATRA_OK) { return _notes_write_fault(conn, "update failed"); }
 
     # patra_rows_affected (1.11.3, the filed readback gap): the WHERE matched 0
     # rows → the id doesn't exist → 404. Replaces the old pre-SELECT round-trip.
@@ -266,7 +220,7 @@ fn handle_update_note(ctx, conn, buf, blen, params): i64 {
     var o = json_v_obj_new();
     json_v_obj_set(o, str_lit("id"),   json_v_int_new(id));
     json_v_obj_set(o, str_lit("body"), json_v_str_new(bstr));
-    audit_log("notes", "update", str_from_int(id));
+    note_event("note_updated", "Note updated", auth, id);
     return resp_json(conn, "200 OK", o);
 }
 
@@ -276,56 +230,140 @@ fn handle_update_note(ctx, conn, buf, blen, params): i64 {
 # for patra having no rows-affected count, not a REST preference). Idempotent-200
 # is also valid REST; switched to 404-on-missing here to exercise the new API.
 fn handle_delete_note(ctx, conn, buf, blen, params): i64 {
-    # RBAC (role-gated): deletion is an ADMIN-only operation. Distinguish 401
-    # (no/invalid token → not authenticated) from 403 (valid token, non-admin role →
-    # not authorized) — the authentication/authorization split, applied to a real
-    # mutation. auth_req_role returns the verified `role` claim str, or 0 if unauthed.
-    var drole = auth_req_role(buf, blen);
-    if (drole == 0) { return resp_json_err(conn, "401 Unauthorized", "authentication required"); }
-    if (_role_is(drole, "admin") == 0) { return resp_json_err(conn, "403 Forbidden", "delete requires admin role"); }
+    # The probe's own path, which sy-core's tables do not map: admin only.
+    var auth: *AuthContext = auth_require(conn, buf, blen, "DELETE", "/api/notes/{id}");
+    if (auth == 0) { return 0; }
     var id = sandhi_route_param_int(params, 0);
     if (id < 0) { return resp_json_err(conn, "400 Bad Request", "invalid id"); }
     var d = db();
     var stmt = patra_prepare(d, "DELETE FROM notes WHERE id = ?");
-    if (stmt == 0) {
-        return resp_json_err(conn, "500 Internal Server Error", "prepare failed");
-    }
+    if (stmt == 0) { return _notes_write_fault(conn, "prepare failed"); }
     patra_bind_int(stmt, 0, id);
     var rc = patra_exec_prepared(d, stmt);
     var affected = patra_rows_affected(d);
     patra_finalize(stmt);
-    if (rc != PATRA_OK) { return resp_json_err(conn, "500 Internal Server Error", "delete failed"); }
+    if (rc != PATRA_OK) { return _notes_write_fault(conn, "delete failed"); }
     # 0 rows matched → nothing to delete → 404.
     if (affected <= 0) { return resp_json_err(conn, "404 Not Found", "note not found"); }
     var o = json_v_obj_new();
     json_v_obj_set(o, str_lit("deleted"), json_v_int_new(id));
-    audit_log("notes", "delete", str_from_int(id));
+    note_event("note_deleted", "Note deleted", auth, id);
     return resp_json(conn, "200 OK", o);
 }
 
 # ── entry ──
 
-# Plaintext HTTP listener — runs in a worker thread so main can own the HTTPS
-# pool. sandhi_server_run_pooled (fixed 4-worker pool, SO_RCVTIMEO slowloris
-# guard, smuggling rejects, SIGPIPE guard) drives sandhi_server_router_handler_cp,
-# which wraps each raw cfd in a plaintext SandhiConn and routes through the same
-# conn-aware dispatch the TLS loop uses.
-fn _run_plain(router): i64 {
+# What a pool's return means: 0 is a clean stop. Anything else ends the process, so that a listener
+# that could not start is never left dead beside one that did.
+fn serve_result(name, opts, rc): i64 {
+    if (rc == 0) { return 0; }
+    var err = 0;
+    var step = sandhi_server_last_failure(opts, 0, &err);
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "error: cannot serve ");
+    str_builder_add_cstr(sb, name);
+    if (step == SANDHI_SERVER_FAIL_BIND) { str_builder_add_cstr(sb, " (the port could not be bound"); }
+    else { str_builder_add_cstr(sb, " (sandhi step "); str_builder_add_int(sb, step); }
+    str_builder_add_cstr(sb, ", errno ");
+    str_builder_add_int(sb, err);
+    str_builder_putc(sb, ')');
+    str_println(str_builder_build(sb));
+    sys_exit_group(1);
+    return rc;
+}
+
+fn serve_options(): i64 {
     var opts = sandhi_server_options_new();
     sandhi_server_options_max_conns(opts, 4);
-    println("yeo-cy-test listening on :8080 (HTTP, run_pooled, 4 workers)");
-    return sandhi_server_run_pooled(INADDR_ANY(), PORT, &sandhi_server_router_handler_cp, router, opts);
+    sandhi_server_options_req_arena(opts, REQUEST_MEMORY);
+    # How long a worker waits for a client that sends nothing, and for the whole of its request with the TLS
+    # handshake: four slow clients keep a listener busy. No request here is larger than 64 KiB. Neither limits how
+    # long a client takes to read an answer: four that read a long list of notes slowly hold it too.
+    sandhi_server_options_idle_ms(opts, 5000);
+    sandhi_server_options_request_ms(opts, 10000);
+    return opts;
+}
+
+# The plaintext listener, in a thread of its own; main owns the HTTPS one. Both listen on loopback
+# only, sy-core's default. sy-core can be told to listen elsewhere, given a strong JWT secret; this
+# server signs in with the demo passwords its own page prints, so it cannot.
+fn _run_plain(router): i64 {
+    var opts = serve_options();
+    println("yeo-cy-test: HTTP on 127.0.0.1:8080 (4 workers)");
+    return serve_result("HTTP on 127.0.0.1:8080", opts,
+      sandhi_server_run_pooled(INADDR_LOOPBACK(), PORT, &sandhi_server_router_handler_cp, router, opts));
+}
+
+# Does the certificate's key check what this private key signs? 0 for a key that is not of the three kinds.
+fn tls_pair(cert, algo, scalar): i64 {
+    var sig[96];
+    var pk = x509_cert_pubkey(cert);
+    var curve = x509_cert_curve(cert);
+    if ((algo == SIG_PRIVKEY_ED25519) && (curve == X509_CURVE_ED25519)) {
+        var sk[64];
+        var own[32];
+        ed25519_keypair(scalar, &sk, &own);
+        return memeq(pk, &own, 32);
+    }
+    if ((algo == SIG_PRIVKEY_ECDSA_P256) && (curve == X509_CURVE_P256)) {
+        if (ecdsa_p256_sign(scalar, "pair", 4, &sig) != 0) { return 0; }
+        return ecdsa_p256_verify(pk, "pair", 4, &sig);
+    }
+    if ((algo == SIG_PRIVKEY_ECDSA_P384) && (curve == X509_CURVE_P384)) {
+        if (ecdsa_p384_sign(scalar, "pair", 4, &sig) != 0) { return 0; }
+        return ecdsa_p384_verify(pk, "pair", 4, &sig);
+    }
+    return 0;
+}
+
+# Loads cert.pem and key.pem into `opts`. 0, with the reason printed, when they are not a pair it can serve
+# with: otherwise only the clients' failed handshakes would tell.
+fn tls_load(opts): i64 {
+    var missing = "this file is missing or empty; ./gen-certs.sh makes cert.pem and key.pem: ";
+    var cert_pem = startup_file("cert.pem", missing);
+    var key_pem = startup_file("key.pem", missing);
+    if ((cert_pem == 0) || (key_pem == 0)) { return 0; }
+    var chain: i64[2];
+    if (pem_decode_certs(str_data(cert_pem), str_len(cert_pem), &chain, 1) != 1) {
+        println("error: cert.pem must hold exactly one certificate");
+        return 0;
+    }
+    # OpenSSL writes a description before some keys. The TLS library takes a key for PEM only when its first
+    # byte is a dash (FINDINGS).
+    var begin = str_index_of_cstr(key_pem, "-----BEGIN");
+    if (begin > 0) { key_pem = str_sub(key_pem, begin, str_len(key_pem) - begin); }
+    var scalar[48];
+    var algo = 0;
+    var size = pem_decode_privkey(str_data(key_pem), str_len(key_pem), &scalar, 48, &algo);
+    if ((size < 0) || (algo == SIG_PRIVKEY_UNKNOWN) || (algo == SIG_PRIVKEY_RSA)) {
+        println("error: key.pem must be a P-256, P-384 or Ed25519 key without a password");
+        return 0;
+    }
+    var cert = x509_cert_alloc();
+    if (x509_parse(chain[0], chain[1], cert) != 1) {
+        println("error: the certificate in cert.pem cannot be read");
+        return 0;
+    }
+    var fits = tls_pair(cert, algo, &scalar);
+    memset(&scalar, 0, 48);
+    if (fits == 0) { println("error: key.pem is not the key of cert.pem"); return 0; }
+    sandhi_server_options_tls(opts, chain[0], chain[1], str_data(key_pem), str_len(key_pem));
+    return 1;
 }
 
 fn main() {
     alloc_init();
 
+    g_index = static_load("web/index.html");
+    g_appjs = static_load("web/app.js");
+    if ((g_index == 0) || (g_appjs == 0)) { return 1; }
     if (db_init() == 0) { println("error: patra_open failed"); return 1; }
-    tee_init();
-    crypto_init();
-    auth_init();
-    audit_init();
+    if ((tee_init() == 0) || (crypto_init() == 0) || (auth_init() == 0)) { return 1; }
+    if (audit_init(g_jwt.key) == 0) { println("error: the audit chain could not be opened or read"); return 1; }
     hwprobe_init();
+    g_sandbox = sandbox_detect_capabilities();
+    var tls_opts = serve_options();
+    if (tls_load(tls_opts) == 0) { return 1; }
 
     # sandhi's Conn-aware router: handlers take a SandhiConn, so the one router
     # serves both HTTP (router_handler_cp) and HTTPS (router_handler_c). sandhi
@@ -338,8 +376,23 @@ fn main() {
     sandhi_router_add(router, "GET",    "/api/hwinfo",    &handle_hwinfo);
     sandhi_router_add(router, "GET",    "/api/pubkey",    &handle_pubkey);
     sandhi_router_add(router, "GET",    "/api/tee",       &handle_tee);
-    sandhi_router_add(router, "POST",   "/api/login",     &handle_login);
-    sandhi_router_add(router, "GET",    "/api/me",        &handle_me);
+    sandhi_router_add(router, "POST",   "/api/v1/auth/login",   &handle_login);
+    sandhi_router_add(router, "POST",   "/api/v1/auth/refresh", &handle_refresh);
+    sandhi_router_add(router, "POST",   "/api/v1/auth/logout",  &handle_logout);
+    sandhi_router_add(router, "GET",    "/api/v1/auth/me",      &handle_me);
+    sandhi_router_add(router, "POST",   "/api/v1/auth/verify",  &handle_verify);
+    sandhi_router_add(router, "GET",    "/api/v1/audit",              &handle_audit_list);
+    sandhi_router_add(router, "GET",    "/api/v1/audit/entries",      &handle_audit_list);
+    sandhi_router_add(router, "GET",    "/api/v1/audit/entries/:id",  &handle_audit_get);
+    sandhi_router_add(router, "GET",    "/api/v1/audit/stats",        &handle_audit_stats);
+    sandhi_router_add(router, "GET",    "/api/v1/audit/chain/status", &handle_audit_status);
+    sandhi_router_add(router, "POST",   "/api/v1/audit/verify",       &handle_audit_verify);
+    sandhi_router_add(router, "POST",   "/api/v1/audit/repair",       &handle_audit_repair);
+    sandhi_router_add(router, "POST",   "/api/v1/audit/retention",    &handle_audit_retention);
+    sandhi_router_add(router, "GET",    "/api/v1/sandbox/capabilities", &handle_sandbox_capabilities);
+    sandhi_router_add(router, "GET",    "/api/v1/sandbox/health",       &handle_sandbox_health);
+    sandhi_router_add(router, "POST",   "/api/v1/security/dlp/classify", &handle_dlp_classify);
+    sandhi_router_add(router, "POST",   "/api/v1/security/dlp/scan",     &handle_dlp_scan);
     sandhi_router_add(router, "GET",    "/api/admin",     &handle_admin);
     sandhi_router_add(router, "GET",    "/api/notes",     &handle_list_notes);
     sandhi_router_add(router, "POST",   "/api/notes",     &handle_create_note);
@@ -347,55 +400,13 @@ fn main() {
     sandhi_router_add(router, "PUT",    "/api/notes/:id", &handle_update_note);
     sandhi_router_add(router, "DELETE", "/api/notes/:id", &handle_delete_note);
 
-    # Load the TLS cert (DER leaf via sigil) + key (PEM — Ed25519; tls_native
-    # rejects RSA). sandhi_server_options_tls takes the same DER-cert + PEM-key
-    # shapes the probe already minted. Run ./gen-certs.sh to mint them.
-    var cert_pem = alloc(8192);
-    var cpl = file_read_all("cert.pem", cert_pem, 8192);
-    var key_pem = alloc(4096);
-    var kpl = file_read_all("key.pem", key_pem, 4096);
-    if (cpl <= 0 || kpl <= 0) {
-        println("error: cert.pem/key.pem missing — run ./gen-certs.sh"); return 1;
-    }
-    var chain = alloc(16);
-    if (pem_decode_certs(cert_pem, cpl, chain, 1) < 1) {
-        println("error: cert.pem parse failed"); return 1;
-    }
-    var cert_der = load64(chain);
-    var cert_der_len = load64(chain + 8);
-
-    # Serve plaintext HTTP (:8080, a 4-worker pool) in a worker thread and HTTPS
-    # (:8443) in main. Both share the (read-only) router; each worker opens its own
-    # patra handle (db(), connection-per-thread), so both transports are safe
-    # together. run_pooled / run_pooled_tls each install the SIGPIPE guard.
-    #
-    # TLS pool runs 4 workers (max_conns=4), matching plaintext. This was the last
-    # blocker to clear, resolved by a CHAIN of upstream fixes now all shipped:
-    #   1. sigil 3.9.7 — per-thread crypto BANKING (64 banks, cbank() lane per
-    #      thread) replaced the process-global crypto scratch that used to SIGSEGV
-    #      on 2 concurrent handshakes.
-    #   2. cyrius 6.3.15 — array locals are per-thread by default (was: fn-scope
-    #      `var X[N]` shared across threads), killing the multi-worker BAD_SIGNATURE
-    #      (two workers' str_builder response buffers overlapping mid-encrypt).
-    #   3. sigil 3.9.9 — moved the crypto-bank thread-local slot from 0 to 8, ending
-    #      a COLLISION with patra's slot 0. Both libs hardcoded slot 0 in cyrius's
-    #      16-slot thread-local space, so a patra query clobbered sigil's pinned bank
-    #      index; the next cbank() then pointed sigil at the WRONG lane of its
-    #      process-global banked crypto buffers, corrupting a handshake key schedule
-    #      → client RECORD_LAYER_FAILURE. cyrius 6.3.25 root-caused this (deterministic
-    #      — every 4th handshake, NOT the "mixed pattern" it was first filed as) and
-    #      added a thread-local slot-namespace registry (0-4 patra, 8 sigil, 15 here).
-    # Verified on cyrius 6.3.42 / sigil 3.9.9: max_conns=4 (and 8) serve concurrent
-    # HTTPS cleanly under an amplified stress (rejected-untrusted handshakes
-    # interleaved with thousands of valid requests) — 0 errors, 5/5 clean verify.py.
-    # All three findings closed upstream (see FINDINGS). Plaintext also 4 workers.
+    # Both listeners share the router, which is read-only from here. crypto state is per thread in
+    # sigil and patra handles are per worker (db()), so four workers each serve at the same time.
     thread_create(&_run_plain, router);
-    var topts = sandhi_server_options_new();
-    sandhi_server_options_max_conns(topts, 4);
-    sandhi_server_options_tls(topts, cert_der, cert_der_len, key_pem, kpl);
-    println("yeo-cy-test listening on :8443 (HTTPS, run_pooled_tls + Ed25519, 4 workers)");
-    return sandhi_server_run_pooled_tls(INADDR_ANY(), TLS_PORT, &sandhi_server_router_handler_c, router, topts);
+    println("yeo-cy-test: HTTPS on 127.0.0.1:8443 (4 workers)");
+    return serve_result("HTTPS on 127.0.0.1:8443", tls_opts,
+      sandhi_server_run_pooled_tls(INADDR_LOOPBACK(), TLS_PORT, &sandhi_server_router_handler_c, router, tls_opts));
 }
 
 var r = main();
-syscall(SYS_EXIT, r);
+sys_exit_group(r);

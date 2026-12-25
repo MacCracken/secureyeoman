@@ -6,8 +6,6 @@
  * status information for health endpoints.
  */
 
-import { existsSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
 import type { AuditChain } from '../logging/audit-chain.js';
 import type {
@@ -15,6 +13,7 @@ import type {
   SandboxCapabilities,
   SandboxTechnologyStatus,
   SandboxHealthStatus,
+  SandboxResult,
 } from './types.js';
 import { SANDBOX_STRENGTH } from './types.js';
 import { NoopSandbox } from './noop-sandbox.js';
@@ -22,11 +21,12 @@ import { LinuxSandbox } from './linux-sandbox.js';
 import { DarwinSandbox } from './darwin-sandbox.js';
 import { GVisorSandbox } from './gvisor-sandbox.js';
 import { WasmSandbox } from './wasm-sandbox.js';
-import { SgxSandbox } from './sgx-sandbox.js';
-import { SevSandbox } from './sev-sandbox.js';
+import { SGX_MISSING, SgxSandbox } from './sgx-sandbox.js';
+import { SEV_MISSING, SevSandbox } from './sev-sandbox.js';
 import { FirecrackerSandbox } from './firecracker-sandbox.js';
 import { AgnosSandbox, isAgnosticOS } from './agnos-sandbox.js';
 import { SyAgnosSandbox } from './sy-agnos-sandbox.js';
+import { findProgram, refused } from './task-process.js';
 import {
   CredentialProxy,
   type CredentialProxyHandle,
@@ -76,10 +76,29 @@ export interface SandboxManagerDeps {
   auditChain?: AuditChain;
 }
 
+/** Stands for a technology of the configuration that has no implementation. */
+class UnimplementedSandbox implements Sandbox {
+  constructor(private readonly technology: string) {}
+
+  isAvailable(): boolean {
+    return false;
+  }
+
+  getCapabilities(): SandboxCapabilities {
+    return new NoopSandbox().getCapabilities();
+  }
+
+  run<T>(): Promise<SandboxResult<T>> {
+    return Promise.resolve(refused(this.technology, 'this sandbox is not implemented'));
+  }
+}
+
 export class SandboxManager {
   private readonly config: SandboxManagerConfig;
   private readonly deps: SandboxManagerDeps;
   private sandbox: Sandbox | null = null;
+  /** Of the sandbox that is in use; 0 when it does not confine a task. */
+  private strength = 0;
   private capabilities: SandboxCapabilities | null = null;
   private logger: SecureLogger | null = null;
   private proxyHandle: CredentialProxyHandle | null = null;
@@ -144,16 +163,20 @@ export class SandboxManager {
   }
 
   /**
-   * Try to use a sandbox instance, logging success or falling back to NoopSandbox.
-   * Returns the sandbox if available, or null to continue trying other options.
+   * Use the sandbox that the owner named. One that cannot work here refuses every task: to run
+   * them without it would leave the owner believing in a protection that is not there.
    */
-  private tryBackend(instance: Sandbox, label: string): Sandbox | null {
+  private useNamed(instance: Sandbox, technology: string): Sandbox {
     if (instance.isAvailable()) {
-      this.getLogger().info(`Using ${label}`);
-      return instance;
+      this.strength = SANDBOX_STRENGTH[technology] ?? 0;
+      this.getLogger().info({ technology }, 'Using the configured sandbox');
+    } else {
+      this.getLogger().warn(
+        { technology },
+        'The configured sandbox is not available here: every task will be refused'
+      );
     }
-    this.getLogger().warn(`${label} requested but not available, falling back to NoopSandbox`);
-    return null;
+    return instance;
   }
 
   /**
@@ -161,6 +184,7 @@ export class SandboxManager {
    */
   createSandbox(): Sandbox {
     if (this.sandbox) return this.sandbox;
+    this.strength = 0;
 
     if (!this.config.enabled || this.config.technology === 'none') {
       this.getLogger().info('Sandbox disabled by configuration');
@@ -179,57 +203,28 @@ export class SandboxManager {
     const tech = this.config.technology;
     const caps = this.detect();
 
-    // Explicit technology selection
     switch (tech) {
-      case 'sy-agnos':
-        return (
-          this.tryBackend(new SyAgnosSandbox(this.config.syAgnos), 'sy-agnos container sandbox') ??
-          new NoopSandbox()
-        );
-
-      case 'agnos':
-        return (
-          this.tryBackend(new AgnosSandbox(), 'AGNOS kernel sandbox (daimon)') ?? new NoopSandbox()
-        );
-
-      case 'landlock':
-        if (caps.platform !== 'linux') {
-          this.getLogger().warn('Landlock requested but not on Linux, falling back to NoopSandbox');
-          return new NoopSandbox();
-        }
-        return new LinuxSandbox({ enforceLandlock: true });
-
-      case 'gvisor':
-        return this.tryBackend(new GVisorSandbox(), 'gVisor (runsc) sandbox') ?? new NoopSandbox();
-
-      case 'wasm':
-        this.getLogger().info('Using WASM sandbox (isolated VM context)');
-        return new WasmSandbox();
-
-      case 'sgx':
-        return this.tryBackend(new SgxSandbox(), 'SGX (Gramine-SGX) sandbox') ?? new NoopSandbox();
-
-      case 'sev':
-        return this.tryBackend(new SevSandbox(), 'SEV-SNP (QEMU) sandbox') ?? new NoopSandbox();
-
-      case 'firecracker':
-        return (
-          this.tryBackend(
-            new FirecrackerSandbox(this.config.firecracker),
-            'Firecracker microVM sandbox'
-          ) ?? new NoopSandbox()
-        );
-
       case 'auto':
         return this.resolveAuto(caps);
-
+      case 'sy-agnos':
+        return this.useNamed(new SyAgnosSandbox(this.config.syAgnos), tech);
+      case 'agnos':
+        return this.useNamed(new AgnosSandbox(), tech);
+      case 'landlock':
+        return this.useNamed(new LinuxSandbox({ enforceLandlock: true }), tech);
+      case 'gvisor':
+        return this.useNamed(new GVisorSandbox(), tech);
+      case 'wasm':
+        return this.useNamed(new WasmSandbox(), tech);
+      case 'sgx':
+        return this.useNamed(new SgxSandbox(), tech);
+      case 'sev':
+        return this.useNamed(new SevSandbox(), tech);
+      case 'firecracker':
+        return this.useNamed(new FirecrackerSandbox(this.config.firecracker), tech);
       default:
-        // seccomp or other — not yet implemented
-        this.getLogger().warn(
-          { technology: tech },
-          'Requested sandbox technology not implemented, falling back to NoopSandbox'
-        );
-        return new NoopSandbox();
+        // seccomp is not implemented as a sandbox of its own
+        return this.useNamed(new UnimplementedSandbox(tech), tech);
     }
   }
 
@@ -237,7 +232,8 @@ export class SandboxManager {
    * Auto-detect the best available sandbox for the current platform.
    *
    * Ranks technologies by isolation strength and selects the strongest available:
-   * Firecracker > sy-agnos(88) > SEV > SGX > sy-agnos(80) > gVisor > AGNOS > Landlock > WASM > Darwin > Noop
+   * Firecracker > sy-agnos(88) > SEV > SGX > sy-agnos(80) > gVisor > AGNOS > Landlock > WASM > Darwin
+   * Where there is none, tasks run without isolation and every result says so.
    */
   private resolveAuto(caps: SandboxCapabilities): Sandbox {
     // Build candidates in strength order
@@ -280,14 +276,14 @@ export class SandboxManager {
       if (isAgnosticOS()) {
         candidates.push({
           label: 'AGNOS kernel sandbox',
-          strength: SANDBOX_STRENGTH.agnos ?? 65,
+          strength: SANDBOX_STRENGTH.agnos ?? 50,
           create: () => new AgnosSandbox(),
         });
       }
 
       candidates.push({
-        label: caps.landlock ? 'Linux (Landlock V2)' : 'Linux (soft enforcement)',
-        strength: SANDBOX_STRENGTH.landlock ?? 50,
+        label: caps.landlock ? 'Linux (Landlock)' : 'Linux (checks only, no isolation)',
+        strength: caps.landlock ? (SANDBOX_STRENGTH.landlock ?? 50) : 0,
         create: () => new LinuxSandbox({ enforceLandlock: caps.landlock }),
       });
 
@@ -315,10 +311,16 @@ export class SandboxManager {
     for (const candidate of candidates) {
       const instance = candidate.create();
       if (instance.isAvailable()) {
-        this.getLogger().info(
-          { technology: candidate.label, strength: candidate.strength },
-          `Auto-selected sandbox: ${candidate.label} (strength ${candidate.strength})`
-        );
+        this.strength = candidate.strength;
+        const log = this.getLogger();
+        if (candidate.strength > 0) {
+          log.info(
+            { technology: candidate.label, strength: candidate.strength },
+            `Auto-selected sandbox: ${candidate.label} (strength ${candidate.strength})`
+          );
+        } else {
+          log.warn('No sandbox available on this host: tasks run without isolation');
+        }
         return instance;
       }
     }
@@ -327,7 +329,7 @@ export class SandboxManager {
       { platform: caps.platform },
       'No sandbox available for platform, falling back to NoopSandbox'
     );
-    return new NoopSandbox();
+    return new NoopSandbox('No sandbox is available on this platform');
   }
 
   /**
@@ -362,14 +364,10 @@ export class SandboxManager {
         name: 'firecracker',
         create: () => new FirecrackerSandbox(this.config.firecracker),
         prerequisites: () => {
-          const missing: string[] = [];
-          if (caps.platform !== 'linux') missing.push('Linux OS');
-          if (!existsSync('/dev/kvm')) missing.push('/dev/kvm (KVM kernel module)');
-          if (!this.config.firecracker?.kernelPath) missing.push('kernelPath config');
-          if (!this.config.firecracker?.rootfsPath) missing.push('rootfsPath config');
+          const missing = new FirecrackerSandbox(this.config.firecracker).missingPrerequisites();
           return {
             missing,
-            hint: missing.length
+            hint: missing.some((m) => m.startsWith('guest'))
               ? 'Run scripts/build-firecracker-rootfs.sh to build kernel + rootfs'
               : '',
           };
@@ -381,11 +379,7 @@ export class SandboxManager {
         prerequisites: () => {
           const missing: string[] = [];
           if (caps.platform !== 'linux') missing.push('Linux OS');
-          try {
-            execFileSync('which', ['runsc'], { stdio: 'pipe', timeout: 3000 });
-          } catch {
-            missing.push('runsc binary (gVisor)');
-          }
+          if (!findProgram('runsc')) missing.push('runsc binary (gVisor)');
           return {
             missing,
             hint: missing.length
@@ -397,30 +391,12 @@ export class SandboxManager {
       {
         name: 'sgx',
         create: () => new SgxSandbox(),
-        prerequisites: () => {
-          const missing: string[] = [];
-          if (caps.platform !== 'linux') missing.push('Linux OS');
-          if (!caps.sgx) missing.push('SGX-capable CPU');
-          try {
-            execFileSync('which', ['gramine-sgx'], { stdio: 'pipe', timeout: 3000 });
-          } catch {
-            missing.push('gramine-sgx binary');
-          }
-          return {
-            missing,
-            hint: missing.length ? 'Install Gramine: https://gramine.readthedocs.io/' : '',
-          };
-        },
+        prerequisites: () => ({ missing: [SGX_MISSING], hint: '' }),
       },
       {
         name: 'sev',
         create: () => new SevSandbox(),
-        prerequisites: () => {
-          const missing: string[] = [];
-          if (caps.platform !== 'linux') missing.push('Linux OS');
-          if (!caps.sev) missing.push('AMD SEV-capable CPU');
-          return { missing, hint: '' };
-        },
+        prerequisites: () => ({ missing: [SEV_MISSING], hint: '' }),
       },
       {
         name: 'landlock',
@@ -428,7 +404,7 @@ export class SandboxManager {
         prerequisites: () => {
           const missing: string[] = [];
           if (caps.platform !== 'linux') missing.push('Linux OS');
-          if (!caps.landlock) missing.push('Kernel 5.13+ with Landlock V2');
+          if (!caps.landlock) missing.push('Linux 6.2+ with Landlock, setpriv of util-linux 2.41+');
           return { missing, hint: '' };
         },
       },
@@ -438,14 +414,11 @@ export class SandboxManager {
         prerequisites: () => {
           const missing: string[] = [];
           if (caps.platform !== 'linux') missing.push('Linux OS');
-          try {
-            execFileSync('which', ['docker'], { stdio: 'pipe', timeout: 3000 });
-          } catch {
-            try {
-              execFileSync('which', ['podman'], { stdio: 'pipe', timeout: 3000 });
-            } catch {
-              missing.push('docker or podman runtime');
-            }
+          if (!findProgram('docker') && !findProgram('podman')) {
+            missing.push('docker or podman runtime');
+          }
+          if (!missing.length && !new SyAgnosSandbox(this.config.syAgnos).isAvailable()) {
+            missing.push('sy-agnos container image');
           }
           return {
             missing,
@@ -456,7 +429,10 @@ export class SandboxManager {
       {
         name: 'wasm',
         create: () => new WasmSandbox(),
-        prerequisites: () => ({ missing: [], hint: '' }),
+        prerequisites: () => ({
+          missing: new WasmSandbox().isAvailable() ? [] : ['isolated-vm module (Node.js only)'],
+          hint: '',
+        }),
       },
     ];
 
@@ -477,7 +453,8 @@ export class SandboxManager {
 
   /**
    * Perform a health check on the active sandbox technology.
-   * Attempts a minimal execution to verify the sandbox is functional.
+   * Attempts a minimal execution to verify the sandbox is functional. A task that ran without
+   * the isolation that the configuration asks for is not healthy.
    */
   async healthCheck(): Promise<SandboxHealthStatus> {
     const start = Date.now();
@@ -485,15 +462,21 @@ export class SandboxManager {
     const technology = sandbox.constructor.name;
 
     try {
-      const result = await sandbox.run(async () => 'health-ok', { timeoutMs: 10000 });
+      const result = await sandbox.run(async () => 'health-ok', {
+        timeoutMs: 10000,
+        network: { allowed: this.config.networkAllowed },
+      });
       const durationMs = Date.now() - start;
+      const unconfined = result.violations.find((v) => v.type === 'isolation');
 
       return {
-        healthy: result.success && result.result === 'health-ok',
+        healthy: result.success && result.result === 'health-ok' && !unconfined,
         technology,
         lastChecked: new Date().toISOString(),
         checkDurationMs: durationMs,
-        error: result.success ? null : (result.error?.message ?? 'Unknown error'),
+        error: result.success
+          ? (unconfined?.description ?? null)
+          : (result.error?.message ?? 'Unknown error'),
       };
     } catch (error) {
       return {
@@ -557,7 +540,8 @@ export class SandboxManager {
         })),
         allowedHosts
       );
-      if (envVars.http_proxy) {
+      // daimon 2026.3 reports success with port 0 for a proxy that does not listen
+      if (envVars.http_proxy && !envVars.http_proxy.endsWith(':0')) {
         this.getLogger().info(
           { url: envVars.http_proxy },
           'Credential proxy started via AGNOS daimon'
@@ -604,17 +588,13 @@ export class SandboxManager {
     strength: number;
   } {
     const sandbox = this.createSandbox();
-    const techName =
-      this.config.technology === 'auto'
-        ? sandbox.constructor.name.replace('Sandbox', '').toLowerCase()
-        : this.config.technology;
     return {
       enabled: this.isEnabled(),
       technology: this.config.technology,
       capabilities: this.getCapabilities(),
       sandboxType: sandbox.constructor.name,
       credentialProxyUrl: this.proxyHandle?.proxyUrl ?? null,
-      strength: SANDBOX_STRENGTH[techName] ?? 0,
+      strength: this.strength,
     };
   }
 }

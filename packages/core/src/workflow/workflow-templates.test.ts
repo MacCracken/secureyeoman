@@ -35,6 +35,15 @@ describe('BUILTIN_WORKFLOW_TEMPLATES', () => {
     }
   });
 
+  it('takes its texts only from steps that the template has', () => {
+    for (const { name, steps } of BUILTIN_WORKFLOW_TEMPLATES) {
+      const missing = [...JSON.stringify(steps).matchAll(/\{\{steps\.([\w-]+)\./g)]
+        .map((match) => match[1])
+        .filter((id) => !steps.some((step) => step.id === id));
+      expect(missing, name).toEqual([]);
+    }
+  });
+
   it('includes research-report-pipeline template', () => {
     const tpl = BUILTIN_WORKFLOW_TEMPLATES.find((t) => t.name === 'research-report-pipeline');
     expect(tpl).toBeDefined();

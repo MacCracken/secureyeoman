@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vites
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerWebAuthnRoutes } from './webauthn-routes.js';
 import type { WebAuthnManager } from './webauthn.js';
+import { AuthError } from './auth.js';
 
 // ── Mock manager factory ─────────────────────────────────────────────
 
@@ -64,6 +65,7 @@ const SAMPLE_CREDENTIAL_ITEM = {
 describe('WebAuthn Routes', () => {
   let app: FastifyInstance;
   let mgr: ReturnType<typeof makeMockManager>;
+  const createUserSession = vi.fn();
 
   beforeAll(async () => {
     app = Fastify();
@@ -73,12 +75,16 @@ describe('WebAuthn Routes', () => {
     app.addHook('onRequest', async (request) => {
       const authHeader = request.headers['x-test-auth-user'];
       if (authHeader) {
-        (request as any).authUser = { userId: String(authHeader), userName: 'testuser' };
+        (request as any).authUser = {
+          userId: String(authHeader),
+          userName: 'testuser',
+          authMethod: request.headers['x-test-auth-method'] ?? 'jwt',
+        };
       }
     });
 
     mgr = makeMockManager();
-    registerWebAuthnRoutes(app, { webAuthnManager: mgr });
+    registerWebAuthnRoutes(app, { webAuthnManager: mgr, authService: { createUserSession } });
     await app.ready();
   });
 
@@ -121,6 +127,24 @@ describe('WebAuthn Routes', () => {
       expect(body.challenge).toBe(SAMPLE_REG_OPTIONS.challenge);
       expect(body.rp.name).toBe('SecureYeoman');
     });
+  });
+
+  it('lets neither an API key nor an emergency session add a key that outlives them', async () => {
+    for (const [user, method] of [
+      ['user-1', 'api_key'],
+      ['break_glass', 'jwt'],
+    ] as const) {
+      for (const step of ['options', 'verify']) {
+        const res = await app.inject({
+          method: 'POST',
+          url: `/api/v1/auth/webauthn/register/${step}`,
+          headers: { 'x-test-auth-user': user, 'x-test-auth-method': method },
+          payload: { challenge: 'a', response: {} },
+        });
+        expect(res.statusCode).toBe(403);
+      }
+    }
+    expect(mgr.verifyRegistration).not.toHaveBeenCalled();
   });
 
   // ── POST /api/v1/auth/webauthn/register/verify ────────────────
@@ -232,11 +256,14 @@ describe('WebAuthn Routes', () => {
       expect(res.json().message).toBe('challenge and response are required');
     });
 
-    it('returns 200 on successful authentication', async () => {
+    it('returns the tokens of the user on successful authentication', async () => {
       (mgr.verifyAuthentication as ReturnType<typeof vi.fn>).mockResolvedValue({
         verified: true,
         credentialId: 'cred-abc',
+        userId: 'user-1',
       });
+      const session = { accessToken: 'a', refreshToken: 'r', expiresIn: 60, tokenType: 'Bearer' };
+      createUserSession.mockResolvedValue(session);
 
       const res = await app.inject({
         method: 'POST',
@@ -253,8 +280,24 @@ describe('WebAuthn Routes', () => {
       });
 
       expect(res.statusCode).toBe(200);
-      expect(res.json().verified).toBe(true);
-      expect(res.json().credentialId).toBe('cred-abc');
+      expect(res.json()).toEqual({ verified: true, credentialId: 'cred-abc', ...session });
+      expect(createUserSession).toHaveBeenCalledWith('user-1', 'viewer', 'webauthn');
+    });
+
+    it('returns 401 for the key of a user who may not sign in any more', async () => {
+      (mgr.verifyAuthentication as ReturnType<typeof vi.fn>).mockResolvedValue({
+        verified: true,
+        credentialId: 'cred-abc',
+        userId: 'user-1',
+      });
+      createUserSession.mockRejectedValue(new AuthError('This account has been deactivated', 401));
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/webauthn/authenticate/verify',
+        payload: { challenge: 'c', response: { id: 'cred-abc' } },
+      });
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).not.toHaveProperty('accessToken');
     });
 
     it('returns 401 on failed authentication', async () => {

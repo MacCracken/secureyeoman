@@ -6,7 +6,7 @@
  * Run:  cd packages/core && npx vitest bench
  */
 
-import { bench, describe } from 'vitest';
+import { test } from 'vitest';
 import { ContentGuardrail } from './content-guardrail.js';
 import type { ContentGuardrailConfig } from '@secureyeoman/shared';
 
@@ -46,40 +46,41 @@ const BLOCK_HIT = 'This contains a forbidden word and a secret key value.';
 
 // ── Benchmarks ────────────────────────────────────────────────────────────────
 
-describe('ContentGuardrail.scanSync — clean text', () => {
-  bench('100 chars', () => {
-    guardrail.scanSync(CLEAN_100, ctx);
-  });
-
-  bench('1000 chars', () => {
-    guardrail.scanSync(CLEAN_1000, ctx);
-  });
-
-  bench('5000 chars', () => {
-    guardrail.scanSync(CLEAN_5000, ctx);
-  });
+test('ContentGuardrail.scanSync — clean text', async ({ bench }) => {
+  await bench.compare(
+    bench('100 chars', () => {
+      guardrail.scanSync(CLEAN_100, ctx);
+    }),
+    bench('1000 chars', () => {
+      guardrail.scanSync(CLEAN_1000, ctx);
+    }),
+    bench('5000 chars', () => {
+      guardrail.scanSync(CLEAN_5000, ctx);
+    })
+  );
 });
 
-describe('ContentGuardrail.scanSync — PII redaction', () => {
-  bench('PII text (93 chars)', () => {
-    guardrail.scanSync(PII_TEXT, ctx);
-  });
-
-  bench('PII text long (930 chars)', () => {
-    guardrail.scanSync(PII_LONG, ctx);
-  });
-
-  bench('PII detect-only (no redaction)', () => {
-    detectOnly.scanSync(PII_TEXT, ctx);
-  });
+test('ContentGuardrail.scanSync — PII redaction', async ({ bench }) => {
+  await bench.compare(
+    bench('PII text (93 chars)', () => {
+      guardrail.scanSync(PII_TEXT, ctx);
+    }),
+    bench('PII text long (930 chars)', () => {
+      guardrail.scanSync(PII_LONG, ctx);
+    }),
+    bench('PII detect-only (no redaction)', () => {
+      detectOnly.scanSync(PII_TEXT, ctx);
+    })
+  );
 });
 
-describe('ContentGuardrail.scanSync — block list', () => {
-  bench('block list hit', () => {
-    guardrail.scanSync(BLOCK_HIT, ctx);
-  });
-
-  bench('block list miss (clean 1000)', () => {
-    guardrail.scanSync(CLEAN_1000, ctx);
-  });
+test('ContentGuardrail.scanSync — block list', async ({ bench }) => {
+  await bench.compare(
+    bench('block list hit', () => {
+      guardrail.scanSync(BLOCK_HIT, ctx);
+    }),
+    bench('block list miss (clean 1000)', () => {
+      guardrail.scanSync(CLEAN_1000, ctx);
+    })
+  );
 });

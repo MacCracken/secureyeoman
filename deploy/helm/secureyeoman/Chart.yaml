@@ -2,8 +2,8 @@ apiVersion: v2
 name: secureyeoman
 description: SecureYeoman — Secure, local-first AI assistant
 type: application
-version: 0.1.0
-appVersion: "2026.3.9"
+version: 0.2.0
+appVersion: "0.5.5"
 icon: https://raw.githubusercontent.com/MacCracken/secureyeoman/main/site/images/favicon.svg
 home: https://github.com/MacCracken/secureyeoman
 sources:

@@ -13,8 +13,9 @@ export function useSecurityPolicyMutations() {
   const policyMutation = useMutation({
     mutationFn: updateSecurityPolicy,
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['security-policy'] });
       void queryClient.invalidateQueries({ queryKey: ['agentConfig'] });
+      // Pending until the new policy is there, so that no control shows the old value again.
+      return queryClient.invalidateQueries({ queryKey: ['security-policy'] });
     },
   });
 

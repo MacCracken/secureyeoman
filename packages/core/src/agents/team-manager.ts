@@ -207,41 +207,38 @@ Respond ONLY with JSON (no markdown, no explanation): {"assignTo": ["profileName
       const delegationResults: string[] = [];
       let tokensUsed = coordinatorResponse.usage?.totalTokens ?? 0;
 
-      if (assignedMembers.length === 1) {
-        const result = await this.subAgentManager.delegate({
-          profile: assignedMembers[0]!,
-          task: params.task,
-          context: params.context,
-          maxTokenBudget: Math.floor((params.tokenBudget ?? 100000) / assignedMembers.length),
-        });
-        delegationResults.push(result.result ?? '');
-        tokensUsed += result.tokenUsage?.total ?? 0;
-      } else {
-        // Parallel dispatch
-        const results = await Promise.allSettled(
-          assignedMembers.map((profile) =>
-            this.subAgentManager.delegate({
-              profile,
-              task: params.task,
-              context: params.context,
-              maxTokenBudget: Math.floor((params.tokenBudget ?? 100000) / assignedMembers.length),
-            })
-          )
-        );
-        for (const r of results) {
-          if (r.status === 'fulfilled') {
-            delegationResults.push(r.value.result ?? '');
-            tokensUsed += r.value.tokenUsage?.total ?? 0;
-          }
+      const errors: string[] = [];
+      const results = await Promise.allSettled(
+        assignedMembers.map((profile) =>
+          this.subAgentManager.delegate({
+            profile,
+            task: params.task,
+            context: params.context,
+            maxTokenBudget: Math.floor((params.tokenBudget ?? 100000) / assignedMembers.length),
+          })
+        )
+      );
+      for (const [i, r] of results.entries()) {
+        if (r.status === 'fulfilled') tokensUsed += r.value.tokenUsage?.total ?? 0;
+        if (r.status === 'fulfilled' && r.value.status === 'completed') {
+          delegationResults.push(r.value.result ?? '');
+        } else {
+          const error =
+            r.status === 'fulfilled' ? (r.value.error ?? r.value.status) : errorToString(r.reason);
+          errors.push(`${assignedMembers[i]}: ${error}`);
         }
+      }
+      if (errors.length > 0) {
+        this.logger.warn({ runId: run.id, errors }, 'Team members failed');
+      }
+      if (delegationResults.length === 0) {
+        throw new Error(`every member failed: ${errors.join('; ')}`);
       }
 
       // Step 5: Synthesize if multiple results
       let finalResult: string;
       if (delegationResults.length === 1) {
         finalResult = delegationResults[0] ?? '';
-      } else if (delegationResults.length === 0) {
-        finalResult = '(no results returned by assigned members)';
       } else {
         const synthesisPrompt = `You are a synthesis assistant. Combine the following results from different team members into a single coherent response.
 

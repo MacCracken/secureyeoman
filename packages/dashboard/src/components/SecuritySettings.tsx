@@ -5,7 +5,7 @@
  * RBAC, service keys, and model management are in dedicated files under ./security/.
  */
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -13,6 +13,7 @@ import {
   Lock,
   CheckCircle,
   XCircle,
+  MinusCircle,
   Loader2,
   Users,
   Network,
@@ -39,7 +40,12 @@ import {
   ChevronDown,
   ChevronRight,
 } from 'lucide-react';
-import { fetchSecurityPolicy, fetchAgentConfig, fetchMcpServers } from '../api/client';
+import {
+  fetchSecurityPolicy,
+  fetchAgentConfig,
+  fetchMcpServers,
+  type SecurityPolicy,
+} from '../api/client';
 import { useSecurityPolicyMutations } from './security/hooks';
 import { ModelManagement } from './security/ModelManagement';
 import SandboxConfigPanel from './SandboxConfigPanel';
@@ -48,12 +54,53 @@ import SandboxConfigPanel from './SandboxConfigPanel';
 export { RolesSettings, UserRoleAssignments } from './security/RbacManager';
 export { ServiceKeysPanel, SecretsPanel } from './security/ServiceKeysPanel';
 
+// ── Settings this server does not have ──────────────────────────────
+
+/** In place of the control of a setting that nothing on this server enforces. */
+function NotAvailable() {
+  return (
+    <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
+      <MinusCircle className="w-4 h-4 shrink-0" />
+      Not available on this server
+    </span>
+  );
+}
+
+/** A setting other than a switch: its name, what it does, and the control that sets it. */
+function PolicySetting({
+  label,
+  value,
+  description,
+  available,
+  children,
+}: {
+  label: string;
+  value?: string;
+  description: string;
+  available: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="space-y-1">
+      <label className="text-sm font-medium flex items-center justify-between">
+        <span>{label}</span>
+        {available && value && (
+          <span className="font-mono text-xs text-muted-foreground">{value}</span>
+        )}
+      </label>
+      <p className="text-xs text-muted-foreground mb-2">{description}</p>
+      {available ? children : <NotAvailable />}
+    </div>
+  );
+}
+
 // ── Policy Toggle ───────────────────────────────────────────────────
 
 function PolicyToggle({
   label,
   icon,
   enabled,
+  available = true,
   isPending,
   onToggle,
   description,
@@ -61,6 +108,8 @@ function PolicyToggle({
   label: string;
   icon?: React.ReactNode;
   enabled: boolean;
+  /** False for a setting that nothing on this server enforces. */
+  available?: boolean;
   isPending: boolean;
   onToggle: () => void;
   description: string;
@@ -70,8 +119,8 @@ function PolicyToggle({
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           {icon}
-          {icon && <span className="text-sm font-medium">{label}</span>}
-          {enabled ? (
+          {(icon || !available) && <span className="text-sm font-medium">{label}</span>}
+          {!available ? null : enabled ? (
             <>
               <CheckCircle className="w-5 h-5 text-success" />
               <span className="font-medium text-success">Allowed</span>
@@ -83,31 +132,77 @@ function PolicyToggle({
             </>
           )}
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          aria-label={`Toggle ${label}`}
-          disabled={isPending}
-          onClick={onToggle}
-          className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-hidden focus:ring-2 focus:ring-primary focus:ring-offset-2 ${
-            enabled ? 'bg-primary' : 'bg-muted'
-          } ${isPending ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
-        >
-          {isPending ? (
-            <Loader2 className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-3 h-3 animate-spin text-white" />
-          ) : (
-            <span
-              className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                enabled ? 'translate-x-6' : 'translate-x-1'
-              }`}
-            />
-          )}
-        </button>
+        {!available ? (
+          <NotAvailable />
+        ) : (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={enabled}
+            aria-label={`Toggle ${label}`}
+            disabled={isPending}
+            onClick={onToggle}
+            className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-hidden focus:ring-2 focus:ring-primary focus:ring-offset-2 ${
+              enabled ? 'bg-primary' : 'bg-muted'
+            } ${isPending ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
+          >
+            {isPending ? (
+              <Loader2 className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-3 h-3 animate-spin text-white" />
+            ) : (
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                  enabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            )}
+          </button>
+        )}
       </div>
       <p className="text-sm text-muted-foreground mt-2">{description}</p>
     </div>
   );
+}
+
+// ── Drafts ──────────────────────────────────────────────────────────
+
+/**
+ * A text field or slider that is saved when the user is done with it, not on every change: the
+ * answer to a save in between would put the stored value back while the user is still typing.
+ */
+function useDraft<T extends string | number>(saved: T, save: (value: T) => Promise<unknown>) {
+  const [draft, setDraft] = useState<T | null>(null);
+  const saving = useRef<T | null>(null);
+
+  const commit = () => {
+    if (draft === null || draft === saving.current) return;
+    if (draft === saved && saving.current === null) {
+      setDraft(null);
+      return;
+    }
+    saving.current = draft;
+    save(draft)
+      .then(
+        () => {
+          // Unless the user went on typing
+          setDraft((current) => (current === draft ? null : current));
+        },
+        () => {
+          // Keeps the draft; the page shows the error.
+        }
+      )
+      .finally(() => {
+        saving.current = null;
+      });
+  };
+
+  return { value: draft ?? saved, change: setDraft, commit };
+}
+
+function toLines(text: string): string[] {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
 }
 
 // ── Main Component ──────────────────────────────────────────────────
@@ -120,7 +215,7 @@ export function SecuritySettings() {
   const [contentGuardrailsOpen, setContentGuardrailsOpen] = useState(false);
 
   // ── Queries ─────────────────────────────────────────────────────
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
   });
@@ -130,13 +225,16 @@ export function SecuritySettings() {
     queryFn: fetchAgentConfig,
   });
 
-  const { data: mcpData } = useQuery({
+  const { data: mcpData, error: mcpError } = useQuery({
     queryKey: ['mcpServers'],
     queryFn: fetchMcpServers,
   });
 
   // ── Mutations ───────────────────────────────────────────────────
   const { policyMutation, agentConfigMutation } = useSecurityPolicyMutations();
+  // Drafts are saved when their field loses the focus, that is while the next control is being
+  // clicked. Waiting for that save would disable the control under the pointer.
+  const { policyMutation: draftMutation } = useSecurityPolicyMutations();
 
   // ── Derived state ─────────────────────────────────────────────────
   const subAgentsAllowed = securityPolicy?.allowSubAgents ?? false;
@@ -144,7 +242,7 @@ export function SecuritySettings() {
   const a2aAllowed = securityPolicy?.allowA2A ?? false;
   const swarmsAllowed = securityPolicy?.allowSwarms ?? false;
   const extensionsAllowed = securityPolicy?.allowExtensions ?? false;
-  const executionAllowed = securityPolicy?.allowExecution ?? true;
+  const executionAllowed = securityPolicy?.allowExecution ?? false;
   const proactiveAllowed = securityPolicy?.allowProactive ?? false;
   const workflowsAllowed = securityPolicy?.allowWorkflows ?? false;
   const communityGitFetchAllowed = securityPolicy?.allowCommunityGitFetch ?? false;
@@ -162,32 +260,78 @@ export function SecuritySettings() {
   const codeEditorAllowed = securityPolicy?.allowCodeEditor ?? false;
   const advancedEditorAllowed = securityPolicy?.allowAdvancedEditor ?? false;
   const dtcAllowed = securityPolicy?.allowDynamicTools ?? false;
-  const sandboxDtcAllowed = securityPolicy?.sandboxDynamicTools ?? true;
+  const sandboxDtcAllowed = securityPolicy?.sandboxDynamicTools ?? false;
   const anomalyDetectionAllowed = securityPolicy?.allowAnomalyDetection ?? false;
-  const promptGuardMode = securityPolicy?.promptGuardMode ?? 'block';
-  const responseGuardMode = securityPolicy?.responseGuardMode ?? 'block';
-  const jailbreakThreshold = securityPolicy?.jailbreakThreshold ?? 0.5;
-  const jailbreakAction = securityPolicy?.jailbreakAction ?? 'block';
+  const promptGuardMode = securityPolicy?.promptGuardMode ?? 'disabled';
+  const responseGuardMode = securityPolicy?.responseGuardMode ?? 'disabled';
+  const jailbreakAction = securityPolicy?.jailbreakAction ?? 'audit_only';
   const strictSystemPromptConf = securityPolicy?.strictSystemPromptConfidentiality ?? false;
-  const abuseDetectionEnabled = securityPolicy?.abuseDetectionEnabled ?? true;
-  const cgEnabled = securityPolicy?.contentGuardrailsEnabled ?? true;
-  const cgPiiMode = securityPolicy?.contentGuardrailsPiiMode ?? 'redact';
-  const cgToxicityEnabled = securityPolicy?.contentGuardrailsToxicityEnabled ?? true;
-  const cgToxicityMode = securityPolicy?.contentGuardrailsToxicityMode ?? 'block';
-  const cgToxicityUrl = securityPolicy?.contentGuardrailsToxicityClassifierUrl ?? '';
-  const cgToxicityThreshold = securityPolicy?.contentGuardrailsToxicityThreshold ?? 0.7;
-  const cgBlockList = securityPolicy?.contentGuardrailsBlockList ?? [];
-  const cgBlockedTopics = securityPolicy?.contentGuardrailsBlockedTopics ?? [];
-  const cgGroundingEnabled = securityPolicy?.contentGuardrailsGroundingEnabled ?? true;
-  const cgGroundingMode = securityPolicy?.contentGuardrailsGroundingMode ?? 'block';
+  const abuseDetectionEnabled = securityPolicy?.abuseDetectionEnabled ?? false;
+  const cgEnabled = securityPolicy?.contentGuardrailsEnabled ?? false;
+  const cgPiiMode = securityPolicy?.contentGuardrailsPiiMode ?? 'disabled';
+  const cgToxicityEnabled = securityPolicy?.contentGuardrailsToxicityEnabled ?? false;
+  const cgToxicityMode = securityPolicy?.contentGuardrailsToxicityMode ?? 'audit_only';
+  const cgGroundingEnabled = securityPolicy?.contentGuardrailsGroundingEnabled ?? false;
+  const cgGroundingMode = securityPolicy?.contentGuardrailsGroundingMode ?? 'flag';
   const gvisorAllowed = securityPolicy?.sandboxGvisor ?? false;
   const wasmAllowed = securityPolicy?.sandboxWasm ?? false;
   const credentialProxyAllowed = securityPolicy?.sandboxCredentialProxy ?? false;
   const firecrackerAllowed = securityPolicy?.sandboxFirecracker ?? false;
 
+  const jailbreakThreshold = useDraft(securityPolicy?.jailbreakThreshold ?? 0.5, (value) =>
+    draftMutation.mutateAsync({ jailbreakThreshold: value })
+  );
+  const cgToxicityUrl = useDraft(
+    securityPolicy?.contentGuardrailsToxicityClassifierUrl ?? '',
+    (value) => draftMutation.mutateAsync({ contentGuardrailsToxicityClassifierUrl: value.trim() })
+  );
+  const cgToxicityThreshold = useDraft(
+    securityPolicy?.contentGuardrailsToxicityThreshold ?? 0.7,
+    (value) => draftMutation.mutateAsync({ contentGuardrailsToxicityThreshold: value })
+  );
+  const cgBlockList = useDraft(
+    (securityPolicy?.contentGuardrailsBlockList ?? []).join('\n'),
+    (value) => draftMutation.mutateAsync({ contentGuardrailsBlockList: toLines(value) })
+  );
+  const cgBlockedTopics = useDraft(
+    (securityPolicy?.contentGuardrailsBlockedTopics ?? []).join('\n'),
+    (value) => draftMutation.mutateAsync({ contentGuardrailsBlockedTopics: toLines(value) })
+  );
+
+  const saveError = policyMutation.error ?? agentConfigMutation.error ?? draftMutation.error;
+
+  // Without the stored policy the page would show, and with the next change save, invented values.
+  if (!securityPolicy) {
+    return (
+      <div className="space-y-6">
+        <h2 className="text-lg font-semibold">Security</h2>
+        {policyError ? (
+          <p role="alert" className="text-sm text-destructive">
+            The security policy could not be loaded: {policyError.message}
+          </p>
+        ) : (
+          <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
+        )}
+        <ModelManagement />
+      </div>
+    );
+  }
+
+  const available = (setting: keyof SecurityPolicy) =>
+    !securityPolicy.notEnforced?.includes(setting);
+
   return (
     <div className="space-y-6">
       <h2 className="text-lg font-semibold">Security</h2>
+
+      {saveError && (
+        <p
+          role="alert"
+          className="sticky top-20 z-10 rounded-md border border-destructive/30 bg-card px-4 py-2 text-sm text-destructive"
+        >
+          The last change was not saved: {saveError.message}
+        </p>
+      )}
 
       {/* AI Model Default */}
       <ModelManagement />
@@ -209,15 +353,14 @@ export function SecuritySettings() {
         <div className="grid grid-cols-2 gap-4 text-sm">
           <div>
             <span className="text-xs text-muted-foreground block">Configured</span>
-            <span>{(mcpData as unknown as { total?: number })?.total ?? 0} servers</span>
+            <span>{mcpError ? 'not available' : `${mcpData?.total ?? 0} servers`}</span>
           </div>
           <div>
             <span className="text-xs text-muted-foreground block">Enabled</span>
             <span>
-              {(mcpData as unknown as { servers?: { enabled: boolean }[] })?.servers?.filter(
-                (s) => s.enabled
-              ).length ?? 0}{' '}
-              servers
+              {mcpError
+                ? 'not available'
+                : `${mcpData?.servers?.filter((s) => s.enabled).length ?? 0} servers`}
             </span>
           </div>
         </div>
@@ -234,6 +377,7 @@ export function SecuritySettings() {
             label="Anomaly Detection"
             icon={<Brain className="w-4 h-4 text-muted-foreground" />}
             enabled={anomalyDetectionAllowed}
+            available={available('allowAnomalyDetection')}
             isPending={policyMutation.isPending}
             onToggle={() => {
               policyMutation.mutate({ allowAnomalyDetection: !anomalyDetectionAllowed });
@@ -263,11 +407,11 @@ export function SecuritySettings() {
         {promptSecurityOpen && (
           <div className="p-4 space-y-5">
             {/* Prompt Guard mode */}
-            <div className="space-y-1">
-              <label className="text-sm font-medium">Prompt Guard Mode</label>
-              <p className="text-xs text-muted-foreground mb-2">
-                Scans assembled prompts before the LLM call for indirect injection attempts.
-              </p>
+            <PolicySetting
+              label="Prompt Guard Mode"
+              description="Scans assembled prompts before the LLM call for indirect injection attempts."
+              available={available('promptGuardMode')}
+            >
               <select
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                 value={promptGuardMode}
@@ -282,15 +426,14 @@ export function SecuritySettings() {
                 <option value="warn">Warn — log and allow (default)</option>
                 <option value="disabled">Disabled — skip scanning</option>
               </select>
-            </div>
+            </PolicySetting>
 
             {/* Response Guard mode */}
-            <div className="space-y-1">
-              <label className="text-sm font-medium">Response Guard Mode</label>
-              <p className="text-xs text-muted-foreground mb-2">
-                Scans LLM responses for output-side injection, role confusion, and exfiltration
-                patterns.
-              </p>
+            <PolicySetting
+              label="Response Guard Mode"
+              description="Scans LLM responses for output-side injection, role confusion, and exfiltration patterns."
+              available={available('responseGuardMode')}
+            >
               <select
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                 value={responseGuardMode}
@@ -305,40 +448,38 @@ export function SecuritySettings() {
                 <option value="warn">Warn — log and allow (default)</option>
                 <option value="disabled">Disabled — skip scanning</option>
               </select>
-            </div>
+            </PolicySetting>
 
             {/* Jailbreak threshold */}
-            <div className="space-y-1">
-              <label className="text-sm font-medium flex items-center justify-between">
-                <span>Jailbreak Score Threshold</span>
-                <span className="font-mono text-xs text-muted-foreground">
-                  {jailbreakThreshold.toFixed(2)}
-                </span>
-              </label>
-              <p className="text-xs text-muted-foreground mb-2">
-                Weighted injection risk score [0–1] that triggers the jailbreak action. Lower = more
-                sensitive.
-              </p>
+            <PolicySetting
+              label="Jailbreak Score Threshold"
+              value={jailbreakThreshold.value.toFixed(2)}
+              description="Weighted injection risk score [0–1] that triggers the jailbreak action. Lower = more sensitive."
+              available={available('jailbreakThreshold')}
+            >
               <input
                 type="range"
                 min="0"
                 max="1"
                 step="0.05"
-                value={jailbreakThreshold}
+                aria-label="Jailbreak Score Threshold"
+                value={jailbreakThreshold.value}
                 onChange={(e) => {
-                  policyMutation.mutate({ jailbreakThreshold: parseFloat(e.target.value) });
+                  jailbreakThreshold.change(parseFloat(e.target.value));
                 }}
-                disabled={policyMutation.isPending}
+                onPointerUp={jailbreakThreshold.commit}
+                onKeyUp={jailbreakThreshold.commit}
+                onBlur={jailbreakThreshold.commit}
                 className="w-full accent-primary"
               />
-            </div>
+            </PolicySetting>
 
             {/* Jailbreak action */}
-            <div className="space-y-1">
-              <label className="text-sm font-medium">Jailbreak Threshold Action</label>
-              <p className="text-xs text-muted-foreground mb-2">
-                Action taken when a message's injection score meets the threshold above.
-              </p>
+            <PolicySetting
+              label="Jailbreak Threshold Action"
+              description="Action taken when a message's injection score meets the threshold above."
+              available={available('jailbreakAction')}
+            >
               <select
                 className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                 value={jailbreakAction}
@@ -353,13 +494,14 @@ export function SecuritySettings() {
                 <option value="warn">Warn — audit log + allow (default)</option>
                 <option value="audit_only">Audit Only — record score, no warning</option>
               </select>
-            </div>
+            </PolicySetting>
 
             {/* System prompt confidentiality */}
             <PolicyToggle
               label="System Prompt Confidentiality"
               icon={<Lock className="w-4 h-4 text-muted-foreground" />}
               enabled={strictSystemPromptConf}
+              available={available('strictSystemPromptConfidentiality')}
               isPending={policyMutation.isPending}
               onToggle={() => {
                 policyMutation.mutate({
@@ -374,6 +516,7 @@ export function SecuritySettings() {
               label="Rate-Aware Abuse Detection"
               icon={<Shield className="w-4 h-4 text-muted-foreground" />}
               enabled={abuseDetectionEnabled}
+              available={available('abuseDetectionEnabled')}
               isPending={policyMutation.isPending}
               onToggle={() => {
                 policyMutation.mutate({ abuseDetectionEnabled: !abuseDetectionEnabled });
@@ -406,22 +549,22 @@ export function SecuritySettings() {
             <PolicyToggle
               label="Enable Content Guardrails"
               enabled={cgEnabled}
+              available={available('contentGuardrailsEnabled')}
               isPending={policyMutation.isPending}
               onToggle={() => {
                 policyMutation.mutate({ contentGuardrailsEnabled: !cgEnabled });
               }}
-              description="Enforce output-side content policies: PII redaction, topic restrictions, toxicity filtering, custom block lists, and citation grounding."
+              description="Apply the content rules below, such as PII redaction and the block list, to AI requests and responses."
             />
 
             {cgEnabled && (
               <>
                 {/* PII mode */}
-                <div className="space-y-1">
-                  <label className="text-sm font-medium">PII Detection Mode</label>
-                  <p className="text-xs text-muted-foreground mb-2">
-                    Detect or redact personally identifiable information (emails, phone numbers,
-                    SSNs, credit cards, IPs).
-                  </p>
+                <PolicySetting
+                  label="PII Detection Mode"
+                  description="Detect or redact personally identifiable information (emails, phone numbers, SSNs, credit cards, IPs)."
+                  available={available('contentGuardrailsPiiMode')}
+                >
                   <select
                     className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                     value={cgPiiMode}
@@ -437,13 +580,14 @@ export function SecuritySettings() {
                     <option value="detect_only">Detect Only — log but do not modify</option>
                     <option value="redact">Redact — replace with placeholders</option>
                   </select>
-                </div>
+                </PolicySetting>
 
                 {/* Toxicity */}
                 <div className="space-y-3">
                   <PolicyToggle
                     label="Toxicity Filtering"
                     enabled={cgToxicityEnabled}
+                    available={available('contentGuardrailsToxicityEnabled')}
                     isPending={policyMutation.isPending}
                     onToggle={() => {
                       policyMutation.mutate({
@@ -478,18 +622,17 @@ export function SecuritySettings() {
                           type="text"
                           className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
                           placeholder="https://toxicity-classifier.example.com/classify"
-                          value={cgToxicityUrl}
+                          aria-label="Classifier URL"
+                          value={cgToxicityUrl.value}
                           onChange={(e) => {
-                            policyMutation.mutate({
-                              contentGuardrailsToxicityClassifierUrl: e.target.value,
-                            });
+                            cgToxicityUrl.change(e.target.value);
                           }}
-                          disabled={policyMutation.isPending}
+                          onBlur={cgToxicityUrl.commit}
                         />
                       </div>
                       <div className="space-y-1">
                         <label className="text-sm font-medium">
-                          Threshold: {cgToxicityThreshold.toFixed(2)}
+                          Threshold: {cgToxicityThreshold.value.toFixed(2)}
                         </label>
                         <input
                           type="range"
@@ -497,13 +640,14 @@ export function SecuritySettings() {
                           max={1}
                           step={0.05}
                           className="w-full"
-                          value={cgToxicityThreshold}
+                          aria-label="Toxicity threshold"
+                          value={cgToxicityThreshold.value}
                           onChange={(e) => {
-                            policyMutation.mutate({
-                              contentGuardrailsToxicityThreshold: parseFloat(e.target.value),
-                            });
+                            cgToxicityThreshold.change(parseFloat(e.target.value));
                           }}
-                          disabled={policyMutation.isPending}
+                          onPointerUp={cgToxicityThreshold.commit}
+                          onKeyUp={cgToxicityThreshold.commit}
+                          onBlur={cgToxicityThreshold.commit}
                         />
                       </div>
                     </div>
@@ -511,48 +655,47 @@ export function SecuritySettings() {
                 </div>
 
                 {/* Block list */}
-                <div className="space-y-1">
-                  <label className="text-sm font-medium">Block List</label>
-                  <p className="text-xs text-muted-foreground mb-2">
-                    One entry per line. Prefix with <code>regex:</code> for regex patterns.
-                  </p>
+                <PolicySetting
+                  label="Block List"
+                  description="One entry per line. Prefix with regex: for regex patterns."
+                  available={available('contentGuardrailsBlockList')}
+                >
                   <textarea
                     className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono"
                     rows={4}
-                    value={cgBlockList.join('\n')}
+                    aria-label="Block List"
+                    value={cgBlockList.value}
                     onChange={(e) => {
-                      policyMutation.mutate({
-                        contentGuardrailsBlockList: e.target.value.split('\n').filter(Boolean),
-                      });
+                      cgBlockList.change(e.target.value);
                     }}
-                    disabled={policyMutation.isPending}
+                    onBlur={cgBlockList.commit}
                   />
-                </div>
+                </PolicySetting>
 
                 {/* Blocked topics */}
-                <div className="space-y-1">
-                  <label className="text-sm font-medium">Blocked Topics</label>
-                  <p className="text-xs text-muted-foreground mb-2">
-                    One topic per line. Responses touching these topics will be blocked.
-                  </p>
+                <PolicySetting
+                  label="Blocked Topics"
+                  description="One topic per line. Responses touching these topics will be blocked."
+                  available={available('contentGuardrailsBlockedTopics')}
+                >
                   <textarea
                     className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono"
                     rows={3}
-                    value={cgBlockedTopics.join('\n')}
+                    aria-label="Blocked Topics"
+                    value={cgBlockedTopics.value}
                     onChange={(e) => {
-                      policyMutation.mutate({
-                        contentGuardrailsBlockedTopics: e.target.value.split('\n').filter(Boolean),
-                      });
+                      cgBlockedTopics.change(e.target.value);
                     }}
-                    disabled={policyMutation.isPending}
+                    onBlur={cgBlockedTopics.commit}
                   />
-                </div>
+                </PolicySetting>
 
                 {/* Grounding */}
                 <div className="space-y-3">
                   <PolicyToggle
                     label="Grounding Verification"
                     enabled={cgGroundingEnabled}
+                    available={available('contentGuardrailsGroundingEnabled')}
                     isPending={policyMutation.isPending}
                     onToggle={() => {
                       policyMutation.mutate({
@@ -923,11 +1066,12 @@ export function SecuritySettings() {
                 label="Sandboxed Execution"
                 icon={<Shield className="w-4 h-4 text-muted-foreground" />}
                 enabled={sandboxDtcAllowed}
+                available={available('sandboxDynamicTools')}
                 isPending={policyMutation.isPending}
                 onToggle={() => {
                   policyMutation.mutate({ sandboxDynamicTools: !sandboxDtcAllowed });
                 }}
-                description="Run dynamically-created tools inside an isolated sandbox. Strongly recommended. Enabled by default."
+                description="Run dynamically-created tools inside an isolated sandbox. Strongly recommended."
               />
             </div>
           )}
@@ -951,14 +1095,15 @@ export function SecuritySettings() {
             }}
             description={
               executionAllowed
-                ? 'Sandboxed code execution is enabled. Code runs in isolated environments with secrets filtering and approval policies.'
-                : 'Sandboxed code execution is disabled. No code can be executed through the execution engine.'
+                ? 'Code execution is allowed. The code runs with the rights of the server, not in a sandbox.'
+                : 'Code execution is disabled. No code can be executed through the execution engine.'
             }
           />
           <PolicyToggle
             label="gVisor Isolation"
             icon={<Shield className="w-4 h-4 text-muted-foreground" />}
             enabled={gvisorAllowed}
+            available={available('sandboxGvisor')}
             isPending={policyMutation.isPending}
             onToggle={() => {
               policyMutation.mutate({ sandboxGvisor: !gvisorAllowed });
@@ -969,6 +1114,7 @@ export function SecuritySettings() {
             label="Firecracker microVM"
             icon={<Cpu className="w-4 h-4 text-muted-foreground" />}
             enabled={firecrackerAllowed}
+            available={available('sandboxFirecracker')}
             isPending={policyMutation.isPending}
             onToggle={() => {
               policyMutation.mutate({ sandboxFirecracker: !firecrackerAllowed });
@@ -979,6 +1125,7 @@ export function SecuritySettings() {
             label="WASM Isolation"
             icon={<Blocks className="w-4 h-4 text-muted-foreground" />}
             enabled={wasmAllowed}
+            available={available('sandboxWasm')}
             isPending={policyMutation.isPending}
             onToggle={() => {
               policyMutation.mutate({ sandboxWasm: !wasmAllowed });
@@ -989,6 +1136,7 @@ export function SecuritySettings() {
             label="Outbound Credential Proxy"
             icon={<Network className="w-4 h-4 text-muted-foreground" />}
             enabled={credentialProxyAllowed}
+            available={available('sandboxCredentialProxy')}
             isPending={policyMutation.isPending}
             onToggle={() => {
               policyMutation.mutate({ sandboxCredentialProxy: !credentialProxyAllowed });

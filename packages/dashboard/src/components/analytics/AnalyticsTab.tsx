@@ -17,6 +17,7 @@ import { EngagementMetricsPanel } from './EngagementMetricsPanel';
 import { TopicCloudWidget } from './TopicCloudWidget';
 import { EntityExplorerPanel } from './EntityExplorerPanel';
 import { AnomalyAlertsList } from './AnomalyAlertsList';
+import { ErrorNote } from '../common/ErrorNote';
 
 type SubTab = 'sentiment' | 'engagement' | 'topics' | 'entities' | 'anomalies';
 
@@ -34,7 +35,7 @@ export default function AnalyticsTab() {
   const [activeSubTab, setActiveSubTab] = useState<SubTab>('sentiment');
   const [days, setDays] = useState(30);
 
-  const { data: personalitiesData } = useQuery({
+  const { data: personalitiesData, error: personalitiesError } = useQuery({
     queryKey: ['personalities'],
     queryFn: fetchPersonalities,
   });
@@ -43,7 +44,11 @@ export default function AnalyticsTab() {
   const defaultPersonality = personalities.find((p) => p.isDefault);
   const selectedPersonalityId = defaultPersonality?.id ?? activePersonalities[0]?.id ?? null;
 
-  const { data: sentimentData = [], isLoading: sentimentLoading } = useQuery({
+  const {
+    data: sentimentData = [],
+    isLoading: sentimentLoading,
+    error: sentimentError,
+  } = useQuery({
     queryKey: ['sentimentTrend', selectedPersonalityId, days],
     queryFn: () =>
       selectedPersonalityId
@@ -52,13 +57,21 @@ export default function AnalyticsTab() {
     enabled: activeSubTab === 'sentiment' && !!selectedPersonalityId,
   });
 
-  const { data: engagementData, isLoading: engagementLoading } = useQuery({
+  const {
+    data: engagementData,
+    isLoading: engagementLoading,
+    error: engagementError,
+  } = useQuery({
     queryKey: ['engagementMetrics', selectedPersonalityId, days],
     queryFn: () => fetchEngagementMetrics(selectedPersonalityId ?? undefined, days),
     enabled: activeSubTab === 'engagement',
   });
 
-  const { data: keyPhrases = [], isLoading: phrasesLoading } = useQuery({
+  const {
+    data: keyPhrases = [],
+    isLoading: phrasesLoading,
+    error: phrasesError,
+  } = useQuery({
     queryKey: ['keyPhrases', selectedPersonalityId],
     queryFn: () =>
       selectedPersonalityId ? fetchKeyPhrases(selectedPersonalityId, 60) : Promise.resolve([]),
@@ -69,14 +82,14 @@ export default function AnalyticsTab() {
     <div className="space-y-4" data-testid="analytics-tab">
       {/* Sub-tab navigation */}
       <div className="flex items-center gap-2 flex-wrap">
-        <div className="flex items-center gap-1 bg-muted/50 border rounded-lg p-1">
+        <div className="flex items-center gap-1 bg-muted/50 border rounded-lg p-1 max-w-full overflow-x-auto scrollbar-hide">
           {SUB_TABS.map((tab) => (
             <button
               key={tab.id}
               onClick={() => {
                 setActiveSubTab(tab.id);
               }}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-all ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 activeSubTab === tab.id
                   ? 'bg-card shadow-xs text-foreground'
                   : 'text-muted-foreground hover:text-foreground'
@@ -110,24 +123,39 @@ export default function AnalyticsTab() {
         )}
       </div>
 
+      {/* Without the personalities the panels have nothing to ask for */}
+      <ErrorNote prefix="Could not load the personalities" error={personalitiesError} />
+
       {/* Content */}
       <div className="bg-card border rounded-lg p-4">
         {activeSubTab === 'sentiment' && (
           <div>
             <h3 className="text-sm font-semibold mb-3">Sentiment Trend</h3>
-            <SentimentTrendChart data={sentimentData} isLoading={sentimentLoading} />
+            {sentimentError ? (
+              <ErrorNote prefix="Could not load the sentiment trend" error={sentimentError} />
+            ) : (
+              <SentimentTrendChart data={sentimentData} isLoading={sentimentLoading} />
+            )}
           </div>
         )}
         {activeSubTab === 'engagement' && (
           <div>
             <h3 className="text-sm font-semibold mb-3">Engagement Metrics</h3>
-            <EngagementMetricsPanel data={engagementData} isLoading={engagementLoading} />
+            {engagementError ? (
+              <ErrorNote prefix="Could not load the engagement metrics" error={engagementError} />
+            ) : (
+              <EngagementMetricsPanel data={engagementData} isLoading={engagementLoading} />
+            )}
           </div>
         )}
         {activeSubTab === 'topics' && (
           <div>
             <h3 className="text-sm font-semibold mb-3">Key Phrases</h3>
-            <TopicCloudWidget phrases={keyPhrases} isLoading={phrasesLoading} />
+            {phrasesError ? (
+              <ErrorNote prefix="Could not load the key phrases" error={phrasesError} />
+            ) : (
+              <TopicCloudWidget phrases={keyPhrases} isLoading={phrasesLoading} />
+            )}
           </div>
         )}
         {activeSubTab === 'entities' && (

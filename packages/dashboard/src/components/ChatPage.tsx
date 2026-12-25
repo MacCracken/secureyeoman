@@ -11,14 +11,15 @@ import {
   Star,
   AlertTriangle,
   GitBranch,
+  Loader2,
   RotateCcw,
 } from 'lucide-react';
 import {
   fetchPersonalities,
-  switchModel,
   fetchModelInfo,
   rememberChatMessage,
   submitFeedback,
+  fetchConversation,
   fetchConversations,
   deleteConversation,
   renameConversation,
@@ -26,10 +27,10 @@ import {
   fetchStrategies,
 } from '../api/client';
 import { ModelWidget } from './ModelWidget';
-import { useChatStream } from '../hooks/useChat';
+import { storedPosition, useChatStream } from '../hooks/useChat';
 import { useVoice } from '../hooks/useVoice';
 import { usePushToTalk } from '../hooks/usePushToTalk';
-import type { Personality, Conversation } from '../types';
+import type { ChatMessage, Personality, Conversation } from '../types';
 import { GroupChatPage } from './GroupChatPage';
 
 const ReplayDialog = lazy(() =>
@@ -47,6 +48,8 @@ import { StreamingResponse } from './chat/StreamingResponse';
 import { ConversationSidebar } from './chat/ConversationSidebar';
 
 // ── ChatPage ──────────────────────────────────────────────────────────────────
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 export function ChatPage() {
   const [showModelWidget, setShowModelWidget] = useState(false);
@@ -136,7 +139,11 @@ export function ChatPage() {
   const personality =
     personalities.find((p) => p.id === effectivePersonalityId) ?? defaultPersonality ?? null;
 
-  const { data: conversationsData, isLoading: conversationsLoading } = useQuery({
+  const {
+    data: conversationsData,
+    isLoading: conversationsLoading,
+    error: conversationsError,
+  } = useQuery({
     queryKey: ['conversations', effectivePersonalityId],
     queryFn: () =>
       fetchConversations({ limit: 50, personalityId: effectivePersonalityId ?? undefined }),
@@ -145,19 +152,9 @@ export function ChatPage() {
 
   const conversations = conversationsData?.conversations ?? [];
 
-  // Validate the restored conversation ID once conversations are loaded.
-  useEffect(() => {
-    if (!conversationsLoading && conversationsData && selectedConversationId) {
-      const found = conversations.some((c) => c.id === selectedConversationId);
-      if (!found) {
-        setSelectedConversationId(null);
-      }
-    }
-  }, [conversationsLoading, conversationsData]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const currentModel = modelInfoData?.current
-    ? `${modelInfoData.current.provider}/${modelInfoData.current.model}`
-    : null;
+  // The server lets a personality's own model go before the one chosen in the model widget.
+  const chatModel = personality?.defaultModel ?? modelInfoData?.current ?? null;
+  const currentModel = chatModel ? `${chatModel.provider}/${chatModel.model}` : null;
 
   const noModelsAvailable =
     modelInfoData !== undefined && Object.keys(modelInfoData.available ?? {}).length === 0;
@@ -166,10 +163,16 @@ export function ChatPage() {
   const hasVision = personalityCapabilities.includes('vision');
   const hasAuditory = personalityCapabilities.includes('auditory');
 
-  const [expandedBrainIdx, setExpandedBrainIdx] = useState<number | null>(null);
-  const [rememberedIndices, setRememberedIndices] = useState(new Set());
-  const [feedbackGiven, setFeedbackGiven] = useState(new Map());
-  const [editingMsgIdx, setEditingMsgIdx] = useState<number | null>(null);
+  // Marks belong to a message, not to its number: another conversation has other messages.
+  const [expandedMsg, setExpandedMsg] = useState<ChatMessage | null>(null);
+  const [remembered, setRemembered] = useState<ReadonlySet<ChatMessage>>(new Set());
+  const [feedbackGiven, setFeedbackGiven] = useState<
+    ReadonlyMap<ChatMessage, 'positive' | 'negative'>
+  >(new Map());
+  const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
+  const [isBranching, setIsBranching] = useState(false);
+  // What went wrong with a message of `conversationId`
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const {
     messages,
@@ -177,6 +180,7 @@ export function ChatPage() {
     isPending,
     clearMessages,
     conversationId,
+    isLoadingConversation,
     streamingThinking,
     streamingContent,
     activeToolCalls,
@@ -185,19 +189,25 @@ export function ChatPage() {
     strategyId: selectedStrategyId,
     conversationId: selectedConversationId,
     memoryEnabled,
+    onConversationMissing: () => {
+      setSelectedConversationId(null);
+      void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    },
   });
 
-  // Derive editValue from editingMsgIdx for ChatInputArea
-  const editValue = editingMsgIdx !== null ? (messages[editingMsgIdx]?.content ?? '') : '';
+  // Gone when another conversation is shown
+  const editingMsgIdx = editingMsg ? messages.indexOf(editingMsg) : -1;
+  const editValue = editingMsgIdx >= 0 ? messages[editingMsgIdx].content : '';
+
+  useEffect(() => {
+    setActionError(null);
+  }, [conversationId]);
 
   // Refs for stable callbacks
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const conversationIdRef = useRef(conversationId);
   conversationIdRef.current = conversationId;
-  const feedbackGivenRef = useRef(feedbackGiven);
-  feedbackGivenRef.current = feedbackGiven;
-  const rememberMutationRef = useRef<typeof rememberMutation | null>(null);
 
   // Track whether any tool calls occurred during the current stream
   const [hadActiveTools, setHadActiveTools] = useState(false);
@@ -216,11 +226,16 @@ export function ChatPage() {
     }
   }, [conversationId, selectedConversationId, queryClient]);
 
+  const refreshConversations = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+    void queryClient.invalidateQueries({ queryKey: ['branch-tree'] });
+  }, [queryClient]);
+
   const deleteMutation = useMutation({
     mutationFn: deleteConversation,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['conversations'] });
-      if (selectedConversationId) {
+    onSuccess: (_result, deletedId) => {
+      refreshConversations();
+      if (deletedId === selectedConversationId) {
         setSelectedConversationId(null);
         clearMessages();
       }
@@ -230,66 +245,138 @@ export function ChatPage() {
   const renameMutation = useMutation({
     mutationFn: ({ id, title }: { id: string; title: string }) => renameConversation(id, title),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      refreshConversations();
       setEditingConversationId(null);
     },
   });
-
-  const rememberMutation = useMutation({
-    mutationFn: ({ content, context }: { content: string; context?: Record<string, string> }) =>
-      rememberChatMessage(content, context),
-  });
-  // Keep ref updated for use in stable callbacks
-  rememberMutationRef.current = rememberMutation;
+  const sidebarError = renameMutation.error
+    ? `Not renamed: ${renameMutation.error.message}`
+    : deleteMutation.error
+      ? `Not deleted: ${deleteMutation.error.message}`
+      : conversationsError
+        ? `The conversations could not be loaded: ${conversationsError.message}`
+        : null;
 
   // ── Stable callbacks for MessageBubble (memo-safe) ────────────────────────
 
   const handleToggleBrain = useCallback((i: number) => {
-    setExpandedBrainIdx((prev) => (prev === i ? null : i));
+    const msg = messagesRef.current[i];
+    setExpandedMsg((prev) => (prev === msg ? null : msg));
   }, []);
 
-  const handleRemember = useCallback((msgIndex: number) => {
-    const content = messagesRef.current[msgIndex]?.content ?? '';
-    rememberMutationRef.current?.mutate({ content });
-    setRememberedIndices((prev) => new Set(prev).add(msgIndex));
-  }, []);
+  // Messages with a request under way, so that a second click does not store them twice
+  const beingStored = useRef(new Set<ChatMessage>());
+  const store = useCallback(
+    (msg: ChatMessage, save: () => Promise<unknown>, onStored: () => void, refused: string) => {
+      if (beingStored.current.has(msg)) return;
+      beingStored.current.add(msg);
+      setActionError(null);
+      save()
+        .then(onStored, (err: unknown) => {
+          setActionError(`${refused}: ${errorText(err)}`);
+        })
+        .finally(() => {
+          beingStored.current.delete(msg);
+        });
+    },
+    []
+  );
 
-  const handleFeedback = useCallback((msgIndex: number, feedback: 'positive' | 'negative') => {
-    if (feedbackGivenRef.current.has(msgIndex)) return;
-    const msgId = `msg_${msgIndex}`;
-    submitFeedback(conversationIdRef.current ?? 'default', msgId, feedback).catch(() => {});
-    setFeedbackGiven((prev) => new Map(prev).set(msgIndex, feedback));
-  }, []);
+  const handleRemember = useCallback(
+    (i: number) => {
+      const msg = messagesRef.current[i];
+      store(
+        msg,
+        () => rememberChatMessage(msg.content),
+        () => {
+          setRemembered((prev) => new Set(prev).add(msg));
+        },
+        'Not remembered'
+      );
+    },
+    [store]
+  );
+
+  const handleFeedback = useCallback(
+    (i: number, feedback: 'positive' | 'negative') => {
+      const msg = messagesRef.current[i];
+      store(
+        msg,
+        () => submitFeedback(conversationIdRef.current ?? 'default', `msg_${i}`, feedback),
+        () => {
+          setFeedbackGiven((prev) => new Map(prev).set(msg, feedback));
+        },
+        'Feedback not stored'
+      );
+    },
+    [store]
+  );
 
   const handleEditStart = useCallback((i: number) => {
-    setEditingMsgIdx(i);
+    setEditingMsg(messagesRef.current[i]);
+  }, []);
+
+  /** A new conversation with the messages up to `index`; null when none of them is stored. */
+  const branchAt = useCallback(async (cid: string, index: number) => {
+    const shown = messagesRef.current;
+    const position =
+      shown[index]?.position ??
+      (index < 0 ? -1 : storedPosition(shown, index, await fetchConversation(cid)));
+    return position < 0 ? null : await branchFromMessage(cid, position);
   }, []);
 
   const handleBranch = useCallback(
     async (messageIndex: number) => {
       const cid = conversationIdRef.current;
-      if (!cid) return;
+      setActionError(null);
+      setIsBranching(true);
       try {
-        const branch = await branchFromMessage(cid, messageIndex);
-        setSelectedConversationId(branch.id);
-        void queryClient.invalidateQueries({ queryKey: ['conversations'] });
-      } catch {
-        // branch creation failed — silent for now
+        const branch = cid ? await branchAt(cid, messageIndex) : null;
+        if (!branch) throw new Error('the server has not stored this message');
+        refreshConversations();
+        if (conversationIdRef.current === cid) setSelectedConversationId(branch.id);
+      } catch (err) {
+        setActionError(`No branch created: ${errorText(err)}`);
+      } finally {
+        setIsBranching(false);
       }
     },
-    [queryClient, setSelectedConversationId]
+    [branchAt, refreshConversations, setSelectedConversationId]
   );
 
   const handleCancelEdit = useCallback(() => {
-    setEditingMsgIdx(null);
+    setEditingMsg(null);
   }, []);
 
+  /** Resolves with false when the text was not sent and has to stay in the input. */
   const handleSendWrapper = useCallback(
-    (text: string) => {
-      setEditingMsgIdx(null);
-      void sendMessage(text);
+    async (text: string) => {
+      setActionError(null);
+      if (editingMsgIdx < 0) {
+        void sendMessage(text);
+        return true;
+      }
+      // Stored messages cannot be replaced, so the edited one goes on in a branch without them.
+      const cid = conversationIdRef.current;
+      const kept = messagesRef.current.slice(0, editingMsgIdx);
+      setIsBranching(true);
+      try {
+        const branch = cid ? await branchAt(cid, editingMsgIdx - 1) : null;
+        refreshConversations();
+        if (conversationIdRef.current !== cid) return true;
+        const branchId = branch?.id ?? null;
+        setSelectedConversationId(branchId);
+        setEditingMsg(null);
+        void sendMessage(text, { conversationId: branchId, messages: kept });
+        return true;
+      } catch (err) {
+        setActionError(`Not sent: ${errorText(err)}`);
+        return false;
+      } finally {
+        setIsBranching(false);
+      }
     },
-    [sendMessage]
+    [branchAt, editingMsgIdx, refreshConversations, sendMessage, setSelectedConversationId]
   );
 
   // ── Conversation management callbacks ────────────────────────────────────
@@ -298,16 +385,11 @@ export function ChatPage() {
     initialScrollDone.current = false;
     setSelectedConversationId(null);
     clearMessages();
-    setRememberedIndices(new Set());
-    setExpandedBrainIdx(null);
-    setEditingMsgIdx(null);
   }, [clearMessages]);
 
   const handleSelectConversation = useCallback((conv: Conversation) => {
     initialScrollDone.current = false;
     setSelectedConversationId(conv.id);
-    setRememberedIndices(new Set());
-    setExpandedBrainIdx(null);
     setSidebarOpen(false);
   }, []);
 
@@ -321,12 +403,13 @@ export function ChatPage() {
 
   const handleStartRename = useCallback((e: React.MouseEvent, conv: Conversation) => {
     e.stopPropagation();
+    renameMutation.reset();
     setEditingConversationId(conv.id);
     setEditTitle(conv.title);
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleConfirmRename = useCallback(
-    (e: React.MouseEvent) => {
+    (e: React.SyntheticEvent) => {
       e.stopPropagation();
       if (editingConversationId && editTitle.trim()) {
         renameMutation.mutate({ id: editingConversationId, title: editTitle.trim() });
@@ -335,10 +418,11 @@ export function ChatPage() {
     [editingConversationId, editTitle, renameMutation]
   );
 
-  const handleCancelRename = useCallback((e: React.MouseEvent) => {
+  const handleCancelRename = useCallback((e: React.SyntheticEvent) => {
     e.stopPropagation();
+    renameMutation.reset();
     setEditingConversationId(null);
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const voice = useVoice();
 
@@ -349,29 +433,12 @@ export function ChatPage() {
     }
   );
 
-  // Switch to personality's default model when personality changes
-  useEffect(() => {
-    if (personality?.defaultModel) {
-      switchModel({
-        provider: personality.defaultModel.provider,
-        model: personality.defaultModel.model,
-      })
-        .then(() => {
-          void queryClient.invalidateQueries({ queryKey: ['model-info'] });
-        })
-        .catch(() => {
-          // Silently fail - user can manually switch if needed
-        });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectivePersonalityId, queryClient]);
-
   // Speak assistant messages when voice is enabled
   const lastMsgCount = useRef(0);
   useEffect(() => {
     if (messages.length > lastMsgCount.current) {
       const latest = messages[messages.length - 1];
-      if (latest.role === 'assistant' && voice.voiceEnabled) {
+      if (latest.role === 'assistant' && !latest.isError && voice.voiceEnabled) {
         voice.speak(latest.content);
       }
     }
@@ -450,6 +517,7 @@ export function ChatPage() {
               selectedConversationId={selectedConversationId}
               editingConversationId={editingConversationId}
               editTitle={editTitle}
+              error={sidebarError}
               personality={personality}
               onNewChat={handleNewChat}
               onSelectConversation={handleSelectConversation}
@@ -484,7 +552,8 @@ export function ChatPage() {
 
           {/* Main Chat Area */}
           <div
-            className={`flex-1 flex flex-col min-w-0 ${sidebarOpen ? 'pl-12 sm:pl-64' : 'pl-8'}`}
+            // Beside the button that opens the list; next to the open list there is room for it
+            className="flex-1 flex flex-col min-w-0 pl-8"
           >
             {/* Header */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b mb-4">
@@ -533,18 +602,6 @@ export function ChatPage() {
                           setShowPersonalityPicker(false);
                           setSelectedConversationId(null);
                           clearMessages();
-                          setRememberedIndices(new Set());
-                          setExpandedBrainIdx(null);
-                          if (p.defaultModel) {
-                            switchModel({
-                              provider: p.defaultModel.provider,
-                              model: p.defaultModel.model,
-                            })
-                              .then(() => {
-                                void queryClient.invalidateQueries({ queryKey: ['model-info'] });
-                              })
-                              .catch(() => {});
-                          }
                         }}
                         className={`w-full flex items-center gap-3 px-3 py-2.5 text-left hover:bg-muted/50 transition-colors ${
                           p.id === effectivePersonalityId
@@ -586,8 +643,8 @@ export function ChatPage() {
                   }`}
                   title={
                     memoryEnabled
-                      ? 'Memory is on — conversations are remembered and recalled'
-                      : 'Memory is off — no memory access or saving'
+                      ? 'Memory is on — replies draw on stored memories and knowledge'
+                      : 'Memory is off — stored memories and knowledge are not used'
                   }
                 >
                   <Brain className="w-3.5 h-3.5" />
@@ -600,11 +657,12 @@ export function ChatPage() {
                   className="btn-ghost text-xs px-3 py-1.5 rounded-full border font-mono max-w-40 truncate"
                   title={currentModel ?? 'Select model'}
                 >
-                  {modelInfoData?.current.model ?? 'Model'}
+                  {chatModel?.model ?? 'Model'}
                 </button>
                 {showModelWidget && (
                   <div className="absolute right-0 top-full mt-2 z-50">
                     <ModelWidget
+                      ownModelOf={personality?.defaultModel ? personality : undefined}
                       onClose={() => {
                         setShowModelWidget(false);
                       }}
@@ -692,7 +750,12 @@ export function ChatPage() {
               ref={containerRef}
               className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pb-4"
             >
-              {messages.length === 0 && (
+              {isLoadingConversation && (
+                <div className="flex items-center justify-center h-full text-muted-foreground">
+                  <Loader2 className="w-6 h-6 animate-spin" aria-label="Loading conversation" />
+                </div>
+              )}
+              {messages.length === 0 && !isLoadingConversation && (
                 <div className="flex items-center justify-center h-full text-muted-foreground">
                   <div className="text-center">
                     <Bot className="w-12 h-12 mx-auto mb-3 opacity-30" />
@@ -746,11 +809,11 @@ export function ChatPage() {
                           msg={msg}
                           index={i}
                           personality={personality ?? undefined}
-                          isExpanded={expandedBrainIdx === i}
-                          isRemembered={rememberedIndices.has(i)}
-                          feedbackValue={feedbackGiven.get(i)}
+                          isExpanded={expandedMsg === msg}
+                          isRemembered={remembered.has(msg)}
+                          feedbackValue={feedbackGiven.get(msg)}
                           isBeingEdited={editingMsgIdx === i}
-                          isPending={isPending}
+                          isPending={isPending || isBranching}
                           onToggleBrain={handleToggleBrain}
                           onRemember={handleRemember}
                           onFeedback={handleFeedback}
@@ -791,14 +854,21 @@ export function ChatPage() {
               </div>
             )}
 
+            {actionError && (
+              <div role="alert" className="mb-2 text-sm text-destructive">
+                {actionError}
+              </div>
+            )}
+
             {/* Input area — decoupled local state */}
             <ChatInputArea
               onSend={handleSendWrapper}
-              isPending={isPending}
+              isPending={isPending || isBranching}
+              isLoading={isLoadingConversation}
               disabled={noModelsAvailable}
               editValue={editValue}
               onCancelEdit={handleCancelEdit}
-              isEditing={editingMsgIdx !== null}
+              isEditing={editingMsgIdx >= 0}
               voice={voice}
               ptt={ptt}
               hasVision={hasVision}
@@ -807,33 +877,33 @@ export function ChatPage() {
               onTyping={handleTyping}
             />
           </div>
+
+          {/* Branch explorer side panel: beside the chat, where the tree gets a height */}
+          {showBranchTree && selectedConversationId && (
+            <Suspense fallback={null}>
+              <div className="absolute inset-y-0 right-0 z-20 w-full sm:w-96 lg:static lg:shrink-0">
+                <BranchExplorer
+                  conversationId={selectedConversationId}
+                  activeConversationId={selectedConversationId}
+                  onNavigate={(id) => {
+                    setSelectedConversationId(id);
+                  }}
+                  onCompare={(sourceId, targetId) => {
+                    setSelectedConversationId(sourceId);
+                    void queryClient.invalidateQueries({ queryKey: ['conversation', targetId] });
+                  }}
+                  onClose={() => {
+                    setShowBranchTree(false);
+                  }}
+                />
+              </div>
+            </Suspense>
+          )}
         </div>
       ) : (
         <div className="flex-1 min-h-0">
           <GroupChatPage />
         </div>
-      )}
-
-      {/* Branch explorer side panel */}
-      {showBranchTree && selectedConversationId && (
-        <Suspense fallback={null}>
-          <div className="w-96 shrink-0">
-            <BranchExplorer
-              conversationId={selectedConversationId}
-              activeConversationId={selectedConversationId}
-              onNavigate={(id) => {
-                setSelectedConversationId(id);
-              }}
-              onCompare={(sourceId, targetId) => {
-                setSelectedConversationId(sourceId);
-                void queryClient.invalidateQueries({ queryKey: ['conversation', targetId] });
-              }}
-              onClose={() => {
-                setShowBranchTree(false);
-              }}
-            />
-          </div>
-        </Suspense>
       )}
 
       {/* Replay dialog modal */}
@@ -845,10 +915,10 @@ export function ChatPage() {
             onClose={() => {
               setShowReplayDialog(false);
             }}
-            onReplayCreated={(replayId) => {
+            onReplayDone={(replayId) => {
               setSelectedConversationId(replayId);
               setShowReplayDialog(false);
-              void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+              refreshConversations();
             }}
           />
         </Suspense>

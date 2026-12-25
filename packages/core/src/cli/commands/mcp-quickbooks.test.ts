@@ -142,6 +142,19 @@ describe('mcpQuickbooksCommand — status', () => {
     expect(text).toContain('QUICKBOOKS_CLIENT_ID');
   });
 
+  it('takes 1 for enabled, like the MCP service', async () => {
+    process.env.MCP_EXPOSE_QUICKBOOKS_TOOLS = '1';
+    const ctx = makeCtx(['status']);
+    await mcpQuickbooksCommand.run(ctx as any);
+    expect(ctx.text()).toContain('MCP_EXPOSE_QUICKBOOKS_TOOLS=true');
+  });
+
+  it('says that missing credentials may be among the secrets of the dashboard', async () => {
+    const ctx = makeCtx(['status']);
+    await mcpQuickbooksCommand.run(ctx as any);
+    expect(ctx.text()).toContain('unless these are stored as secrets in the dashboard');
+  });
+
   it('shows enabled + missing creds and returns 1', async () => {
     process.env.MCP_EXPOSE_QUICKBOOKS_TOOLS = 'true';
     const ctx = makeCtx(['status']);

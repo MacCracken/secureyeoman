@@ -19,8 +19,9 @@ import type { useNavigate } from 'react-router-dom';
 
 export interface HistoryPoint {
   time: string;
-  cpu: number;
-  memory: number;
+  /** Null when it is not measured. */
+  cpu: number | null;
+  memory: number | null;
 }
 
 export type Tab = 'control' | 'costs' | 'full' | 'analytics';
@@ -30,18 +31,23 @@ export interface SectionCommonProps {
   health?: HealthStatus;
   history: HistoryPoint[];
   heartbeatStatus: HeartbeatStatus | undefined;
-  mcpServers: McpServerConfig[];
+  /** Undefined while they are not known; `mcpError` says why after a failure. */
+  mcpServers: McpServerConfig[] | undefined;
+  mcpError?: Error | null;
   enabledMcp: number;
   enabledHb: number;
   totalHbTasks: number;
   activeDelegations: { delegations?: { depth: number }[] } | undefined;
-  activePersonalities: Personality[];
+  /** Undefined while they are not known; `personalitiesError` says why after a failure. */
+  activePersonalities: Personality[] | undefined;
+  personalitiesError?: Error | null;
   defaultPersonality: Personality | undefined;
   navigate: ReturnType<typeof useNavigate>;
   onViewCosts: () => void;
   // activeTasks, securityEvents, auditEntries, workflows, costByProvider removed —
   // those sections now self-fetch to avoid unnecessary polling when hidden
-  heartbeatRunning: boolean;
+  /** Undefined while the state is not known. */
+  heartbeatRunning: boolean | undefined;
   worldViewMode: 'grid' | 'map' | 'large';
   setAndPersistWorldView: (m: 'grid' | 'map' | 'large') => void;
   worldZoom: number;
@@ -129,6 +135,14 @@ export function StatCard({
     <div
       className={`card p-3 sm:p-4${onClick ? ' cursor-pointer hover:bg-muted/30 transition-colors' : ''}`}
       onClick={onClick}
+      // It leads somewhere: for the keyboard too
+      {...(onClick && {
+        role: 'button',
+        tabIndex: 0,
+        onKeyDown: (e: React.KeyboardEvent) => {
+          if (e.key === 'Enter') onClick();
+        },
+      })}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
@@ -171,11 +185,14 @@ export function ServiceStatusRow({
   onClick,
 }: {
   label: string;
-  ok: boolean;
+  /** Undefined when the state is not known. */
+  ok: boolean | undefined;
   detail: string;
   icon: React.ReactNode;
   onClick?: () => void;
 }) {
+  const color =
+    ok === undefined ? 'text-muted-foreground' : ok ? 'text-success' : 'text-destructive';
   return (
     <div
       className={`flex items-center justify-between py-2 border-b last:border-0${
@@ -184,12 +201,10 @@ export function ServiceStatusRow({
       onClick={onClick}
     >
       <div className="flex items-center gap-2">
-        <span className={ok ? 'text-success' : 'text-destructive'}>{icon}</span>
+        <span className={color}>{icon}</span>
         <span className="text-sm">{label}</span>
       </div>
-      <span className={`text-xs font-medium ${ok ? 'text-success' : 'text-destructive'}`}>
-        {detail}
-      </span>
+      <span className={`text-xs font-medium ${color}`}>{detail}</span>
     </div>
   );
 }

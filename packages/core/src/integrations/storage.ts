@@ -48,7 +48,60 @@ interface MessageRow {
   timestamp: number;
 }
 
+interface DraftRow {
+  id: string;
+  integration_id: string;
+  chat_id: string;
+  mode: string;
+  question: string;
+  sender_name: string;
+  text: string;
+  metadata: Record<string, unknown>;
+  personality_id: string | null;
+  created_at: number;
+}
+
+export interface NewDraft {
+  integrationId: string;
+  chatId: string;
+  mode: 'draft' | 'suggest';
+  /** The message that the text answers, and who wrote it. */
+  question: string;
+  senderName: string;
+  text: string;
+  /** What the platform needs to send the text as an answer. */
+  metadata: Record<string, unknown>;
+  personalityId?: string;
+}
+
+export interface IntegrationDraft extends NewDraft {
+  id: string;
+  createdAt: number;
+}
+
+/** A waiting draft as the group chat view shows it. */
+export interface PendingDraft extends IntegrationDraft {
+  platform: string;
+  integrationName: string;
+  personalityName: string | null;
+}
+
 // ─── Helpers ─────────────────────────────────────────────────
+
+function rowToDraft(row: DraftRow): IntegrationDraft {
+  return {
+    id: row.id,
+    integrationId: row.integration_id,
+    chatId: row.chat_id,
+    mode: row.mode === 'draft' ? 'draft' : 'suggest',
+    question: row.question,
+    senderName: row.sender_name,
+    text: row.text,
+    metadata: row.metadata ?? {},
+    personalityId: row.personality_id ?? undefined,
+    createdAt: row.created_at,
+  };
+}
 
 function rowToConfig(row: IntegrationRow): IntegrationConfig {
   return {
@@ -88,8 +141,15 @@ function rowToMessage(row: MessageRow): UnifiedMessage {
 // ─── IntegrationStorage ──────────────────────────────────────
 
 export class IntegrationStorage extends PgBaseStorage {
+  private onChatChange: ((integrationId: string, chatId: string) => void) | null = null;
+
   constructor() {
     super();
+  }
+
+  /** Called when a message or a draft of a chat was stored, or a draft decided. */
+  setChatListener(listener: (integrationId: string, chatId: string) => void): void {
+    this.onChatChange = listener;
   }
 
   // ── Integration CRUD ─────────────────────────────────────
@@ -231,14 +291,17 @@ export class IntegrationStorage extends PgBaseStorage {
 
   // ── Message Storage ──────────────────────────────────────
 
-  async storeMessage(message: Omit<UnifiedMessage, 'id'>): Promise<UnifiedMessage> {
+  async storeMessage(
+    message: Omit<UnifiedMessage, 'id'> & { personalityId?: string }
+  ): Promise<UnifiedMessage> {
     const id = uuidv7();
 
     await this.query(
       `INSERT INTO integration.messages
          (id, integration_id, platform, direction, sender_id, sender_name, chat_id,
-          text, attachments, reply_to_message_id, platform_message_id, metadata, timestamp)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          text, attachments, reply_to_message_id, platform_message_id, metadata, timestamp,
+          personality_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
       [
         id,
         message.integrationId,
@@ -252,11 +315,14 @@ export class IntegrationStorage extends PgBaseStorage {
         message.replyToMessageId ?? null,
         message.platformMessageId ?? null,
         JSON.stringify(message.metadata),
-        message.timestamp,
+        // Slack counts in fractions of a millisecond, which the column refuses
+        Math.round(message.timestamp),
+        message.personalityId ?? null,
       ]
     );
 
     await this.incrementMessageCount(message.integrationId);
+    this.onChatChange?.(message.integrationId, message.chatId);
     return { ...message, id };
   }
 
@@ -271,5 +337,105 @@ export class IntegrationStorage extends PgBaseStorage {
       [integrationId, limit, offset]
     );
     return rows.map(rowToMessage);
+  }
+
+  /**
+   * The latest messages of one chat, newest first. By id, which follows the time of
+   * storing: the timestamps come from the platforms, some without fractions of a second.
+   */
+  async listChatMessages(
+    integrationId: string,
+    chatId: string,
+    opts: { limit: number; beforeId?: string }
+  ): Promise<UnifiedMessage[]> {
+    const rows = await this.queryMany<MessageRow>(
+      `SELECT * FROM integration.messages
+       WHERE integration_id = $1 AND chat_id = $2 AND ($3::text IS NULL OR id < $3)
+       ORDER BY id DESC LIMIT $4`,
+      [integrationId, chatId, opts.beforeId ?? null, opts.limit]
+    );
+    return rows.map(rowToMessage);
+  }
+
+  // ── Drafts ───────────────────────────────────────────────
+  // Answers that wait for the user, because the personality may not send them itself.
+
+  async createDraft(draft: NewDraft): Promise<IntegrationDraft> {
+    const row = await this.queryOne<DraftRow>(
+      `INSERT INTO integration.drafts
+         (id, integration_id, chat_id, mode, question, sender_name, text, metadata,
+          personality_id, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      [
+        uuidv7(),
+        draft.integrationId,
+        draft.chatId,
+        draft.mode,
+        draft.question,
+        draft.senderName,
+        draft.text,
+        JSON.stringify(draft.metadata),
+        draft.personalityId ?? null,
+        Date.now(),
+      ]
+    );
+    this.onChatChange?.(draft.integrationId, draft.chatId);
+    return rowToDraft(row!);
+  }
+
+  async listPendingDrafts(limit: number): Promise<{ drafts: PendingDraft[]; total: number }> {
+    const rows = await this.queryMany<
+      DraftRow & {
+        total: number;
+        platform: string;
+        display_name: string;
+        personality_name: string | null;
+      }
+    >(
+      `SELECT d.*, i.platform, i.display_name, p.name AS personality_name,
+              count(*) OVER ()::integer AS total
+       FROM integration.drafts d
+       JOIN integration.integrations i ON i.id = d.integration_id
+       LEFT JOIN soul.personalities p ON p.id = d.personality_id
+       WHERE d.status = 'pending' ORDER BY d.created_at DESC, d.id DESC LIMIT $1`,
+      [limit]
+    );
+    const drafts = rows.map((row) => ({
+      ...rowToDraft(row),
+      platform: row.platform,
+      integrationName: row.display_name,
+      personalityName: row.personality_name,
+    }));
+    return { drafts, total: rows[0]?.total ?? 0 };
+  }
+
+  /**
+   * Take a pending draft: only one of two people who press the button gets it.
+   * Null when there is none that is still pending.
+   */
+  async decideDraft(
+    id: string,
+    status: 'sent' | 'discarded',
+    decidedBy: string,
+    text?: string
+  ): Promise<IntegrationDraft | null> {
+    const row = await this.queryOne<DraftRow>(
+      `UPDATE integration.drafts
+       SET status = $2, decided_at = $3, decided_by = $4, text = COALESCE($5, text)
+       WHERE id = $1 AND status = 'pending' RETURNING *`,
+      [id, status, Date.now(), decidedBy, text ?? null]
+    );
+    if (!row) return null;
+    this.onChatChange?.(row.integration_id, row.chat_id);
+    return rowToDraft(row);
+  }
+
+  /** A draft that could not be sent waits again. */
+  async reopenDraft(id: string): Promise<void> {
+    await this.query(
+      `UPDATE integration.drafts SET status = 'pending', decided_at = NULL, decided_by = NULL
+       WHERE id = $1 AND status = 'sent'`,
+      [id]
+    );
   }
 }

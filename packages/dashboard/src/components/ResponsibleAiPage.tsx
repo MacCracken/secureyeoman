@@ -9,14 +9,7 @@ import {
   Search,
   AlertTriangle,
 } from 'lucide-react';
-
-// ── Auth helper ──────────────────────────────────────────────────────
-
-const API_HEADERS = () => ({
-  'Content-Type': 'application/json',
-  // Token is stored under 'accessToken' (see api/client.ts setAuthTokens).
-  Authorization: `Bearer ${localStorage.getItem('accessToken') ?? ''}`,
-});
+import { authorizedFetch } from '../api/client';
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -69,69 +62,53 @@ interface ModelCard {
 // ── API functions ────────────────────────────────────────────────────
 
 async function fetchCohortAnalysis(evalRunId: string): Promise<{ slices: CohortSlice[] }> {
-  const res = await fetch(
-    `/api/v1/responsible-ai/cohort-analysis?evalRunId=${encodeURIComponent(evalRunId)}`,
-    {
-      headers: API_HEADERS(),
-    }
+  const res = await authorizedFetch(
+    `/api/v1/responsible-ai/cohort-analysis?evalRunId=${encodeURIComponent(evalRunId)}`
   );
   if (!res.ok) throw new Error('Failed to fetch cohort analysis');
   return res.json();
 }
 
 async function fetchFairness(evalRunId: string): Promise<FairnessMetrics> {
-  const res = await fetch(
-    `/api/v1/responsible-ai/fairness?evalRunId=${encodeURIComponent(evalRunId)}`,
-    {
-      headers: API_HEADERS(),
-    }
+  const res = await authorizedFetch(
+    `/api/v1/responsible-ai/fairness?evalRunId=${encodeURIComponent(evalRunId)}`
   );
   if (!res.ok) throw new Error('Failed to fetch fairness metrics');
   return res.json();
 }
 
 async function fetchShap(id: string): Promise<ShapExplanation> {
-  const res = await fetch(`/api/v1/responsible-ai/shap/${encodeURIComponent(id)}`, {
-    headers: API_HEADERS(),
-  });
+  const res = await authorizedFetch(`/api/v1/responsible-ai/shap/${encodeURIComponent(id)}`);
   if (!res.ok) throw new Error('Failed to fetch SHAP explanation');
   return res.json();
 }
 
 async function fetchProvenance(datasetId: string): Promise<ProvenanceSummary> {
-  const res = await fetch(
-    `/api/v1/responsible-ai/provenance/summary/${encodeURIComponent(datasetId)}`,
-    {
-      headers: API_HEADERS(),
-    }
+  const res = await authorizedFetch(
+    `/api/v1/responsible-ai/provenance/summary/${encodeURIComponent(datasetId)}`
   );
   if (!res.ok) throw new Error('Failed to fetch provenance summary');
   return res.json();
 }
 
 async function fetchModelCard(id: string): Promise<ModelCard> {
-  const res = await fetch(`/api/v1/responsible-ai/model-cards/${encodeURIComponent(id)}`, {
-    headers: API_HEADERS(),
-  });
+  const res = await authorizedFetch(`/api/v1/responsible-ai/model-cards/${encodeURIComponent(id)}`);
   if (!res.ok) throw new Error('Failed to fetch model card');
   return res.json();
 }
 
 async function fetchModelCardMarkdown(id: string): Promise<string> {
-  const res = await fetch(`/api/v1/responsible-ai/model-cards/${encodeURIComponent(id)}/markdown`, {
-    headers: API_HEADERS(),
-  });
+  const res = await authorizedFetch(
+    `/api/v1/responsible-ai/model-cards/${encodeURIComponent(id)}/markdown`
+  );
   if (!res.ok) throw new Error('Failed to fetch model card markdown');
   return res.text();
 }
 
 async function redactProvenance(datasetId: string, entryId: string): Promise<void> {
-  const res = await fetch(
+  const res = await authorizedFetch(
     `/api/v1/responsible-ai/provenance/${encodeURIComponent(datasetId)}/redact/${encodeURIComponent(entryId)}`,
-    {
-      method: 'POST',
-      headers: API_HEADERS(),
-    }
+    { method: 'POST' }
   );
   if (!res.ok) throw new Error('Failed to redact entry');
 }

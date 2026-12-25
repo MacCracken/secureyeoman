@@ -150,4 +150,13 @@ describe('markFired', () => {
     const fetched = await storage.getRule(rule.id);
     expect(fetched?.lastFiredAt).toBe(firedAt);
   });
+
+  it('lets only one of several servers fire a rule', async () => {
+    const rule = await storage.createRule(BASE_RULE);
+    const now = Date.now();
+    const cooledDownAt = now - rule.cooldownSeconds * 1000;
+    expect(await storage.markFired(rule.id, now, cooledDownAt)).toBe(true);
+    expect(await storage.markFired(rule.id, now + 1, cooledDownAt)).toBe(false);
+    expect((await storage.getRule(rule.id))?.lastFiredAt).toBe(now);
+  });
 });

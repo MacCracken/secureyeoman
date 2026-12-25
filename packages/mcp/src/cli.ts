@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* eslint-disable no-console -- CLI entry point uses console for operator-visible logging */
+/* eslint-disable no-console -- the CLI reports to the operator on stderr */
 
 /**
  * CLI entry point for the SecureYeoman MCP service.
@@ -22,54 +22,27 @@ import { createAuditLogger } from './middleware/audit-logger.js';
 import { createSecretRedactor } from './middleware/secret-redactor.js';
 import { MCP_VERSION } from './utils/version.js';
 
-/** Maximum number of bootstrap retries before giving up. */
-const BOOTSTRAP_MAX_RETRIES = 8;
-/** Base delay between bootstrap retries (ms). Doubles each attempt. */
-const BOOTSTRAP_BASE_DELAY_MS = 2000;
+/** How long to wait before asking again whether core is up (ms). */
+const CORE_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
+
+/** Both cores ignore a shorter key and refuse every call that carries it. */
+const MIN_API_KEY_LENGTH = 32;
+
+/** stdout belongs to the protocol when the transport is stdio. */
+function log(message: string): void {
+  console.error(`[secureyeoman-mcp] ${message}`);
+}
 
 /**
- * Fetch the auto-provisioned MCP service API key from core's bootstrap endpoint.
- * Retries with exponential backoff until the key is available or max retries exceeded.
+ * Wait until core answers: the two services usually start together. If it does
+ * not, McpServiceServer.start() ends the start with that reason.
  */
-async function fetchBootstrapApiKey(coreUrl: string): Promise<string> {
-  const baseUrl = coreUrl.replace(/\/+$/, '');
-  const url = `${baseUrl}/api/v1/internal/mcp-bootstrap`;
-
-  for (let attempt = 1; attempt <= BOOTSTRAP_MAX_RETRIES; attempt++) {
-    try {
-      const res = await fetch(url, {
-        method: 'GET',
-        signal: AbortSignal.timeout(5000),
-      });
-
-      if (res.ok) {
-        const data = (await res.json()) as { apiKey?: string };
-        if (data.apiKey) {
-          console.log(`[secureyeoman-mcp] Bootstrap: API key retrieved (attempt ${attempt})`);
-          return data.apiKey;
-        }
-      }
-
-      const status = res.status;
-      console.log(
-        `[secureyeoman-mcp] Bootstrap: core returned ${status} (attempt ${attempt}/${BOOTSTRAP_MAX_RETRIES})`
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.log(
-        `[secureyeoman-mcp] Bootstrap: core unreachable — ${msg} (attempt ${attempt}/${BOOTSTRAP_MAX_RETRIES})`
-      );
-    }
-
-    if (attempt < BOOTSTRAP_MAX_RETRIES) {
-      const delay = BOOTSTRAP_BASE_DELAY_MS * Math.pow(2, attempt - 1);
-      await new Promise((r) => setTimeout(r, delay));
-    }
+async function waitForCore(coreClient: CoreApiClient, coreUrl: string): Promise<void> {
+  for (const delay of CORE_RETRY_DELAYS_MS) {
+    if (await coreClient.healthCheck()) return;
+    log(`waiting for core at ${coreUrl}`);
+    await new Promise((r) => setTimeout(r, delay));
   }
-
-  throw new Error(
-    `Failed to retrieve MCP service API key after ${BOOTSTRAP_MAX_RETRIES} attempts — core may not be ready`
-  );
 }
 
 /**
@@ -80,27 +53,31 @@ export async function runMcpServer(_argv: string[] = []): Promise<number> {
   let config = loadConfig();
 
   if (!config.enabled) {
-    console.log('[secureyeoman-mcp] MCP service is disabled (MCP_ENABLED=false)');
+    log('MCP service is disabled (MCP_ENABLED=false)');
     return 0;
   }
 
-  // Resolve the API key: env var override OR bootstrap from core
-  let apiKey = process.env.MCP_CORE_API_KEY;
+  // The operator gives core and this service the same key.
+  const apiKey = process.env.MCP_CORE_API_KEY?.trim();
   if (!apiKey) {
-    try {
-      apiKey = await fetchBootstrapApiKey(config.coreUrl);
-    } catch (err) {
-      console.error(
-        `[secureyeoman-mcp] ${err instanceof Error ? err.message : 'Bootstrap failed'}`
-      );
-      return 1;
-    }
+    log(
+      'MCP_CORE_API_KEY is not set. Generate a key with "openssl rand -hex 32" and set the same value for core and for the MCP service'
+    );
+    return 1;
+  }
+  if (apiKey.length < MIN_API_KEY_LENGTH) {
+    log(
+      `MCP_CORE_API_KEY has ${apiKey.length} characters, but core accepts none under ${MIN_API_KEY_LENGTH}. Generate a key with "openssl rand -hex 32" and set the same value for core and for the MCP service`
+    );
+    return 1;
   }
 
   const coreClient = new CoreApiClient({
     coreUrl: config.coreUrl,
     apiKey,
   });
+
+  if (config.transport !== 'stdio') await waitForCore(coreClient, config.coreUrl);
 
   // Enrich config with secrets from core's SecretsManager (env vars take precedence)
   config = await enrichConfigWithSecrets(config, coreClient);
@@ -128,7 +105,7 @@ export async function runMcpServer(_argv: string[] = []): Promise<number> {
 
     const transport = new StdioServerTransport();
     await mcpServer.server.connect(transport);
-    console.error('[secureyeoman-mcp] stdio transport started');
+    log('stdio transport started');
 
     // Block until the transport closes
     await new Promise<void>((resolve) => {
@@ -142,7 +119,7 @@ export async function runMcpServer(_argv: string[] = []): Promise<number> {
 
   // Graceful shutdown
   const shutdown = async (signal: string): Promise<void> => {
-    console.log(`[secureyeoman-mcp] ${signal} received, shutting down...`);
+    log(`${signal} received, shutting down...`);
     await server.stop();
   };
 
@@ -151,11 +128,9 @@ export async function runMcpServer(_argv: string[] = []): Promise<number> {
 
   try {
     await server.start();
-    console.log(
-      `[secureyeoman-mcp] MCP service started on ${config.host}:${config.port} (${config.transport})`
-    );
+    log(`MCP service started on ${config.host}:${config.port} (${config.transport})`);
   } catch (err) {
-    console.error('[secureyeoman-mcp] Failed to start:', err instanceof Error ? err.message : err);
+    log(`Failed to start: ${err instanceof Error ? err.message : String(err)}`);
     return 1;
   }
 

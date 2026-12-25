@@ -6,6 +6,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { ExtensionManager } from './manager.js';
 import type { HookPoint, HookSemantics } from './types.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
+import { withoutSecret } from '../utils/crypto.js';
 import { parsePagination } from '../utils/pagination.js';
 
 export function registerExtensionRoutes(
@@ -139,7 +140,7 @@ export function registerExtensionRoutes(
 
   app.get('/api/v1/extensions/webhooks', async () => {
     const webhooks = await extensionManager.getWebhooks();
-    return { webhooks };
+    return { webhooks: webhooks.map(withoutSecret) };
   });
 
   app.post(
@@ -162,7 +163,7 @@ export function registerExtensionRoutes(
           secret: request.body.secret,
           enabled: request.body.enabled ?? true,
         });
-        return reply.code(201).send({ webhook });
+        return reply.code(201).send({ webhook: withoutSecret(webhook) });
       } catch (err) {
         return sendError(reply, 400, toErrorMessage(err));
       }
@@ -183,11 +184,15 @@ export function registerExtensionRoutes(
       }>,
       reply: FastifyReply
     ) => {
-      const updated = await extensionManager.storage.updateWebhook(request.params.id, request.body);
+      const updated = await extensionManager.storage.updateWebhook(request.params.id, {
+        ...request.body,
+        // Not given or null keeps the secret, an empty one takes it away
+        secret: request.body.secret ?? undefined,
+      });
       if (!updated) {
         return sendError(reply, 404, 'Webhook not found');
       }
-      return { webhook: updated };
+      return { webhook: withoutSecret(updated) };
     }
   );
 

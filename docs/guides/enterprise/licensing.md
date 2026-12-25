@@ -21,32 +21,30 @@ SecureYeoman uses a **dual-license model**: AGPL-3.0 for open-source use, and a 
 No license key is needed for community use. All core features are available under AGPL-3.0:
 
 - Full agent system (personalities, memories, skills)
-- All integrations (Telegram, Slack, Discord, Gmail, GitHub, …)
-- Multi-agent swarms and A2A delegation
-- Workflow engine and CI/CD webhooks
+- Integrations (Telegram, Slack, Discord, Gmail, GitHub, …)
+- Workflow engine
 - MCP tools and marketplace
 - Audit chain, RBAC, rate limiting
 - REST API and dashboard
 
 ---
 
-## Enterprise Features
+## Licensed Features
 
-The following capabilities are part of the enterprise tier and require a valid license key:
+By default **no server restricts anything**: every feature works without a key.
 
-| Feature | Identifier |
-|---------|-----------|
-| Adaptive Learning Pipeline (Phase 92) | `adaptive_learning` |
-| SSO / SAML integration | `sso_saml` |
-| Multi-tenancy / Row-Level Security | `multi_tenancy` |
-| CI/CD Integration (Phase 90) | `cicd_integration` |
-| Advanced Observability (Phase 83) | `advanced_observability` |
+The TypeScript gateway restricts the features below only when `SECUREYEOMAN_LICENSE_ENFORCEMENT=true` is set (or `licensing.enforcement: true` in `secureyeoman.yaml`) and the trial is over. It then answers requests for them with `402 Payment Required`, unless the key contains the feature. `sy-core`, the Rust server, checks no licenses.
 
-> **Note**: Dashboard UI shows feature availability via green/grey chips and expiry countdown banners (Phase 106 partial). Backend route guards (`402 Payment Required`) and CLI guards are planned — see the roadmap item "License-gated feature reveal".
+| Tier | Features |
+|------|-----------|
+| Pro | `advanced_brain`, `provider_management`, `computer_use`, `custom_integrations`, `prompt_engineering`, `batch_inference` |
+| Enterprise | All of Pro, and `adaptive_learning`, `sso_saml`, `multi_tenancy`, `cicd_integration`, `advanced_observability`, `a2a_federation`, `swarm_orchestration`, `confidential_computing`, `audit_export`, `dlp_security`, `compliance_governance`, `supply_chain`, `ifran`, `break_glass`, `simulation`, `edge_fleet` |
 
 ---
 
 ## Setting a License Key
+
+This applies to the TypeScript gateway. `sy-core` refuses keys through the API (501). It only repeats the tier in `SY_LICENSE_TIER` and the date in `SY_LICENSE_EXPIRY` in its license status, and does not verify them.
 
 ### Environment variable (recommended for production)
 
@@ -55,32 +53,32 @@ The following capabilities are part of the enterprise tier and require a valid l
 SECUREYEOMAN_LICENSE_KEY=<your-key>
 ```
 
-The key is read at startup. No restart is required if you use the API or CLI method below.
+The key is read at startup and must be a signed key (three parts separated by dots). A key from a payment provider has to be set in one of the ways below. These need no restart, and the server remembers the key.
 
 ### CLI
 
 ```bash
-secureyeoman license set <your-key>
+secureyeoman license set        # asks for the key
 secureyeoman license status
 ```
 
 ### Dashboard
 
-Navigate to **Settings → General → License** and paste the key into the input field, then click **Apply**.
+Navigate to **Administration → General**, card **License**. Click **Set license key**, paste the key into the input field, then click **Apply**.
 
-The license card shows your current tier, organisation, seat count, and expiry date. All five enterprise features are listed with green chips (available) or grey/locked chips (not included in your key). If your license expires within 30 days, a countdown banner appears.
+The license card shows your current tier, organization, seat count, and expiry date. The licensed features are listed with green chips (available) or grey/locked chips (not included in your key). If your license expires within 30 days, a countdown banner appears. The seat count is shown only; the number of users is not limited.
 
 ### API
 
 ```bash
 # Set key
-curl -X POST https://localhost:18789/api/v1/license/key \
+curl -X POST http://localhost:18789/api/v1/license/key \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"key":"<your-key>"}'
 
 # Read status
-curl https://localhost:18789/api/v1/license/status \
+curl http://localhost:18789/api/v1/license/status \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -88,25 +86,24 @@ curl https://localhost:18789/api/v1/license/status \
 
 ## Trial Period
 
-New installations include a **30-day free trial** during which all features are unlocked, regardless of the enforcement configuration. This gives you time to evaluate Pro and Enterprise features before deciding whether to purchase a license.
+On the TypeScript gateway, a new installation has a **30-day trial**: during that time all features work even if enforcement is switched on, as long as no key is set.
 
-- The grace period starts automatically on first boot
-- The dashboard shows a trial banner with the number of days remaining
-- After the grace period expires, unlicensed features are gated (if enforcement is enabled)
-- Applying a valid license key at any time — during or after the trial — unlocks features permanently
+- The trial starts at the first start of the server
+- The license card in the dashboard shows the number of days remaining
+- After the trial, licensed features are restricted if enforcement is switched on
+- A valid license key unlocks the features it contains, and ends the trial for the others if enforcement is switched on. Its expiry date is checked when the key is set and at every start of the server
 
-The grace period duration is configurable via `licensing.gracePeriodDays` in your system config (default: 30, set to 0 to disable).
+The duration can be changed with `licensing.gracePeriodDays` in `secureyeoman.yaml` (default: 30, at most 365, 0 to disable the trial).
 
 ---
 
 ## Purchasing a Commercial License
 
-Purchase a license through the in-app checkout (Settings → License → Upgrade) or via the online store. After purchase:
+There is no store at the moment, see [Payment Processing](payment-processing.md). For a commercial license, open an issue or contact the maintainers.
 
-- **In-app checkout**: License key is applied automatically
-- **External purchase**: You'll receive your license key via email — paste it into Settings → License or set it via the CLI/API
+The dashboard shows upgrade buttons on the license card only if it was built with checkout addresses (`VITE_LEMONSQUEEZY_PRO_URL`, `VITE_LEMONSQUEEZY_SOLOPRENEUR_URL`, `VITE_LEMONSQUEEZY_ENTERPRISE_URL`). After such a purchase the key is applied automatically.
 
-Keys are validated via the payment provider's API on first use, then cached locally for offline resilience (24-hour refresh cycle, 7-day offline grace). Ed25519 self-signed keys (issued via CLI) are validated entirely offline.
+Signed keys are verified without a network connection. A key from LemonSqueezy is verified once with their API when you set it; the result is stored and used from then on.
 
 ---
 
@@ -131,6 +128,8 @@ npx tsx scripts/generate-license-key.ts \
   --expires 365
 ```
 
+`--features` accepts the names in the table under [Licensed Features](#licensed-features). The key contains only the features you name, whatever its tier.
+
 The `--init` flag must only be run once. The private key in `.license-private.pem` must never be committed or shared.
 
 ---
@@ -143,7 +142,6 @@ By submitting a pull request you agree to the CLA in `CONTRIBUTING.md`, which al
 
 ## References
 
-- [LICENSE](../../LICENSE) — AGPL-3.0 full text
-- [LICENSE.commercial](../../LICENSE.commercial) — Commercial license template
-- [ADR 012 — Operations & Lifecycle](../adr/012-operations-and-lifecycle.md) — Architectural decision record
-- [Getting Started](./getting-started.md) — Installation and first run
+- [LICENSE](../../../LICENSE) — AGPL-3.0 full text
+- [ADR 012 — Operations & Lifecycle](../../adr/012-operations-and-lifecycle.md) — Architectural decision record
+- [Getting Started](../getting-started/getting-started.md) — Installation and first run

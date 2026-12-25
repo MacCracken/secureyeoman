@@ -44,6 +44,7 @@ function makeMockTokenService(overrides?: Partial<OAuthTokenService>): OAuthToke
   return {
     listTokens: vi.fn().mockResolvedValue([{ id: 'tok-1', provider: 'gmail', email: 'u@x.com' }]),
     revokeToken: vi.fn().mockResolvedValue(true),
+    revokeProvider: vi.fn().mockResolvedValue(1),
     storeToken: vi.fn().mockResolvedValue(undefined),
     forceRefreshById: vi.fn().mockResolvedValue('refreshed-token'),
     ...overrides,
@@ -53,7 +54,7 @@ function makeMockTokenService(overrides?: Partial<OAuthTokenService>): OAuthToke
 function buildApp(oauthOverrides: Partial<OAuthService> = {}, withTokenService = false) {
   const app = Fastify();
   const oauthService = makeMockOAuthService(oauthOverrides);
-  const authService = {} as AuthService;
+  const authService = {} as unknown as AuthService;
   registerOAuthRoutes(app, {
     authService,
     oauthService,
@@ -170,7 +171,7 @@ describe('GET /api/v1/auth/oauth/:provider/callback', () => {
 
 describe('POST /api/v1/auth/oauth/disconnect', () => {
   it('disconnects provider', async () => {
-    const app = buildApp();
+    const app = buildApp({}, true);
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/oauth/disconnect',
@@ -240,7 +241,7 @@ describe('DELETE /api/v1/auth/oauth/tokens/:id', () => {
   it('returns 404 when token not found', async () => {
     const app = Fastify();
     registerOAuthRoutes(app, {
-      authService: {} as AuthService,
+      authService: {} as unknown as AuthService,
       oauthService: makeMockOAuthService(),
       baseUrl: 'http://localhost:3000',
       oauthTokenService: makeMockTokenService({ revokeToken: vi.fn().mockResolvedValue(false) }),
@@ -270,7 +271,7 @@ describe('POST /api/v1/auth/oauth/tokens/:id/refresh', () => {
   it('returns 404 when token not found or refresh failed', async () => {
     const app = Fastify();
     registerOAuthRoutes(app, {
-      authService: {} as AuthService,
+      authService: {} as unknown as AuthService,
       oauthService: makeMockOAuthService(),
       baseUrl: 'http://localhost:3000',
       oauthTokenService: makeMockTokenService({
@@ -372,7 +373,7 @@ describe('GET /api/v1/auth/oauth/:provider/callback — edge cases', () => {
     });
     const ts = makeMockTokenService();
     registerOAuthRoutes(fastifyApp, {
-      authService: {} as AuthService,
+      authService: {} as unknown as AuthService,
       oauthService: oauthSvc,
       baseUrl: 'http://localhost:3000',
       oauthTokenService: ts,
@@ -401,7 +402,7 @@ describe('GET /api/v1/auth/oauth/:provider/callback — edge cases', () => {
     });
     const ts = makeMockTokenService();
     registerOAuthRoutes(fastifyApp, {
-      authService: {} as AuthService,
+      authService: {} as unknown as AuthService,
       oauthService: oauthSvc,
       baseUrl: 'http://localhost:3000',
       oauthTokenService: ts,
@@ -430,7 +431,7 @@ describe('GET /api/v1/auth/oauth/:provider/callback — edge cases', () => {
     });
     const ts = makeMockTokenService();
     registerOAuthRoutes(fastifyApp, {
-      authService: {} as AuthService,
+      authService: {} as unknown as AuthService,
       oauthService: oauthSvc,
       baseUrl: 'http://localhost:3000',
       oauthTokenService: ts,
@@ -460,7 +461,7 @@ describe('POST /api/v1/auth/oauth/claim — success and token paths', () => {
       }),
     });
     registerOAuthRoutes(fastifyApp, {
-      authService: {} as AuthService,
+      authService: {} as unknown as AuthService,
       oauthService: oauthSvc,
       baseUrl: 'http://localhost:3000',
     });
@@ -715,16 +716,18 @@ describe('OAuthService.getUserInfo()', () => {
     vi.unstubAllGlobals();
   });
 
-  it('throws Unsupported provider for googlecalendar (no getUserInfo mapping)', async () => {
+  it('knows who connected Google Calendar and Google Drive', async () => {
     const svc = new OAuthService({});
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
         ok: true,
-        json: async () => ({ id: 'cal-1' }),
+        json: async () => ({ id: 'g-1', email: 'me@example.com', name: 'Me' }),
       })
     );
-    await expect(svc.getUserInfo('googlecalendar', 'tok')).rejects.toThrow('Unsupported provider');
+    for (const provider of ['googlecalendar', 'googledrive']) {
+      expect(await svc.getUserInfo(provider, 'tok')).toMatchObject({ email: 'me@example.com' });
+    }
     vi.unstubAllGlobals();
   });
 

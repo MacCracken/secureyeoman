@@ -5,6 +5,7 @@
 export interface KeyringProvider {
   readonly name: string;
   isAvailable(): boolean;
+  /** Undefined when there is no such secret; throws when the keyring cannot be read. */
   get(service: string, key: string): string | undefined;
   set(service: string, key: string, value: string): void;
   delete(service: string, key: string): void;

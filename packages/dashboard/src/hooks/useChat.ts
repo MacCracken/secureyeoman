@@ -1,225 +1,47 @@
-/* eslint-disable react-hooks/set-state-in-effect */
-import React, { useState, useCallback, useEffect, useRef } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import {
-  sendChatMessage,
-  createConversation,
-  fetchConversation,
-  getAccessToken,
-} from '../api/client';
-import type { ChatMessage, CreationEvent, ToolCallRecord } from '../types';
+import { useState, useCallback, useEffect, useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { createConversation, fetchConversation, authorizedFetch } from '../api/client';
+import type { ChatMessage, ConversationDetail, CreationEvent, ToolCallRecord } from '../types';
 
-export interface UseChatOptions {
-  personalityId?: string | null;
-  strategyId?: string | null;
-  editorContent?: string;
-  conversationId?: string | null;
-  memoryEnabled?: boolean;
+/**
+ * Place among the stored messages of the last of `messages` up to `index` that the server has,
+ * or -1. What is shown is not what is stored: a long conversation is loaded in part, and a
+ * failure, the start of its reply and sometimes its question are only shown.
+ */
+export function storedPosition(
+  messages: ChatMessage[],
+  index: number,
+  stored: ConversationDetail
+): number {
+  const notLoaded = stored.messageCount - stored.messages.length;
+  let next = 0;
+  for (const message of messages.slice(0, index + 1)) {
+    if (message.position !== undefined) {
+      next = message.position + 1;
+      continue;
+    }
+    if (message.isError || message.incomplete) continue;
+    const row = Math.max(next - notLoaded, 0);
+    const isStoredAt = (i: number) =>
+      stored.messages[i]?.role === message.role && stored.messages[i].content === message.content;
+    // A question that failed is only the very next row; a later one like it is another question.
+    const found = message.failed
+      ? isStoredAt(row)
+        ? row
+        : -1
+      : stored.messages.findIndex((_, i) => i >= row && isStoredAt(i));
+    if (found >= 0) next = notLoaded + found + 1;
+  }
+  return next - 1;
 }
 
-export interface UseChatReturn {
-  messages: ChatMessage[];
-  input: string;
-  setInput: React.Dispatch<React.SetStateAction<string>>;
-  handleSend: () => void | Promise<void>;
-  /** Re-send from a specific message index, discarding later messages. */
-  resendFrom: (messageIndex: number, newContent: string) => void | Promise<void>;
-  isPending: boolean;
-  clearMessages: () => void;
-  conversationId: string | null;
-  isLoadingConversation: boolean;
-}
-
-export function useChat(options?: UseChatOptions): UseChatReturn {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [input, setInput] = useState('');
-  const [activeConversationId, setActiveConversationId] = useState(options?.conversationId ?? null);
-  const [isLoadingConversation, setIsLoadingConversation] = useState(false);
-  const prevExternalId = useRef<string | null | undefined>(undefined);
-  // Track IDs we auto-created so we don't re-fetch them
-  const autoCreatedIds = useRef(new Set<string>());
-  const queryClient = useQueryClient();
-
-  // Load existing conversation when the external conversationId changes
-  useEffect(() => {
-    const newId = options?.conversationId ?? null;
-    if (prevExternalId.current === newId) return;
-    prevExternalId.current = newId;
-
-    setActiveConversationId(newId);
-
-    if (!newId) {
-      setMessages([]);
-      return;
-    }
-
-    // Skip fetch for conversations we just created (messages already in state)
-    if (autoCreatedIds.current.has(newId)) {
-      return;
-    }
-
-    setIsLoadingConversation(true);
-    fetchConversation(newId)
-      .then((detail) => {
-        setMessages(
-          detail.messages.map((m) => ({
-            role: m.role,
-            content: m.content,
-            timestamp: m.createdAt,
-            model: m.model ?? undefined,
-            provider: m.provider ?? undefined,
-            tokensUsed: m.tokensUsed ?? undefined,
-            brainContext: m.brainContext ?? undefined,
-            creationEvents: m.creationEvents ?? undefined,
-            thinkingContent: m.thinkingContent ?? undefined,
-            toolCalls: m.toolCalls ?? undefined,
-          }))
-        );
-      })
-      .catch(() => {
-        setMessages([]);
-      })
-      .finally(() => {
-        setIsLoadingConversation(false);
-      });
-  }, [options?.conversationId]);
-
-  const chatMutation = useMutation({
-    mutationFn: sendChatMessage,
-    onSuccess: (response) => {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: response.content,
-          timestamp: Date.now(),
-          model: response.model,
-          provider: response.provider,
-          tokensUsed: response.tokensUsed,
-          brainContext: response.brainContext,
-          creationEvents: response.creationEvents,
-        },
-      ]);
-      // Refresh conversation list so sidebar shows updated message counts / ordering
-      queryClient.invalidateQueries({ queryKey: ['conversations'] }).catch(() => {});
-    },
-    onError: (error: Error) => {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: `Error: ${error.message}`,
-          timestamp: Date.now(),
-        },
-      ]);
-    },
-  });
-
-  const handleSend = useCallback(async () => {
-    const trimmed = input.trim();
-    if (!trimmed || chatMutation.isPending) return;
-
-    const userMessage: ChatMessage = {
-      role: 'user',
-      content: trimmed,
-      timestamp: Date.now(),
-    };
-
-    setMessages((prev) => [...prev, userMessage]);
-    setInput('');
-
-    // Auto-create conversation on first send if none exists
-    let convId = activeConversationId;
-    if (!convId) {
-      try {
-        const title = trimmed.length > 60 ? trimmed.slice(0, 57) + '...' : trimmed;
-        const conv = await createConversation(title, options?.personalityId ?? undefined);
-        convId = conv.id;
-        autoCreatedIds.current.add(convId);
-        setActiveConversationId(convId);
-        // Immediately refresh conversation list so the new conversation appears in the sidebar
-        queryClient.invalidateQueries({ queryKey: ['conversations'] }).catch(() => {});
-      } catch {
-        // Failed to create conversation — continue without persistence
-      }
-    }
-
-    const history = [...messages, userMessage].map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-
-    const memoryOn = options?.memoryEnabled ?? true;
-    chatMutation.mutate({
-      message: trimmed,
-      history: history.slice(0, -1),
-      editorContent: options?.editorContent,
-      ...(options?.personalityId ? { personalityId: options.personalityId } : {}),
-      ...(convId ? { conversationId: convId } : {}),
-      memoryEnabled: memoryOn,
-      saveAsMemory: memoryOn,
-      clientContext: {
-        viewportHint:
-          window.innerWidth < 768 ? 'mobile' : window.innerWidth < 1024 ? 'tablet' : 'desktop',
-      },
-    });
-  }, [input, messages, chatMutation, options, activeConversationId, queryClient]);
-
-  const clearMessages = useCallback(() => {
-    setMessages([]);
-    setActiveConversationId(null);
-    autoCreatedIds.current.clear();
-  }, []);
-
-  /**
-   * Truncate the message history to `messageIndex` (exclusive) and resend
-   * `newContent` as a fresh user message.  The edited branch is NOT persisted
-   * to the existing conversation so the stored history stays intact.
-   */
-  const resendFrom = useCallback(
-    (messageIndex: number, newContent: string) => {
-      const trimmed = newContent.trim();
-      if (!trimmed || chatMutation.isPending) return;
-
-      const historyBefore = messages.slice(0, messageIndex);
-      const userMessage: ChatMessage = {
-        role: 'user',
-        content: trimmed,
-        timestamp: Date.now(),
-      };
-
-      setMessages([...historyBefore, userMessage]);
-      setInput('');
-
-      const history = [...historyBefore, userMessage].map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
-
-      const memoryOn = options?.memoryEnabled ?? true;
-      chatMutation.mutate({
-        message: trimmed,
-        history: history.slice(0, -1),
-        ...(options?.personalityId ? { personalityId: options.personalityId } : {}),
-        // No conversationId — edited branch stored separately to avoid ghost messages
-        memoryEnabled: memoryOn,
-        saveAsMemory: false,
-      });
-    },
-    [messages, chatMutation, options, setInput]
-  );
-
-  return {
-    messages,
-    input,
-    setInput,
-    handleSend,
-    resendFrom,
-    isPending: chatMutation.isPending,
-    clearMessages,
-    conversationId: activeConversationId,
-    isLoadingConversation,
-  };
+/** The server's own message for a request that it refused. */
+async function refusal(res: Response): Promise<Error> {
+  const body = (await res.json().catch(() => null)) as {
+    message?: string;
+    error?: string;
+  } | null;
+  return new Error(body?.message || body?.error || `HTTP ${res.status}`);
 }
 
 // ── useChatStream ──────────────────────────────────────────────────────────────
@@ -237,11 +59,19 @@ export interface UseChatStreamOptions {
   conversationId?: string | null;
   memoryEnabled?: boolean;
   editorContent?: string;
+  /** The conversation to load does not exist any more. */
+  onConversationMissing?: () => void;
+}
+
+/** What a message goes on from, when that is not all that is shown. */
+export interface ChatBase {
+  conversationId: string | null;
+  messages: ChatMessage[];
 }
 
 export interface UseChatStreamReturn {
   messages: ChatMessage[];
-  sendMessage: (text: string) => void | Promise<void>;
+  sendMessage: (text: string, base?: ChatBase) => void | Promise<void>;
   isPending: boolean;
   clearMessages: () => void;
   conversationId: string | null;
@@ -259,40 +89,48 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
   const [streamingContent, setStreamingContent] = useState('');
   const [activeToolCalls, setActiveToolCalls] = useState<ActiveToolCall[]>([]);
   const [isLoadingConversation, setIsLoadingConversation] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
-  const prevExternalId = useRef<string | null | undefined>(undefined);
-  const autoCreatedIds = useRef(new Set<string>());
+  // The conversation the messages in state belong to (null: not created yet)
+  const shownId = useRef<string | null>(null);
+  // What the caller had selected for it. Still null when a message has just created shownId.
+  const selectedId = useRef<string | null | undefined>(undefined);
+  // The reply that is streaming into it. Dropped when the user moves on: the server still
+  // completes and stores that reply, but it must not end up in what is shown next.
+  const currentRun = useRef<symbol | null>(null);
+  // The last request for messages. An earlier one may be answered later, with fewer of them.
+  const currentLoad = useRef<symbol | null>(null);
   const queryClient = useQueryClient();
   // Keep a ref so handleSend always reads the latest options without stale closure
   const latestOptions = useRef(options);
   latestOptions.current = options;
 
-  // Load existing conversation when the external conversationId changes
-  useEffect(() => {
-    const newId = options?.conversationId ?? null;
-    if (prevExternalId.current === newId) return;
-    prevExternalId.current = newId;
+  const show = useCallback((id: string | null) => {
+    const load = Symbol();
+    currentLoad.current = load;
+    shownId.current = id;
+    currentRun.current = null;
+    setActiveConversationId(id);
+    setMessages([]);
+    setIsPending(false);
+    setStreamingThinking('');
+    setStreamingContent('');
+    setActiveToolCalls([]);
+    setIsLoadingConversation(id !== null);
+    if (id === null) return;
 
-    setActiveConversationId(newId);
-
-    if (!newId) {
-      setMessages([]);
-      return;
-    }
-
-    // Skip fetch for conversations we just created (messages already in state)
-    if (autoCreatedIds.current.has(newId)) {
-      return;
-    }
-
-    setIsLoadingConversation(true);
-    fetchConversation(newId)
-      .then((detail) => {
-        setMessages(
-          detail.messages.map((m) => ({
+    const showIfCurrent = (loaded: ChatMessage[]) => {
+      if (currentLoad.current !== load) return;
+      setMessages(loaded);
+      setIsLoadingConversation(false);
+    };
+    fetchConversation(id).then(
+      (detail) => {
+        const notLoaded = detail.messageCount - detail.messages.length;
+        showIfCurrent(
+          detail.messages.map((m, i) => ({
             role: m.role,
             content: m.content,
             timestamp: m.createdAt,
+            position: notLoaded + i,
             model: m.model ?? undefined,
             provider: m.provider ?? undefined,
             tokensUsed: m.tokensUsed ?? undefined,
@@ -302,31 +140,50 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
             toolCalls: m.toolCalls ?? undefined,
           }))
         );
-      })
-      .catch(() => {
-        setMessages([]);
-      })
-      .finally(() => {
-        setIsLoadingConversation(false);
-      });
-  }, [options?.conversationId]);
-
-  const clearMessages = useCallback(() => {
-    setMessages([]);
-    setActiveConversationId(null);
-    setStreamingThinking('');
-    setStreamingContent('');
-    setActiveToolCalls([]);
+      },
+      (err: unknown) => {
+        const onMissing = latestOptions.current?.onConversationMissing;
+        if (onMissing && (err as { status?: number } | null)?.status === 404) {
+          if (currentLoad.current !== load) return;
+          shownId.current = null;
+          setActiveConversationId(null);
+          setIsLoadingConversation(false);
+          onMissing();
+          return;
+        }
+        showIfCurrent([
+          {
+            role: 'assistant',
+            isError: true,
+            content: `Error: this conversation could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
+            timestamp: Date.now(),
+          },
+        ]);
+      }
+    );
   }, []);
 
+  // Load the conversation the caller selects
+  useEffect(() => {
+    const newId = options?.conversationId ?? null;
+    // Its messages are already in state when the first message has just created it.
+    if (newId !== shownId.current && newId !== selectedId.current) show(newId);
+    selectedId.current = newId;
+  }, [options?.conversationId, show]);
+
+  const clearMessages = useCallback(() => {
+    show(null);
+  }, [show]);
+
   const sendMessage = useCallback(
-    async (text: string) => {
+    async (text: string, base?: ChatBase) => {
       const trimmed = text.trim();
       if (!trimmed || isPending) return;
+      const before = base?.messages ?? messages;
 
-      // Cancel any in-flight request
-      abortRef.current?.abort();
-      abortRef.current = new AbortController();
+      const run = Symbol();
+      currentRun.current = run;
+      const isCurrent = () => currentRun.current === run;
 
       const userMessage: ChatMessage = {
         role: 'user',
@@ -334,46 +191,64 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
         timestamp: Date.now(),
       };
 
-      setMessages((prev) => [...prev, userMessage]);
+      if (base) {
+        currentLoad.current = Symbol();
+        shownId.current = base.conversationId;
+        selectedId.current = base.conversationId;
+        setActiveConversationId(base.conversationId);
+        setIsLoadingConversation(false);
+        setMessages([...before, userMessage]);
+      } else {
+        setMessages((prev) => [...prev, userMessage]);
+      }
       setIsPending(true);
       setStreamingThinking('');
       setStreamingContent('');
       setActiveToolCalls([]);
 
       // Auto-create conversation on first send
-      let convId = activeConversationId;
+      let convId = base ? base.conversationId : activeConversationId;
       if (!convId) {
         try {
           const title = trimmed.length > 60 ? trimmed.slice(0, 57) + '...' : trimmed;
           const conv = await createConversation(title, options?.personalityId ?? undefined);
           convId = conv.id;
-          autoCreatedIds.current.add(convId);
-          setActiveConversationId(convId);
+          if (isCurrent()) {
+            shownId.current = convId;
+            setActiveConversationId(convId);
+          }
           queryClient.invalidateQueries({ queryKey: ['conversations'] }).catch(() => {});
         } catch {
           // Continue without persistence
         }
       }
 
-      const history = [...messages, userMessage].map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+      // Failures are shown among the messages, but nobody said them.
+      const history = before
+        .filter((m) => !m.isError)
+        .map((m) => ({ role: m.role, content: m.content }));
 
-      const memoryOn = options?.memoryEnabled ?? true;
+      let contentAcc = '';
+      let ended = false;
+      const fail = (message: string, partial = contentAcc) => {
+        ended = true;
+        const timestamp = Date.now();
+        setMessages((prev) => [
+          ...prev.map((m) => (m === userMessage ? { ...m, failed: true } : m)),
+          ...(partial
+            ? [{ role: 'assistant' as const, content: partial, timestamp, incomplete: true }]
+            : []),
+          { role: 'assistant', content: `Error: ${message}`, timestamp, isError: true },
+        ]);
+      };
 
       try {
-        const streamToken = getAccessToken();
-        const res = await fetch('/api/v1/chat/stream', {
+        const res = await authorizedFetch('/api/v1/chat/stream', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(streamToken ? { Authorization: `Bearer ${streamToken}` } : {}),
-          },
-          signal: abortRef.current.signal,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             message: trimmed,
-            history: history.slice(0, -1),
+            history,
             ...(latestOptions.current?.personalityId
               ? { personalityId: latestOptions.current.personalityId }
               : {}),
@@ -384,8 +259,7 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
             ...(latestOptions.current?.editorContent
               ? { editorContent: latestOptions.current.editorContent }
               : {}),
-            memoryEnabled: memoryOn,
-            saveAsMemory: memoryOn,
+            memoryEnabled: latestOptions.current?.memoryEnabled ?? true,
             clientContext: {
               viewportHint:
                 window.innerWidth < 768
@@ -397,18 +271,13 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
           }),
         });
 
-        if (!res.ok) {
-          const errText = await res.text().catch(() => `HTTP ${res.status}`);
-          throw new Error(`Stream request failed (${res.status}): ${errText}`);
-        }
+        if (!res.ok) throw await refusal(res);
         if (!res.body) throw new Error('No response body');
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
         let thinkingAcc = '';
-        let contentAcc = '';
-        const pendingEvents: CreationEvent[] = [];
         const completedToolCalls: ToolCallRecord[] = [];
 
         while (true) {
@@ -435,6 +304,16 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
             }
 
             const type = event.type as string;
+
+            if (!isCurrent()) {
+              // Read on without showing it: a reader that stops would block the server's stream.
+              if (type === 'done') {
+                queryClient.invalidateQueries({ queryKey: ['conversations'] }).catch(() => {});
+                // Back in this conversation, which was loaded without this reply
+                if (convId && shownId.current === convId && !currentRun.current) show(convId);
+              }
+              continue;
+            }
 
             if (type === 'thinking_delta') {
               thinkingAcc += event.thinking as string;
@@ -467,9 +346,8 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
               setActiveToolCalls((prev) =>
                 prev.filter((t) => t.toolName !== (event.toolName as string))
               );
-            } else if (type === 'creation_event') {
-              pendingEvents.push(event.event as CreationEvent);
             } else if (type === 'done') {
+              ended = true;
               const doneEvent = event as {
                 content: string;
                 model: string;
@@ -502,35 +380,25 @@ export function useChatStream(options?: UseChatStreamOptions): UseChatStreamRetu
               setActiveToolCalls([]);
               queryClient.invalidateQueries({ queryKey: ['conversations'] }).catch(() => {});
             } else if (type === 'error') {
-              setMessages((prev) => [
-                ...prev,
-                {
-                  role: 'assistant',
-                  content: `Error: ${event.message as string}`,
-                  timestamp: Date.now(),
-                },
-              ]);
+              // What had arrived comes along as `content`.
+              fail(event.message as string, (event.content as string | undefined) || contentAcc);
             }
           }
         }
+        if (isCurrent() && !ended) fail('the connection closed before the reply was complete');
       } catch (err: unknown) {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: `Error: ${err instanceof Error ? err.message : String(err)}`,
-            timestamp: Date.now(),
-          },
-        ]);
+        if (isCurrent() && !ended) fail(err instanceof Error ? err.message : String(err));
       } finally {
-        setIsPending(false);
-        setStreamingThinking('');
-        setStreamingContent('');
-        setActiveToolCalls([]);
+        if (isCurrent()) {
+          currentRun.current = null;
+          setIsPending(false);
+          setStreamingThinking('');
+          setStreamingContent('');
+          setActiveToolCalls([]);
+        }
       }
     },
-    [isPending, messages, activeConversationId, options, queryClient]
+    [isPending, messages, activeConversationId, options?.personalityId, queryClient, show]
   );
 
   return {

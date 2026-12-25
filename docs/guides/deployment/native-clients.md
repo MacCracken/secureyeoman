@@ -26,7 +26,7 @@ content. Build the dashboard first before working with either native client.
 
 | Requirement | Platform | Notes |
 |-------------|----------|-------|
-| Node 20+ | both | already required by SecureYeoman |
+| Node 24+ | both | already required by SecureYeoman |
 | Xcode 15+ | iOS | Mac only; requires Apple Developer account for device builds |
 | Android Studio Hedgehog+ | Android | any OS |
 | CocoaPods | iOS | `sudo gem install cocoapods` |
@@ -226,7 +226,7 @@ sudo apt install libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev l
 
 ## See Also
 
-- [ADR 012 — Operations & Lifecycle](../adr/012-operations-and-lifecycle.md)
+- [ADR 012 — Operations & Lifecycle](../../adr/012-operations-and-lifecycle.md)
 - [Tauri v2 Documentation](https://tauri.app/start/)
 - [Capacitor v6 Documentation](https://capacitorjs.com/docs)
-- [Dashboard Performance Guide](./dashboard-performance.md)
+- [Dashboard Performance Guide](../platform-features/dashboard-performance.md)

@@ -6,7 +6,11 @@ import {
   patchScene,
   renderSceneToSvg,
 } from './excalidraw-scene.js';
-import type { ExcalidrawElement, ExcalidrawScene } from '@secureyeoman/shared';
+import type {
+  ExcalidrawElement,
+  ExcalidrawElementSpec,
+  ExcalidrawScene,
+} from '@secureyeoman/shared';
 
 // ─── specToElement ──────────────────────────────────────────────────────────
 
@@ -154,6 +158,75 @@ describe('buildScene', () => {
     expect(rectB).toBeTruthy();
     expect(rectA!.boundElements).toContainEqual({ type: 'arrow', id: arrow.id });
     expect(rectB!.boundElements).toContainEqual({ type: 'arrow', id: arrow.id });
+  });
+
+  it('binds and draws connectors without an id, also when the shapes come later', () => {
+    const scene = buildScene('Test', [
+      { type: 'arrow', x: 0, y: 0, startId: 'a', endId: 'b' },
+      { type: 'line', x: 0, y: 0, startId: 'b', endId: 'c' },
+      { id: 'a', type: 'rectangle', x: 0, y: 0, width: 100, height: 60 },
+      { id: 'b', type: 'rectangle', x: 300, y: 0, width: 100, height: 60 },
+      { id: 'c', type: 'ellipse', x: 300, y: 200, width: 100, height: 60 },
+    ]);
+    const [arrow, line] = scene.elements;
+    // From the right edge of a to the left edge of b, 8 px away from each.
+    expect(arrow).toMatchObject({
+      x: 108,
+      y: 30,
+      points: [
+        [0, 0],
+        [184, 0],
+      ],
+      width: 184,
+    });
+    expect(arrow!.startBinding?.elementId).toBe('a');
+    expect(arrow!.endBinding?.elementId).toBe('b');
+    expect(line).toMatchObject({
+      x: 350,
+      y: 68,
+      points: [
+        [0, 0],
+        [0, 124],
+      ],
+      height: 124,
+    });
+  });
+
+  it('puts the label of a bound arrow halfway between its shapes', () => {
+    const shapes: ExcalidrawElementSpec[] = [
+      { id: 'a', type: 'rectangle', x: 0, y: 0, width: 100, height: 60 },
+      { id: 'b', type: 'rectangle', x: 300, y: 400, width: 100, height: 60 },
+    ];
+    const arrow = { type: 'arrow', x: 0, y: 0, startId: 'a', endId: 'b', label: 'calls' } as const;
+    for (const { elements } of [
+      buildScene('Test', [...shapes, arrow]),
+      patchScene(buildScene('Test', shapes), [{ op: 'add', element: arrow }]),
+    ]) {
+      const label = elements.find((e) => e.text === 'calls')!;
+      expect(label.x + label.width / 2).toBeCloseTo(200);
+      expect(label.y + label.height / 2).toBeCloseTo(230);
+    }
+  });
+
+  it('keeps the points a connector brings, and its free end', () => {
+    const points: [number, number][] = [
+      [0, 0],
+      [50, 50],
+    ];
+    const scene = buildScene('Test', [
+      { id: 'a', type: 'rectangle', x: 0, y: 0, width: 100, height: 60 },
+      { type: 'arrow', x: 5, y: 5, points, startId: 'a' },
+      { type: 'arrow', x: 300, y: 30, startId: 'a', width: 100 },
+    ]);
+    expect(scene.elements[1]).toMatchObject({ x: 5, y: 5, points });
+    expect(scene.elements[2]).toMatchObject({
+      x: 108,
+      y: 30,
+      points: [
+        [0, 0],
+        [292, 0],
+      ],
+    });
   });
 
   it('handles groups', () => {
@@ -448,6 +521,24 @@ describe('patchScene', () => {
     // Should add ellipse + its bound text
     expect(result.elements.length).toBe(before + 2);
     expect(result.elements.some((e) => e.type === 'ellipse')).toBe(true);
+  });
+
+  it('binds and draws an added arrow', () => {
+    const result = patchScene(makeTestScene(), [
+      { op: 'add', element: { type: 'arrow', x: 0, y: 0, startId: 'rect1', endId: 'rect2' } },
+    ]);
+    const arrow = result.elements.find((e) => e.type === 'arrow')!;
+    expect(arrow).toMatchObject({
+      x: 128,
+      points: [
+        [0, 0],
+        [64, 0],
+      ],
+      startBinding: { elementId: 'rect1' },
+      endBinding: { elementId: 'rect2' },
+    });
+    const target = result.elements.find((e) => e.id === 'rect2')!;
+    expect(target.boundElements).toContainEqual({ type: 'arrow', id: arrow.id });
   });
 
   it('updates element properties', () => {

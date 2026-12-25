@@ -1,0 +1,187 @@
+# The RBAC tables and checks (src/permissions.cyr) against sy-core's real Rust code.
+#
+# tests/oracle/rbac.txt is what crates/sy-core/src/auth/permissions.rs answers, printed by
+# tests/oracle/rbac.sh: the routes and resources to ask about, and the SHA-256 of every answer.
+# The named cases are those of the Rust tests (permissions.rs and tests/rbac_matrix.rs).
+
+include "src/httpd.cyr"
+include "src/tee.cyr"
+include "src/crypto.cyr"
+include "src/permissions.cyr"
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+
+# The text after `label` on its line of the oracle's output.
+var g_oracle: Str = 0;
+fn oracle(label): Str {
+    var at = str_index_of_cstr(g_oracle, label) + strlen(label);
+    var rest = str_sub(g_oracle, at, str_len(g_oracle) - at);
+    return str_sub(rest, 0, str_index_of(rest, 10));
+}
+
+fn add_row(sb, a: Str, b: Str, c: Str, d: Str): i64 {
+    str_builder_add(sb, a); str_builder_putc(sb, '|');
+    str_builder_add(sb, b); str_builder_putc(sb, '|');
+    str_builder_add(sb, c); str_builder_putc(sb, '|');
+    str_builder_add(sb, d); str_builder_putc(sb, 10);
+    return 0;
+}
+
+fn test_every_answer(): i64 {
+    test_group("every role, resource and action, as Rust answers");
+    var roles = str_split(S("admin,operator,auditor,viewer,service,user,"), ',');
+    var actions = str_split(S("read,write,execute,cancel,delete,test,verify,export,review,capture," +
+        "configure,stream,listen,tts,*,whatever"), ',');
+    var resources = str_split(oracle("resources: "), '|');
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < vec_len(roles)) {
+        var held = 0;
+        var j = 0;
+        while (j < vec_len(resources)) {
+            var k = 0;
+            while (k < vec_len(actions)) {
+                var ok = permission_check(vec_get(roles, i), vec_get(resources, j), vec_get(actions, k));
+                held = held + ok;
+                add_row(sb, vec_get(roles, i), vec_get(resources, j), vec_get(actions, k), str_from_int(ok));
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        # The count per role, so a mismatch names the role.
+        if (i < 6) {
+            var label = str_cstr(str_cat(str_cat(S("granted "), vec_get(roles, i)), S(": ")));
+            assert_eq(held, str_to_int(vec_get(str_split(oracle(label), ' '), 0)), label);
+        }
+        i = i + 1;
+    }
+    var matrix = str_split(oracle("matrix:  "), ' ');
+    assert_eq(vec_len(roles) * vec_len(resources) * vec_len(actions), str_to_int(vec_get(matrix, 0)), "rows asked");
+    assert_streq(str_cstr(crypto_sha256(str_builder_build(sb))), str_cstr(vec_get(matrix, 3)), "all rows");
+
+    test_group("every route and method, as Rust resolves it");
+    var methods = str_split(S("GET,HEAD,OPTIONS,POST,PUT,PATCH,DELETE"), ',');
+    var routes = str_split(oracle("routes: "), '|');
+    sb = str_builder_new();
+    var mapped = 0;
+    i = 0;
+    while (i < vec_len(methods)) {
+        var j = 0;
+        while (j < vec_len(routes)) {
+            var res, act = permission_resolve(vec_get(methods, i), vec_get(routes, j));
+            if (res == 0) { res = S("-"); act = S("-"); } else { mapped = mapped + 1; }
+            add_row(sb, vec_get(methods, i), vec_get(routes, j), res, act);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    var resolve = str_split(oracle("resolve: "), ' ');
+    assert_eq(vec_len(methods) * vec_len(routes), str_to_int(vec_get(resolve, 0)), "rows asked");
+    assert_eq(mapped, str_to_int(vec_get(resolve, 2)), "mapped routes");
+    assert_streq(str_cstr(crypto_sha256(str_builder_build(sb))), str_cstr(vec_get(resolve, 5)), "all rows");
+    return 0;
+}
+
+fn resolves(method, route, want): i64 {
+    var res, act = permission_resolve(S(method), S(route));
+    var got = "unmapped";
+    if (res != 0) { got = str_cstr(str_cat(str_cat(res, S(":")), act)); }
+    return assert_streq(got, want, route);
+}
+
+fn test_resolve(): i64 {
+    test_group("permission_resolve");
+    resolves("GET", "/api/v1/brain/memories", "brain:read");
+    resolves("DELETE", "/api/v1/workflows/{id}", "workflows:write");
+    resolves("GET", "/api/v1/users", "auth:read");
+    resolves("GET", "/api/v1/security/events", "security_events:read");
+    resolves("GET", "/api/v1/security/policy", "security:read");
+    resolves("POST", "/api/v1/chat", "chat:execute");
+    resolves("POST", "/api/v1/auth/verify", "auth:verify");
+    resolves("POST", "/api/v1/auth/oauth/reload", "secrets:write");
+    resolves("POST", "/api/v1/voice/profiles/{id}/preview", "multimodal:execute");
+    resolves("POST", "/api/v1/training/preferences/export", "training:read");
+    resolves("GET", "/api/v1/ai", "ai:read");
+    resolves("GET", "/api/v1/aim", "unmapped");
+    resolves("GET", "/api/v1/authz", "unmapped");
+    resolves("GET", "/api/v1/personalities/{id}", "unmapped");
+    resolves("GET", "", "unmapped");
+    return 0;
+}
+
+fn role_can(role, resource, action, want): i64 {
+    var name = str_cstr(str_cat(str_cat(str_cat(S(role), S(" ")), str_cat(S(resource), S(":"))), S(action)));
+    return assert_eq(permission_check(S(role), S(resource), S(action)), want, name);
+}
+
+fn test_roles(): i64 {
+    test_group("permission_check");
+    role_can("admin", "anything", "whatever", 1);
+    role_can("operator", "tasks", "cancel", 1);
+    role_can("operator", "chat", "execute", 1);
+    role_can("operator", "auth", "read", 0);
+    role_can("operator", "capture.screen", "capture", 0);
+    role_can("auditor", "audit", "verify", 1);
+    role_can("auditor", "audit", "write", 0);
+    role_can("auditor", "brain", "read", 0);
+    role_can("viewer", "brain", "read", 1);
+    role_can("viewer", "brain", "write", 0);
+    role_can("viewer", "mcp", "read", 0);
+    role_can("service", "auth", "verify", 1);
+    role_can("service", "auth", "read", 0);
+    role_can("intruder", "brain", "read", 0);
+    role_can("Admin", "brain", "read", 0);
+    role_can("", "brain", "read", 0);
+    return 0;
+}
+
+fn scope_can(grants, resource, action, want): i64 {
+    var v = vec_new();
+    if (strlen(grants) > 0) { v = str_split(S(grants), '|'); }
+    var name = str_cstr(str_cat(str_cat(str_cat(S(grants), S(" => ")), str_cat(S(resource), S(":"))), S(action)));
+    return assert_eq(permission_check_strings(v, S(resource), S(action)), want, name);
+}
+
+fn test_scopes(): i64 {
+    test_group("permission_check_strings");
+    scope_can("*:*", "brain", "write", 1);
+    scope_can("*:*", "*", "*", 1);
+    scope_can("brain:read,write|chat:execute", "brain", "read", 1);
+    scope_can("brain:read,write|chat:execute", "brain", "write", 1);
+    scope_can("brain:read,write|chat:execute", "chat", "execute", 1);
+    scope_can("brain:read,write|chat:execute", "brain", "execute", 0);
+    scope_can("brain:read,write|chat:execute", "audit", "read", 0);
+    scope_can("*:read", "brain", "read", 1);
+    scope_can("*:read", "brain", "write", 0);
+    scope_can("*:read", "*", "*", 0);
+    scope_can("capture.*:read", "capture.screen", "read", 1);
+    scope_can("capture.*:read", "capture", "read", 1);
+    scope_can("capture.*:read", "brain", "read", 0);
+    scope_can("capture.*:read", "execution", "read", 0);
+    scope_can("capture.*:read", "capturx.screen", "read", 0);
+    scope_can(" brain : read , write ", "brain", "write", 1);
+    scope_can("\tbrain\n:\r read", "brain", "read", 1);
+    scope_can("brain", "brain", "read", 0);
+    scope_can("brain:", "brain", "read", 0);
+    scope_can("brain:reader", "brain", "read", 0);
+    scope_can("brai:read", "brain", "read", 0);
+    scope_can("", "brain", "read", 0);
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var buf = alloc(65536);
+    var n = file_read_all("tests/oracle/rbac.txt", buf, 65536);
+    if (n <= 0) { println("run from yeo-cy-test: tests/oracle/rbac.txt not found"); return 1; }
+    g_oracle = str_new(buf, n);
+    test_every_answer();
+    test_resolve();
+    test_roles();
+    test_scopes();
+    return assert_summary();
+}
+
+var failed = main();
+if (failed > 255) { failed = 255; }
+sys_exit_group(failed);

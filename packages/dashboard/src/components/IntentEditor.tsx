@@ -46,7 +46,20 @@ import {
   type OrgIntentPolicy,
   type EnforcementLogEntry,
 } from '../api/client';
-import { IntentDocEditor } from './IntentDocEditor';
+import { IntentDocEditor, PolicyErrors } from './IntentDocEditor';
+import { ErrorNote } from './common/ErrorNote';
+
+function useActiveIntent(refetchInterval?: number) {
+  const { data, error, isLoading } = useQuery({
+    queryKey: ['activeIntent'],
+    queryFn: fetchActiveIntent,
+    refetchInterval,
+  });
+  // The last answer stays on screen when a later refresh fails
+  return { intent: data?.intent, isLoading, error: data === undefined ? error : null };
+}
+
+const ACTIVE_INTENT_FAILED = 'The active intent document could not be loaded';
 
 type IntentTab = 'docs' | 'signals' | 'policies' | 'delegation' | 'enforcement' | 'editor';
 
@@ -148,7 +161,7 @@ function EnforcementLogFeed() {
   const [eventTypeFilter, setEventTypeFilter] = useState('');
   const [expanded, setExpanded] = useState(false);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['enforcementLog', eventTypeFilter],
     queryFn: () =>
       fetchEnforcementLog({
@@ -196,7 +209,9 @@ function EnforcementLogFeed() {
 
       {isLoading && <p className="text-xs text-muted-foreground">Loading...</p>}
 
-      {!isLoading && entries.length === 0 && (
+      {!data && <ErrorNote prefix="The enforcement log could not be loaded" error={error} />}
+
+      {data && entries.length === 0 && (
         <p className="text-xs text-muted-foreground py-4 text-center">No enforcement events.</p>
       )}
 
@@ -244,7 +259,7 @@ function EnforcementLogFeed() {
 }
 
 function SignalCard({ signalId, signalName }: { signalId: string; signalName: string }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['signal', signalId],
     queryFn: () => readSignal(signalId),
     refetchInterval: 60_000,
@@ -257,10 +272,12 @@ function SignalCard({ signalId, signalName }: { signalId: string; signalName: st
     <div className="border border-border rounded-lg p-4 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <span className="text-sm font-medium truncate">{signalName}</span>
-        {data && <StatusBadge status={data.status} />}
+        {data && !error && <StatusBadge status={data.status} />}
       </div>
       {isLoading && <p className="text-xs text-muted-foreground">Loading…</p>}
-      {data && (
+      {/* An old value says nothing about a signal that can no longer be read */}
+      <ErrorNote prefix="No value" error={error} />
+      {data && !error && (
         <div className="space-y-1 text-xs text-muted-foreground">
           <div className="flex items-center gap-1.5">
             <DirectionIcon className="w-3 h-3" />
@@ -287,7 +304,7 @@ function GoalTimeline({
 }) {
   const [open, setOpen] = useState(false);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['goalTimeline', intentId, goalId],
     queryFn: () => fetchGoalTimeline(intentId, goalId),
     enabled: open,
@@ -317,7 +334,8 @@ function GoalTimeline({
       {open && (
         <div className="border-t border-border px-4 py-3 space-y-2">
           {isLoading && <p className="text-xs text-muted-foreground">Loading…</p>}
-          {!isLoading && entries.length === 0 && (
+          {!data && <ErrorNote prefix="The history could not be loaded" error={error} />}
+          {data && entries.length === 0 && (
             <p className="text-xs text-muted-foreground italic">No lifecycle events yet.</p>
           )}
           {entries.map((entry) => (
@@ -348,17 +366,12 @@ function GoalTimeline({
 }
 
 function SignalDashboard() {
-  const { data: activeIntentData, isLoading } = useQuery({
-    queryKey: ['activeIntent'],
-    queryFn: () => fetchActiveIntent().catch(() => null),
-    refetchInterval: 60_000,
-  });
-
-  const intent = activeIntentData?.intent;
+  const { intent, isLoading, error } = useActiveIntent(60_000);
   const signals = intent?.signals ?? [];
   const goals = intent?.goals ?? [];
 
   if (isLoading) return <p className="text-xs text-muted-foreground">Loading…</p>;
+  if (error) return <ErrorNote prefix={ACTIVE_INTENT_FAILED} error={error} />;
 
   if (signals.length === 0 && goals.length === 0) {
     return (
@@ -460,15 +473,11 @@ function PolicyCard({ policy }: { policy: OrgIntentPolicy }) {
 }
 
 function PoliciesView() {
-  const { data: activeIntentData, isLoading } = useQuery({
-    queryKey: ['activeIntent'],
-    queryFn: () => fetchActiveIntent().catch(() => null),
-    refetchInterval: 60_000,
-  });
-
-  const policies = activeIntentData?.intent?.policies ?? [];
+  const { intent, isLoading, error } = useActiveIntent(60_000);
+  const policies = intent?.policies ?? [];
 
   if (isLoading) return <p className="text-xs text-muted-foreground">Loading…</p>;
+  if (error) return <ErrorNote prefix={ACTIVE_INTENT_FAILED} error={error} />;
 
   if (policies.length === 0) {
     return (
@@ -477,7 +486,7 @@ function PoliciesView() {
         <p className="text-sm text-muted-foreground">No policies defined in the active intent.</p>
         <p className="text-xs text-muted-foreground mt-1">
           Add <code className="font-mono bg-muted px-1 rounded-sm">policies[]</code> to your intent
-          document to enforce soft governance rules.
+          document to describe soft governance rules.
         </p>
       </div>
     );
@@ -524,11 +533,8 @@ function PoliciesView() {
       )}
 
       <p className="text-xs text-muted-foreground border-t border-border pt-4">
-        Policies are evaluated on every agent action. <em>Block</em> policies halt the action and
-        log a <code className="font-mono bg-muted px-1 rounded-sm">policy_block</code> event.{' '}
-        <em>Warn</em> policies log a{' '}
-        <code className="font-mono bg-muted px-1 rounded-sm">policy_warn</code> event and continue.
-        {process.env.OPA_ADDR && ' OPA Rego policies are evaluated by the sidecar.'}
+        These policies are stored with the document. This server does not check agent actions
+        against them, so nothing is warned about or blocked.
       </p>
     </div>
   );
@@ -536,12 +542,8 @@ function PoliciesView() {
 
 function DelegationFrameworkView() {
   const [openTenants, setOpenTenants] = useState(new Set());
-  const { data: activeIntentData, isLoading } = useQuery({
-    queryKey: ['activeIntent'],
-    queryFn: () => fetchActiveIntent().catch(() => null),
-  });
-
-  const tenants = activeIntentData?.intent?.delegationFramework?.tenants ?? [];
+  const { intent, isLoading, error } = useActiveIntent();
+  const tenants = intent?.delegationFramework?.tenants ?? [];
 
   const toggle = (id: string) => {
     setOpenTenants((prev) => {
@@ -556,6 +558,7 @@ function DelegationFrameworkView() {
   };
 
   if (isLoading) return <p className="text-xs text-muted-foreground">Loading…</p>;
+  if (error) return <ErrorNote prefix={ACTIVE_INTENT_FAILED} error={error} />;
 
   if (tenants.length === 0) {
     return (
@@ -630,29 +633,31 @@ export function IntentEditor() {
   });
   const intentEditorEnabled = securityPolicyData?.allowIntentEditor ?? false;
 
-  const { data: intentsData } = useQuery({
+  const { data: intentsData, error: intentsError } = useQuery({
     queryKey: ['intents'],
     queryFn: fetchIntents,
   });
 
-  const { data: activeIntentData } = useQuery({
-    queryKey: ['activeIntent'],
-    queryFn: () => fetchActiveIntent().catch(() => null),
-  });
+  const { intent: activeIntent, error: activeIntentError } = useActiveIntent();
+
+  const invalidateIntents = () => {
+    // Signals are read from the active document
+    for (const key of ['intents', 'activeIntent', 'signal']) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  };
 
   const activateMutation = useMutation({
     mutationFn: activateIntent,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['intents'] });
-      void queryClient.invalidateQueries({ queryKey: ['activeIntent'] });
-    },
+    onSuccess: invalidateIntents,
   });
 
   const deleteMutation = useMutation({
     mutationFn: deleteIntent,
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['intents'] });
-      void queryClient.invalidateQueries({ queryKey: ['activeIntent'] });
+      invalidateIntents();
+      // What the policy engine refused may have gone with the document
+      activateMutation.reset();
     },
   });
 
@@ -662,12 +667,6 @@ export function IntentEditor() {
       void queryClient.invalidateQueries({ queryKey: ['intents'] });
       setShowCreateModal(false);
       setCreateForm(EMPTY_CREATE_FORM);
-    },
-    onError: (err) => {
-      setCreateForm((f) => ({
-        ...f,
-        importError: err instanceof Error ? err.message : 'Failed to create intent',
-      }));
     },
   });
 
@@ -715,7 +714,7 @@ export function IntentEditor() {
   };
 
   const intents = intentsData?.intents ?? [];
-  const activeIntentId = activeIntentData?.intent?.id;
+  const activeIntentId = activeIntent?.id;
 
   const tabs: { id: IntentTab; label: string; icon: React.ReactNode; devOnly?: boolean }[] = [
     { id: 'docs', label: 'Intent Documents', icon: <Target className="w-4 h-4" /> },
@@ -744,14 +743,14 @@ export function IntentEditor() {
         </p>
       </div>
 
-      <div className="flex gap-1 border-b border-border">
+      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide">
         {tabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => {
               setActiveTab(tab.id);
             }}
-            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab.id
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -776,6 +775,7 @@ export function IntentEditor() {
               onClick={() => {
                 setShowCreateModal((v) => !v);
                 setCreateForm(EMPTY_CREATE_FORM);
+                createMutation.reset();
               }}
             >
               <Plus className="w-4 h-4" />
@@ -995,7 +995,8 @@ export function IntentEditor() {
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <p className="text-sm text-muted-foreground">
-                          Rules the AI must never violate.
+                          Rules the AI must never violate. They are stored with the document; this
+                          server does not enforce them.
                         </p>
                         <button
                           onClick={addBoundary}
@@ -1051,7 +1052,8 @@ export function IntentEditor() {
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <p className="text-sm text-muted-foreground">
-                          Soft rules — warn or block on violation.
+                          Soft rules. They are stored with the document; this server does not
+                          enforce them.
                         </p>
                         <button
                           onClick={addPolicy}
@@ -1142,6 +1144,8 @@ export function IntentEditor() {
                     </div>
                   )}
 
+                  <ErrorNote prefix="The intent was not created" error={createMutation.error} />
+
                   <div className="flex items-center justify-between pt-2 border-t border-border">
                     <button
                       className="btn btn-ghost text-sm"
@@ -1164,7 +1168,15 @@ export function IntentEditor() {
               );
             })()}
 
-          {intents.length === 0 && !showCreateModal && (
+          <ErrorNote prefix="The document was not activated" error={activateMutation.error} />
+          <PolicyErrors errors={activateMutation.data?.policyErrors} />
+          <ErrorNote prefix="The document was not deleted" error={deleteMutation.error} />
+          {!intentsData && (
+            <ErrorNote prefix="The intent documents could not be loaded" error={intentsError} />
+          )}
+          {intentsData && <ErrorNote prefix={ACTIVE_INTENT_FAILED} error={activeIntentError} />}
+
+          {intentsData && intents.length === 0 && !showCreateModal && (
             <div className="text-center py-8 border border-dashed border-border rounded-lg">
               <Globe className="w-8 h-8 text-muted-foreground mx-auto mb-2" />
               <p className="text-sm text-muted-foreground">No intent documents yet.</p>
@@ -1190,6 +1202,8 @@ export function IntentEditor() {
               onEdit={
                 intentEditorEnabled
                   ? (id) => {
+                      // What the policy engine refused may be corrected now; saving tells again
+                      activateMutation.reset();
                       setEditingIntentId(id);
                       setActiveTab('editor');
                     }

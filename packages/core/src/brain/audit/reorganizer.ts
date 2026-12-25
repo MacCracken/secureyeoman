@@ -8,6 +8,18 @@ import type { BrainStorage } from '../storage.js';
 import type { SecureLogger } from '../../logging/logger.js';
 import type { MemoryAuditScope, ReorganizationSummary } from '@secureyeoman/shared';
 import type { MemoryAuditStorage } from './audit-store.js';
+import type { KnowledgeEntry } from '../types.js';
+
+/** Sources of entries that belong to a document or that the gateway writes itself. */
+const MANAGED_SOURCE = /^(document:|source_guide|base-knowledge)/;
+
+/** Shorter topics only count as the same when they are equal. */
+const MIN_FUZZY_TOPIC_LENGTH = 5;
+
+/** Whether an entry stands alone: not a managed one, nor one that a merge left behind. */
+function canReorganize(entry: KnowledgeEntry): boolean {
+  return !MANAGED_SOURCE.test(entry.source) && !entry.content.startsWith('[Superseded by ');
+}
 
 export interface MemoryReorganizerOpts {
   brainStorage: BrainStorage;
@@ -79,6 +91,7 @@ export class MemoryReorganizer {
           // Archive original
           await this.auditStorage.archiveMemory({
             originalMemoryId: mem.id,
+            personalityId: mem.personalityId,
             originalContent: mem.content,
             originalImportance: mem.importance,
             originalContext: mem.context,
@@ -124,6 +137,7 @@ export class MemoryReorganizer {
         try {
           await this.auditStorage.archiveMemory({
             originalMemoryId: mem.id,
+            personalityId: mem.personalityId,
             originalContent: mem.content,
             originalImportance: mem.importance,
             originalContext: mem.context,
@@ -151,10 +165,11 @@ export class MemoryReorganizer {
     personalityId: string | undefined,
     summary: ReorganizationSummary
   ): Promise<void> {
-    const knowledge = await this.brainStorage.queryKnowledge({
+    const all = await this.brainStorage.queryKnowledge({
       personalityId,
       limit: 200,
     });
+    const knowledge = all.filter(canReorganize);
 
     const assigned = new Set<string>();
 
@@ -165,9 +180,10 @@ export class MemoryReorganizer {
       for (let j = i + 1; j < knowledge.length; j++) {
         const entryB = knowledge[j]!;
         if (assigned.has(entryB.id)) continue;
+        // What one personality knows must not reach another
+        if (entryA.personalityId !== entryB.personalityId) continue;
 
-        const dist = this.editDistance(entryA.topic, entryB.topic);
-        if (dist < 3) {
+        if (this.isSameTopic(entryA.topic, entryB.topic)) {
           try {
             // Higher confidence absorbs
             const winner = entryA.confidence >= entryB.confidence ? entryA : entryB;
@@ -178,6 +194,8 @@ export class MemoryReorganizer {
             await this.brainStorage.updateKnowledge(winner.id, {
               content: merged,
             });
+            // The winner may absorb a third entry
+            winner.content = merged;
 
             // Set supersedes
             await this.brainStorage.updateKnowledge(loser.id, {
@@ -186,6 +204,7 @@ export class MemoryReorganizer {
 
             assigned.add(loser.id);
             summary.topicsMerged++;
+            if (loser === entryA) break;
           } catch (err) {
             summary.errors.push(`Merge topics: ${String(err)}`);
           }
@@ -207,7 +226,7 @@ export class MemoryReorganizer {
     });
 
     for (const entry of knowledge) {
-      if (entry.content.length > 2000) {
+      if (entry.content.length > 2000 && canReorganize(entry)) {
         try {
           const parts = this.splitAtParagraphs(entry.content);
           if (parts.length < 2) continue;
@@ -226,7 +245,7 @@ export class MemoryReorganizer {
                 source: entry.source,
                 confidence: entry.confidence,
               },
-              personalityId
+              entry.personalityId ?? undefined
             );
           }
 
@@ -295,6 +314,16 @@ export class MemoryReorganizer {
       .replace(/\b(yesterday|today|this morning|last night|just now|earlier|recently)\b/gi, '')
       .replace(/\s{2,}/g, ' ')
       .trim();
+  }
+
+  /**
+   * Nearly the same words. Another number is another topic ("network (2/3)",
+   * "Q1 plan"), and a short word is a different one after a single letter ("SSH", "SSL").
+   */
+  private isSameTopic(a: string, b: string): boolean {
+    const digits = (s: string) => s.replace(/\D/g, '');
+    const maxDistance = Math.min(a.length, b.length) < MIN_FUZZY_TOPIC_LENGTH ? 0 : 2;
+    return digits(a) === digits(b) && this.editDistance(a, b) <= maxDistance;
   }
 
   private editDistance(a: string, b: string): number {

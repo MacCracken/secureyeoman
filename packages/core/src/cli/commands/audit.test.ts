@@ -36,6 +36,32 @@ function makeCtx(argv: string[]): CommandContext & { out: string; err: string } 
   return ctx;
 }
 
+const REPORT = {
+  id: 'abc12345-1234-1234-1234-1234567890ab',
+  tenantId: 'default',
+  personalityId: null,
+  scope: 'daily',
+  startedAt: Date.UTC(2026, 2, 8, 3, 30),
+  completedAt: Date.UTC(2026, 2, 8, 3, 31),
+  preSnapshot: { totalMemories: 120, totalKnowledge: 7, byType: {}, avgImportance: 0.5 },
+  postSnapshot: { totalMemories: 90, totalKnowledge: 8, byType: {}, avgImportance: 0.6 },
+  compressionSummary: {
+    candidatesFound: 40,
+    memoriesCompressed: 30,
+    memoriesArchived: 30,
+    compressionRatio: 0.4,
+    qualityChecksPassed: 1,
+    qualityChecksFailed: 0,
+    errors: ['one group could not be compressed'],
+  },
+  reorganizationSummary: null,
+  maintenanceSummary: { expiredPruned: 3, decayApplied: 0, duplicatesRemoved: 2 },
+  status: 'completed',
+  approvedBy: null,
+  approvedAt: null,
+  error: null,
+};
+
 describe('audit CLI command', () => {
   beforeEach(() => {
     mockApiCall.mockReset();
@@ -78,24 +104,9 @@ describe('audit CLI command', () => {
         ok: true,
         data: {
           reports: [
-            {
-              id: 'abc12345-1234-1234-1234-1234567890ab',
-              status: 'passed',
-              scope: 'daily',
-              createdAt: '2026-03-08T00:00:00Z',
-            },
-            {
-              id: 'def12345-1234-1234-1234-1234567890ab',
-              status: 'failed',
-              scope: 'weekly',
-              createdAt: '2026-03-07T00:00:00Z',
-            },
-            {
-              id: 'ghi12345-1234-1234-1234-1234567890ab',
-              status: 'pending',
-              scope: 'monthly',
-              createdAt: '2026-03-06T00:00:00Z',
-            },
+            REPORT,
+            { ...REPORT, id: 'def12345', status: 'failed', scope: 'weekly' },
+            { ...REPORT, id: 'ghi12345', status: 'pending_approval', scope: 'monthly' },
           ],
         },
       } as any);
@@ -103,9 +114,13 @@ describe('audit CLI command', () => {
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Audit Reports');
-      expect(ctx.out).toContain('passed');
+      expect(ctx.out).toContain('completed');
       expect(ctx.out).toContain('failed');
-      expect(ctx.out).toContain('pending');
+      expect(ctx.out).toContain('pending_approval');
+      expect(ctx.out).toContain('2026-03-08 03:30:00');
+      // show and approve need the whole ID.
+      expect(ctx.out).toContain(REPORT.id);
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/brain/audit/reports?limit=200');
     });
 
     it('outputs JSON with --json', async () => {
@@ -120,11 +135,17 @@ describe('audit CLI command', () => {
     });
 
     it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
+      mockApiCall.mockResolvedValue({
+        ok: false,
+        status: 401,
+        data: { error: 'Unauthorized', message: 'Missing authentication credentials' },
+      });
       const ctx = makeCtx(['reports']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch audit reports');
+      expect(ctx.err).toContain(
+        'Failed to fetch audit reports: Missing authentication credentials'
+      );
     });
 
     it('shows empty state when no reports', async () => {
@@ -146,14 +167,7 @@ describe('audit CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          report: {
-            id: 'abc12345',
-            status: 'passed',
-            scope: 'daily',
-            createdAt: '2026-03-08T00:00:00Z',
-            findings: [{ severity: 'low', message: 'minor' }],
-            summary: 'All checks passed',
-          },
+          report: REPORT,
         },
       } as any);
       const ctx = makeCtx(['show', 'abc12345']);
@@ -161,8 +175,35 @@ describe('audit CLI command', () => {
       expect(code).toBe(0);
       expect(ctx.out).toContain('Audit Report');
       expect(ctx.out).toContain('abc12345');
-      expect(ctx.out).toContain('passed');
-      expect(ctx.out).toContain('All checks passed');
+      expect(ctx.out).toContain('completed');
+      expect(ctx.out).toContain('2026-03-08 03:31:00');
+      expect(ctx.out).toContain('120 memories, 7 knowledge entries');
+      expect(ctx.out).toContain('90 memories, 8 knowledge entries');
+      expect(ctx.out).toContain('30 of 40 candidates');
+      expect(ctx.out).toContain('3 expired and 2 duplicates removed');
+      expect(ctx.out).toContain('one group could not be compressed');
+      expect(ctx.out).not.toContain('undefined');
+    });
+
+    it('displays a report that failed early', async () => {
+      mockApiCall.mockResolvedValue({
+        ok: true,
+        status: 200,
+        data: {
+          report: {
+            ...REPORT,
+            status: 'failed',
+            error: 'database gone',
+            postSnapshot: null,
+            compressionSummary: null,
+            maintenanceSummary: null,
+          },
+        },
+      });
+      const ctx = makeCtx(['show', 'a/b']);
+      expect(await auditCommand.run(ctx)).toBe(0);
+      expect(ctx.out).toContain('database gone');
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/brain/audit/reports/a%2Fb');
     });
 
     it('requires an id', async () => {
@@ -184,36 +225,49 @@ describe('audit CLI command', () => {
   // ── run ───────────────────────────────────────────────────────────────
 
   describe('run', () => {
-    it('triggers an audit', async () => {
+    const answer = (report: object) =>
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { triggered: true },
-      } as any);
+        status: 200,
+        data: { report: { ...REPORT, ...report } },
+      });
+
+    it('runs an audit and waits for it', async () => {
+      answer({});
       const ctx = makeCtx(['run']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
-      expect(ctx.out).toContain('Audit triggered');
+      expect(ctx.out).toContain(REPORT.id);
+      expect(ctx.out).toContain('completed');
       expect(ctx.out).toContain('daily');
+      expect(mockApiCall.mock.calls[0]?.[2]?.timeoutMs).toBeGreaterThan(60_000);
     });
 
-    it('triggers an audit with --scope', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { triggered: true },
-      } as any);
+    it('runs an audit with --scope', async () => {
+      answer({ scope: 'weekly', status: 'pending_approval' });
       const ctx = makeCtx(['run', '--scope', 'weekly']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
-      expect(ctx.out).toContain('Audit triggered');
-      expect(ctx.out).toContain('weekly');
+      expect(mockApiCall.mock.calls[0]?.[2]?.body).toEqual({ scope: 'weekly' });
+      expect(ctx.out).toContain(`secureyeoman audit approve ${REPORT.id}`);
     });
+
+    it.each([[['run']], [['run', '--json']]])(
+      'fails when the audit failed, with %j',
+      async (argv) => {
+        answer({ status: 'failed', error: 'database gone' });
+        const ctx = makeCtx(argv);
+        expect(await auditCommand.run(ctx)).toBe(1);
+        expect(ctx.out + ctx.err).toContain('database gone');
+      }
+    );
 
     it('handles API error', async () => {
       mockApiCall.mockResolvedValue({ ok: false, data: { error: 'forbidden' } } as any);
       const ctx = makeCtx(['run']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to trigger audit');
+      expect(ctx.err).toContain('Failed to run audit');
     });
   });
 
@@ -224,32 +278,27 @@ describe('audit CLI command', () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          schedule: {
-            daily: '02:00 UTC',
-            weekly: 'Sunday 03:00 UTC',
-            monthly: '1st 04:00 UTC',
-            nextRun: '2026-03-09T02:00:00Z',
-          },
+          schedules: { daily: '30 3 * * *', weekly: '0 4 * * 0', monthly: '0 5 1 * *' },
         },
       } as any);
       const ctx = makeCtx(['schedule']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Audit Schedule');
-      expect(ctx.out).toContain('02:00 UTC');
-      expect(ctx.out).toContain('Sunday 03:00 UTC');
-      expect(ctx.out).toContain('Next Run');
+      expect(ctx.out).toContain('30 3 * * *');
+      expect(ctx.out).toContain('0 4 * * 0');
+      expect(ctx.out).toContain('0 5 1 * *');
     });
 
     it('outputs JSON with --json', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: { schedule: { daily: '02:00 UTC' } },
+        data: { schedules: { daily: '30 3 * * *' } },
       } as any);
       const ctx = makeCtx(['--json', 'schedule']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ schedule: { daily: '02:00 UTC' } });
+      expect(JSON.parse(ctx.out)).toEqual({ schedules: { daily: '30 3 * * *' } });
     });
 
     it('handles API error', async () => {
@@ -269,10 +318,16 @@ describe('audit CLI command', () => {
         ok: true,
         data: {
           health: {
-            status: 'healthy',
-            memoryUsed: '128MB',
-            uptime: '48h',
-            lastAudit: '2026-03-08T02:00:00Z',
+            healthScore: 88,
+            totalMemories: 1234,
+            totalKnowledge: 56,
+            avgImportance: 0.612,
+            expiringWithin7Days: 9,
+            lowImportanceRatio: 0.125,
+            duplicateEstimate: 0,
+            lastAuditAt: Date.UTC(2026, 2, 8, 2),
+            lastAuditScope: 'weekly',
+            compressionSavings: 0,
           },
         },
       } as any);
@@ -280,10 +335,11 @@ describe('audit CLI command', () => {
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Memory Health');
-      expect(ctx.out).toContain('healthy');
-      expect(ctx.out).toContain('128MB');
-      expect(ctx.out).toContain('48h');
-      expect(ctx.out).toContain('Last Audit');
+      expect(ctx.out).toContain('88 of 100');
+      expect(ctx.out).toContain('1234');
+      expect(ctx.out).toContain('0.612');
+      expect(ctx.out).toContain('13%');
+      expect(ctx.out).toContain('2026-03-08 02:00:00 (weekly)');
     });
 
     it('handles API error', async () => {
@@ -299,12 +355,18 @@ describe('audit CLI command', () => {
 
   describe('approve', () => {
     it('approves a report', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: {} } as any);
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data: { report: REPORT } });
       const ctx = makeCtx(['approve', 'abc12345-1234']);
       const code = await auditCommand.run(ctx);
       expect(code).toBe(0);
-      expect(ctx.out).toContain('Approved');
-      expect(ctx.out).toContain('abc12345');
+      expect(ctx.out).toContain('Approved abc12345-1234');
+    });
+
+    it('outputs JSON with --json', async () => {
+      mockApiCall.mockResolvedValue({ ok: true, status: 200, data: { report: REPORT } });
+      const ctx = makeCtx(['approve', 'abc12345-1234', '--json']);
+      expect(await auditCommand.run(ctx)).toBe(0);
+      expect(JSON.parse(ctx.out)).toEqual({ report: REPORT });
     });
 
     it('requires an id', async () => {

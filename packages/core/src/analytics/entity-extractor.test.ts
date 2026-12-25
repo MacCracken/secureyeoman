@@ -16,6 +16,7 @@ const mockLogger = {
 
 const mockStorage = {
   getUnextractedConversations: vi.fn(),
+  markExtracted: vi.fn(),
   upsertEntity: vi.fn(),
   upsertKeyPhrase: vi.fn(),
   upsertEntityBatch: vi.fn(),
@@ -70,6 +71,28 @@ describe('EntityExtractor', () => {
       mockAiClient.chat.mockResolvedValueOnce({ content: '{"entities": "bad"}' });
       const result = await extractor.extractFromMessages([{ role: 'user', content: 'test' }]);
       expect(result.entities).toEqual([]);
+    });
+
+    it('makes the best of entries that are not as asked for', async () => {
+      mockAiClient.chat.mockResolvedValueOnce({
+        content: JSON.stringify({
+          entities: [
+            { type: 'person', value: 'Alice' },
+            { type: 'person', value: 'Bob', mentionCount: '2.4' },
+            { type: 'person' },
+            null,
+          ],
+          keyPhrases: [{ phrase: 'hello' }, { frequency: 3 }],
+        }),
+      });
+      const result = await extractor.extractFromMessages([{ role: 'user', content: 'test' }]);
+      expect(result).toEqual({
+        entities: [
+          { type: 'person', value: 'Alice', mentionCount: 1 },
+          { type: 'person', value: 'Bob', mentionCount: 2 },
+        ],
+        keyPhrases: [{ phrase: 'hello', frequency: 1 }],
+      });
     });
 
     it('truncates long transcripts', async () => {
@@ -163,6 +186,8 @@ describe('EntityExtractor', () => {
       const count = await extractor.extractNew();
       expect(count).toBe(1);
       expect(mockLogger.warn).toHaveBeenCalledTimes(1);
+      // The one that the model did not answer for is asked again
+      expect(mockStorage.markExtracted.mock.calls.map(([c]) => c.id)).toEqual(['c2']);
     });
   });
 

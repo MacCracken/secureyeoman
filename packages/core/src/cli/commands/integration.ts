@@ -2,6 +2,7 @@
  * Integration Command — Manage integrations via REST API.
  */
 
+import { readFileSync } from 'node:fs';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractFlag,
@@ -9,6 +10,8 @@ import {
   extractCommonFlags,
   formatTable,
   apiCall,
+  apiErrorMessage,
+  handleLicenseError,
 } from '../utils.js';
 
 const USAGE = `
@@ -23,12 +26,13 @@ Actions:
   stop <id>                Stop an integration
 
 Options:
-      --url <url>          Server URL (default: http://127.0.0.1:3000)
-      --token <token>      Auth token
+      --url <url>          Server URL (default: http://127.0.0.1:18789)
+      --token <token>      Auth token (default: SECUREYEOMAN_TOKEN)
       --json               Output raw JSON
       --platform <name>    Platform (for create)
       --name <name>        Display name (for create)
-      --config <json>      Config JSON (for create)
+      --config <json>      Config JSON (for create). Other users of this machine can read it in
+                           the process list: with --config @<file> it is read from a file
   -h, --help               Show this help
 `;
 
@@ -64,11 +68,11 @@ export const integrationCommand: Command = {
         case 'create':
           return await createIntegration(ctx, baseUrl, token, jsonOutput, actionArgs);
         case 'delete':
-          return await deleteIntegration(ctx, baseUrl, token, actionArgs);
+          return await deleteIntegration(ctx, baseUrl, token, jsonOutput, actionArgs);
         case 'start':
-          return await startIntegration(ctx, baseUrl, token, actionArgs);
+          return await startIntegration(ctx, baseUrl, token, jsonOutput, actionArgs);
         case 'stop':
-          return await stopIntegration(ctx, baseUrl, token, actionArgs);
+          return await stopIntegration(ctx, baseUrl, token, jsonOutput, actionArgs);
         default:
           ctx.stderr.write(`Unknown action: ${action}\n`);
           ctx.stderr.write(USAGE + '\n');
@@ -89,7 +93,7 @@ async function listIntegrations(
 ): Promise<number> {
   const result = await apiCall(baseUrl, '/api/v1/integrations', { token });
   if (!result.ok) {
-    ctx.stderr.write(`Failed to list integrations (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to list integrations: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -114,7 +118,7 @@ async function listIntegrations(
   const rows = data.integrations.map((i) => ({
     id: String(i.id ?? ''),
 
-    name: String(i.name ?? ''),
+    name: String(i.displayName ?? ''),
 
     platform: String(i.platform ?? ''),
 
@@ -142,9 +146,7 @@ async function showIntegration(
     token,
   });
   if (!result.ok) {
-    ctx.stderr.write(
-      result.status === 404 ? 'Integration not found.\n' : `HTTP ${String(result.status)}\n`
-    );
+    ctx.stderr.write(`${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -184,7 +186,7 @@ async function createIntegration(
 
   if (!platformResult.value || !nameResult.value) {
     ctx.stderr.write(
-      'Usage: secureyeoman integration create --platform <p> --name <n> [--config <json>]\n'
+      'Usage: secureyeoman integration create --platform <p> --name <n> [--config <json|@file>]\n'
     );
     return 1;
   }
@@ -195,8 +197,10 @@ async function createIntegration(
   };
 
   if (configResult.value) {
+    const { value } = configResult;
+    const text = value.startsWith('@') ? readFileSync(value.slice(1), 'utf-8') : value;
     try {
-      body.config = JSON.parse(configResult.value);
+      body.config = JSON.parse(text);
     } catch {
       ctx.stderr.write('Invalid --config JSON\n');
       return 1;
@@ -210,9 +214,8 @@ async function createIntegration(
   });
 
   if (!result.ok) {
-    const errData = result.data as Record<string, unknown>;
-
-    ctx.stderr.write(`Failed to create integration: ${String(errData.error ?? result.status)}\n`);
+    if (handleLicenseError(result, ctx.stderr)) return 1;
+    ctx.stderr.write(`Failed to create integration: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -228,6 +231,7 @@ async function deleteIntegration(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
+  json: boolean,
   args: string[]
 ): Promise<number> {
   const id = args[0];
@@ -242,13 +246,11 @@ async function deleteIntegration(
   });
 
   if (!result.ok) {
-    ctx.stderr.write(
-      result.status === 404 ? 'Integration not found.\n' : `HTTP ${String(result.status)}\n`
-    );
+    ctx.stderr.write(`${apiErrorMessage(result)}\n`);
     return 1;
   }
 
-  ctx.stdout.write('Integration deleted.\n');
+  ctx.stdout.write(json ? '{ "deleted": true }\n' : 'Integration deleted.\n');
   return 0;
 }
 
@@ -256,6 +258,7 @@ async function startIntegration(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
+  json: boolean,
   args: string[]
 ): Promise<number> {
   const id = args[0];
@@ -270,13 +273,11 @@ async function startIntegration(
   });
 
   if (!result.ok) {
-    const errData = result.data as Record<string, unknown>;
-
-    ctx.stderr.write(`Failed to start integration: ${String(errData.error ?? result.status)}\n`);
+    ctx.stderr.write(`Failed to start integration: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
-  ctx.stdout.write('Integration started.\n');
+  ctx.stdout.write(json ? JSON.stringify(result.data, null, 2) + '\n' : 'Integration started.\n');
   return 0;
 }
 
@@ -284,6 +285,7 @@ async function stopIntegration(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
+  json: boolean,
   args: string[]
 ): Promise<number> {
   const id = args[0];
@@ -298,12 +300,10 @@ async function stopIntegration(
   });
 
   if (!result.ok) {
-    const errData = result.data as Record<string, unknown>;
-
-    ctx.stderr.write(`Failed to stop integration: ${String(errData.error ?? result.status)}\n`);
+    ctx.stderr.write(`Failed to stop integration: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
-  ctx.stdout.write('Integration stopped.\n');
+  ctx.stdout.write(json ? JSON.stringify(result.data, null, 2) + '\n' : 'Integration stopped.\n');
   return 0;
 }

@@ -20,7 +20,7 @@ export type ModelTier = 'fast' | 'capable' | 'premium';
 export type CostTier = 'free' | 'low' | 'medium' | 'high';
 
 export interface ModelEntry {
-  /** Model identifier (e.g. `"gpt-4o"`, `"claude-sonnet-4-20250514"`). */
+  /** Model identifier (e.g. `"gpt-4o"`, `"claude-sonnet-4-6"`). */
   model: string;
   /** Canonical provider name. */
   provider: AIProviderName;
@@ -48,33 +48,64 @@ export interface ParsedModelString {
 const REGISTRY: ModelEntry[] = [
   // ── Anthropic ──────────────────────────────────────────────────
   {
-    model: 'claude-opus-4-20250514',
+    model: 'claude-opus-5-6',
     provider: 'anthropic',
-    contextWindow: 200_000,
-    maxOutputTokens: 32_000,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
     capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
     tier: 'premium',
     costTier: 'high',
     extendedThinking: true,
   },
   {
-    model: 'claude-sonnet-4-20250514',
+    model: 'claude-sonnet-5-6',
     provider: 'anthropic',
-    contextWindow: 200_000,
-    maxOutputTokens: 16_000,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
     capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
     tier: 'capable',
     costTier: 'medium',
     extendedThinking: true,
   },
   {
-    model: 'claude-haiku-3-5-20241022',
+    model: 'claude-haiku-5-5',
     provider: 'anthropic',
-    contextWindow: 200_000,
-    maxOutputTokens: 8_192,
-    capabilities: ['chat', 'vision', 'tool_use', 'code', 'streaming'],
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
     tier: 'fast',
     costTier: 'low',
+    extendedThinking: true,
+  },
+  {
+    model: 'claude-opus-4-6',
+    provider: 'anthropic',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
+    tier: 'premium',
+    costTier: 'high',
+    extendedThinking: true,
+  },
+  {
+    model: 'claude-sonnet-4-6',
+    provider: 'anthropic',
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+    capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
+    tier: 'capable',
+    costTier: 'medium',
+    extendedThinking: true,
+  },
+  {
+    model: 'claude-haiku-4-5',
+    provider: 'anthropic',
+    contextWindow: 200_000,
+    maxOutputTokens: 64_000,
+    capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
+    tier: 'fast',
+    costTier: 'low',
+    extendedThinking: true,
   },
 
   // ── OpenAI ─────────────────────────────────────────────────────
@@ -175,24 +206,6 @@ const REGISTRY: ModelEntry[] = [
     capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
     tier: 'capable',
     costTier: 'medium',
-  },
-  {
-    model: 'claude-sonnet-4-5',
-    provider: 'opencode',
-    contextWindow: 200_000,
-    maxOutputTokens: 16_000,
-    capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
-    tier: 'capable',
-    costTier: 'medium',
-  },
-  {
-    model: 'claude-haiku-4-5',
-    provider: 'opencode',
-    contextWindow: 200_000,
-    maxOutputTokens: 8_192,
-    capabilities: ['chat', 'vision', 'tool_use', 'code', 'streaming'],
-    tier: 'fast',
-    costTier: 'low',
   },
   {
     model: 'gemini-3-flash',
@@ -348,19 +361,19 @@ const REGISTRY: ModelEntry[] = [
     costTier: 'low',
   },
   {
-    model: 'anthropic/claude-sonnet-4-20250514',
+    model: 'anthropic/claude-sonnet-4-6',
     provider: 'letta',
-    contextWindow: 200_000,
-    maxOutputTokens: 16_000,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
     capabilities: ['chat', 'vision', 'reasoning', 'tool_use', 'code', 'streaming'],
     tier: 'capable',
     costTier: 'medium',
   },
   {
-    model: 'anthropic/claude-haiku-3-5-20241022',
+    model: 'anthropic/claude-haiku-4-5-20251001',
     provider: 'letta',
     contextWindow: 200_000,
-    maxOutputTokens: 8_192,
+    maxOutputTokens: 64_000,
     capabilities: ['chat', 'vision', 'tool_use', 'streaming'],
     tier: 'fast',
     costTier: 'low',

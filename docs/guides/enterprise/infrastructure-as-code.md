@@ -1,187 +1,97 @@
 # Infrastructure-as-Code Guide
 
-This guide explains how to manage IaC templates (Terraform, CloudFormation, Pulumi, Helm, Kubernetes, Bicep, Ansible, CDK) with Git-backed versioning, validation, SRA control linkage, and deployment tracking.
+`sy-core`, the Rust server, has a small library of infrastructure templates and a record of deployments:
 
-## Overview
+- List and read the built-in Terraform templates for security controls
+- Find the templates that belong to a control of a security reference architecture (SRA)
+- Record deployments that your own pipeline has carried out, and list them
 
-The IaC subsystem lets you:
+It runs no infrastructure tool itself. It also cannot read templates from a Git repository or validate them: those requests are answered with 501. The `iac` section of the configuration has no effect.
 
-- Store IaC templates in a Git repository with versioning
-- Validate templates for 8 IaC tools with security checks
-- Link templates to SRA security controls for remediation
-- Connect templates to Policy-as-Code bundles for enforcement
-- Track deployments with plan/apply output and resource counts
-- Seed built-in Terraform templates for critical SRA controls
+The TypeScript gateway has none of these endpoints. There is no page for templates in the dashboard.
 
-## Configuration
+## Built-in Templates
 
-```yaml
-iac:
-  enabled: true
-  repo:
-    repoPath: /path/to/iac-repo
-    remoteUrl: git@github.com:org/infrastructure.git
-    branch: main
-    templateDir: templates
-    syncIntervalSec: 300
-  maxTemplateFiles: 200
-  maxFileSizeBytes: 512000
-  retainDeployments: 100
-  enableBuiltinTemplates: true
-```
+| ID | Template | Cloud | SRA Control | Description |
+|----|----------|-------|-------------|-------------|
+| `builtin-aws-guardduty` | `aws-guardduty-org` | AWS | aws-sra-002 | GuardDuty across an AWS Organization |
+| `builtin-aws-cloudtrail` | `aws-cloudtrail-org` | AWS | aws-sra-003 | Organization-wide CloudTrail |
+| `builtin-aws-config` | `aws-config-org` | AWS | aws-sra-004 | AWS Config with compliance rules |
+| `builtin-azure-security-center` | `azure-defender` | Azure | mcra-001 | Microsoft Defender for Cloud |
+| `builtin-gcp-org-policy` | `gcp-org-policies` | GCP | cisa-zta-001 | GCP organization policies |
 
-## Template Structure
-
-Each template is a subdirectory under `templateDir` with a `template.json` metadata file:
-
-```
-templates/
-  vpc-network/
-    template.json
-    main.tf
-    variables.tf
-    outputs.tf
-  k8s-ingress/
-    template.json
-    Chart.yaml
-    values.yaml
-    templates/
-      deployment.yaml
-```
-
-### template.json
-
-```json
-{
-  "tool": "terraform",
-  "cloudProvider": "aws",
-  "category": "networking",
-  "version": "1.2.0",
-  "description": "Production VPC with public and private subnets",
-  "tags": ["aws", "vpc", "networking"],
-  "sraControlIds": ["aws-sra-006"],
-  "policyBundleName": "security-baseline",
-  "variables": [
-    {
-      "name": "vpc_cidr",
-      "description": "CIDR block for the VPC",
-      "type": "string",
-      "default": "10.0.0.0/16",
-      "required": true,
-      "sensitive": false
-    }
-  ]
-}
-```
-
-## Supported IaC Tools
-
-| Tool | Validation | File Types |
-|------|-----------|------------|
-| Terraform | HCL brace balance, backend check, secret detection | `.tf`, `.tf.json`, `.tfvars` |
-| CloudFormation | YAML/JSON syntax, template structure, tab check | `.yaml`, `.yml`, `.json` |
-| Pulumi | Project file, entry point detection | `Pulumi.yaml`, `.ts`, `.py`, `.go` |
-| Helm | Chart.yaml, templates dir, values.yaml | `Chart.yaml`, `.yaml`, `.tpl` |
-| Kubernetes | apiVersion/kind fields, secret detection | `.yaml`, `.yml`, `.json` |
-| Bicep/ARM | Resource declarations, JSON syntax | `.bicep`, `.json` |
-| Ansible | Playbook structure (hosts/tasks/roles) | `.yaml`, `.yml` |
-| CDK | cdk.json, source file detection | `cdk.json`, `.ts`, `.py`, `.java` |
-
-## SRA Integration
-
-Templates can be linked to SRA security controls via `sraControlIds`. Query remediation templates for a control:
-
-```bash
-curl /api/v1/iac/sra/aws-sra-002/templates
-```
-
-### Built-in Templates
-
-5 starter Terraform templates are seeded for critical SRA controls:
-
-| Template | Cloud | SRA Control | Description |
-|----------|-------|-------------|-------------|
-| `aws-guardduty-org` | AWS | aws-sra-002 | GuardDuty organization-wide |
-| `aws-cloudtrail-org` | AWS | aws-sra-003 | CloudTrail organization trail |
-| `aws-config-org` | AWS | aws-sra-004 | Config compliance rules |
-| `azure-defender` | Azure | mcra-001 | Microsoft Defender for Cloud |
-| `gcp-org-policies` | GCP | cisa-zta-001 | GCP organization policies |
+A built-in template that you delete is there again after the next start of the server.
 
 ## API Reference
+
+All requests need a token.
+
+```bash
+SY=http://localhost:18789
+AUTH="Authorization: Bearer $TOKEN"
+```
 
 ### Templates
 
 ```bash
 # List templates (filterable by tool, cloudProvider, category, sraControlId)
-curl /api/v1/iac/templates?tool=terraform&cloudProvider=aws
+curl -H "$AUTH" "$SY/api/v1/iac/templates?tool=terraform&cloudProvider=aws"
 
-# Get template by ID
-curl /api/v1/iac/templates/builtin-aws-guardduty
+# Get a template with its files
+curl -H "$AUTH" $SY/api/v1/iac/templates/builtin-aws-guardduty
 
-# Delete template
-curl -X DELETE /api/v1/iac/templates/t-1
+# Templates that remediate a control
+curl -H "$AUTH" $SY/api/v1/iac/sra/aws-sra-002/templates
 
-# Sync from git
-curl -X POST /api/v1/iac/sync
-```
-
-### Validation
-
-```bash
-# Validate by template ID
-curl -X POST /api/v1/iac/validate -d '{"templateId": "t-1"}'
-
-# Validate inline files
-curl -X POST /api/v1/iac/validate -d '{
-  "tool": "terraform",
-  "files": [{"path": "main.tf", "content": "resource \"aws_vpc\" \"main\" {\n  cidr_block = \"10.0.0.0/16\"\n}\n"}]
-}'
+# Delete a template
+curl -X DELETE -H "$AUTH" $SY/api/v1/iac/templates/<id>
 ```
 
 ### Deployments
 
 ```bash
 # Record a deployment
-curl -X POST /api/v1/iac/deployments -d '{
-  "templateId": "t-1",
-  "templateName": "vpc-network",
-  "status": "applied",
-  "resourcesCreated": 5,
-  "deployedBy": "ci-pipeline"
-}'
+curl -X POST $SY/api/v1/iac/deployments \
+  -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{
+    "templateId": "builtin-aws-guardduty",
+    "templateName": "aws-guardduty-org",
+    "status": "applied",
+    "resourcesCreated": 5,
+    "deployedBy": "ci-pipeline"
+  }'
 
 # List deployments
-curl /api/v1/iac/deployments?templateName=vpc-network
+curl -H "$AUTH" "$SY/api/v1/iac/deployments?templateName=aws-guardduty-org"
 
 # Get deployment by ID
-curl /api/v1/iac/deployments/iac-deploy-123
+curl -H "$AUTH" $SY/api/v1/iac/deployments/<id>
 ```
 
-## Policy-as-Code Integration
+`templateId`, `templateName` and `status` are required. `status` is one of `pending`, `planning`, `applying`, `applied`, `failed`, `destroyed` or `rolled_back`. Optional: `templateVersion`, `variables`, `planOutput`, `applyOutput`, `resourcesModified` and `resourcesDestroyed`. Do not put secrets into `variables` or the outputs: they are stored as they are.
 
-Templates can reference a `policyBundleName` to connect IaC to the policy that requires the infrastructure configuration. This creates a governance chain:
+The last 100 deployments of a template are kept.
 
-1. **Policy** (OPA/CEL) defines the security requirement
-2. **IaC Template** implements the remediation
-3. **SRA Control** links both to the compliance framework
-4. **Deployment** tracks when and how the fix was applied
+### Command Line
+
+```bash
+secureyeoman iac templates
+secureyeoman iac show builtin-aws-guardduty
+secureyeoman iac deployments
+```
+
+`iac sync`, `iac validate` and `iac repo` end with an error, because no server can do this.
 
 ## CI/CD Integration
 
-```yaml
-# GitHub Actions example
-name: Validate IaC
-on:
-  pull_request:
-    paths: ['templates/**']
+Record what a pipeline has deployed:
 
-jobs:
-  validate:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Validate templates
-        run: |
-          curl -X POST $SECUREYEOMAN_URL/api/v1/iac/sync \
-            -H 'Authorization: Bearer ${{ secrets.API_TOKEN }}'
+```yaml
+# Step of a GitHub Actions job
+- name: Record the deployment
+  run: |
+    curl -sf -X POST "$SECUREYEOMAN_URL/api/v1/iac/deployments" \
+      -H "X-API-Key: ${{ secrets.SECUREYEOMAN_API_KEY }}" \
+      -H 'Content-Type: application/json' \
+      -d '{"templateId": "builtin-aws-guardduty", "templateName": "aws-guardduty-org", "status": "applied"}'
 ```

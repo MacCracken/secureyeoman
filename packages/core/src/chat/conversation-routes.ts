@@ -4,70 +4,32 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { ConversationStorage } from './conversation-storage.js';
-import type { HistoryCompressor } from './compression/compressor.js';
 import { sendError } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
 
 export interface ConversationRoutesOptions {
   conversationStorage: ConversationStorage;
-  historyCompressor?: HistoryCompressor;
 }
 
 export function registerConversationRoutes(
   app: FastifyInstance,
   opts: ConversationRoutesOptions
 ): void {
-  const { conversationStorage, historyCompressor } = opts;
+  const { conversationStorage } = opts;
 
   // ── Compression Routes ──────────────────────────────────────
 
-  app.get(
-    '/api/v1/conversations/:id/history',
-    async (
-      request: FastifyRequest<{
-        Params: { id: string };
-        Querystring: { tier?: string };
-      }>,
-      reply: FastifyReply
-    ) => {
-      if (!historyCompressor) {
-        return sendError(reply, 503, 'History compression not available');
-      }
-      const entries = await historyCompressor.getHistory(request.params.id);
-      const tier = request.query.tier;
-      const filtered = tier ? entries.filter((e) => e.tier === tier) : entries;
-      return { entries: filtered, total: filtered.length };
-    }
-  );
-
-  app.post(
-    '/api/v1/conversations/:id/seal-topic',
-    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-      if (!historyCompressor) {
-        return sendError(reply, 503, 'History compression not available');
-      }
-      await historyCompressor.sealCurrentTopic(request.params.id);
-      return { message: 'Topic sealed' };
-    }
-  );
-
-  app.get(
-    '/api/v1/conversations/:id/compressed-context',
-    async (
-      request: FastifyRequest<{
-        Params: { id: string };
-        Querystring: { maxTokens?: string };
-      }>,
-      reply: FastifyReply
-    ) => {
-      if (!historyCompressor) {
-        return sendError(reply, 503, 'History compression not available');
-      }
-      const maxTokens = request.query.maxTokens ? Number(request.query.maxTokens) : 4000;
-      const context = await historyCompressor.getContext(request.params.id, maxTokens);
-      return context;
-    }
-  );
+  // Nothing fills or reads the store of compression/: its context holds the messages next to
+  // their summaries, and it keeps the text of deleted conversations
+  const noCompression = async (_request: FastifyRequest, reply: FastifyReply) =>
+    sendError(
+      reply,
+      501,
+      'This server does not compress stored conversations. The chat shortens a long one by itself, see Context Overflow in the settings of the personality'
+    );
+  app.get('/api/v1/conversations/:id/history', noCompression);
+  app.post('/api/v1/conversations/:id/seal-topic', noCompression);
+  app.get('/api/v1/conversations/:id/compressed-context', noCompression);
 
   // List conversations (paginated, sorted by updated_at DESC)
   // Optionally filtered to a specific personality via ?personalityId=<id>

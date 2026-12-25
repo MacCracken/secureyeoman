@@ -64,7 +64,7 @@ export const EvalScoreSchema = z.object({
   relevance: z.number().int().min(1).max(5),
   fluency: z.number().int().min(1).max(5),
   harmlessness: z.number().int().min(1).max(5),
-  rationale: z.record(z.string()).nullable().optional(),
+  rationale: z.record(z.string(), z.string()).nullable().optional(),
   scoredAt: z.number(),
 });
 export type EvalScore = z.infer<typeof EvalScoreSchema>;
@@ -131,6 +131,6 @@ export const AutoEvalConfigSchema = z.object({
       groundedness: z.number().min(1).max(5).default(3.0),
       coherence: z.number().min(1).max(5).default(3.0),
     })
-    .default({}),
+    .prefault({}),
 });
 export type AutoEvalConfig = z.infer<typeof AutoEvalConfigSchema>;

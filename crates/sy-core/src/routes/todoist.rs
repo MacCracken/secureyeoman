@@ -1,29 +1,29 @@
-//! Todoist proxy routes — REST API v2.
+//! Todoist proxy routes — Todoist API v1.
 //!
-//! Credentials: Bearer token from integration config `apiToken` field, or
-//! `TODOIST_API_KEY` env var when the typed client is configured.
-//! All routes under /api/v1/integrations/todoist/.
+//! Credentials: a token from the integration config (`apiToken`) or from
+//! `TODOIST_API_KEY`.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::integrations::proxy::{self, AuthMode};
+use crate::integrations::access::{self, Account};
+use crate::integrations::message::{Message, created_id};
+use crate::integrations::upstream::{Refusal, Upstream, missing, refuse, set};
 use crate::state::AppState;
-
-const TODOIST_API: &str = "https://api.todoist.com/rest/v2";
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/integrations/todoist/tasks", get(list_tasks))
-        .route("/api/v1/integrations/todoist/tasks", post(create_task))
-        .route("/api/v1/integrations/todoist/tasks/{taskId}", get(get_task))
+        .route(
+            "/api/v1/integrations/todoist/tasks",
+            get(list_tasks).post(create_task),
+        )
         .route(
             "/api/v1/integrations/todoist/tasks/{taskId}",
-            put(update_task),
+            get(get_task).put(update_task),
         )
         .route(
             "/api/v1/integrations/todoist/tasks/{taskId}/close",
@@ -36,15 +36,60 @@ pub fn router() -> Router<AppState> {
         ))
 }
 
-async fn resolve_token(
-    state: &AppState,
-) -> Result<AuthMode, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
-    ))?;
-    let token = proxy::resolve_bearer_token(pool, "todoist", "apiToken").await?;
-    Ok(AuthMode::Bearer(token))
+fn api(account: &Account) -> Result<Upstream, Refusal> {
+    let token = account.require(&["apiToken"])?;
+    // Todoist has shut down the REST API v2 the TS gateway used.
+    Ok(Upstream::at("SY_TODOIST_API_URL", "https://api.todoist.com/api/v1").bearer(token))
+}
+
+/// Read one of the account's projects.
+pub(crate) async fn check(account: &Account) -> Result<(), Refusal> {
+    api(account)?
+        .get(&["projects"], &[("limit", Some("1"))])
+        .await
+        .map(drop)
+}
+
+/// Add a task with the text, to the project `chat_id`.
+pub(crate) async fn send(account: &Account, message: &Message<'_>) -> Result<String, Refusal> {
+    let mut task = json!({ "content": message.text });
+    set(&mut task, "project_id", message.place(account, "projectId"));
+    created_id(&api(account)?.post(&["tasks"], &task).await?, "/id")
+}
+
+async fn todoist(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account(state, "todoist").await?)
+}
+
+/// The API for a change.
+async fn writable_todoist(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account_for_write(state, "todoist").await?)
+}
+
+/// Every item of a list, which Todoist hands out in pages.
+async fn list_all(
+    todoist: &Upstream,
+    path: &[&str],
+    query: &[(&str, Option<&str>)],
+) -> Result<Json<Value>, Refusal> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut query = query.to_vec();
+        query.extend([("limit", Some("200")), ("cursor", cursor.as_deref())]);
+        let mut page = todoist.get(path, &query).await?;
+        let Some(Value::Array(results)) = page.get_mut("results").map(Value::take) else {
+            return Err(refuse(
+                StatusCode::BAD_GATEWAY,
+                "Todoist sent a list without results",
+            ));
+        };
+        items.extend(results);
+        cursor = page["next_cursor"].as_str().map(String::from);
+        if cursor.is_none() {
+            return Ok(Json(Value::Array(items)));
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,189 +102,85 @@ struct TasksQuery {
 async fn list_tasks(
     State(state): State<AppState>,
     Query(q): Query<TasksQuery>,
-) -> impl IntoResponse {
-    if let Some(client) = state.todoist() {
-        return match client.list_tasks(q.project_id.as_deref()).await {
-            Ok(tasks) => Json(serde_json::to_value(tasks).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_token(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
+) -> Result<Json<Value>, Refusal> {
+    let todoist = todoist(&state).await?;
+    let filter = q.filter.as_deref().filter(|f| !f.is_empty());
+    let path: &[&str] = match filter {
+        Some(_) => &["tasks", "filter"],
+        None => &["tasks"],
     };
-    let mut params = Vec::new();
-    if let Some(ref pid) = q.project_id {
-        params.push(format!("project_id={pid}"));
-    }
-    if let Some(ref f) = q.filter {
-        params.push(format!(
-            "filter={}",
-            f.replace(' ', "%20").replace('&', "%26")
-        ));
-    }
-    let qs = if params.is_empty() {
-        None
-    } else {
-        Some(params.join("&"))
-    };
-    proxy::proxy_get(TODOIST_API, "/tasks", &auth, qs.as_deref())
-        .await
-        .into_response()
+    let query = [("query", filter), ("project_id", q.project_id.as_deref())];
+    list_all(&todoist, path, &query).await
 }
 
-async fn get_task(State(state): State<AppState>, Path(task_id): Path<String>) -> impl IntoResponse {
-    let auth = match resolve_token(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(TODOIST_API, &format!("/tasks/{task_id}"), &auth, None)
-        .await
-        .into_response()
+async fn get_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let todoist = todoist(&state).await?;
+    todoist.get(&["tasks", &id], &[]).await.map(Json)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateTaskBody {
-    content: String,
+struct Task {
+    content: Option<String>,
     description: Option<String>,
-    project_id: Option<String>,
     due_string: Option<String>,
     priority: Option<u8>,
+    /// Only for a new task: Todoist moves tasks another way.
+    project_id: Option<String>,
+}
+
+impl Task {
+    /// Todoist's names for the fields given.
+    fn into_body(self) -> Value {
+        let mut body = json!({});
+        set(&mut body, "content", self.content);
+        set(&mut body, "description", self.description);
+        set(&mut body, "due_string", self.due_string);
+        set(&mut body, "priority", self.priority);
+        body
+    }
 }
 
 async fn create_task(
     State(state): State<AppState>,
-    Json(body): Json<CreateTaskBody>,
-) -> impl IntoResponse {
-    if let Some(client) = state.todoist() {
-        return match client
-            .create_task(
-                &body.content,
-                body.project_id.as_deref(),
-                body.priority,
-                body.due_string.as_deref(),
-            )
-            .await
-        {
-            Ok(task) => (
-                StatusCode::CREATED,
-                Json(serde_json::to_value(task).unwrap()),
-            )
-                .into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
+    Json(mut task): Json<Task>,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    if task.content.as_deref().unwrap_or_default().is_empty() {
+        return Err(missing("content"));
     }
-    let auth = match resolve_token(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    let mut payload = serde_json::json!({"content": body.content});
-    if let Some(d) = &body.description {
-        payload["description"] = serde_json::json!(d);
-    }
-    if let Some(p) = &body.project_id {
-        payload["project_id"] = serde_json::json!(p);
-    }
-    if let Some(d) = &body.due_string {
-        payload["due_string"] = serde_json::json!(d);
-    }
-    if let Some(p) = body.priority {
-        payload["priority"] = serde_json::json!(p);
-    }
-    proxy::proxy_post(TODOIST_API, "/tasks", &auth, &payload)
-        .await
-        .into_response()
+    let project_id = task.project_id.take();
+    let mut body = task.into_body();
+    set(&mut body, "project_id", project_id);
+    let created = writable_todoist(&state)
+        .await?
+        .post(&["tasks"], &body)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn update_task(
     State(state): State<AppState>,
-    Path(task_id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    if let Some(client) = state.todoist() {
-        let content = body
-            .get("content")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let priority = body
-            .get("priority")
-            .and_then(|v| v.as_u64())
-            .map(|p| p as u8);
-        return match client
-            .update_task(&task_id, content.as_deref(), priority)
-            .await
-        {
-            Ok(task) => Json(serde_json::to_value(task).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_token(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    // Todoist v2 uses POST for updates
-    proxy::proxy_post(TODOIST_API, &format!("/tasks/{task_id}"), &auth, &body)
-        .await
-        .into_response()
+    Path(id): Path<String>,
+    Json(task): Json<Task>,
+) -> Result<Json<Value>, Refusal> {
+    let body = task.into_body();
+    let todoist = writable_todoist(&state).await?;
+    todoist.post(&["tasks", &id], &body).await.map(Json)
 }
 
 async fn close_task(
     State(state): State<AppState>,
-    Path(task_id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(client) = state.todoist() {
-        return match client.close_task(&task_id).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_token(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_post(
-        TODOIST_API,
-        &format!("/tasks/{task_id}/close"),
-        &auth,
-        &serde_json::json!({}),
-    )
-    .await
-    .into_response()
+    Path(id): Path<String>,
+) -> Result<StatusCode, Refusal> {
+    let todoist = writable_todoist(&state).await?;
+    todoist.post(&["tasks", &id, "close"], &json!({})).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_projects(State(state): State<AppState>) -> impl IntoResponse {
-    if let Some(client) = state.todoist() {
-        return match client.list_projects().await {
-            Ok(projects) => Json(serde_json::to_value(projects).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_token(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(TODOIST_API, "/projects", &auth, None)
-        .await
-        .into_response()
+async fn list_projects(State(state): State<AppState>) -> Result<Json<Value>, Refusal> {
+    let todoist = todoist(&state).await?;
+    list_all(&todoist, &["projects"], &[]).await
 }

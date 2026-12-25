@@ -10,7 +10,7 @@
  * disabled capabilities are excluded entirely.
  */
 
-import type { Tool, CreationConfig } from '@secureyeoman/shared';
+import type { Tool, CreationConfig, SecurityConfig } from '@secureyeoman/shared';
 import { DELEGATION_TOOLS } from '../agents/tools.js';
 
 // ── Skill Tools ───────────────────────────────────────────────────────────
@@ -73,22 +73,23 @@ const SKILL_TOOLS: Tool[] = [CREATE_SKILL_TOOL, UPDATE_SKILL_TOOL, DELETE_SKILL_
 const CREATE_TASK_TOOL: Tool = {
   name: 'create_task',
   description:
-    'Create and submit a task for execution. Tasks are tracked units of work with status, timeout, and audit trail.',
+    'Create and submit a task: a question that the assistant answers on its own, without tools or memory. Tasks are tracked units of work with status, timeout, and audit trail.',
   parameters: {
     type: 'object',
     properties: {
       name: { type: 'string', description: 'Short descriptive name for the task' },
       description: {
         type: 'string',
-        description: 'Detailed description of what the task should do',
+        description: 'The question, with all that is needed to answer it',
       },
       type: {
         type: 'string',
-        description: 'Task type — defaults to "execute". Examples: "query", "execute", "analyze"',
+        description: 'Task type — defaults to "query", the only one that this server runs',
       },
       input: {
         type: 'object',
-        description: 'Arbitrary input data passed to the task handler',
+        description:
+          'Instead of the description: "message", and if needed "personalityId" of the one to ask',
       },
       timeoutMs: {
         type: 'number',
@@ -391,7 +392,8 @@ const CREATE_WORKFLOW_TOOL: Tool = {
       triggers: {
         type: 'array',
         items: { type: 'object' },
-        description: 'Trigger configurations (manual, schedule, event, webhook, skill)',
+        description:
+          'Trigger configurations: { type, config }. A schedule has config.cron (five fields, server time) and optionally config.input',
       },
       isEnabled: {
         type: 'boolean',
@@ -455,6 +457,45 @@ const WORKFLOW_TOOLS: Tool[] = [
   TRIGGER_WORKFLOW_TOOL,
 ];
 
+const SWARM_TOOL = DELEGATION_TOOLS.find((t) => t.name === 'create_swarm')!;
+
+const CREATION_TOOL_NAMES = new Set(
+  [
+    SKILL_TOOLS,
+    TASK_TOOLS,
+    PERSONALITY_TOOLS,
+    DELEGATION_TOOLS,
+    CUSTOM_ROLE_TOOLS,
+    ROLE_ASSIGNMENT_TOOLS,
+    EXPERIMENT_TOOLS,
+    A2A_TOOLS,
+    DYNAMIC_TOOL_TOOLS,
+    WORKFLOW_TOOLS,
+  ].flatMap((tools) => tools.map(({ name }) => name))
+);
+
+/** Whether the name is one of the tools that a toggle of the `creationConfig` holds. */
+export function isCreationTool(name: string): boolean {
+  return CREATION_TOOL_NAMES.has(name);
+}
+
+/** What the security policy has to allow, on top of the toggle of the personality. */
+const POLICY_SWITCHES: [tools: Tool[], keys: (keyof SecurityConfig)[]][] = [
+  [DELEGATION_TOOLS, ['allowSubAgents']],
+  [[SWARM_TOOL], ['allowSwarms']],
+  [A2A_TOOLS, ['allowSubAgents', 'allowA2A']],
+  [WORKFLOW_TOOLS, ['allowWorkflows']],
+  [EXPERIMENT_TOOLS, ['allowExperiments']],
+  [DYNAMIC_TOOL_TOOLS, ['allowDynamicTools']],
+];
+
+/** Whether the security policy lets anybody have the tool. */
+export function isAllowedByPolicy(name: string, policy: Partial<SecurityConfig>): boolean {
+  return POLICY_SWITCHES.every(
+    ([tools, keys]) => keys.every((key) => policy[key]) || !tools.some((t) => t.name === name)
+  );
+}
+
 // ── Aggregator ───────────────────────────────────────────────────────────
 
 /**
@@ -478,15 +519,12 @@ export function getCreationTools(
   if (config.skills) tools.push(...SKILL_TOOLS);
   if (config.tasks) tools.push(...TASK_TOOLS);
   if (config.personalities) tools.push(...PERSONALITY_TOOLS);
-  if (config.subAgents) tools.push(...DELEGATION_TOOLS);
+  if (config.subAgents) tools.push(...DELEGATION_TOOLS.filter((t) => t !== SWARM_TOOL));
   if (config.customRoles) tools.push(...CUSTOM_ROLE_TOOLS);
   if (config.roleAssignments) tools.push(...ROLE_ASSIGNMENT_TOOLS);
   if (config.experiments) tools.push(...EXPERIMENT_TOOLS);
   if (config.allowA2A) tools.push(...A2A_TOOLS);
-  if (config.allowSwarms) {
-    const swarmTool = DELEGATION_TOOLS.find((t) => t.name === 'create_swarm');
-    if (swarmTool && !tools.some((t) => t.name === 'create_swarm')) tools.push(swarmTool);
-  }
+  if (config.allowSwarms) tools.push(SWARM_TOOL);
   if (config.allowDynamicTools) tools.push(...DYNAMIC_TOOL_TOOLS);
   if (config.workflows) tools.push(...WORKFLOW_TOOLS);
 

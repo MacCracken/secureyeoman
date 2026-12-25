@@ -100,35 +100,52 @@ export class SecretsManager {
 
   /** Retrieve a secret. Returns undefined when not found. */
   async get(name: string): Promise<string | undefined> {
+    const isVault = this.effectiveBackend() === 'vault';
+    try {
+      const stored = await this.getStored(name);
+      return isVault ? stored : (stored ?? process.env[name]);
+    } catch (err) {
+      if (isVault && this.config.vaultFallback === false) throw err;
+      this.getLogger().warn(
+        {
+          name,
+          error: errorToString(err),
+        },
+        `${isVault ? 'Vault' : 'Keyring'} get failed, falling back to env`
+      );
+      return process.env[name];
+    }
+  }
+
+  /**
+   * What the backend itself holds. Undefined when it has no such secret; throws when
+   * it cannot be read, so that nobody takes the one for the other.
+   */
+  async getStored(name: string): Promise<string | undefined> {
     const backend = this.effectiveBackend();
-
-    if (backend === 'vault' && this.vaultBackend) {
-      try {
-        return await this.vaultBackend.get(name);
-      } catch (err) {
-        if (this.config.vaultFallback !== false) {
-          this.getLogger().warn(
-            {
-              name,
-              error: errorToString(err),
-            },
-            'Vault get failed, falling back to env'
-          );
-          return process.env[name];
-        }
-        throw err;
-      }
-    }
-
-    if (backend === 'file' && this.fileStore) {
-      return this.fileStore.get(name) ?? process.env[name];
-    }
-
+    if (backend === 'vault' && this.vaultBackend) return await this.vaultBackend.get(name);
+    if (backend === 'file' && this.fileStore) return this.fileStore.get(name);
     if (backend === 'keyring' && this.config.keyringManager) {
-      return this.config.keyringManager.getSecret(name) ?? process.env[name];
+      return this.config.keyringManager.getSecret(name);
     }
-
     return process.env[name];
+  }
+
+  /**
+   * Store a secret that getStored() did not find, unless there is one by now: others
+   * write to Vault and to the keyring as well, and a keyring that the user has not
+   * unlocked says that it has none. Throws when it is not stored.
+   */
+  async create(name: string, value: string): Promise<void> {
+    if (this.effectiveBackend() === 'vault' && this.vaultBackend) {
+      await this.vaultBackend.create(name, value);
+      this.getLogger().info({ name }, 'Secret stored in Vault');
+      return;
+    }
+    if (this.effectiveBackend() === 'keyring' && (await this.getStored(name)) !== undefined) {
+      throw new Error(`There is a secret ${name} in the keyring already`);
+    }
+    await this.set(name, value);
   }
 
   /** Store a secret. Also mirrors to process.env for sync access. */
@@ -172,6 +189,25 @@ export class SecretsManager {
 
     // env — only mirror to process.env
     process.env[name] = value;
+  }
+
+  /**
+   * Puts a rotated secret in the place of `old`. A value that somebody else has put there
+   * stays; Vault has the last word at the next start, so with Vault that is an error, as is
+   * a Vault that cannot be reached.
+   */
+  async replaceStored(name: string, old: string, value: string): Promise<void> {
+    const backend = this.effectiveBackend();
+    if (backend === 'env') return;
+    const stored = await this.getStored(name);
+    if (backend === 'vault' && this.vaultBackend) {
+      if (stored !== undefined && stored !== old) {
+        throw new Error(`The secret ${name} in Vault is not the one in use; restart to use it`);
+      }
+      await this.vaultBackend.set(name, value);
+    } else if (stored === old) {
+      await this.set(name, value);
+    }
   }
 
   /** Delete a secret. Returns true when the secret existed and was removed. */

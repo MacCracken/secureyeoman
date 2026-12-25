@@ -11,14 +11,15 @@ use axum::http::StatusCode;
 #[tokio::test]
 async fn malformed_and_reserved_secret_names_are_refused() {
     let admin = common::test_token("admin");
-    for name in [
-        "A%3DB",
-        "A%00B",
-        "lower",
-        "LD_PRELOAD",
-        "SECUREYEOMAN_ADMIN_PASSWORD_HASH",
+    for (name, methods) in [
+        ("A%3DB", &["GET", "PUT", "DELETE"][..]),
+        ("A%00B", &["GET", "PUT", "DELETE"]),
+        ("lower", &["GET", "PUT", "DELETE"]),
+        // One stored before its name was reserved can still be deleted.
+        ("LD_PRELOAD", &["GET", "PUT"]),
+        ("SECUREYEOMAN_ADMIN_PASSWORD_HASH", &["GET", "PUT"]),
     ] {
-        for method in ["GET", "PUT", "DELETE"] {
+        for &method in methods {
             let body = (method == "PUT").then_some(r#"{"value":"x"}"#);
             let (status, bytes) = common::send(
                 common::test_app(),

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BullShiftStreamWidget } from './BullShiftStreamWidget';
 
@@ -102,29 +102,48 @@ describe('BullShiftStreamWidget', () => {
     });
   });
 
-  it('should use real position data when BullShift is healthy', async () => {
-    vi.mocked(api.fetchBullshiftHealth).mockResolvedValue({ status: 'ok' } as never);
-    vi.mocked(api.fetchBullshiftPositions).mockResolvedValue([
-      {
-        symbol: 'AAPL',
-        current_price: 180.5,
-        avg_entry_price: 170.0,
-        qty: 100,
-        market_value: 18050,
-      },
-      {
-        symbol: 'GOOGL',
-        currentPrice: 165.8,
-        avgEntryPrice: 160.0,
-        qty: 50,
-        marketValue: 8290,
-      },
-    ] as never);
-
-    renderWithProviders(<BullShiftStreamWidget />);
-
-    await waitFor(() => {
-      expect(api.fetchBullshiftHealth).toHaveBeenCalled();
+  describe('with positions from BullShift', () => {
+    beforeEach(() => {
+      vi.mocked(api.fetchBullshiftHealth).mockResolvedValue({ status: 'ok' } as never);
+      vi.mocked(api.fetchBullshiftPositions).mockResolvedValue([
+        { symbol: 'ACME', current_price: 180.5, avg_entry_price: 170.0, qty: 100 },
+        { symbol: 'GLOBEX', currentPrice: 165.8, avgEntryPrice: 160.0, qty: 50 },
+      ] as never);
     });
+
+    it('shows them, and no invented trades beside them', async () => {
+      renderWithProviders(<BullShiftStreamWidget />);
+      expect(await screen.findByText('ACME')).toBeInTheDocument();
+      expect(screen.getByText('$180.50')).toBeInTheDocument();
+      expect(screen.getByText('GLOBEX')).toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(screen.queryByText('DEMO')).not.toBeInTheDocument();
+      expect(screen.queryAllByText(/^(BUY|SELL)$/)).toHaveLength(0);
+      expect(screen.getByText('BullShift has no trade feed')).toBeInTheDocument();
+    });
+
+    it('marks them as stale once BullShift stops answering', async () => {
+      renderWithProviders(<BullShiftStreamWidget />);
+      expect(await screen.findByText('ACME')).toBeInTheDocument();
+      expect(screen.queryByTitle('Stale data')).not.toBeInTheDocument();
+
+      vi.mocked(api.fetchBullshiftPositions).mockRejectedValue(new Error('down'));
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(screen.getByTitle('Stale data')).toBeInTheDocument();
+    });
+  });
+
+  it('settles when BullShift is reachable but holds no positions', async () => {
+    vi.mocked(api.fetchBullshiftHealth).mockResolvedValue({ status: 'ok' } as never);
+    renderWithProviders(<BullShiftStreamWidget />);
+    await waitFor(() => {
+      expect(api.fetchBullshiftPositions).toHaveBeenCalled();
+    });
+    await act(() => vi.advanceTimersByTimeAsync(700));
+
+    // One burst of five; the next trade comes after 800 ms at the earliest.
+    expect(screen.getByText('5 events')).toBeInTheDocument();
+    expect(screen.getByText('DEMO')).toBeInTheDocument();
   });
 });

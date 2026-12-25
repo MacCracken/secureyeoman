@@ -54,6 +54,8 @@ export const MessageBubble = memo(function MessageBubble({
     msg.role === 'assistant' &&
     msg.brainContext &&
     (msg.brainContext.memoriesUsed > 0 || msg.brainContext.knowledgeUsed > 0);
+  // A failure is not a message, and half a reply is not stored.
+  const isWhole = !msg.isError && !msg.incomplete;
 
   return (
     <div className={`flex group ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
@@ -63,7 +65,9 @@ export const MessageBubble = memo(function MessageBubble({
             ? isBeingEdited
               ? 'bg-primary/70 text-primary-foreground ring-2 ring-primary'
               : 'bg-primary text-primary-foreground'
-            : 'bg-muted'
+            : msg.isError
+              ? 'bg-destructive/10 text-destructive'
+              : 'bg-muted'
         }`}
       >
         <div className="flex items-center gap-2 mb-1">
@@ -78,12 +82,12 @@ export const MessageBubble = memo(function MessageBubble({
             {msg.role === 'user' ? 'You' : (personality?.name ?? 'Assistant')}
           </span>
           {msg.model && (
-            <span className="text-xs opacity-50" aria-hidden="true">
+            <span className="text-xs opacity-70" aria-hidden="true">
               {msg.model}
             </span>
           )}
           {msg.timestamp != null && (
-            <span className="text-xs opacity-40 ml-auto" aria-hidden="true">
+            <span className="text-xs opacity-70 ml-auto" aria-hidden="true">
               {new Date(msg.timestamp).toLocaleDateString([], {
                 year: 'numeric',
                 month: 'short',
@@ -112,7 +116,7 @@ export const MessageBubble = memo(function MessageBubble({
           )}
 
           {/* Branch button */}
-          {!isPending && onBranch && (
+          {!isPending && onBranch && isWhole && (
             <button
               onClick={() => {
                 onBranch(index);
@@ -285,6 +289,11 @@ export const MessageBubble = memo(function MessageBubble({
             }
           >
             <ChatMarkdown content={msg.content} size="sm" />
+            {msg.incomplete && (
+              <p className="mt-1 text-xs italic text-muted-foreground">
+                The reply broke off here and is not saved.
+              </p>
+            )}
           </div>
         ) : (
           <p className="text-sm whitespace-pre-wrap">{msg.content}</p>
@@ -298,7 +307,7 @@ export const MessageBubble = memo(function MessageBubble({
           )}
 
           {/* Remember button on assistant messages */}
-          {msg.role === 'assistant' && (
+          {msg.role === 'assistant' && !msg.isError && (
             <button
               onClick={() => {
                 onRemember(index);
@@ -316,7 +325,7 @@ export const MessageBubble = memo(function MessageBubble({
           )}
 
           {/* Feedback buttons on assistant messages */}
-          {msg.role === 'assistant' && (
+          {msg.role === 'assistant' && isWhole && (
             <>
               <button
                 onClick={() => {

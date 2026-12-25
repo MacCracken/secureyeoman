@@ -93,6 +93,7 @@ describe('createEmbeddingProvider', () => {
     };
 
     expect(() => createEmbeddingProvider(config)).toThrow('API key required');
+    expect(() => createEmbeddingProvider(config)).toThrow('OPENAI_API_KEY is not set');
   });
 });
 

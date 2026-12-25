@@ -154,6 +154,19 @@ describe('knowledge-base-tools', () => {
     });
   });
 
+  it('kb_add_document reports text that core could not index', async () => {
+    const client = makeMockClient({
+      post: vi.fn().mockResolvedValue({ document: { id: 'd1', status: 'error' } }),
+    });
+    const server = new McpServer({ name: 'test', version: '1.0.0' });
+    registerKnowledgeBaseTools(server, client, makeConfig(), noopMiddleware());
+
+    const { globalToolRegistry } = await import('./tool-utils.js');
+    const result = await globalToolRegistry.get('kb_add_document')!({ content: 'text' });
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain('was not indexed');
+  });
+
   describe('kb_list_documents', () => {
     it('calls GET /api/v1/brain/documents', async () => {
       const client = makeMockClient({

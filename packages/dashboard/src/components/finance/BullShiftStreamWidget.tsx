@@ -2,12 +2,12 @@
 /**
  * BullShiftStreamWidget — Real-time trading stream card for Mission Control.
  *
- * Polls BullShift positions for live ticker data when available.
- * Generates simulated trade events (demo mode) with demo fallback tickers
- * when BullShift is unreachable. Shows "DEMO" badge when using synthetic data.
+ * Polls BullShift positions for live ticker data when available. BullShift offers no trade
+ * feed, so trades are only ever simulated: in demo mode, together with demo tickers, when there
+ * are no positions to show. Synthetic data always carries the "DEMO" badge.
  */
 
-import { useState, useEffect, useRef, useCallback, memo } from 'react';
+import { useState, useEffect, useMemo, memo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, TrendingUp, TrendingDown, Zap, AlertTriangle, WifiOff } from 'lucide-react';
 import { fetchBullshiftPositions, fetchBullshiftHealth } from '../../api/client.js';
@@ -31,8 +31,8 @@ interface PriceTick {
   timestamp: number;
 }
 
-interface StreamStatus {
-  connected: boolean;
+interface DemoStream {
+  trades: TradeEvent[];
   eventCount: number;
   lastEvent: number;
 }
@@ -54,9 +54,8 @@ const demoPrices: Record<string, number> = {
 
 let demoSeqId = 0;
 
-function generateDemoTrade(symbols?: string[]): TradeEvent {
-  const syms = symbols?.length ? symbols : DEMO_SYMBOLS;
-  const symbol = syms[Math.floor(Math.random() * syms.length)];
+function generateDemoTrade(): TradeEvent {
+  const symbol = DEMO_SYMBOLS[Math.floor(Math.random() * DEMO_SYMBOLS.length)];
   const base = demoPrices[symbol] ?? 100;
   const jitter = (Math.random() - 0.5) * base * 0.008;
   demoPrices[symbol] = +(base + jitter * 0.1).toFixed(2);
@@ -123,11 +122,6 @@ function parsePositionsToTicks(data: unknown): PriceTick[] | null {
   return ticks.length > 0 ? ticks : null;
 }
 
-function positionSymbols(data: unknown): string[] {
-  if (!Array.isArray(data)) return [];
-  return (data as BullshiftPosition[]).map((p) => p.symbol).filter((s): s is string => !!s);
-}
-
 // ── Sub-components ────────────────────────────────────────────────
 
 const TradeRow = memo(function TradeRow({ trade }: { trade: TradeEvent }) {
@@ -173,16 +167,9 @@ const TickerBar = memo(function TickerBar({ ticks }: { ticks: PriceTick[] }) {
 // ── Main Widget ───────────────────────────────────────────────────
 
 export function BullShiftStreamWidget() {
-  const [trades, setTrades] = useState<TradeEvent[]>([]);
-  const [ticks, setTicks] = useState<PriceTick[]>(() => generateDemoTicks());
-  const [status, setStatus] = useState<StreamStatus>({
-    connected: false,
-    eventCount: 0,
-    lastEvent: 0,
-  });
+  const [demoTicks, setDemoTicks] = useState<PriceTick[]>(() => generateDemoTicks());
+  const [demo, setDemo] = useState<DemoStream>({ trades: [], eventCount: 0, lastEvent: 0 });
   const [isLive, setIsLive] = useState(true);
-  const intervalRef = useRef<ReturnType<typeof setInterval>>();
-  const eventCountRef = useRef(0);
 
   // Try to connect to BullShift for real position data
   const { data: healthData } = useQuery({
@@ -196,7 +183,7 @@ export function BullShiftStreamWidget() {
     (healthData as Record<string, unknown>)?.status === 'ok' ||
     (healthData as Record<string, unknown>)?.status === 'healthy';
 
-  const { data: positionsData } = useQuery({
+  const { data: positionsData, isError: positionsFailed } = useQuery({
     queryKey: ['bullshift-positions-stream'],
     queryFn: fetchBullshiftPositions,
     enabled: bullshiftUp,
@@ -205,60 +192,50 @@ export function BullShiftStreamWidget() {
     retry: 1,
   });
 
-  const realTicks = positionsData ? parsePositionsToTicks(positionsData) : null;
-  const liveSymbols = positionsData ? positionSymbols(positionsData) : undefined;
+  const realTicks = useMemo(() => parsePositionsToTicks(positionsData), [positionsData]);
   const isDemo = !realTicks;
 
-  // Update ticks when real position data arrives
-  useEffect(() => {
-    if (realTicks) setTicks(realTicks);
-  }, [realTicks]);
-
-  const addTrade = useCallback(() => {
-    const trade = generateDemoTrade(liveSymbols);
-    eventCountRef.current++;
-    setTrades((prev) => [trade, ...prev].slice(0, 50));
-    setStatus({
-      connected: true,
-      eventCount: eventCountRef.current,
-      lastEvent: Date.now(),
-    });
-  }, [liveSymbols]);
-
-  const refreshDemoTicks = useCallback(() => {
-    if (!realTicks) setTicks(generateDemoTicks());
-  }, [realTicks]);
-
   // Simulated trade stream (variable interval for realism)
-  // Even with real tickers, trades are simulated until WebSocket is available
   useEffect(() => {
-    if (!isLive) {
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      return;
-    }
+    if (!isLive || !isDemo) return;
+
+    const addTrades = (count: number) => {
+      const added = Array.from({ length: count }, generateDemoTrade);
+      setDemo((prev) => ({
+        trades: [...added, ...prev.trades].slice(0, 50),
+        eventCount: prev.eventCount + count,
+        lastEvent: Date.now(),
+      }));
+    };
 
     // Start with a burst of initial trades
-    for (let i = 0; i < 5; i++) addTrade();
-    if (!realTicks) refreshDemoTicks();
+    addTrades(5);
+    setDemoTicks(generateDemoTicks());
 
+    let timer: ReturnType<typeof setTimeout>;
+    let sinceTicks = 0;
     const scheduleNext = () => {
       const delay = 800 + Math.random() * 2200;
-      intervalRef.current = setTimeout(() => {
-        addTrade();
-        if (eventCountRef.current % 3 === 0) refreshDemoTicks();
+      timer = setTimeout(() => {
+        addTrades(1);
+        if (++sinceTicks % 3 === 0) setDemoTicks(generateDemoTicks());
         scheduleNext();
       }, delay);
     };
     scheduleNext();
 
     return () => {
-      if (intervalRef.current) clearTimeout(intervalRef.current as unknown as number);
+      clearTimeout(timer);
     };
-  }, [isLive, addTrade, refreshDemoTicks, realTicks]);
+  }, [isLive, isDemo]);
 
-  const timeSinceLastEvent = status.lastEvent
-    ? Math.floor((Date.now() - status.lastEvent) / 1000)
-    : null;
+  const ticks = realTicks ?? demoTicks;
+  const trades = isDemo ? demo.trades : [];
+  const isConnected = !isDemo || demo.eventCount > 0;
+  // With positions on screen: the last poll failed and they are the ones from before.
+  const isStale = isDemo
+    ? demo.lastEvent > 0 && Date.now() - demo.lastEvent > 6000
+    : positionsFailed;
 
   return (
     <div className="flex flex-col gap-2" data-testid="bullshift-stream-widget">
@@ -267,15 +244,15 @@ export function BullShiftStreamWidget() {
         <div className="flex items-center gap-2">
           <div
             className={`w-2 h-2 rounded-full ${
-              isLive && status.connected ? 'bg-emerald-400 animate-pulse' : 'bg-muted-foreground'
+              isLive && isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-muted-foreground'
             }`}
           />
           <span className="text-xs font-mono font-semibold text-muted-foreground uppercase tracking-wider">
             {isLive ? 'LIVE STREAM' : 'PAUSED'}
           </span>
-          {status.eventCount > 0 && (
+          {isDemo && demo.eventCount > 0 && (
             <span className="text-xs text-muted-foreground font-mono">
-              {status.eventCount} events
+              {demo.eventCount} events
             </span>
           )}
           {isDemo && (
@@ -286,7 +263,7 @@ export function BullShiftStreamWidget() {
           )}
         </div>
         <div className="flex items-center gap-1.5">
-          {timeSinceLastEvent !== null && timeSinceLastEvent > 5 && (
+          {isStale && (
             <span title="Stale data">
               <AlertTriangle className="w-3 h-3 text-warning" />
             </span>
@@ -324,7 +301,7 @@ export function BullShiftStreamWidget() {
       <div className="flex-1 overflow-y-auto max-h-48 min-h-[120px]">
         {trades.length === 0 ? (
           <div className="flex items-center justify-center h-full text-xs text-muted-foreground">
-            Waiting for trade events...
+            {isDemo ? 'Waiting for trade events...' : 'BullShift has no trade feed'}
           </div>
         ) : (
           trades.map((trade) => <TradeRow key={trade.id} trade={trade} />)

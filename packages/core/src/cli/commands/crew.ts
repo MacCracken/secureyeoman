@@ -3,11 +3,11 @@
  *
  * Sub-commands:
  *   list              List all teams
- *   show <id>         Show team definition and recent runs
+ *   show <id>         Show team definition
  *   import <file>     Import a team from a YAML file
  *   export <id>       Print team as YAML (--out <file> to save)
  *   run <id> <task>   Run a team on a task (polls for completion)
- *   runs [teamId]     List recent team runs
+ *   wf:*              Versions of a workflow
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -17,31 +17,40 @@ import {
   extractBoolFlag,
   extractCommonFlags,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
+  formatTime,
   handleLicenseError,
   Spinner,
   formatTable,
+  unwrap,
 } from '../utils.js';
-import { TeamCreateSchema } from '@secureyeoman/shared';
+import {
+  TeamCreateSchema,
+  type DriftSummary,
+  type TeamDefinition,
+  type TeamRun,
+  type WorkflowVersion,
+} from '@secureyeoman/shared';
 
 const USAGE = `
 Usage: secureyeoman crew <subcommand> [options]
 
 Subcommands:
   list                  List all teams
-  show <id>             Show team definition and recent runs
+  show <id>             Show team definition
   import <file>         Import a team from a YAML file
   export <id>           Print team as YAML (--out <file> to save)
   run <id> <task>       Run a team on a task and wait for result
-  runs [teamId]         List recent team runs
   wf:versions <id>      List workflow version history
   wf:tag <id> [tag]     Tag a workflow release
   wf:rollback <id> <vId> Rollback workflow to a version
   wf:drift <id>         Show workflow drift since last tag
 
 Options:
-  --url <url>           Server URL (default: http://127.0.0.1:3000)
-  --token <token>       Auth token
+  --url <url>           Server URL (default: http://127.0.0.1:18789)
+  --token <token>       Auth token (default: SECUREYEOMAN_TOKEN)
   --json                Output raw JSON
   --out <file>          Write output to file (export subcommand)
   --timeout <ms>        Poll timeout for run subcommand (default: 120000)
@@ -61,11 +70,12 @@ export const crewCommand: Command = {
   name: 'crew',
   aliases: ['team'],
   description: 'Manage and run agent teams',
-  usage: 'secureyeoman crew <list|show|import|export|run|runs> [options]',
+  usage:
+    'secureyeoman crew <list|show|import|export|run|wf:versions|wf:tag|wf:rollback|wf:drift> [options]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
-    const { green, red, bold, dim, cyan } = colorContext(ctx.stdout);
+    const { green, bold, dim, cyan } = colorContext(ctx.stdout);
 
     const helpResult = extractBoolFlag(argv, 'help', 'h');
     if (helpResult.value || argv.length === 0) {
@@ -82,6 +92,10 @@ export const crewCommand: Command = {
     const timeoutResult = extractFlag(argv, 'timeout');
     argv = timeoutResult.rest;
     const timeoutMs = timeoutResult.value ? Number(timeoutResult.value) : 120000;
+    if (!(timeoutMs > 0)) {
+      ctx.stderr.write('Error: --timeout must be a number of milliseconds\n');
+      return 1;
+    }
 
     const sub = argv[0];
 
@@ -90,30 +104,23 @@ export const crewCommand: Command = {
         // ── list ─────────────────────────────────────────────────────────
 
         case 'list': {
-          const res = await apiCall(baseUrl, '/api/v1/agents/teams', { token });
+          const res = await apiCall(baseUrl, '/api/v1/agents/teams?limit=100', { token });
           if (!res.ok) {
             if (handleLicenseError(res, ctx.stderr)) return 1;
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
             return 0;
           }
-          const { teams } = res.data as {
-            teams: {
-              id: string;
-              name: string;
-              description?: string;
-              isBuiltin: boolean;
-              members: { role: string }[];
-            }[];
-            total: number;
-          };
+          const teams = unwrap<TeamDefinition[]>(res.data, 'teams');
           if (teams.length === 0) {
             ctx.stdout.write('No teams found.\n');
             return 0;
           }
+          const { total } = res.data as { total?: number };
+          ctx.stdout.write(`Teams: ${formatCount(teams.length, total)}\n`);
           ctx.stdout.write(
             formatTable(
               teams.map((t) => ({
@@ -136,28 +143,18 @@ export const crewCommand: Command = {
             ctx.stderr.write('Usage: secureyeoman crew show <id>\n');
             return 1;
           }
-          const [teamRes, runsRes] = await Promise.all([
-            apiCall(baseUrl, `/api/v1/agents/teams/${id}`, { token }),
-            apiCall(baseUrl, `/api/v1/agents/teams/runs/${id}?teamId=${id}`, { token }),
-          ]);
-          if (!teamRes.ok) {
-            ctx.stderr.write(`Error: team not found: ${id}\n`);
+          const res = await apiCall(baseUrl, `/api/v1/agents/teams/${encodeURIComponent(id)}`, {
+            token,
+          });
+          if (!res.ok) {
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
-            ctx.stdout.write(JSON.stringify(teamRes.data, null, 2) + '\n');
+            ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
             return 0;
           }
-          const { team } = teamRes.data as {
-            team: {
-              id: string;
-              name: string;
-              description?: string;
-              members: { role: string; profileName: string; description?: string }[];
-              coordinatorProfileName?: string;
-              isBuiltin: boolean;
-            };
-          };
+          const team = unwrap<TeamDefinition>(res.data, 'team');
           ctx.stdout.write(`\n${bold(team.name)}${team.isBuiltin ? dim(' (builtin)') : ''}\n`);
           if (team.description) ctx.stdout.write(`${dim(team.description)}\n`);
           ctx.stdout.write(`\nID: ${team.id}\n`);
@@ -169,21 +166,6 @@ export const crewCommand: Command = {
             ctx.stdout.write(
               `  ${cyan(m.role)} → ${m.profileName}${m.description ? `  ${dim(m.description)}` : ''}\n`
             );
-          }
-
-          if (runsRes.ok) {
-            const runsData = runsRes.data as {
-              runs?: { id: string; status: string; task: string; createdAt: number }[];
-            };
-            const runs = runsData.runs ?? [];
-            if (runs.length > 0) {
-              ctx.stdout.write('\nRecent runs:\n');
-              for (const r of runs.slice(0, 5)) {
-                ctx.stdout.write(
-                  `  ${r.id}  ${r.status.padEnd(12)}  ${new Date(r.createdAt).toISOString().slice(0, 19)}  ${r.task.slice(0, 60)}\n`
-                );
-              }
-            }
           }
           ctx.stdout.write('\n');
           return 0;
@@ -225,10 +207,14 @@ export const crewCommand: Command = {
             token,
           });
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
-          const { team } = res.data as { team: { id: string; name: string } };
+          if (jsonOutput) {
+            ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+            return 0;
+          }
+          const team = unwrap<TeamDefinition>(res.data, 'team');
           ctx.stdout.write(`${green('✓')} Imported team ${bold(team.name)} (${team.id})\n`);
           return 0;
         }
@@ -241,33 +227,31 @@ export const crewCommand: Command = {
             ctx.stderr.write('Usage: secureyeoman crew export <id> [--out <file>]\n');
             return 1;
           }
-          const res = await apiCall(baseUrl, `/api/v1/agents/teams/${id}`, { token });
+          const res = await apiCall(baseUrl, `/api/v1/agents/teams/${encodeURIComponent(id)}`, {
+            token,
+          });
           if (!res.ok) {
-            ctx.stderr.write(`Error: team not found: ${id}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
-          const { team } = res.data as {
-            team: {
-              name: string;
-              description?: string;
-              members: unknown[];
-              coordinatorProfileName?: string;
-            };
-          };
-          const yaml = await import('yaml');
-          const yamlOut = yaml.stringify({
+          const team = unwrap<TeamDefinition>(res.data, 'team');
+          const exported = {
             name: team.name,
             ...(team.description ? { description: team.description } : {}),
             members: team.members,
             ...(team.coordinatorProfileName
               ? { coordinatorProfileName: team.coordinatorProfileName }
               : {}),
-          });
+          };
+          // JSON is YAML too, so import reads both.
+          const output = jsonOutput
+            ? JSON.stringify(exported, null, 2) + '\n'
+            : (await import('yaml')).stringify(exported);
           if (outResult.value) {
-            writeFileSync(outResult.value, yamlOut, 'utf-8');
+            writeFileSync(outResult.value, output, 'utf-8');
             ctx.stdout.write(`${green('✓')} Exported team to ${outResult.value}\n`);
           } else {
-            ctx.stdout.write(yamlOut);
+            ctx.stdout.write(output);
           }
           return 0;
         }
@@ -281,55 +265,48 @@ export const crewCommand: Command = {
             ctx.stderr.write('Usage: secureyeoman crew run <id> <task>\n');
             return 1;
           }
-          const runRes = await apiCall(baseUrl, `/api/v1/agents/teams/${id}/run`, {
-            method: 'POST',
-            body: { task },
-            token,
-          });
+          const runRes = await apiCall(
+            baseUrl,
+            `/api/v1/agents/teams/${encodeURIComponent(id)}/run`,
+            {
+              method: 'POST',
+              body: { task },
+              token,
+            }
+          );
           if (!runRes.ok) {
             if (handleLicenseError(runRes, ctx.stderr)) return 1;
-            ctx.stderr.write(`Error: ${JSON.stringify(runRes.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(runRes)}\n`);
             return 1;
           }
-          const { run } = runRes.data as { run: { id: string } };
-          const spinner = new Spinner(ctx.stdout);
+          const run = unwrap<TeamRun>(runRes.data, 'run');
+          const spinner = new Spinner(ctx.stderr);
           spinner.start(`Running team ${id} on task…`);
           const deadline = Date.now() + timeoutMs;
-          let finalRun: {
-            status: string;
-            result?: string;
-            error?: string;
-            coordinatorReasoning?: string;
-            assignedMembers?: string[];
-          } | null = null;
+          let finalRun: TeamRun | null = null;
           while (Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, 2000));
             const pollRes = await apiCall(baseUrl, `/api/v1/agents/teams/runs/${run.id}`, {
               token,
             });
             if (pollRes.ok) {
-              const { run: r } = pollRes.data as {
-                run: {
-                  status: string;
-                  result?: string;
-                  error?: string;
-                  coordinatorReasoning?: string;
-                  assignedMembers?: string[];
-                };
-              };
+              const r = unwrap<TeamRun>(pollRes.data, 'run');
               if (r.status === 'completed' || r.status === 'failed') {
                 finalRun = r;
                 break;
               }
+            } else if (pollRes.status < 500 && pollRes.status !== 429) {
+              // It would be refused again until the timeout.
+              spinner.stop(`Cannot follow run ${run.id}: ${apiErrorMessage(pollRes)}`, false);
+              return 1;
             }
           }
           if (!finalRun) {
-            spinner.stop('Timed out waiting for run to complete', false);
+            spinner.stop(`Timed out waiting for run ${run.id}, which goes on in the server`, false);
             return 1;
           }
           if (finalRun.status === 'failed') {
             spinner.stop(`Run failed: ${finalRun.error ?? 'unknown error'}`, false);
-            ctx.stderr.write(red(`Error: ${finalRun.error ?? 'unknown error'}\n`));
             return 1;
           }
           spinner.stop('Run completed', true);
@@ -347,66 +324,6 @@ export const crewCommand: Command = {
           return 0;
         }
 
-        // ── runs ──────────────────────────────────────────────────────────
-
-        case 'runs': {
-          const teamId = argv[1];
-          const _url = teamId
-            ? `/api/v1/agents/teams/runs/${teamId}`
-            : '/api/v1/agents/teams?limit=1'; // fallback — list all via runs endpoint isn't direct
-          // Use the runs listing via teamId or list all teams then their runs
-          let allRuns: {
-            id: string;
-            teamName: string;
-            status: string;
-            task: string;
-            createdAt: number;
-            completedAt?: number;
-          }[] = [];
-          if (teamId) {
-            const res = await apiCall(baseUrl, `/api/v1/agents/teams/${teamId}/runs`, { token });
-            if (res.ok) {
-              allRuns = ((res.data as { runs?: unknown[] }).runs ?? []) as typeof allRuns;
-            }
-          } else {
-            // List runs for all teams: list teams then query each
-            const teamsRes = await apiCall(baseUrl, '/api/v1/agents/teams', { token });
-            if (teamsRes.ok) {
-              const { teams } = teamsRes.data as { teams: { id: string }[] };
-              const runPromises = teams
-                .slice(0, 10)
-                .map((t) =>
-                  apiCall(baseUrl, `/api/v1/agents/teams/${t.id}/runs`, { token }).then((r) =>
-                    r.ok ? ((r.data as { runs?: unknown[] }).runs ?? []) : []
-                  )
-                );
-              const nested = await Promise.all(runPromises);
-              allRuns = nested.flat() as typeof allRuns;
-            }
-          }
-          if (jsonOutput) {
-            ctx.stdout.write(JSON.stringify(allRuns, null, 2) + '\n');
-            return 0;
-          }
-          if (allRuns.length === 0) {
-            ctx.stdout.write('No runs found.\n');
-            return 0;
-          }
-          ctx.stdout.write(
-            formatTable(
-              allRuns.map((r) => ({
-                ID: r.id,
-                TEAM: r.teamName ?? '',
-                STATUS: r.status,
-                TASK: (r.task ?? '').slice(0, 50),
-                CREATED: new Date(r.createdAt).toISOString().slice(0, 19),
-              })),
-              ['ID', 'TEAM', 'STATUS', 'TASK', 'CREATED']
-            ) + '\n'
-          );
-          return 0;
-        }
-
         // ── Workflow version subcommands (Phase 114) ──────────────────
 
         case 'wf:versions': {
@@ -415,33 +332,28 @@ export const crewCommand: Command = {
             ctx.stderr.write('Usage: secureyeoman crew wf:versions <workflowId>\n');
             return 1;
           }
-          const res = await apiCall(baseUrl, `/api/v1/workflows/${wfId}/versions`, { token });
+          const res = await apiCall(
+            baseUrl,
+            `/api/v1/workflows/${encodeURIComponent(wfId)}/versions?limit=100`,
+            { token }
+          );
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
             return 0;
           }
-          const { versions, total } = res.data as {
-            versions: {
-              id: string;
-              versionTag: string | null;
-              changedFields: string[];
-              author: string;
-              createdAt: number;
-            }[];
-            total: number;
-          };
-          ctx.stdout.write(bold(`Workflow versions`) + ` (${total})\n\n`);
+          const { versions, total } = res.data as { versions: WorkflowVersion[]; total: number };
+          ctx.stdout.write(
+            `${bold('Workflow versions')} (${formatCount(versions.length, total)})\n\n`
+          );
           for (const v of versions) {
             const tag = v.versionTag ? green(v.versionTag) : dim('untagged');
-            const date = new Date(v.createdAt).toISOString().slice(0, 19);
+            const date = formatTime(v.createdAt);
             const fields = v.changedFields.length > 0 ? ` [${v.changedFields.join(', ')}]` : '';
-            ctx.stdout.write(
-              `  ${tag}  ${dim(date)}  ${v.author}${fields}  ${dim(v.id.slice(0, 8))}\n`
-            );
+            ctx.stdout.write(`  ${tag}  ${dim(date)}  ${v.author}${fields}  ${dim(v.id)}\n`);
           }
           return 0;
         }
@@ -454,23 +366,25 @@ export const crewCommand: Command = {
           }
           const body: Record<string, unknown> = {};
           if (argv[2]) body.tag = argv[2];
-          const res = await apiCall(baseUrl, `/api/v1/workflows/${wfId}/versions/tag`, {
-            method: 'POST',
-            body,
-            token,
-          });
+          const res = await apiCall(
+            baseUrl,
+            `/api/v1/workflows/${encodeURIComponent(wfId)}/versions/tag`,
+            {
+              method: 'POST',
+              body,
+              token,
+            }
+          );
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
             return 0;
           }
-          const version = res.data as { versionTag: string; id: string };
-          ctx.stdout.write(
-            bold(`Tagged: ${version.versionTag}`) + ` (${version.id.slice(0, 8)})\n`
-          );
+          const version = res.data as WorkflowVersion;
+          ctx.stdout.write(bold(`Tagged: ${version.versionTag}`) + ` (${version.id})\n`);
           return 0;
         }
 
@@ -481,12 +395,16 @@ export const crewCommand: Command = {
             ctx.stderr.write('Usage: secureyeoman crew wf:rollback <workflowId> <versionId>\n');
             return 1;
           }
-          const res = await apiCall(baseUrl, `/api/v1/workflows/${wfId}/versions/${vId}/rollback`, {
-            method: 'POST',
-            token,
-          });
+          const res = await apiCall(
+            baseUrl,
+            `/api/v1/workflows/${encodeURIComponent(wfId)}/versions/${encodeURIComponent(vId)}/rollback`,
+            {
+              method: 'POST',
+              token,
+            }
+          );
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
@@ -503,21 +421,20 @@ export const crewCommand: Command = {
             ctx.stderr.write('Usage: secureyeoman crew wf:drift <workflowId>\n');
             return 1;
           }
-          const res = await apiCall(baseUrl, `/api/v1/workflows/${wfId}/drift`, { token });
+          const res = await apiCall(
+            baseUrl,
+            `/api/v1/workflows/${encodeURIComponent(wfId)}/drift`,
+            { token }
+          );
           if (!res.ok) {
-            ctx.stderr.write(`Error: ${JSON.stringify(res.data)}\n`);
+            ctx.stderr.write(`Error: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
             return 0;
           }
-          const drift = res.data as {
-            lastTaggedVersion: string | null;
-            uncommittedChanges: number;
-            changedFields: string[];
-            diffSummary: string;
-          };
+          const drift = res.data as DriftSummary;
           if (!drift.lastTaggedVersion) {
             ctx.stdout.write('No tagged releases yet.\n');
             return 0;

@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { fetchSecretKeys, setSecret, deleteSecret } from '../../api/client';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { ErrorNote } from '../common/ErrorNote';
 
 // ── Well-known MCP service keys ─────────────────────────────────────────────
 
@@ -125,7 +126,11 @@ export function ServiceKeysPanel() {
   const [newName, setNewName] = useState('');
   const [newValue, setNewValue] = useState('');
 
-  const { data: secretsData, isLoading } = useQuery({
+  const {
+    data: secretsData,
+    isLoading,
+    error: loadError,
+  } = useQuery({
     queryKey: ['secret-keys'],
     queryFn: fetchSecretKeys,
     refetchOnWindowFocus: false,
@@ -147,7 +152,6 @@ export function ServiceKeysPanel() {
     mutationFn: (name: string) => deleteSecret(name),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['secret-keys'] });
-      setConfirmDelete(null);
     },
   });
 
@@ -177,6 +181,7 @@ export function ServiceKeysPanel() {
         destructive
         onConfirm={() => {
           if (confirmDelete) deleteMutation.mutate(confirmDelete);
+          setConfirmDelete(null);
         }}
         onCancel={() => {
           setConfirmDelete(null);
@@ -192,13 +197,16 @@ export function ServiceKeysPanel() {
           API keys for MCP search, security, proxy, and external services. Stored encrypted in the
           secrets backend. Env vars take precedence if set.
         </p>
-        {!isLoading && (
+        {secretsData && (
           <p className="text-xs text-muted-foreground mt-1">
             {totalConfigured} of {SERVICE_KEYS.length} service keys configured
             {customKeys.length > 0 &&
               ` · ${customKeys.length} custom secret${customKeys.length !== 1 ? 's' : ''}`}
           </p>
         )}
+        <ErrorNote prefix="Could not load the keys" error={loadError} className="mt-1" />
+        <ErrorNote prefix="The key was not saved" error={setMutation.error} className="mt-1" />
+        <ErrorNote prefix="The key was not removed" error={deleteMutation.error} className="mt-1" />
       </div>
 
       <div className="card overflow-hidden">

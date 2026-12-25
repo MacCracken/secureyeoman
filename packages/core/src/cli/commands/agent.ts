@@ -15,6 +15,8 @@ import type { Command, CommandContext } from '../router.js';
 import { extractFlag, extractBoolFlag, colorContext } from '../utils.js';
 import { VERSION } from '../../version.js';
 
+const DEFAULT_PORT = 8099;
+
 function printHelp(stream: NodeJS.WritableStream): void {
   stream.write(`
 Usage: secureyeoman agent <subcommand> [options]
@@ -23,7 +25,7 @@ Run SecureYeoman in agent mode — streamlined AI agent runtime (Tier 2.5).
 
 Subcommands:
   start              Start the agent runtime
-  register           Register with a parent SecureYeoman instance
+  register           Register a running agent with a parent SecureYeoman instance
   status             Show agent node capabilities and info
 
 Start options:
@@ -35,12 +37,18 @@ Start options:
 
 Register options:
   --parent <url>              Parent SY instance URL (required)
-  --token <token>             Registration token for auth with parent
+  --token <token>             Registration token for auth with parent. Other users of this
+                              machine can read it in the process list: better use
+                              SECUREYEOMAN_AGENT_TOKEN
+  -p, --port, -H, --host      As given to "start" of the agent
 
 Environment Variables:
   SECUREYEOMAN_AGENT_TAGS     Comma-separated capability tags
   SECUREYEOMAN_PARENT_URL     Default parent URL for registration
-  SECUREYEOMAN_AGENT_TOKEN    Default registration token
+  SECUREYEOMAN_AGENT_TOKEN    Token of the agent at the parent
+  SECUREYEOMAN_AGENT_URL      Where a parent on another machine reaches this agent
+  SECUREYEOMAN_AGENT_API_TOKEN  Token that callers of the agent send. Without it and without a
+                              parent the agent only starts with --host 127.0.0.1
 \n`);
 }
 
@@ -64,6 +72,18 @@ function printBanner(
 \n`);
 }
 
+/** The --port flag, or undefined for one that is no port. */
+function parsePort(value: string | undefined): number | undefined {
+  const port = Number(value ?? DEFAULT_PORT);
+  return Number.isInteger(port) && port > 0 && port < 65536 ? port : undefined;
+}
+
+/** Why it failed: fetch hides the reason, which can be a mere code, in the cause of its error. */
+function reasonOf(err: unknown): string {
+  const { message, code } = ((err as Error).cause ?? err) as Partial<NodeJS.ErrnoException>;
+  return message || code || String(err);
+}
+
 async function runStart(ctx: CommandContext): Promise<number> {
   let argv = ctx.argv;
 
@@ -77,7 +97,11 @@ async function runStart(ctx: CommandContext): Promise<number> {
   argv = logLevelResult.rest;
   const personalityResult = extractFlag(argv, 'personality');
 
-  const port = portResult.value ? Number(portResult.value) : 8099;
+  const port = parsePort(portResult.value);
+  if (!port) {
+    ctx.stderr.write('--port must be a number from 1 to 65535\n');
+    return 1;
+  }
   const host = hostResult.value ?? '0.0.0.0';
   const configPath = configResult.value;
   const logLevel = logLevelResult.value;
@@ -89,22 +113,13 @@ async function runStart(ctx: CommandContext): Promise<number> {
     a2a: { enabled: true },
   };
 
-  const { createAgentRuntime } = await import('../../agent/agent-runtime.js');
-
-  let runtime: Awaited<ReturnType<typeof createAgentRuntime>> | null = null;
+  const { AgentRuntime } = await import('../../agent/agent-runtime.js');
+  const runtime = new AgentRuntime({ config: { configPath, overrides }, port, host, personality });
 
   try {
-    runtime = await createAgentRuntime({
-      config: {
-        configPath: configPath ?? undefined,
-        overrides,
-      },
-      port,
-      host,
-      personality: personality ?? undefined,
-    });
+    await runtime.initialize();
 
-    printBanner(ctx.stdout, host, port, personality ?? undefined);
+    printBanner(ctx.stdout, host, port, personality);
 
     // Auto-register with parent if configured
     const parentUrl = process.env.SECUREYEOMAN_PARENT_URL;
@@ -116,14 +131,14 @@ async function runStart(ctx: CommandContext): Promise<number> {
         ctx.stdout.write(`  Registered with parent: ${parentUrl} (peer: ${peerId})\n\n`);
       } catch (err) {
         ctx.stderr.write(
-          `  Warning: Failed to register with parent ${parentUrl}: ${err instanceof Error ? err.message : String(err)}\n\n`
+          `  Warning: Failed to register with parent ${parentUrl}: ${reasonOf(err)}\n\n`
         );
       }
     }
   } catch (error) {
-    ctx.stderr.write(
-      `Failed to start agent runtime: ${error instanceof Error ? error.message : String(error)}\n`
-    );
+    ctx.stderr.write(`Failed to start agent runtime: ${reasonOf(error)}\n`);
+    // What had started already would keep the process alive.
+    await runtime.shutdown();
     return 1;
   }
 
@@ -132,7 +147,7 @@ async function runStart(ctx: CommandContext): Promise<number> {
     const shutdown = async (signal: string) => {
       ctx.stdout.write(`\nReceived ${signal}, shutting down...\n`);
       try {
-        await runtime?.shutdown();
+        await runtime.shutdown();
         ctx.stdout.write('Agent shutdown complete.\n');
         resolve(0);
       } catch (err) {
@@ -152,31 +167,39 @@ async function runRegister(ctx: CommandContext): Promise<number> {
   const parentResult = extractFlag(argv, 'parent');
   argv = parentResult.rest;
   const tokenResult = extractFlag(argv, 'token');
+  argv = tokenResult.rest;
+  const portResult = extractFlag(argv, 'port', 'p');
+  argv = portResult.rest;
+  const hostResult = extractFlag(argv, 'host', 'H');
 
-  const parentUrl = parentResult.value ?? process.env.SECUREYEOMAN_PARENT_URL;
-  const token = tokenResult.value ?? process.env.SECUREYEOMAN_AGENT_TOKEN;
+  const parentUrl = parentResult.value || process.env.SECUREYEOMAN_PARENT_URL;
+  const token =
+    tokenResult.value || process.env.SECUREYEOMAN_AGENT_TOKEN || process.env.SECUREYEOMAN_TOKEN;
+  const port = parsePort(portResult.value);
 
   if (!parentUrl) {
     ctx.stderr.write('Error: --parent <url> is required (or set SECUREYEOMAN_PARENT_URL)\n');
     return 1;
   }
+  if (!port) {
+    ctx.stderr.write('--port must be a number from 1 to 65535\n');
+    return 1;
+  }
 
-  const { createAgentRuntime } = await import('../../agent/agent-runtime.js');
-  const runtime = await createAgentRuntime({ port: 0 });
+  const { AgentRuntime } = await import('../../agent/agent-runtime.js');
+  // Not initialized: the port belongs to the running agent.
+  const runtime = new AgentRuntime({ port, host: hostResult.value });
 
   try {
     const { peerId } = await runtime.registerWithParent(parentUrl, token);
     const c = colorContext(ctx.stdout);
     ctx.stdout.write(`${c.green('✓')} Registered with ${parentUrl}\n`);
     ctx.stdout.write(`  Peer ID: ${peerId}\n`);
+    return 0;
   } catch (err) {
-    ctx.stderr.write(`Registration failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    await runtime.shutdown();
+    ctx.stderr.write(`Registration failed: ${reasonOf(err)}\n`);
     return 1;
   }
-
-  await runtime.shutdown();
-  return 0;
 }
 
 async function runStatus(ctx: CommandContext): Promise<number> {

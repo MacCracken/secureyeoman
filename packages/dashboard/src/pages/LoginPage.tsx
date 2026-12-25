@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
@@ -14,7 +13,6 @@ export function LoginPage() {
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { login } = useAuth();
-  const navigate = useNavigate();
   const { data: health } = useQuery({
     queryKey: ['health'],
     queryFn: fetchHealth,
@@ -31,7 +29,6 @@ export function LoginPage() {
     try {
       localStorage.setItem('friday_remember_me', String(rememberMe));
       await login(password, rememberMe);
-      void navigate('/', { replace: true });
     } catch (err) {
       setError(
         err instanceof Error && err.message !== 'Authentication failed'

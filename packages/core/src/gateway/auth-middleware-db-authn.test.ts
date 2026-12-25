@@ -7,7 +7,13 @@ import { RBAC, initializeRBAC } from '../security/rbac.js';
 import { RateLimiter } from '../security/rate-limiter.js';
 import { createAuthHook, createRbacHook } from './auth-middleware.js';
 import type { SecureLogger } from '../logging/logger.js';
-import { sha256 } from '../utils/crypto.js';
+import { BreakGlassManager } from '../security/break-glass.js';
+import { BreakGlassStorage } from '../security/break-glass-storage.js';
+import {
+  registerBreakGlassRoutes,
+  resetBreakGlassRateLimit,
+} from '../security/break-glass-routes.js';
+import { sha256, uuidv7 } from '../utils/crypto.js';
 import { setupTestDb, teardownTestDb, truncateAllTables } from '../test-setup.js';
 
 const TOKEN_SECRET = 'test-token-secret-at-least-32chars!!';
@@ -44,6 +50,7 @@ describe('Auth Middleware — Authentication & Bypass', () => {
   let rbac: RBAC;
   let rateLimiter: RateLimiter;
   let auditChain: AuditChain;
+  let breakGlass: BreakGlassManager;
 
   beforeEach(async () => {
     await truncateAllTables();
@@ -85,8 +92,10 @@ describe('Auth Middleware — Authentication & Bypass', () => {
 
     // Register test routes that match the permission map
     app.get('/health', async () => ({ status: 'ok' }));
-    app.post('/api/v1/auth/login', async () => ({ ok: true }));
-    app.post('/api/v1/auth/logout', async (req) => ({ user: req.authUser?.userId }));
+    app.post('/api/v1/auth/login', { config: { access: 'public' } }, async () => ({ ok: true }));
+    app.post('/api/v1/auth/logout', { config: { access: 'signed-in' } }, async (req) => ({
+      user: req.authUser?.userId,
+    }));
     app.get('/api/v1/metrics', async (req) => ({ user: req.authUser?.userId }));
     app.get('/api/v1/tasks', async (req) => ({ user: req.authUser?.userId }));
     app.get('/api/v1/audit', async (req) => ({ user: req.authUser?.userId }));
@@ -118,6 +127,16 @@ describe('Auth Middleware — Authentication & Bypass', () => {
     app.get('/api/v1/users', async (req) => ({ user: req.authUser?.userId }));
     app.post('/api/v1/users', async (req) => ({ user: req.authUser?.userId }));
     app.delete('/api/v1/users/:id', async (req) => ({ user: req.authUser?.userId }));
+
+    resetBreakGlassRateLimit();
+    breakGlass = new BreakGlassManager({
+      storage: new BreakGlassStorage(),
+      auditChain,
+      logger,
+      issueToken: (sessionId, expiresAt) => authService.issueBreakGlassToken(sessionId, expiresAt),
+    });
+    authService.setBreakGlassSessions(breakGlass);
+    registerBreakGlassRoutes(app, { breakGlassManager: breakGlass });
 
     await app.ready();
   });
@@ -251,6 +270,64 @@ describe('Auth Middleware — Authentication & Bypass', () => {
 
   // ── Token-only routes ───────────────────────────────────────────
 
+  describe('break-glass access', () => {
+    async function activate(recoveryKey: string) {
+      return app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/break-glass',
+        payload: { recoveryKey },
+      });
+    }
+
+    async function getAsAdmin(token: string) {
+      return app.inject({
+        method: 'GET',
+        url: '/api/v1/admin/danger',
+        headers: { authorization: `Bearer ${token}` },
+      });
+    }
+
+    it('opens an admin session with nothing but the recovery key', async () => {
+      const activated = await activate(await breakGlass.generateRecoveryKey());
+      expect(activated.statusCode).toBe(200);
+
+      const res = await getAsAdmin(activated.json().token);
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ user: 'break_glass' });
+    });
+
+    it('refuses a wrong recovery key', async () => {
+      await breakGlass.generateRecoveryKey();
+      expect((await activate('0'.repeat(64))).statusCode).toBe(401);
+    });
+
+    it('ends the token when an admin revokes the session', async () => {
+      const activated = await activate(await breakGlass.generateRecoveryKey());
+      const { token, sessionId } = activated.json();
+      const admin = await loginAndGetToken();
+
+      const revoked = await app.inject({
+        method: 'POST',
+        url: `/api/v1/admin/break-glass/revoke/${sessionId}`,
+        headers: { authorization: `Bearer ${admin}` },
+      });
+      expect(revoked.statusCode).toBe(200);
+      expect((await getAsAdmin(token)).statusCode).toBe(401);
+    });
+
+    it('refuses a well-signed token whose session was never opened', async () => {
+      const token = await authService.issueBreakGlassToken(uuidv7(), Date.now() + 3_600_000);
+      expect((await getAsAdmin(token)).statusCode).toBe(401);
+    });
+
+    it('works after the token secret was rotated', async () => {
+      const key = await breakGlass.generateRecoveryKey();
+      authService.updateTokenSecret('another-token-secret-of-32-chars-or-more');
+      const activated = await activate(key);
+      expect((await getAsAdmin(activated.json().token)).statusCode).toBe(200);
+    });
+  });
+
   describe('token-only routes', () => {
     it('should allow authenticated user to access logout without RBAC check', async () => {
       const token = await loginAndGetToken();
@@ -287,7 +364,10 @@ describe('Auth Middleware — Authentication & Bypass', () => {
       const hook = createAuthHook({ authService, logger: noopLogger() });
       const req: any = {
         method: 'GET',
-        routeOptions: { url: '/api/v1/soul/personalities/:id/avatar' },
+        routeOptions: {
+          url: '/api/v1/soul/personalities/:id/avatar',
+          config: { access: 'public' },
+        },
         url: '/api/v1/soul/personalities/abc123/avatar',
         headers: {},
         raw: { socket: {} },
@@ -359,7 +439,7 @@ describe('Auth Middleware — Authentication & Bypass', () => {
       expect(reply.sentCode()).toBe(401);
     });
 
-    it('returns 401 when Bearer token throws generic (non-AuthError)', async () => {
+    it('answers 503, not 401, when Bearer token throws generic (non-AuthError)', async () => {
       const fakeAuth = {
         verifyToken: async () => {
           throw new Error('unexpected internal error');
@@ -376,14 +456,15 @@ describe('Auth Middleware — Authentication & Bypass', () => {
         url: '/api/v1/metrics',
         headers: { authorization: 'Bearer some-token' },
         raw: { socket: {} },
+        log: noopLogger(),
       };
       const reply = makeReply();
       await hook(req, reply as any);
       expect(reply.wasSent()).toBe(true);
-      expect(reply.sentCode()).toBe(401);
+      expect(reply.sentCode()).toBe(503);
     });
 
-    it('returns 401 when API key throws generic (non-AuthError)', async () => {
+    it('answers 503, not 401, when API key throws generic (non-AuthError)', async () => {
       const fakeAuth = {
         verifyToken: async () => {
           throw new Error('no token');
@@ -400,11 +481,12 @@ describe('Auth Middleware — Authentication & Bypass', () => {
         url: '/api/v1/metrics',
         headers: { 'x-api-key': 'bad-key-value' },
         raw: { socket: {} },
+        log: noopLogger(),
       };
       const reply = makeReply();
       await hook(req, reply as any);
       expect(reply.wasSent()).toBe(true);
-      expect(reply.sentCode()).toBe(401);
+      expect(reply.sentCode()).toBe(503);
     });
 
     it('returns 401 "Missing authentication credentials" when no Bearer and no API key', async () => {
@@ -518,7 +600,10 @@ describe('Auth Middleware — Authentication & Bypass', () => {
       const rbacHook = createRbacHook({ rbac, auditChain, logger: noopLogger() });
       const req: any = {
         method: 'GET',
-        routeOptions: { url: '/api/v1/soul/personalities/:id/avatar' },
+        routeOptions: {
+          url: '/api/v1/soul/personalities/:id/avatar',
+          config: { access: 'public' },
+        },
         url: '/api/v1/soul/personalities/abc/avatar',
         authUser: undefined,
       };

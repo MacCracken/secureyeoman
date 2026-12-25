@@ -44,7 +44,12 @@ import { HooshProvider } from './providers/hoosh.js';
 import { CostCalculator } from './cost-calculator.js';
 import { UsageTracker, type UsageStats } from './usage-tracker.js';
 import type { UsageStorage } from './usage-storage.js';
-import { TokenLimitError, RateLimitError, ProviderUnavailableError } from './errors.js';
+import {
+  TokenLimitError,
+  RateLimitError,
+  ProviderUnavailableError,
+  RefusalError,
+} from './errors.js';
 import type { AuditChain } from '../logging/audit-chain.js';
 import type { SecureLogger } from '../logging/logger.js';
 import { getSecret } from '../config/loader.js';
@@ -58,6 +63,8 @@ import { getTracer } from '../telemetry/otel.js';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { toErrorMessage } from '../utils/errors.js';
 import type { RoutingPolicy, PrivacyRoutingDecision } from './privacy-router.js';
+import type { ProviderAccountManager } from './provider-account-manager.js';
+import { maxToolsOf } from './tool-limit.js';
 
 export interface AIClientConfig {
   model: ModelConfig;
@@ -82,13 +89,10 @@ export interface AIClientDeps {
    */
   responseCache?: ResponseCache;
   /**
-   * Provider account manager for multi-account key resolution (Phase 112).
-   * When provided, API keys are resolved through provider accounts instead
-   * of directly from env vars.
+   * The provider accounts, whose keys go before those of the environment (Phase 112). Asked on
+   * each request, as the accounts are there later than the client and change while it runs.
    */
-  providerAccountManager?: import('./provider-account-manager.js').ProviderAccountManager;
-  /** Explicit provider account ID to use for key resolution. */
-  accountId?: string;
+  getProviderAccountManager?: () => ProviderAccountManager | null;
   /** Provider health tracker for recording request outcomes (Phase 119). */
   healthTracker?: ProviderHealthTracker;
   /** TEE attestation verifier for confidential computing. */
@@ -102,6 +106,7 @@ export interface AIClientDeps {
 }
 
 const LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio', 'localai']);
+const NO_KEY_PROVIDERS = new Set<string>([...LOCAL_PROVIDERS, 'hoosh']);
 
 export class AIClient {
   private readonly provider: AIProvider;
@@ -116,15 +121,19 @@ export class AIClient {
   private readonly retryConfig?: Partial<RetryConfig>;
   private readonly responseCache: ResponseCache | null;
   private soulManager: SoulManager | null;
-  private readonly providerAccountManager:
-    import('./provider-account-manager.js').ProviderAccountManager | null;
+  private readonly getProviderAccountManager: () => ProviderAccountManager | null;
+  /** What each provider was made with */
+  private readonly madeWith = new WeakMap<
+    AIProvider,
+    { model: ModelConfig; apiKey: string | undefined }
+  >();
+  private readonly accountProviders = new Map<string, AIProvider>();
   private readonly healthTracker: ProviderHealthTracker | null;
   private readonly teeVerifier: TeeAttestationVerifier | null;
   private readonly circuitBreakers: CircuitBreakerRegistry | null;
   private readonly classificationEngine:
     import('../security/dlp/classification-engine.js').ClassificationEngine | null;
   private readonly routingPolicy: RoutingPolicy;
-  private resolvedAccountId: string | null = null;
   private initPromise: Promise<void> | null = null;
   private lastPrivacyDecision: PrivacyRoutingDecision | null = null;
 
@@ -139,13 +148,12 @@ export class AIClient {
     this.fallbackConfigs = config.model.fallbacks ?? [];
     this.retryConfig = config.retryConfig;
     this.soulManager = deps.soulManager ?? null;
-    this.providerAccountManager = deps.providerAccountManager ?? null;
+    this.getProviderAccountManager = deps.getProviderAccountManager ?? (() => null);
     this.healthTracker = deps.healthTracker ?? null;
     this.teeVerifier = deps.teeVerifier ?? null;
     this.circuitBreakers = deps.circuitBreakerRegistry ?? null;
     this.classificationEngine = deps.classificationEngine ?? null;
     this.routingPolicy = deps.routingPolicy ?? 'auto';
-    this.resolvedAccountId = deps.accountId ?? null;
     this.provider = this.createProvider(config);
     this.responseCache =
       deps.responseCache ??
@@ -223,7 +231,7 @@ export class AIClient {
    * Returns fallback indices that are local providers, used for localFirst pre-attempts.
    * Returns an empty array when localFirst is false or primary is already local.
    */
-  private getLocalFirstPreAttemptIndices(): number[] {
+  private getLocalFirstPreAttemptIndices(fallbacks = this.fallbackConfigs): number[] {
     if (!this.primaryModelConfig.localFirst) return [];
     // Hoosh handles local-first routing internally — no SY-side pre-attempts needed
     if (
@@ -231,7 +239,7 @@ export class AIClient {
       this.primaryModelConfig.provider === 'hoosh'
     )
       return [];
-    return this.fallbackConfigs
+    return fallbacks
       .map((fb, i) => (LOCAL_PROVIDERS.has(fb.provider) ? i : -1))
       .filter((i) => i >= 0);
   }
@@ -274,6 +282,8 @@ export class AIClient {
     }
 
     const fallbacks = requestFallbacks ?? this.fallbackConfigs;
+    // A model named in the request is one of the primary provider; a fallback has its own
+    const fallbackRequest = { ...request, model: undefined };
 
     // Privacy-aware routing: check if content should be routed to a local model
     const messageContent = request.messages
@@ -335,7 +345,7 @@ export class AIClient {
     }
 
     // Local-first pre-attempts: try local fallbacks before cloud primary
-    const preAttemptIndices = this.getLocalFirstPreAttemptIndices();
+    const preAttemptIndices = this.getLocalFirstPreAttemptIndices(fallbacks);
     const triedIndices = new Set<number>();
     for (const idx of preAttemptIndices) {
       const fbConfig = fallbacks[idx];
@@ -346,7 +356,7 @@ export class AIClient {
         const response = await this.doChatWithProvider(
           fbProvider,
           fbConfig.provider,
-          request,
+          fallbackRequest,
           context
         );
         await this.auditRecord('ai_local_first_success', {
@@ -405,7 +415,7 @@ export class AIClient {
         const response = await this.doChatWithProvider(
           fbProvider,
           fbProviderName,
-          request,
+          fallbackRequest,
           context
         );
 
@@ -453,9 +463,11 @@ export class AIClient {
     }
 
     const fallbacks = requestFallbacks ?? this.fallbackConfigs;
+    // A model named in the request is one of the primary provider; a fallback has its own
+    const fallbackRequest = { ...request, model: undefined };
 
     // Local-first pre-attempts: try local fallbacks before cloud primary
-    const preAttemptIndices = this.getLocalFirstPreAttemptIndices();
+    const preAttemptIndices = this.getLocalFirstPreAttemptIndices(fallbacks);
     const triedIndices = new Set<number>();
     for (const idx of preAttemptIndices) {
       const fbConfig = fallbacks[idx];
@@ -463,7 +475,12 @@ export class AIClient {
       triedIndices.add(idx);
       try {
         const fbProvider = this.getOrCreateFallbackProvider(idx, fbConfig);
-        yield* this.doChatStreamWithProvider(fbProvider, fbConfig.provider, request, context);
+        yield* this.doChatStreamWithProvider(
+          fbProvider,
+          fbConfig.provider,
+          fallbackRequest,
+          context
+        );
         await this.auditRecord('ai_local_first_success', {
           index: idx,
           provider: fbConfig.provider,
@@ -511,7 +528,7 @@ export class AIClient {
 
       try {
         const fbProvider = this.getOrCreateFallbackProvider(i, fbConfig);
-        yield* this.doChatStreamWithProvider(fbProvider, fbProviderName, request, context);
+        yield* this.doChatStreamWithProvider(fbProvider, fbProviderName, fallbackRequest, context);
 
         await this.auditRecord('ai_fallback_success', {
           index: i,
@@ -597,6 +614,23 @@ export class AIClient {
     return this.providerName;
   }
 
+  /**
+   * How many tools a request may hold wherever it ends up: with the provider of this
+   * client or with one of the fallbacks.
+   */
+  getToolLimit(requestFallbacks?: FallbackModelConfig[]): number {
+    const fallbacks = requestFallbacks ?? this.fallbackConfigs;
+    return Math.min(maxToolsOf(this.providerName), ...fallbacks.map((f) => maxToolsOf(f.provider)));
+  }
+
+  /**
+   * A cheap model for side calls such as summaries. Undefined means the configured
+   * model: another provider does not know a Claude id, and the call would fail.
+   */
+  getFastModel(): string | undefined {
+    return this.providerName === 'anthropic' ? 'claude-haiku-4-5' : undefined;
+  }
+
   // ─── Private Helpers ─────────────────────────────────────────
 
   /**
@@ -636,7 +670,12 @@ export class AIClient {
       provider: fbConfig.provider,
       model: fbConfig.model,
       apiKeyEnv: fbConfig.apiKeyEnv,
-      baseUrl: fbConfig.baseUrl ?? this.primaryModelConfig.baseUrl,
+      // The address of another provider's server is of no use
+      baseUrl:
+        fbConfig.baseUrl ??
+        (fbConfig.provider === this.primaryModelConfig.provider
+          ? this.primaryModelConfig.baseUrl
+          : undefined),
       maxTokens: fbConfig.maxTokens ?? this.primaryModelConfig.maxTokens,
       temperature: fbConfig.temperature ?? this.primaryModelConfig.temperature,
       maxRequestsPerMinute: this.primaryModelConfig.maxRequestsPerMinute,
@@ -664,19 +703,40 @@ export class AIClient {
   }
 
   /**
+   * The request as the provider takes it. The chat has chosen its tools by then; for
+   * the other callers the first ones of the list go.
+   */
+  private withinToolLimit(providerName: AIProviderName, request: AIRequest): AIRequest {
+    const limit = maxToolsOf(providerName);
+    const offered = request.tools?.length ?? 0;
+    if (offered <= limit) return request;
+    this.logger?.warn(
+      { provider: providerName, limit, leftOut: offered - limit },
+      `Left the last ${offered - limit} tools out of the request, ${providerName} takes at most ${limit}`
+    );
+    return { ...request, tools: request.tools!.slice(0, limit) };
+  }
+
+  /**
    * Execute a non-streaming chat call against a specific provider, with audit, usage tracking, and OTel span.
+   *
+   * A refused request is billed and says nothing about the provider's health, so it is
+   * recorded like any other answer. It is thrown afterwards: its text is empty or cut
+   * off, and no caller must take that for a reply.
    */
   private async doChatWithProvider(
-    provider: AIProvider,
+    ownProvider: AIProvider,
     providerName: AIProviderName,
-    request: AIRequest,
+    fullRequest: AIRequest,
     context?: Record<string, unknown>
   ): Promise<AIResponse> {
     await this.verifyTeeCompliance(providerName);
+    const { provider, accountId } = await this.withAccountKey(ownProvider, providerName, context);
+    const request = this.withinToolLimit(providerName, fullRequest);
     const tracer = getTracer('secureyeoman.ai');
-    const model = request.model ?? 'default';
+    const model = request.model ?? provider.resolveModel?.(request) ?? 'default';
 
-    return tracer.startActiveSpan(`ai.chat ${providerName}/${model}`, async (span) => {
+    const res = await tracer.startActiveSpan(`ai.chat ${providerName}/${model}`, async (span) => {
       span.setAttribute('ai.provider', providerName);
       span.setAttribute('ai.model', model);
       span.setAttribute('ai.stream', false);
@@ -709,7 +769,7 @@ export class AIClient {
         span.setStatus({ code: SpanStatusCode.OK });
 
         this.healthTracker?.recordRequest(providerName, true, elapsed);
-        await this.trackUsage(response, elapsed);
+        await this.trackUsage(response, providerName, elapsed, accountId, context);
 
         await this.auditRecord('ai_response', {
           provider: response.provider,
@@ -749,20 +809,27 @@ export class AIClient {
         throw error;
       }
     });
+    if (res.stopReason === 'refusal') {
+      throw new RefusalError(providerName, res.refusalReason);
+    }
+    return res;
   }
 
   /**
    * Execute a streaming chat call against a specific provider, with audit, usage tracking, and OTel span.
+   * Throws after the last chunk when the provider refused (see doChatWithProvider).
    */
   private async *doChatStreamWithProvider(
-    provider: AIProvider,
+    ownProvider: AIProvider,
     providerName: AIProviderName,
-    request: AIRequest,
+    fullRequest: AIRequest,
     context?: Record<string, unknown>
   ): AsyncGenerator<AIStreamChunk, void, unknown> {
     await this.verifyTeeCompliance(providerName);
+    const { provider, accountId } = await this.withAccountKey(ownProvider, providerName, context);
+    const request = this.withinToolLimit(providerName, fullRequest);
     const tracer = getTracer('secureyeoman.ai');
-    const model = request.model ?? 'default';
+    const model = request.model ?? provider.resolveModel?.(request) ?? 'default';
     const span = tracer.startSpan(`ai.chat.stream ${providerName}/${model}`, {
       attributes: {
         'ai.provider': providerName,
@@ -791,9 +858,14 @@ export class AIClient {
       if (st === 'open') throw new CircuitBreakerOpenError(breaker.name);
     }
 
+    let refusal: RefusalError | undefined;
     try {
       for await (const chunk of provider.chatStream(request)) {
         yield chunk;
+
+        if (chunk.type === 'done' && chunk.stopReason === 'refusal') {
+          refusal = new RefusalError(providerName, chunk.refusalReason);
+        }
 
         // Track usage from the final 'done' or 'usage' chunks
         if (chunk.type === 'done' && chunk.usage) {
@@ -804,25 +876,13 @@ export class AIClient {
           span.setAttribute('ai.total_tokens', chunk.usage.totalTokens);
           span.setStatus({ code: SpanStatusCode.OK });
 
-          const costUsd = this.costCalculator.calculate(
+          await this.trackUsage(
+            { model, usage: chunk.usage },
             providerName,
-            request.model ?? provider.name,
-            chunk.usage
+            elapsed,
+            accountId,
+            context
           );
-
-          const streamPersonality = this.soulManager
-            ? await this.soulManager.getActivePersonality().catch(() => null)
-            : null;
-
-          this.usageTracker.record({
-            provider: providerName,
-            model,
-            usage: chunk.usage,
-            costUsd,
-            timestamp: Date.now(),
-            personalityId: streamPersonality?.id,
-            latencyMs: elapsed,
-          });
 
           await this.auditRecord('ai_stream_done', {
             provider: providerName,
@@ -858,6 +918,7 @@ export class AIClient {
 
       throw error;
     }
+    if (refusal) throw refusal;
   }
 
   /**
@@ -881,14 +942,73 @@ export class AIClient {
     }
   }
 
-  private createProvider(config: AIClientConfig): AIProvider {
-    const noKeyProviders = ['ollama', 'lmstudio', 'localai', 'hoosh'];
-    // Provider account key resolution happens lazily via ensureInitialized().
-    // At construction time, fall back to env var for immediate use.
-    const apiKey = !noKeyProviders.includes(config.model.provider)
-      ? getSecret(config.model.apiKeyEnv)
-      : undefined;
+  /**
+   * The provider with the key of the account that pays for the request, and the account's id.
+   * Without such an account, the provider with the key of the environment as it is.
+   */
+  private async withAccountKey(
+    own: AIProvider,
+    providerName: AIProviderName,
+    context?: Record<string, unknown>
+  ): Promise<{ provider: AIProvider; accountId?: string }> {
+    const accounts = this.getProviderAccountManager();
+    const made = this.madeWith.get(own);
+    if (!accounts || !made) return { provider: own };
 
+    const wanted = typeof context?.accountId === 'string' ? context.accountId : undefined;
+    let account;
+    try {
+      account = await accounts.resolveApiKey(providerName, wanted);
+    } catch (error) {
+      this.logger?.warn(
+        { provider: providerName, error: toErrorMessage(error) },
+        'Provider accounts cannot be read, using the key of the environment'
+      );
+    }
+    if (!account) return { provider: own };
+    const { apiKey, accountId, baseUrl, envVar } = account;
+    if (
+      NO_KEY_PROVIDERS.has(providerName) ||
+      // The configuration names another variable than the usual one, and that is the key meant
+      (envVar && envVar !== made.model.apiKeyEnv) ||
+      (apiKey === made.apiKey && !baseUrl)
+    ) {
+      return { provider: own, accountId };
+    }
+
+    const key = `${accountId}/${made.model.model}`;
+    const known = this.accountProviders.get(key);
+    const knownWith = known && this.madeWith.get(known);
+    if (
+      known &&
+      knownWith?.apiKey === apiKey &&
+      (!baseUrl || knownWith.model.baseUrl === baseUrl)
+    ) {
+      return { provider: known, accountId };
+    }
+    const provider = this.createProvider(
+      {
+        model: { ...made.model, baseUrl: baseUrl ?? made.model.baseUrl },
+        retryConfig: this.retryConfig,
+      },
+      apiKey
+    );
+    this.accountProviders.set(key, provider);
+    return { provider, accountId };
+  }
+
+  private createProvider(
+    config: AIClientConfig,
+    apiKey = NO_KEY_PROVIDERS.has(config.model.provider)
+      ? undefined
+      : getSecret(config.model.apiKeyEnv)
+  ): AIProvider {
+    const provider = this.newProvider(config, apiKey);
+    this.madeWith.set(provider, { model: config.model, apiKey });
+    return provider;
+  }
+
+  private newProvider(config: AIClientConfig, apiKey: string | undefined): AIProvider {
     const providerConfig = {
       model: config.model,
       apiKey,
@@ -933,33 +1053,37 @@ export class AIClient {
     }
   }
 
-  private async trackUsage(response: AIResponse, elapsed: number): Promise<void> {
-    const costUsd = this.costCalculator.calculate(
-      this.providerName,
-      response.model,
-      response.usage
-    );
+  /** The costs are those of the personality that the caller names, else of the active one. */
+  private async trackUsage(
+    response: Pick<AIResponse, 'model' | 'usage'> & { id?: string },
+    providerName: AIProviderName,
+    elapsed: number,
+    accountId?: string,
+    context?: Record<string, unknown>
+  ): Promise<void> {
+    const costUsd = this.costCalculator.calculate(providerName, response.model, response.usage);
 
-    const personality = this.soulManager
-      ? await this.soulManager.getActivePersonality().catch(() => null)
-      : null;
+    const personalityId =
+      typeof context?.personalityId === 'string'
+        ? context.personalityId
+        : (await this.soulManager?.getActivePersonality().catch(() => null))?.id;
 
     this.usageTracker.record({
-      provider: this.providerName,
+      provider: providerName,
       model: response.model,
       usage: response.usage,
       costUsd,
       timestamp: Date.now(),
-      personalityId: personality?.id,
+      personalityId,
       latencyMs: elapsed,
     });
 
     // Fire-and-forget per-account cost recording (Phase 112)
-    if (this.providerAccountManager && this.resolvedAccountId) {
-      this.providerAccountManager
-        .recordCost({
-          accountId: this.resolvedAccountId,
-          personalityId: personality?.id,
+    if (accountId) {
+      this.getProviderAccountManager()
+        ?.recordCost({
+          accountId,
+          personalityId,
           model: response.model,
           inputTokens: response.usage.inputTokens,
           outputTokens: response.usage.outputTokens,

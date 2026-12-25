@@ -2,8 +2,7 @@
  * GitHub Actions Tools — trigger and monitor GitHub Actions workflows.
  *
  * Requires MCP_EXPOSE_GITHUB_ACTIONS=true (exposeGithubActions) to enable.
- * Reuses the existing GitHub OAuth token from config.githubToken or the
- * GITHUB_TOKEN environment variable.
+ * Uses the token in the GITHUB_TOKEN (or GH_TOKEN) environment variable.
  *
  * Phase 90: CI/CD Integration
  */
@@ -12,11 +11,21 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse, errorResponse, checkHttpOk } from './tool-utils.js';
+import {
+  wrapToolHandler,
+  jsonResponse,
+  errorResponse,
+  checkHttpOk,
+  pathSegment,
+} from './tool-utils.js';
 
 const GHA_BASE = 'https://api.github.com';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+function repoPath(owner: string, repo: string): string {
+  return `/repos/${pathSegment(owner)}/${pathSegment(repo)}`;
+}
 
 function getToken(_config: McpServiceConfig): string | undefined {
   return process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? undefined;
@@ -54,7 +63,7 @@ async function ghaFetch(
 }
 
 const GHA_DISABLED_MSG =
-  'GitHub Actions tools are disabled. Set exposeGithubActions=true in MCP config to enable.';
+  'GitHub Actions tools are disabled. Set MCP_EXPOSE_GITHUB_ACTIONS=true and GITHUB_TOKEN to enable them.';
 
 // ─── Tool Registration ───────────────────────────────────────────────────────
 
@@ -73,7 +82,7 @@ export function registerGithubActionsTools(
     },
     wrapToolHandler('gha_list_workflows', middleware, async ({ owner, repo }) => {
       if (!config.exposeGithubActions) return errorResponse(GHA_DISABLED_MSG);
-      const result = await ghaFetch(config, `/repos/${owner}/${repo}/actions/workflows`);
+      const result = await ghaFetch(config, `${repoPath(owner, repo)}/actions/workflows`);
       return checkHttpOk(result, 'GitHub API error') ?? jsonResponse(result.body);
     })
   );
@@ -91,7 +100,7 @@ export function registerGithubActionsTools(
         .describe('Workflow file name (e.g. ci.yml) or numeric workflow ID'),
       ref: z.string().default('main').describe('Branch or tag to run the workflow on'),
       inputs: z
-        .record(z.string())
+        .record(z.string(), z.string())
         .default({})
         .describe('Workflow dispatch inputs as key/value string pairs'),
     },
@@ -102,7 +111,7 @@ export function registerGithubActionsTools(
         if (!config.exposeGithubActions) return errorResponse(GHA_DISABLED_MSG);
         const result = await ghaFetch(
           config,
-          `/repos/${owner}/${repo}/actions/workflows/${workflowId}/dispatches`,
+          `${repoPath(owner, repo)}/actions/workflows/${pathSegment(workflowId)}/dispatches`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -139,7 +148,7 @@ export function registerGithubActionsTools(
         const params = new URLSearchParams({ per_page: String(perPage) });
         if (branch) params.set('branch', branch);
         if (status) params.set('status', status);
-        const result = await ghaFetch(config, `/repos/${owner}/${repo}/actions/runs?${params}`);
+        const result = await ghaFetch(config, `${repoPath(owner, repo)}/actions/runs?${params}`);
         return checkHttpOk(result, 'GitHub API error') ?? jsonResponse(result.body);
       }
     )
@@ -156,7 +165,7 @@ export function registerGithubActionsTools(
     },
     wrapToolHandler('gha_get_run', middleware, async ({ owner, repo, runId }) => {
       if (!config.exposeGithubActions) return errorResponse(GHA_DISABLED_MSG);
-      const result = await ghaFetch(config, `/repos/${owner}/${repo}/actions/runs/${runId}`);
+      const result = await ghaFetch(config, `${repoPath(owner, repo)}/actions/runs/${runId}`);
       return checkHttpOk(result, 'GitHub API error') ?? jsonResponse(result.body);
     })
   );
@@ -174,7 +183,7 @@ export function registerGithubActionsTools(
       if (!config.exposeGithubActions) return errorResponse(GHA_DISABLED_MSG);
       const result = await ghaFetch(
         config,
-        `/repos/${owner}/${repo}/actions/runs/${runId}/cancel`,
+        `${repoPath(owner, repo)}/actions/runs/${runId}/cancel`,
         { method: 'POST' }
       );
       const err = checkHttpOk(result, 'GitHub API error');
@@ -195,8 +204,7 @@ export function registerGithubActionsTools(
     wrapToolHandler('gha_get_run_logs', middleware, async ({ owner, repo, runId }) => {
       if (!config.exposeGithubActions) return errorResponse(GHA_DISABLED_MSG);
       // GitHub returns a 302 redirect to a signed S3 URL; we capture it without following
-      const _token = getToken(config);
-      const url = `${GHA_BASE}/repos/${owner}/${repo}/actions/runs/${runId}/logs`;
+      const url = `${GHA_BASE}${repoPath(owner, repo)}/actions/runs/${runId}/logs`;
       const res = await fetch(url, {
         method: 'GET',
         redirect: 'manual',

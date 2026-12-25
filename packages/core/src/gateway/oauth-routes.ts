@@ -66,6 +66,9 @@ export interface OAuthServiceConfig {
   };
 }
 
+/** Providers that are Google underneath: one sign-in, one user info, one token endpoint. */
+const GOOGLE_PROVIDERS = new Set(['google', 'gmail', 'googlecalendar', 'googledrive']);
+
 const STATE_EXPIRY_MS = 10 * 60 * 1000;
 const PENDING_TOKEN_EXPIRY_MS = 10 * 60 * 1000;
 
@@ -242,6 +245,11 @@ export class OAuthService {
     return !!(config?.clientId && config?.clientSecret);
   }
 
+  /** The client a token of this provider was issued to, which is the one that can renew it. */
+  getCredentials(id: string): { clientId: string; clientSecret: string } | undefined {
+    return this.config[(id === 'gdrive' ? 'googledrive' : id) as keyof OAuthServiceConfig];
+  }
+
   getConfiguredProviders(): string[] {
     return Object.keys(this.config).filter((key) => this.isProviderConfigured(key));
   }
@@ -256,6 +264,8 @@ export class OAuthService {
     const now = Date.now();
 
     if (this.stateStorage) {
+      // Starting a sign-in needs no login: do not let abandoned ones pile up.
+      await this.stateStorage.cleanupExpiredStates();
       await this.stateStorage.saveState({
         state,
         provider,
@@ -293,6 +303,7 @@ export class OAuthService {
   ): Promise<void> {
     if (!this.stateStorage) return;
     const now = Date.now();
+    await this.stateStorage.cleanupExpiredPendingTokens();
     await this.stateStorage.savePendingTokens({
       connectionToken,
       provider,
@@ -391,7 +402,7 @@ export class OAuthService {
 
     const data = (await response.json()) as Record<string, unknown>;
 
-    if (providerId === 'google' || providerId === 'gmail') {
+    if (GOOGLE_PROVIDERS.has(providerId)) {
       return {
         id: String(data.id ?? ''),
 
@@ -468,6 +479,8 @@ export function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoutesOptio
 
   app.get(
     '/api/v1/auth/oauth/:provider',
+    // The browser goes here by itself, so it cannot send a token
+    { config: { access: 'public' } },
     async (
       request: FastifyRequest<{
         Params: { provider: string };
@@ -530,12 +543,7 @@ export function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoutesOptio
       params.set('code_challenge_method', 'S256');
 
       // All Google services need offline access for refresh tokens + explicit consent screen
-      if (
-        providerId === 'google' ||
-        providerId === 'gmail' ||
-        providerId === 'googlecalendar' ||
-        providerId === 'googledrive'
-      ) {
+      if (GOOGLE_PROVIDERS.has(providerId)) {
         params.set('access_type', 'offline');
         params.set('prompt', 'consent');
       }
@@ -546,6 +554,8 @@ export function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoutesOptio
 
   app.get(
     '/api/v1/auth/oauth/:provider/callback',
+    // The provider sends the browser here: the single-use state is the proof
+    { config: { access: 'public' } },
     async (
       request: FastifyRequest<{
         Params: { provider: string };
@@ -678,8 +688,7 @@ export function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoutesOptio
     }
   );
 
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  app.get('/api/v1/auth/oauth/config', async (request: FastifyRequest) => {
+  app.get('/api/v1/auth/oauth/config', { config: { access: 'public' } }, async () => {
     const configuredProviders = oauthService.getConfiguredProviders();
     return {
       providers: configuredProviders.map((id) => ({
@@ -708,14 +717,23 @@ export function registerOAuthRoutes(app: FastifyInstance, opts: OAuthRoutesOptio
       if (!provider) {
         return sendError(reply, 400, 'Provider is required');
       }
+      if (!oauthTokenService) {
+        return sendError(reply, 503, 'OAuth token service not configured');
+      }
 
-      return { message: `Disconnected from ${provider}` };
+      const disconnected = await oauthTokenService.revokeProvider(provider);
+      if (disconnected === 0) {
+        return sendError(reply, 404, 'No OAuth connection found for this provider');
+      }
+      return { message: `Disconnected from ${provider}`, disconnected };
     }
   );
 
   // Gmail OAuth token claim — creates the integration from stored tokens
   app.post(
     '/api/v1/auth/oauth/claim',
+    // The single-use connection token in the body is the credential
+    { config: { access: 'public' } },
     async (
       request: FastifyRequest<{
         Body: {

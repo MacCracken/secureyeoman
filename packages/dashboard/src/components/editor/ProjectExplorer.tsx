@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Folder,
@@ -12,7 +12,7 @@ import {
   Pencil,
   Loader2,
 } from 'lucide-react';
-import { executeTerminalCommand } from '../../api/client';
+import { runCommand, shellQuote } from './shared';
 
 interface FileNode {
   name: string;
@@ -44,17 +44,28 @@ function parseListing(output: string, parentPath: string): FileNode[] {
     });
 }
 
+async function listDirectory(path: string, cwd: string): Promise<FileNode[]> {
+  const output = await runCommand(
+    `find ${shellQuote(path)} -maxdepth 1 -mindepth 1 -printf "%y %f\\n"`,
+    cwd
+  );
+  return parseListing(output, path);
+}
+
 function TreeNode({
   node,
   depth,
   onOpenFile,
   onRefreshParent,
+  onError,
   cwd,
 }: {
   node: FileNode;
   depth: number;
   onOpenFile: Props['onOpenFile'];
   onRefreshParent: () => void;
+  /** What went wrong with the last action, or null when it worked. */
+  onError: (message: string | null) => void;
   cwd: string;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -65,26 +76,35 @@ function TreeNode({
   const [createName, setCreateName] = useState('');
   const queryClient = useQueryClient();
 
-  const { data: children, isLoading } = useQuery({
+  const {
+    data: children,
+    isLoading,
+    error: listError,
+  } = useQuery({
     queryKey: ['dir-contents', node.path],
-    queryFn: async () => {
-      const result = await executeTerminalCommand(
-        `find "${node.path}" -maxdepth 1 -mindepth 1 -printf "%y %f\\n"`,
-        cwd
-      );
-      return parseListing(result.output || '', node.path);
-    },
+    queryFn: () => listDirectory(node.path, cwd),
     enabled: node.type === 'directory' && expanded,
   });
 
-  const handleClick = useCallback(async () => {
+  /** Gives null, after showing why, when the command failed. */
+  const run = async (command: string): Promise<string | null> => {
+    onError(null);
+    try {
+      return await runCommand(command, cwd);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const handleClick = async () => {
     if (node.type === 'directory') {
       setExpanded((v) => !v);
-    } else {
-      const result = await executeTerminalCommand(`cat "${node.path}"`, cwd);
-      onOpenFile(node.path, node.name, result.output || '');
+      return;
     }
-  }, [node, cwd, onOpenFile]);
+    const content = await run(`cat ${shellQuote(node.path)}`);
+    if (content !== null) onOpenFile(node.path, node.name, content);
+  };
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -97,9 +117,9 @@ function TreeNode({
 
   const handleDelete = async () => {
     closeContext();
-    const flag = node.type === 'directory' ? '-rf' : '';
+    const rm = node.type === 'directory' ? 'rm -rf' : 'rm';
     if (!window.confirm(`Delete "${node.name}"?`)) return;
-    await executeTerminalCommand(`rm ${flag} "${node.path}"`, cwd);
+    await run(`${rm} ${shellQuote(node.path)}`);
     onRefreshParent();
   };
 
@@ -109,7 +129,8 @@ function TreeNode({
       return;
     }
     const parent = node.path.substring(0, node.path.lastIndexOf('/'));
-    await executeTerminalCommand(`mv "${node.path}" "${parent}/${newName}"`, cwd);
+    const moved = await run(`mv ${shellQuote(node.path)} ${shellQuote(`${parent}/${newName}`)}`);
+    if (moved === null) return;
     setRenaming(false);
     onRefreshParent();
   };
@@ -119,9 +140,9 @@ function TreeNode({
       setCreating(null);
       return;
     }
-    const cmd =
-      type === 'folder' ? `mkdir -p "${node.path}/${name}"` : `touch "${node.path}/${name}"`;
-    await executeTerminalCommand(cmd, cwd);
+    const cmd = type === 'folder' ? 'mkdir -p' : 'touch';
+    const created = await run(`${cmd} ${shellQuote(`${node.path}/${name}`)}`);
+    if (created === null) return;
     setCreating(null);
     setCreateName('');
     void queryClient.invalidateQueries({ queryKey: ['dir-contents', node.path] });
@@ -230,6 +251,11 @@ function TreeNode({
       )}
 
       {/* Children */}
+      {expanded && listError && (
+        <p role="alert" className="px-3 py-1 text-xs text-destructive">
+          {listError.message}
+        </p>
+      )}
       {expanded &&
         children?.map((child) => (
           <TreeNode
@@ -240,6 +266,7 @@ function TreeNode({
             onRefreshParent={() =>
               void queryClient.invalidateQueries({ queryKey: ['dir-contents', node.path] })
             }
+            onError={onError}
             cwd={cwd}
           />
         ))}
@@ -282,18 +309,18 @@ function TreeNode({
 
 export function ProjectExplorer({ cwd, onOpenFile, onCwdChange }: Props) {
   const [cwdInput, setCwdInput] = useState(cwd);
+  const [actionError, setActionError] = useState<string | null>(null);
   const queryClient = useQueryClient();
 
-  const { data: rootFiles, isLoading } = useQuery({
+  const {
+    data: rootFiles,
+    isLoading,
+    error: listError,
+  } = useQuery({
     queryKey: ['dir-contents', cwd],
-    queryFn: async () => {
-      const result = await executeTerminalCommand(
-        `find "${cwd}" -maxdepth 1 -mindepth 1 -printf "%y %f\\n"`,
-        cwd
-      );
-      return parseListing(result.output || '', cwd);
-    },
+    queryFn: () => listDirectory(cwd, cwd),
   });
+  const error = actionError ?? listError?.message;
 
   const handleCwdSubmit = () => {
     const trimmed = cwdInput.trim();
@@ -335,6 +362,12 @@ export function ProjectExplorer({ cwd, onOpenFile, onCwdChange }: Props) {
         />
       </div>
 
+      {error && (
+        <p role="alert" className="px-3 py-2 text-xs text-destructive">
+          {error}
+        </p>
+      )}
+
       {/* Tree */}
       <div className="flex-1 overflow-y-auto py-1">
         {isLoading && (
@@ -351,6 +384,7 @@ export function ProjectExplorer({ cwd, onOpenFile, onCwdChange }: Props) {
             onRefreshParent={() =>
               void queryClient.invalidateQueries({ queryKey: ['dir-contents', cwd] })
             }
+            onError={setActionError}
             cwd={cwd}
           />
         ))}

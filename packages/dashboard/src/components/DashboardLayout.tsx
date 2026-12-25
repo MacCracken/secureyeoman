@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Loader2, Menu, WifiOff, RefreshCw } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
@@ -127,7 +127,7 @@ export function DashboardLayout() {
           .dashboard-main { margin-left: ${collapsed ? 'var(--sidebar-collapsed)' : 'var(--sidebar-expanded)'}; }
         }
       `}</style>
-      <div className="dashboard-main flex flex-col flex-1 min-h-screen transition-[margin-left] duration-200">
+      <div className="dashboard-main flex flex-col flex-1 min-w-0 min-h-screen transition-[margin-left] duration-200">
         {/* Header */}
         <header className="border-b bg-card sticky top-0 z-20 shrink-0">
           <div className="px-4 py-3 sm:py-4">
@@ -203,9 +203,11 @@ export function DashboardLayout() {
         <main className="px-2 sm:px-3 py-3 sm:py-4 flex-1">
           <Suspense fallback={<PageSkeleton />}>
             <Routes>
-              <Route path="/" element={<Navigate to="/metrics" replace />} />
+              <Route path="/" element={<Navigate to="/mission-control" replace />} />
+              {/* The page's former path, which belongs to the core's Prometheus endpoint */}
+              <Route path="/metrics" element={<MissionControlRedirect />} />
               <Route
-                path="/metrics"
+                path="/mission-control"
                 element={
                   <ErrorBoundary fallbackTitle="Metrics failed to load">
                     <MetricsPage metrics={metrics} health={health} />
@@ -276,11 +278,7 @@ export function DashboardLayout() {
               />
               <Route
                 path="/reports"
-                element={
-                  <ErrorBoundary fallbackTitle="Security failed to load">
-                    <SecurityPage />
-                  </ErrorBoundary>
-                }
+                element={<Navigate to="/security?tab=reports-logs" replace />}
               />
               <Route
                 path="/personality"
@@ -316,11 +314,7 @@ export function DashboardLayout() {
               />
               <Route
                 path="/marketplace"
-                element={
-                  <ErrorBoundary fallbackTitle="Skills failed to load">
-                    <SkillsPage />
-                  </ErrorBoundary>
-                }
+                element={<Navigate to="/skills?tab=marketplace" replace />}
               />
               <Route
                 path="/agents"
@@ -343,14 +337,7 @@ export function DashboardLayout() {
                   </ErrorBoundary>
                 }
               />
-              <Route
-                path="/mcp"
-                element={
-                  <ErrorBoundary fallbackTitle="Connections failed to load">
-                    <ConnectionsPage />
-                  </ErrorBoundary>
-                }
-              />
+              <Route path="/mcp" element={<Navigate to="/connections?tab=mcp" replace />} />
               <Route
                 path="/developers"
                 element={
@@ -360,9 +347,12 @@ export function DashboardLayout() {
                 }
               />
               <Route path="/extensions" element={<Navigate to="/developers" replace />} />
-              <Route path="/experiments" element={<Navigate to="/developers" replace />} />
+              <Route
+                path="/experiments"
+                element={<Navigate to="/developers?tab=experiments" replace />}
+              />
               <Route path="/execution" element={<Navigate to="/editor" replace />} />
-              <Route path="/a2a" element={<Navigate to="/agents" replace />} />
+              <Route path="/a2a" element={<Navigate to="/agents?tab=a2a" replace />} />
               <Route
                 path="/proactive"
                 element={
@@ -371,8 +361,11 @@ export function DashboardLayout() {
                   </ErrorBoundary>
                 }
               />
-              <Route path="/multimodal" element={<Navigate to="/agents" replace />} />
-              <Route path="/costs" element={<Navigate to="/metrics" replace />} />
+              <Route
+                path="/multimodal"
+                element={<Navigate to="/agents?tab=multimodal" replace />}
+              />
+              <Route path="/costs" element={<Navigate to="/mission-control?tab=costs" replace />} />
               <Route
                 path="/organization"
                 element={
@@ -400,48 +393,28 @@ export function DashboardLayout() {
               />
               <Route
                 path="/security-settings"
-                element={
-                  <ErrorBoundary fallbackTitle="Settings failed to load">
-                    <SettingsPage />
-                  </ErrorBoundary>
-                }
+                element={<Navigate to="/settings?tab=security" replace />}
               />
-              <Route
-                path="/api-keys"
-                element={
-                  <ErrorBoundary fallbackTitle="Settings failed to load">
-                    <SettingsPage />
-                  </ErrorBoundary>
-                }
-              />
+              <Route path="/api-keys" element={<Navigate to="/settings?tab=keys" replace />} />
               <Route path="/users" element={<Navigate to="/organization?tab=users" replace />} />
               <Route
                 path="/workspaces"
                 element={<Navigate to="/organization?tab=workspaces" replace />}
               />
-              <Route
-                path="/roles"
-                element={
-                  <ErrorBoundary fallbackTitle="Settings failed to load">
-                    <SettingsPage />
-                  </ErrorBoundary>
-                }
-              />
-              <Route
-                path="/souls"
-                element={
-                  <ErrorBoundary fallbackTitle="Settings failed to load">
-                    <SettingsPage />
-                  </ErrorBoundary>
-                }
-              />
-              <Route path="*" element={<Navigate to="/metrics" replace />} />
+              <Route path="/roles" element={<Navigate to="/settings?tab=roles" replace />} />
+              <Route path="/souls" element={<Navigate to="/settings?tab=souls" replace />} />
+              <Route path="*" element={<Navigate to="/mission-control" replace />} />
             </Routes>
           </Suspense>
         </main>
       </div>
     </div>
   );
+}
+
+function MissionControlRedirect() {
+  const { search } = useLocation();
+  return <Navigate to={{ pathname: '/mission-control', search }} replace />;
 }
 
 // ── PageSkeleton ──────────────────────────────────────────────────────

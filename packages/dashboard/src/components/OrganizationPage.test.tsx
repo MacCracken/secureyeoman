@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { Link, MemoryRouter } from 'react-router-dom';
 import { OrganizationPage } from './OrganizationPage';
 
 // ── Mock API client ──────────────────────────────────────────────────
@@ -104,14 +104,35 @@ describe('OrganizationPage', () => {
     expect(await screen.findByText('Add User')).toBeInTheDocument();
   });
 
+  it('opens the intent at its own address, once the policy says that there is one', async () => {
+    renderWithRoute('/organization?tab=intent');
+    expect(screen.queryByText('Knowledge Base Content')).not.toBeInTheDocument();
+    expect(await screen.findByText('Organizational Intent')).toBeInTheDocument();
+  });
+
+  it('opens the knowledge base instead of an intent that is not allowed', async () => {
+    renderWithRoute('/organization?tab=intent', { allowIntent: false } as any);
+    expect(await screen.findByText('Knowledge Base Content')).toBeInTheDocument();
+  });
+
   it('supports ?tab=risk query param', async () => {
     renderWithRoute('/organization?tab=risk');
     expect(await screen.findByText('Business Risks')).toBeInTheDocument();
   });
 
-  it('switches to Users tab on click', async () => {
-    renderWithRoute();
+  it('switches to Users tab on click, and follows a link to another one', async () => {
+    vi.mocked(api.fetchSecurityPolicy).mockResolvedValue(ALL_ENABLED_POLICY);
+    render(
+      <MemoryRouter initialEntries={['/organization']}>
+        <QueryClientProvider client={createQueryClient()}>
+          <OrganizationPage />
+          <Link to="/organization?tab=risk">to the risks</Link>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
     fireEvent.click(await screen.findByText('Users'));
     expect(await screen.findByText('Add User')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('to the risks'));
+    expect(await screen.findByText('Business Risks')).toBeInTheDocument();
   });
 });

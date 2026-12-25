@@ -65,7 +65,7 @@ export function TrainingTab() {
       <div
         role="tablist"
         aria-label="Training views"
-        className="flex gap-1 bg-muted/50 rounded-lg p-1 w-fit"
+        className="flex gap-1 bg-muted/50 rounded-lg p-1 w-fit max-w-full overflow-x-auto scrollbar-hide"
       >
         {tabs.map((tab) => (
           <button
@@ -75,7 +75,7 @@ export function TrainingTab() {
             onClick={() => {
               setActiveTab(tab.id);
             }}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab.id
                 ? 'bg-background shadow-xs text-foreground'
                 : 'text-muted-foreground hover:text-foreground'

@@ -42,6 +42,16 @@ describe('ProviderKeyValidator', () => {
       expect(result.valid).toBe(true);
     });
 
+    it.each([
+      ['openai', 'http://proxy.test/v1/', 'http://proxy.test/v1/models'],
+      ['letta', 'http://proxy.test', 'http://proxy.test/v1/models'],
+      ['anthropic', 'http://proxy.test', 'https://api.anthropic.com/v1/models'],
+    ] as const)('checks a key of %s where its requests go', async (provider, base, asked) => {
+      global.fetch = vi.fn().mockResolvedValue(Response.json({ data: [] }));
+      await validator.validate(provider, 'key', base);
+      expect(global.fetch).toHaveBeenCalledWith(asked, expect.anything());
+    });
+
     it('validates groq key', async () => {
       global.fetch = vi.fn().mockResolvedValue({
         ok: true,

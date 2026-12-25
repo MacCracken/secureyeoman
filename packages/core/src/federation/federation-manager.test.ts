@@ -523,7 +523,11 @@ describe('FederationManager', () => {
         createPersonality: vi.fn(),
       };
       const mockBrain = {
-        semanticSearch: vi.fn().mockResolvedValue([{ id: 'k1', content: 'fact' }]),
+        queryKnowledge: vi
+          .fn()
+          .mockResolvedValue([
+            { topic: 't', content: 'fact', source: 's', confidence: 0.9, personalityId: 'p1' },
+          ]),
       };
 
       const manager = new FederationManager({
@@ -598,7 +602,7 @@ describe('FederationManager', () => {
         getPersonality: vi.fn().mockResolvedValue(null),
         createPersonality: vi.fn(),
       };
-      const mockBrain = { semanticSearch: vi.fn() };
+      const mockBrain = { queryKnowledge: vi.fn() };
 
       const manager = new FederationManager({
         storage: mockStorage as any,
@@ -625,13 +629,13 @@ describe('FederationManager', () => {
       );
     });
 
-    it('handles brain search failure gracefully (empty knowledge)', async () => {
+    it('fails when the knowledge cannot be read, instead of leaving it out', async () => {
       const mockSoul = {
         getPersonality: vi.fn().mockResolvedValue({ id: 'p1', name: 'Test' }),
         createPersonality: vi.fn(),
       };
       const mockBrain = {
-        semanticSearch: vi.fn().mockRejectedValue(new Error('search failed')),
+        queryKnowledge: vi.fn().mockRejectedValue(new Error('no database')),
       };
 
       const manager = new FederationManager({
@@ -654,22 +658,19 @@ describe('FederationManager', () => {
         brainManager: mockBrain as any,
       });
 
-      const buffer = await manager.exportPersonalityBundle('p1', 'pass');
-      const data = JSON.parse(buffer.toString());
-      expect(data.knowledgeEntries).toEqual([]);
+      await expect(manager.exportPersonalityBundle('p1', 'pass')).rejects.toThrow('no database');
     });
   });
 
   // ── Phase 94: importPersonalityBundle ───────────────────────────────────────
 
   describe('importPersonalityBundle', () => {
-    it('decrypts bundle and creates personality with new ID', async () => {
+    it('decrypts bundle and creates the personality', async () => {
       const bundle = {
         version: '1',
         personality: {
           id: 'old-id',
           name: 'Imported',
-          integrationAccess: { github: { mode: 'allow' } },
         },
         skills: [],
         knowledgeEntries: [],
@@ -703,19 +704,17 @@ describe('FederationManager', () => {
       const result = await manager.importPersonalityBundle(encrypted, 'pass');
 
       expect(mockSoul.createPersonality).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: 'test-uuid-123', // new UUID assigned
-          name: 'Imported',
-          integrationAccess: { github: { mode: 'suggest' } }, // sanitized
-        })
+        expect.objectContaining({ name: 'Imported' })
       );
+      // The storage gives it an ID of its own
+      expect(mockSoul.createPersonality.mock.calls[0]![0]).not.toHaveProperty('id');
       expect(result).toMatchObject({ id: 'test-uuid-123' });
     });
 
     it('applies nameOverride when provided', async () => {
       const bundle = {
         version: '1',
-        personality: { id: 'old', name: 'Original', integrationAccess: {} },
+        personality: { id: 'old', name: 'Original' },
         skills: [],
         knowledgeEntries: [],
       };

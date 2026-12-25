@@ -212,7 +212,7 @@ export class ContentGuardrail {
     ];
     if (blockedTopics.length > 0) {
       for (const topic of blockedTopics) {
-        const topicMatch = await this.checkTopicRestriction(text, topic);
+        const topicMatch = this.checkTopicRestriction(text, topic);
         if (topicMatch) {
           findings.push({
             type: 'topic',
@@ -327,25 +327,8 @@ export class ContentGuardrail {
 
   // ── Topic restriction ───────────────────────────────────────────────
 
-  private async checkTopicRestriction(text: string, topic: string): Promise<boolean> {
-    // Try embedding-based search first
-    if (this.deps.brainManager) {
-      try {
-        const _results = await this.deps.brainManager.semanticSearch(topic, {
-          limit: 1,
-          threshold: this.config.topicThreshold,
-        });
-        // Check if the response text semantically matches the blocked topic
-        // We search with the topic as query against a synthetic corpus of [text]
-        // But semanticSearch searches the knowledge base, not arbitrary text.
-        // So instead: search for the topic keywords in the response using Jaccard
-        // and use semantic search as a secondary signal when available.
-      } catch {
-        // Fall through to keyword fallback
-      }
-    }
-
-    // Keyword fallback: Jaccard overlap between topic words and response words
+  private checkTopicRestriction(text: string, topic: string): boolean {
+    // Jaccard overlap between topic words and response words
     const topicWords = tokenize(topic);
     const responseWords = tokenize(text);
     const overlap = jaccardOverlap(topicWords, responseWords);

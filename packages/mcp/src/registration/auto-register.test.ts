@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { AutoRegistration } from './auto-register.js';
+import { fakeCore } from '../test-support/fake-core.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 
@@ -47,65 +48,6 @@ describe('AutoRegistration', () => {
     );
   });
 
-  it('should include tool manifest in registration', async () => {
-    const client = mockClient();
-    const reg = new AutoRegistration(client, makeConfig());
-
-    await reg.register();
-    const callArgs = (client.post as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    expect(callArgs.tools).toBeDefined();
-    expect(Array.isArray(callArgs.tools)).toBe(true);
-    expect(callArgs.tools.length).toBeGreaterThan(0);
-    expect(callArgs.tools[0]).toHaveProperty('name');
-    expect(callArgs.tools[0]).toHaveProperty('description');
-  });
-
-  it('should include filesystem tools when exposeFilesystem is true', async () => {
-    const client = mockClient();
-    const reg = new AutoRegistration(client, makeConfig({ exposeFilesystem: true }));
-
-    await reg.register();
-    const callArgs = (client.post as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    const toolNames = callArgs.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('fs_read');
-    expect(toolNames).toContain('fs_write');
-  });
-
-  it('should include all gmail tools in the manifest', async () => {
-    const client = mockClient();
-    const reg = new AutoRegistration(client, makeConfig());
-
-    await reg.register();
-    const callArgs = (client.post as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    const toolNames = callArgs.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('gmail_profile');
-    expect(toolNames).toContain('gmail_list_messages');
-    expect(toolNames).toContain('gmail_read_message');
-    expect(toolNames).toContain('gmail_read_thread');
-    expect(toolNames).toContain('gmail_list_labels');
-    expect(toolNames).toContain('gmail_compose_draft');
-    expect(toolNames).toContain('gmail_send_email');
-  });
-
-  it('should include all twitter tools in the manifest', async () => {
-    const client = mockClient();
-    const reg = new AutoRegistration(client, makeConfig());
-
-    await reg.register();
-    const callArgs = (client.post as ReturnType<typeof vi.fn>).mock.calls[0][1];
-    const toolNames = callArgs.tools.map((t: { name: string }) => t.name);
-    expect(toolNames).toContain('twitter_profile');
-    expect(toolNames).toContain('twitter_search');
-    expect(toolNames).toContain('twitter_get_tweet');
-    expect(toolNames).toContain('twitter_get_user');
-    expect(toolNames).toContain('twitter_get_mentions');
-    expect(toolNames).toContain('twitter_get_timeline');
-    expect(toolNames).toContain('twitter_post_tweet');
-    expect(toolNames).toContain('twitter_like_tweet');
-    expect(toolNames).toContain('twitter_retweet');
-    expect(toolNames).toContain('twitter_unretweet');
-  });
-
   it('should skip registration when autoRegister=false', async () => {
     const client = mockClient();
     const reg = new AutoRegistration(client, makeConfig({ autoRegister: false }));
@@ -123,6 +65,21 @@ describe('AutoRegistration', () => {
     const result = await reg.deregister();
     expect(result).toBe(true);
     expect(client.delete).toHaveBeenCalledWith('/api/v1/mcp/servers/mcp-123');
+  });
+
+  it('deregisters from a core that confirms without a body', async () => {
+    const { client, requests } = fakeCore({
+      'POST /api/v1/mcp/servers': { server: { id: 'mcp-1' } },
+      'DELETE /api/v1/mcp/servers/mcp-1': () => new Response(null, { status: 204 }),
+    });
+    try {
+      const reg = new AutoRegistration(client, makeConfig());
+      await reg.register();
+      expect(await reg.deregister()).toBe(true);
+      expect(requests).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('should return false when deregistering without prior registration', async () => {

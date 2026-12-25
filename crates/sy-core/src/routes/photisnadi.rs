@@ -8,6 +8,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 
 use crate::state::AppState;
+use crate::types::config::env_value;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -16,9 +17,9 @@ pub fn router() -> Router<AppState> {
 }
 
 fn get_config() -> Option<(String, String, String)> {
-    let url = std::env::var("PHOTISNADI_SUPABASE_URL").ok()?;
-    let key = std::env::var("PHOTISNADI_SUPABASE_KEY").ok()?;
-    let user_id = std::env::var("PHOTISNADI_USER_ID").ok()?;
+    let url = env_value("PHOTISNADI_SUPABASE_URL")?;
+    let key = env_value("PHOTISNADI_SUPABASE_KEY")?;
+    let user_id = env_value("PHOTISNADI_USER_ID")?;
     Some((url.trim_end_matches('/').to_string(), key, user_id))
 }
 

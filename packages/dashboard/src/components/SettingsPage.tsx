@@ -1,7 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 /* eslint-disable react-hooks/static-components */
 import { useState, useEffect, useRef } from 'react';
-import { useLocation, Link } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
   Settings,
   Shield,
@@ -32,8 +32,6 @@ import {
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   fetchBackups,
-  createBackup,
-  downloadBackup,
   deleteBackup,
   setLicenseKey,
   fetchMarketplaceSkills,
@@ -42,6 +40,8 @@ import {
 import type { BackupRecord } from '../types';
 import { useLicense, ALL_LICENSED_FEATURES } from '../hooks/useLicense';
 import { useLemonCheckout } from '../hooks/useLemonCheckout';
+import { useTabParam } from '../hooks/useTabParam';
+import { ErrorNote } from './common/ErrorNote';
 import { NotificationSettings } from './NotificationSettings';
 import { LogRetentionSettings } from './LogRetentionSettings';
 import { SecuritySettings, RolesSettings, ServiceKeysPanel } from './SecuritySettings';
@@ -76,21 +76,19 @@ import { KeyRotationCard } from './KeyRotationCard';
 type TabType =
   'general' | 'appearance' | 'security' | 'keys' | 'roles' | 'souls' | 'notifications' | 'backup';
 
-function getTabFromPath(path: string): TabType {
-  if (path.includes('/security-settings')) return 'security';
-  if (path.includes('/api-keys')) return 'keys';
-  if (path === '/roles') return 'roles';
-  if (path === '/souls') return 'souls';
-  return 'general';
-}
+const TABS: TabType[] = [
+  'general',
+  'souls',
+  'security',
+  'keys',
+  'notifications',
+  'appearance',
+  'roles',
+  'backup',
+];
 
 export function SettingsPage() {
-  const location = useLocation();
-  const [activeTab, setActiveTab] = useState<TabType>(() => getTabFromPath(location.pathname));
-
-  useEffect(() => {
-    setActiveTab(getTabFromPath(location.pathname));
-  }, [location.pathname]);
+  const [activeTab, setActiveTab] = useTabParam(TABS, 'general');
 
   return (
     <div className="space-y-6">
@@ -99,7 +97,7 @@ export function SettingsPage() {
         <p className="text-sm text-muted-foreground mt-0.5">System configuration and preferences</p>
       </div>
 
-      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide -mx-4 px-4 md:mx-0 md:px-0">
+      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide -mx-2 px-2 sm:mx-0 sm:px-0">
         <button
           onClick={() => {
             setActiveTab('general');
@@ -212,7 +210,7 @@ export function SettingsPage() {
       {activeTab === 'keys' && (
         <div className="space-y-8">
           <Link
-            to="/metrics?tab=costs"
+            to="/mission-control?tab=costs"
             className="flex items-center gap-2 px-4 py-3 rounded-lg border border-border bg-muted/20 hover:bg-muted/40 transition-colors group"
           >
             <DollarSign className="w-4 h-4 text-success" />
@@ -252,6 +250,8 @@ interface MarketplaceThemeMeta {
 
 /** Initial values passed into the theme editor dialog when editing an existing theme. */
 interface ThemeEditorInit {
+  /** The custom theme that is edited; a new one is created without it. */
+  id?: string;
   name: string;
   isDark: boolean;
   colors: Record<ThemeCssVar, string>;
@@ -271,15 +271,10 @@ function ThemeEditorDialog({
   onSave: (theme: CustomThemeExport) => void;
   initial?: ThemeEditorInit | null;
 }) {
-  const defaultColors = (): Record<ThemeCssVar, string> => {
-    const c: Record<string, string> = {};
-    for (const v of THEME_CSS_VARS) c[v] = '0 0% 50%';
-    return c;
-  };
-
   const [editorName, setEditorName] = useState('My Theme');
   const [editorIsDark, setEditorIsDark] = useState(true);
-  const [editorColors, setEditorColors] = useState<Record<ThemeCssVar, string>>(defaultColors);
+  const [editorColors, setEditorColors] =
+    useState<Record<ThemeCssVar, string>>(extractThemeCssVars);
 
   // Re-seed state whenever initial changes (opening with a different theme)
   useEffect(() => {
@@ -289,9 +284,10 @@ function ThemeEditorDialog({
       setEditorIsDark(initial.isDark);
       setEditorColors({ ...initial.colors });
     } else {
+      // From the theme in use: one colour for everything would leave nothing to read
       setEditorName('My Theme');
-      setEditorIsDark(true);
-      setEditorColors(defaultColors());
+      setEditorIsDark(document.documentElement.classList.contains('dark'));
+      setEditorColors(extractThemeCssVars());
     }
   }, [open, initial]);
 
@@ -328,7 +324,11 @@ function ThemeEditorDialog({
                 ? 'Edit Theme'
                 : 'Create Theme'}
           </h3>
-          <button onClick={onClose} className="text-muted-foreground hover:text-foreground">
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="text-muted-foreground hover:text-foreground"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -495,6 +495,7 @@ function AppearanceTab() {
         onClick={() => {
           setTheme(t.id);
         }}
+        aria-label={t.name}
         className="flex-1"
       >
         <div className="h-12 flex">
@@ -535,6 +536,7 @@ function AppearanceTab() {
           onClick={() => {
             setTheme(themeId);
           }}
+          aria-label={t.name}
           className="flex-1"
         >
           <div className="h-12 flex">
@@ -605,6 +607,7 @@ function AppearanceTab() {
           onClick={() => {
             setTheme(themeId);
           }}
+          aria-label={t.name}
           className="flex-1"
         >
           <div className="h-12 flex">
@@ -674,9 +677,9 @@ function AppearanceTab() {
       setUploadError(result.error);
       return;
     }
-    const added = addCustomTheme(result.theme);
+    const saved = addCustomTheme(result.theme, editorInit?.id);
     refreshCustomThemes();
-    setTheme(`custom:${added.id}`);
+    setTheme(`custom:${saved.id}`);
     setEditorOpen(false);
     setEditorInit(null);
   };
@@ -703,7 +706,7 @@ function AppearanceTab() {
 
   /** Open editor pre-filled with an existing custom theme's colors. */
   const openEditCustomTheme = (t: CustomTheme) => {
-    setEditorInit({ name: t.name, isDark: t.isDark, colors: { ...t.colors } });
+    setEditorInit({ id: t.id, name: t.name, isDark: t.isDark, colors: { ...t.colors } });
     setEditorOpen(true);
   };
 
@@ -992,20 +995,10 @@ function formatTs(ts: number | null): string {
 
 function BackupTab() {
   const queryClient = useQueryClient();
-  const [label, setLabel] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['backups'],
     queryFn: () => fetchBackups({ limit: 50 }),
-    refetchInterval: 5000,
-  });
-
-  const createMutation = useMutation({
-    mutationFn: () => createBackup(label),
-    onSuccess: () => {
-      setLabel('');
-      void queryClient.invalidateQueries({ queryKey: ['backups'] });
-    },
   });
 
   const deleteMutation = useMutation({
@@ -1015,58 +1008,17 @@ function BackupTab() {
     },
   });
 
-  const handleDownload = async (backup: BackupRecord) => {
-    try {
-      const blob = await downloadBackup(backup.id);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `backup-${backup.id}.pgdump`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch {
-      // download error — silently ignore (user sees no file)
-    }
-  };
-
   const backups = data?.backups ?? [];
 
   return (
     <div className="space-y-6">
       <div>
         <h2 className="text-lg font-semibold">Backup &amp; Disaster Recovery</h2>
+        {/* sy-core answers 501 to these three, so there is no control for them */}
         <p className="text-sm text-muted-foreground mt-0.5">
-          Create and manage database backups using pg_dump
+          This server cannot take, download or restore backups yet: back up its database with
+          pg_dump. Backups that were recorded earlier are listed here.
         </p>
-      </div>
-
-      {/* Create backup */}
-      <div className="rounded-lg border border-border bg-card p-4 space-y-3">
-        <h3 className="text-sm font-medium">New Backup</h3>
-        <div className="flex gap-2">
-          <input
-            type="text"
-            placeholder="Label (optional)"
-            value={label}
-            onChange={(e) => {
-              setLabel(e.target.value);
-            }}
-            className="flex-1 rounded-md border border-input bg-background px-3 py-1.5 text-sm focus:outline-hidden focus:ring-2 focus:ring-ring"
-          />
-          <button
-            onClick={() => {
-              createMutation.mutate();
-            }}
-            disabled={createMutation.isPending}
-            className="flex items-center gap-1.5 rounded-md border px-4 py-1.5 text-sm font-medium hover:bg-muted/50 disabled:opacity-50"
-          >
-            <Plus className="w-4 h-4" />
-            {createMutation.isPending ? 'Creating…' : 'Create Backup'}
-          </button>
-        </div>
-        {createMutation.isError && (
-          <p className="text-sm text-destructive">Failed to create backup</p>
-        )}
       </div>
 
       {/* Backup list */}
@@ -1082,11 +1034,19 @@ function BackupTab() {
           </button>
         </div>
 
+        <ErrorNote
+          error={deleteMutation.error}
+          prefix="Could not delete the backup"
+          className="px-4 pt-3"
+        />
+
         {isLoading ? (
           <div className="px-4 py-8 text-sm text-muted-foreground text-center">Loading…</div>
+        ) : error ? (
+          <ErrorNote error={error} prefix="Could not load the backups" className="px-4 py-8" />
         ) : backups.length === 0 ? (
           <div className="px-4 py-8 text-sm text-muted-foreground text-center">
-            No backups yet. Create one above.
+            No backups are recorded.
           </div>
         ) : (
           <div className="divide-y divide-border">
@@ -1117,15 +1077,6 @@ function BackupTab() {
                   )}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
-                  {backup.status === 'completed' && (
-                    <button
-                      onClick={() => void handleDownload(backup)}
-                      title="Download"
-                      className="p-1.5 rounded-sm hover:bg-muted text-muted-foreground hover:text-foreground"
-                    >
-                      <Download className="w-4 h-4" />
-                    </button>
-                  )}
                   <button
                     onClick={() => {
                       deleteMutation.mutate(backup.id);

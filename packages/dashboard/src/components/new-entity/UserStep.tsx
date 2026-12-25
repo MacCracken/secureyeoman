@@ -1,4 +1,5 @@
 import { ChevronDown } from 'lucide-react';
+import { AccountSignInNote } from '../common/AccountSignInNote';
 import type { WizardState } from './useWizardState';
 
 interface UserStepProps {
@@ -13,14 +14,12 @@ export function UserStep({ user, setUser, createUserMut, goBack, handleClose }: 
   const set = (patch: Partial<typeof user>) => {
     setUser((u) => ({ ...u, ...patch }));
   };
-  const canSubmit = !!user.email.trim() && !!user.displayName.trim() && !!user.password.trim();
+  const canSubmit = !!user.email.trim() && !!user.displayName.trim();
 
   const handleSubmit = () => {
     createUserMut.mutate({
       email: user.email.trim(),
       displayName: user.displayName.trim(),
-      password: user.password,
-      isAdmin: user.isAdmin,
     });
   };
 
@@ -59,30 +58,7 @@ export function UserStep({ user, setUser, createUserMut, goBack, handleClose }: 
         />
       </div>
 
-      <div>
-        <label className="block text-sm font-medium mb-1">Password *</label>
-        <input
-          type="password"
-          value={user.password}
-          onChange={(e) => {
-            set({ password: e.target.value });
-          }}
-          className="w-full px-3 py-2 rounded-sm border bg-background"
-          placeholder="••••••••"
-        />
-      </div>
-
-      <label className="flex items-center gap-2 text-sm cursor-pointer">
-        <input
-          type="checkbox"
-          checked={user.isAdmin}
-          onChange={(e) => {
-            set({ isAdmin: e.target.checked });
-          }}
-          className="rounded-sm"
-        />
-        Admin
-      </label>
+      <AccountSignInNote />
 
       {user.error && <p className="text-xs text-destructive">{user.error}</p>}
 

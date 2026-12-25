@@ -94,7 +94,7 @@ export const ModelUpdateSchema = z.object({
   datasetSizeSeen: z.number().int().min(0),
   trainingLoss: z.number().optional(),
   validationLoss: z.number().optional(),
-  metricsJson: z.record(z.number()).default({}),
+  metricsJson: z.record(z.string(), z.number()).default({}),
   submittedAt: z.number().default(0),
   privacyNoiseApplied: z.boolean().default(false),
 });
@@ -112,8 +112,8 @@ export const FederatedRoundSchema = z.object({
   updatesReceived: z.number().int().min(0).default(0),
   updatesRequired: z.number().int().min(1).default(1),
   globalLoss: z.number().optional(),
-  globalMetrics: z.record(z.number()).default({}),
-  privacy: DifferentialPrivacyConfigSchema.default({}),
+  globalMetrics: z.record(z.string(), z.number()).default({}),
+  privacy: DifferentialPrivacyConfigSchema.prefault({}),
   startedAt: z.number().default(0),
   completedAt: z.number().default(0),
   createdAt: z.number().default(0),
@@ -129,7 +129,7 @@ export const FederatedSessionSchema = z.object({
   description: z.string().default(''),
   modelId: z.string().min(1),
   aggregationStrategy: AggregationStrategySchema.default('fedavg'),
-  privacy: DifferentialPrivacyConfigSchema.default({}),
+  privacy: DifferentialPrivacyConfigSchema.prefault({}),
   minParticipants: z.number().int().min(1).default(2),
   maxRounds: z.number().int().min(1).default(100),
   currentRound: z.number().int().min(0).default(0),
@@ -160,8 +160,8 @@ export const FederatedLearningConfigSchema = z
     maxParticipantsPerSession: z.number().int().min(2).default(50),
     roundTimeoutMs: z.number().int().min(10000).default(300_000),
     heartbeatIntervalMs: z.number().int().min(5000).default(30_000),
-    defaultPrivacy: DifferentialPrivacyConfigSchema.default({}),
+    defaultPrivacy: DifferentialPrivacyConfigSchema.prefault({}),
     retainRounds: z.number().int().min(1).default(500),
   })
-  .default({});
+  .prefault({});
 export type FederatedLearningConfig = z.infer<typeof FederatedLearningConfigSchema>;

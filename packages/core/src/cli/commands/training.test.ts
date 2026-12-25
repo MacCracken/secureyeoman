@@ -1,18 +1,13 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { trainingCommand } from './training.js';
 import type { CommandContext } from '../router.js';
 
 // ─── Mock fetch ──────────────────────────────────────────────────────
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
-
-// ─── Mock fs (createWriteStream) ─────────────────────────────────────
-vi.mock('node:fs', () => ({
-  createWriteStream: vi.fn().mockReturnValue({
-    write: vi.fn(),
-    end: vi.fn(),
-  }),
-}));
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
@@ -38,44 +33,18 @@ function makeCtx(argv: string[] = []): CommandContext & { outLines: string[]; er
   };
 }
 
-// apiCall reads response.headers.get('content-type') to decide json vs text
-function makeHeaders(contentType = 'application/json') {
-  return { get: (key: string) => (key === 'content-type' ? contentType : null) };
+/** The answer of the export route: chunks of lines. */
+function streamed(chunks: string[]): Response {
+  const encoder = new TextEncoder();
+  return new Response(ReadableStream.from(chunks.map((chunk) => encoder.encode(chunk))));
 }
 
-function _apiOk(data: unknown) {
-  return Promise.resolve({
-    ok: true,
-    status: 200,
-    data,
-    headers: makeHeaders(),
-    json: async () => data,
-    text: async () => JSON.stringify(data),
-  });
+/** An error as the gateway sends it. */
+function failure(status: number, message: string): Response {
+  return Response.json({ error: 'Error', message, statusCode: status }, { status });
 }
 
-function _apiErr(status: number, message: string) {
-  return Promise.resolve({
-    ok: false,
-    status,
-    headers: makeHeaders(),
-    json: async () => ({ message }),
-    text: async () => message,
-  });
-}
-
-function makeReadableBody(chunks: string[]) {
-  let idx = 0;
-  const reader = {
-    read: vi.fn(async () => {
-      if (idx < chunks.length) {
-        return { done: false, value: new TextEncoder().encode(chunks[idx++]) };
-      }
-      return { done: true, value: undefined };
-    }),
-  };
-  return { getReader: () => reader };
-}
+const sentBody = () => JSON.parse(mockFetch.mock.calls[0]![1].body as string);
 
 describe('trainingCommand', () => {
   beforeEach(() => {
@@ -144,26 +113,19 @@ describe('trainingCommand', () => {
     });
 
     it('returns 1 on stats API error', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 500,
-        headers: { get: (k: string) => (k === 'content-type' ? 'application/json' : null) },
-        json: async () => ({}),
-      });
+      mockFetch.mockResolvedValueOnce(failure(503, 'Conversation storage not available'));
       const ctx = makeCtx(['stats']);
       const code = await trainingCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.errLines.join('')).toContain('Failed to get training stats');
+      expect(ctx.errLines.join('')).toContain(
+        'Failed to get training stats: Conversation storage not available (HTTP 503)'
+      );
     });
   });
 
   describe('export action', () => {
     it('streams response to stdout', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        body: makeReadableBody(['{"conversations":[]}', '\n']),
-      });
+      mockFetch.mockResolvedValueOnce(streamed(['{"conversations":[]}', '\n']));
 
       const ctx = makeCtx(['export']);
       const code = await trainingCommand.run(ctx);
@@ -172,27 +134,19 @@ describe('trainingCommand', () => {
     });
 
     it('accepts --format instruction', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        body: makeReadableBody(['line\n']),
-      });
+      mockFetch.mockResolvedValueOnce(streamed(['line\n']));
 
       const ctx = makeCtx(['export', '--format', 'instruction']);
       await trainingCommand.run(ctx);
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      const body = sentBody();
       expect(body.format).toBe('instruction');
     });
 
     it('accepts --format raw', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        body: makeReadableBody(['data\n']),
-      });
+      mockFetch.mockResolvedValueOnce(streamed(['data\n']));
       const ctx = makeCtx(['export', '--format', 'raw']);
       await trainingCommand.run(ctx);
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      const body = sentBody();
       expect(body.format).toBe('raw');
     });
 
@@ -204,15 +158,11 @@ describe('trainingCommand', () => {
     });
 
     it('returns 1 when export API fails', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: false,
-        status: 422,
-        json: async () => ({ message: 'Bad request' }),
-      });
+      mockFetch.mockResolvedValueOnce(failure(422, 'Bad request'));
       const ctx = makeCtx(['export']);
       const code = await trainingCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.errLines.join('')).toContain('Export failed');
+      expect(ctx.errLines.join('')).toContain('Export failed: Bad request (HTTP 422)');
     });
 
     it('returns 1 when response body is null', async () => {
@@ -224,28 +174,130 @@ describe('trainingCommand', () => {
     });
 
     it('passes --from, --to, --limit to request body', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        body: makeReadableBody(['data\n']),
-      });
+      mockFetch.mockResolvedValueOnce(streamed(['data\n']));
       const ctx = makeCtx(['export', '--from', '1000', '--to', '2000', '--limit', '50']);
       await trainingCommand.run(ctx);
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      const body = sentBody();
       expect(body.from).toBe(1000);
       expect(body.to).toBe(2000);
       expect(body.limit).toBe(50);
     });
 
-    it('passes --personality-id to request body', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        body: makeReadableBody(['data\n']),
+    it('shows an error that is not JSON', async () => {
+      mockFetch.mockResolvedValueOnce(new Response('upstream is down', { status: 502 }));
+      const ctx = makeCtx(['export']);
+      expect(await trainingCommand.run(ctx)).toBe(1);
+      expect(ctx.errLines.join('')).toContain('Export failed: upstream is down (HTTP 502)');
+    });
+
+    it('explains a missing license', async () => {
+      mockFetch.mockResolvedValueOnce(
+        Response.json({ error: 'enterprise_license_required', feature: 'x' }, { status: 402 })
+      );
+      const ctx = makeCtx(['export']);
+      expect(await trainingCommand.run(ctx)).toBe(1);
+      expect(ctx.errLines.join('')).toContain('requires an Enterprise license (feature: x)');
+    });
+
+    it('says why the server cannot be reached', async () => {
+      mockFetch.mockRejectedValueOnce(
+        new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED 127.0.0.1:1') })
+      );
+      const ctx = makeCtx(['export', '--url', 'http://127.0.0.1:1']);
+      expect(await trainingCommand.run(ctx)).toBe(1);
+      expect(ctx.errLines.join('')).toContain(
+        'Cannot reach http://127.0.0.1:1: connect ECONNREFUSED 127.0.0.1:1'
+      );
+    });
+
+    it('fails when the server breaks off with an error line', async () => {
+      mockFetch.mockResolvedValueOnce(
+        streamed(['{"conversations":[]}\n', '{"error":"database \\"x\\" is gone"}\n'])
+      );
+      const ctx = makeCtx(['export']);
+      expect(await trainingCommand.run(ctx)).toBe(1);
+      expect(ctx.errLines.join('')).toContain(
+        'Export failed, the output is incomplete: database "x" is gone'
+      );
+    });
+
+    it('does not take a conversation for an error', async () => {
+      mockFetch.mockResolvedValueOnce(
+        streamed(['=== Conversation c ===\n[USER]: a\n[ASSISTANT]: b\n{"error":"x"}\n\n'])
+      );
+      expect(await trainingCommand.run(makeCtx(['export', '--format', 'raw']))).toBe(0);
+    });
+
+    it('sets no time limit for the whole download', async () => {
+      mockFetch.mockResolvedValueOnce(streamed(['x\n']));
+      await trainingCommand.run(makeCtx(['export']));
+      expect(mockFetch.mock.calls[0]![1].signal).toBeUndefined();
+    });
+
+    it.each(['sck_key', 'jwt'])('sends the token %s in the right header', async (token) => {
+      mockFetch.mockResolvedValueOnce(streamed(['x\n']));
+      await trainingCommand.run(makeCtx(['export', '--token', token]));
+      expect(mockFetch.mock.calls[0]![1].headers).toMatchObject(
+        token === 'jwt' ? { Authorization: 'Bearer jwt' } : { 'X-API-Key': 'sck_key' }
+      );
+    });
+
+    it.each(['--from', '--to', '--limit'])('rejects a %s that is no number', async (flag) => {
+      const ctx = makeCtx(['export', flag, '2026-01-01']);
+      expect(await trainingCommand.run(ctx)).toBe(1);
+      expect(ctx.errLines.join('')).toContain(`Invalid ${flag}: 2026-01-01`);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('passes every --personality-id', async () => {
+      mockFetch.mockResolvedValueOnce(streamed(['x\n']));
+      await trainingCommand.run(
+        makeCtx(['export', '--personality-id', 'a', '--personality-id=b', '--personality-id', 'c'])
+      );
+      expect(sentBody().personalityIds).toEqual(['a', 'b', 'c']);
+    });
+
+    describe('--out', () => {
+      let dir: string;
+      beforeEach(() => {
+        dir = mkdtempSync(join(tmpdir(), 'sy-training-'));
       });
+      afterEach(() => {
+        rmSync(dir, { recursive: true, force: true });
+      });
+
+      it('writes the whole dataset to a file for its owner only', async () => {
+        const out = join(dir, 'data.jsonl');
+        mockFetch.mockResolvedValueOnce(streamed(['{"a":"\u00e4"}\n', '{"b":2}\n']));
+        expect(await trainingCommand.run(makeCtx(['export', '--out', out]))).toBe(0);
+        expect(readFileSync(out, 'utf8')).toBe('{"a":"\u00e4"}\n{"b":2}\n');
+        expect(statSync(out).mode & 0o777).toBe(0o600);
+      });
+
+      it('leaves an existing file alone when the server refuses', async () => {
+        const out = join(dir, 'data.jsonl');
+        writeFileSync(out, 'earlier export');
+        mockFetch.mockResolvedValueOnce(failure(401, 'Invalid or expired token'));
+        expect(await trainingCommand.run(makeCtx(['export', '--out', out]))).toBe(1);
+        // A file that the command had opened would be empty after a moment.
+        await new Promise((done) => setTimeout(done, 50));
+        expect(readFileSync(out, 'utf8')).toBe('earlier export');
+      });
+
+      it('fails when the file cannot be written', async () => {
+        mockFetch.mockResolvedValueOnce(streamed(['x\n']));
+        const ctx = makeCtx(['export', '--out', join(dir, 'missing', 'data.jsonl')]);
+        expect(await trainingCommand.run(ctx)).toBe(1);
+        expect(ctx.errLines.join('')).toContain('ENOENT');
+        expect(ctx.errLines.join('')).not.toContain('Export complete');
+      });
+    });
+
+    it('passes --personality-id to request body', async () => {
+      mockFetch.mockResolvedValueOnce(streamed(['data\n']));
       const ctx = makeCtx(['export', '--personality-id', 'pid-1']);
       await trainingCommand.run(ctx);
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      const body = sentBody();
       expect(body.personalityIds).toEqual(['pid-1']);
     });
   });

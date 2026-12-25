@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { InstalledTab } from './InstalledTab';
 
@@ -482,39 +482,47 @@ describe('InstalledTab', () => {
     });
   });
 
-  it('should show installed theme items', async () => {
-    vi.mocked(api.fetchSkills).mockResolvedValue({
+  it('should show the installed themes of the catalog, which make no skill', async () => {
+    vi.mocked(api.fetchSkills).mockResolvedValue({ skills: [] });
+    vi.mocked(api.fetchMarketplaceSkills).mockResolvedValue({
       skills: [
         {
-          id: 'theme-1',
+          id: 'cat-1',
           name: 'Dark Ocean',
-          description: 'A dark blue theme',
-          source: 'marketplace',
-          personalityId: 'p1',
-          enabled: true,
-          instructions: JSON.stringify({
-            themeId: 'dark-ocean',
-            preview: ['#1a1a2e', '#16213e', '#0f3460'],
-          }),
+          category: 'theme',
+          origin: 'marketplace',
+          installed: true,
+          instructions: JSON.stringify({ themeId: 'dark-ocean', preview: ['#1a1a2e'] }),
         },
+        { id: 'cat-2', name: 'Light Sand', category: 'theme', installed: false, instructions: '' },
+      ],
+      total: 2,
+    } as never);
+
+    renderWithProviders(<InstalledTab />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Themes' }));
+
+    expect(await screen.findByText('Dark Ocean')).toBeInTheDocument();
+    expect(screen.queryByText('Light Sand')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle('Uninstall'));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }));
+    await waitFor(() => {
+      expect(vi.mocked(api.uninstallMarketplaceSkill)).toHaveBeenCalledWith('cat-1');
+    });
+  });
+
+  it('should show the personalities installed from the community', async () => {
+    vi.mocked(api.fetchSkills).mockResolvedValue({ skills: [] });
+    vi.mocked(api.fetchPersonalities).mockResolvedValue({
+      personalities: [
+        { id: 'p1', name: 'Friday', description: 'Mine' },
+        { id: 'p2', name: 'Loki', description: '[community:gods] A trickster' },
       ],
     } as never);
-    vi.mocked(api.fetchMarketplaceSkills).mockResolvedValue({
-      skills: [{ id: 'cat-1', name: 'Dark Ocean', category: 'theme', installed: true }],
-      total: 1,
-    } as never);
-
-    renderWithProviders(<InstalledTab workflowsEnabled subAgentsEnabled />);
-
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Themes' })).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Themes' }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Dark Ocean')).toBeInTheDocument();
-    });
+    renderWithProviders(<InstalledTab />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Personalities' }));
+    expect(await screen.findByTitle('Edit Loki')).toBeInTheDocument();
+    expect(screen.queryByTitle('Edit Friday')).not.toBeInTheDocument();
   });
 
   it('should show installed personality items', async () => {

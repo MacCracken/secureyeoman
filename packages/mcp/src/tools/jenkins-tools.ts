@@ -1,7 +1,7 @@
 /**
  * Jenkins Tools — trigger and monitor Jenkins CI jobs.
  *
- * Requires exposeJenkins=true and a configured jenkinsUrl + credentials.
+ * Requires MCP_EXPOSE_JENKINS=true, JENKINS_URL, JENKINS_USERNAME and JENKINS_API_TOKEN.
  * Auth: HTTP Basic with username:apiToken.
  *
  * Phase 90: CI/CD Integration
@@ -17,9 +17,18 @@ import {
   errorResponse,
   checkHttpOk,
   textResponse,
+  pathSegment,
 } from './tool-utils.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/** Jenkins puts `/job/` before each folder and before the job. */
+function jobPath(jobName: string): string {
+  return jobName
+    .split('/')
+    .map((name) => `/job/${pathSegment(name)}`)
+    .join('');
+}
 
 function basicAuth(config: McpServiceConfig): string | undefined {
   if (!config.jenkinsUsername || !config.jenkinsApiToken) return undefined;
@@ -58,8 +67,10 @@ async function jenkinsFetch(
   return { ok: res.ok, status: res.status, body };
 }
 
+const JOB_NAME = 'Jenkins job name, with its folders if it is in any (e.g. folder/job)';
+
 const JENKINS_DISABLED_MSG =
-  'Jenkins tools are disabled. Set exposeJenkins=true and configure jenkinsUrl, jenkinsUsername, jenkinsApiToken in MCP config.';
+  'Jenkins tools are disabled. Set MCP_EXPOSE_JENKINS=true, JENKINS_URL, JENKINS_USERNAME and JENKINS_API_TOKEN to enable them.';
 
 // ─── Tool Registration ───────────────────────────────────────────────────────
 
@@ -85,19 +96,18 @@ export function registerJenkinsTools(
     'jenkins_trigger_build',
     'Trigger a Jenkins job build, optionally with parameters',
     {
-      jobName: z
-        .string()
-        .min(1)
-        .describe('Jenkins job name (URL-encoded if nested, e.g. folder%2Fjob)'),
+      jobName: z.string().min(1).describe(JOB_NAME),
       parameters: z
-        .record(z.string())
+        .record(z.string(), z.string())
         .default({})
         .describe('Build parameters as key/value pairs; omit for parameterless builds'),
     },
     wrapToolHandler('jenkins_trigger_build', middleware, async ({ jobName, parameters }) => {
       if (!config.exposeJenkins) return errorResponse(JENKINS_DISABLED_MSG);
       const hasParams = Object.keys(parameters).length > 0;
-      const endpoint = hasParams ? `/job/${jobName}/buildWithParameters` : `/job/${jobName}/build`;
+      const endpoint = hasParams
+        ? `${jobPath(jobName)}/buildWithParameters`
+        : `${jobPath(jobName)}/build`;
       const body = hasParams ? new URLSearchParams(parameters).toString() : undefined;
       const headers: Record<string, string> = {};
       if (hasParams) headers['Content-Type'] = 'application/x-www-form-urlencoded';
@@ -117,16 +127,12 @@ export function registerJenkinsTools(
     'jenkins_get_build',
     'Get details of a specific Jenkins job build (status, result, duration, timestamp)',
     {
-      jobName: z.string().min(1).describe('Jenkins job name'),
-      buildNumber: z
-        .number()
-        .int()
-        .positive()
-        .describe('Build number (use lastBuild=true to get the latest)'),
+      jobName: z.string().min(1).describe(JOB_NAME),
+      buildNumber: z.number().int().positive().describe('Build number'),
     },
     wrapToolHandler('jenkins_get_build', middleware, async ({ jobName, buildNumber }) => {
       if (!config.exposeJenkins) return errorResponse(JENKINS_DISABLED_MSG);
-      const result = await jenkinsFetch(config, `/job/${jobName}/${buildNumber}/api/json`);
+      const result = await jenkinsFetch(config, `${jobPath(jobName)}/${buildNumber}/api/json`);
       return checkHttpOk(result, 'Jenkins API error') ?? jsonResponse(result.body);
     })
   );
@@ -136,7 +142,7 @@ export function registerJenkinsTools(
     'jenkins_get_build_log',
     'Get the console text log for a specific Jenkins job build',
     {
-      jobName: z.string().min(1).describe('Jenkins job name'),
+      jobName: z.string().min(1).describe(JOB_NAME),
       buildNumber: z.number().int().positive().describe('Build number'),
       startByte: z
         .number()
@@ -152,8 +158,8 @@ export function registerJenkinsTools(
         if (!config.exposeJenkins) return errorResponse(JENKINS_DISABLED_MSG);
         const path =
           startByte > 0
-            ? `/job/${jobName}/${buildNumber}/logText/progressiveText?start=${startByte}`
-            : `/job/${jobName}/${buildNumber}/consoleText`;
+            ? `${jobPath(jobName)}/${buildNumber}/logText/progressiveText?start=${startByte}`
+            : `${jobPath(jobName)}/${buildNumber}/consoleText`;
         const result = await jenkinsFetch(config, path);
         const err = checkHttpOk(result, 'Jenkins API error');
         if (err) return err;

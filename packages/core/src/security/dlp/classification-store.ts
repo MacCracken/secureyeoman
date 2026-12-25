@@ -26,6 +26,16 @@ export class ClassificationStore extends PgBaseStorage {
         record.tenantId,
       ]
     );
+    this.publish?.(
+      'classification.created',
+      {
+        classificationId: id,
+        contentId: record.contentId,
+        contentType: record.contentType,
+        classificationLevel: record.classificationLevel,
+      },
+      record.tenantId
+    );
     return id;
   }
 

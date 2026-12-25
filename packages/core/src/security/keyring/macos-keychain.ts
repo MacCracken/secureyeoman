@@ -5,6 +5,10 @@
 
 import { execFileSync } from 'node:child_process';
 import type { KeyringProvider } from './types.js';
+import { errorToString } from '../../utils/errors.js';
+
+/** Exit code of `security` for errSecItemNotFound. */
+const ITEM_NOT_FOUND = 44;
 
 export class MacOSKeychainProvider implements KeyringProvider {
   readonly name = 'macos-keychain';
@@ -37,8 +41,11 @@ export class MacOSKeychainProvider implements KeyringProvider {
       );
       const value = result.toString('utf-8').trimEnd();
       return value || undefined;
-    } catch {
-      return undefined;
+    } catch (err) {
+      if ((err as { status?: number | null }).status === ITEM_NOT_FOUND) return undefined;
+      throw new Error(`security find-generic-password failed: ${errorToString(err)}`, {
+        cause: err,
+      });
     }
   }
 

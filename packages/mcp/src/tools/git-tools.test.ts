@@ -7,8 +7,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 // Mock child_process before importing git-tools
 vi.mock('node:child_process', () => ({
-  execFile: vi.fn((_cmd: string, _args: string[], _opts: unknown, cb: Function) => {
-    cb(null, 'mock stdout', '');
+  execFile: vi.fn((_cmd: string, args: string[], _opts: unknown, cb: Function) => {
+    cb(null, args.includes('rev-parse') ? `${REPO}\n` : 'mock stdout', '');
   }),
 }));
 
@@ -22,7 +22,12 @@ import type { ToolMiddleware } from './index.js';
 // Paths are resolved on disk (symlinks included), so the allowed repo exists.
 const REPO = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-tools-')));
 /** What every git invocation is prefixed with: repo config cannot run hooks. */
-const SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null'];
+const SAFE = [
+  'core.fsmonitor=false',
+  'core.hooksPath=/dev/null',
+  'diff.submodule=short',
+  'submodule.recurse=false',
+].flatMap((setting) => ['-c', setting]);
 const NO_DRIVERS = ['--no-ext-diff', '--no-textconv'];
 
 function noopMiddleware(): ToolMiddleware {
@@ -346,8 +351,14 @@ describe('git-tools', () => {
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('git_commit')!;
       await handler({ cwd: REPO, message: 'test commit', files: ['a.ts'], all: false });
-      // Should call add then commit
-      expect(execFile).toHaveBeenCalledTimes(2);
+      const commands = vi
+        .mocked(execFile)
+        .mock.calls.map(([, args]) => (args as string[]).slice(SAFE.length))
+        .filter(([command]) => command === 'add' || command === 'commit');
+      expect(commands).toEqual([
+        ['add', '--', 'a.ts'],
+        ['commit', '-m', 'test commit', '--', 'a.ts'],
+      ]);
     });
 
     it('commits with -a flag', async () => {
@@ -617,11 +628,11 @@ describe('git-tools', () => {
 
     it('returns stderr in output when present', async () => {
       const { execFile } = await import('node:child_process');
-      (execFile as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(
-        (_cmd: string, _args: string[], _opts: unknown, cb: Function) => {
-          cb(null, '', 'warning: some git warning');
-        }
-      );
+      const git = (_cmd: string, args: string[], _opts: unknown, cb: Function) => {
+        const stdout = args.includes('rev-parse') ? `${REPO}\n` : '';
+        cb(null, stdout, args.includes('status') ? 'warning: some git warning' : '');
+      };
+      vi.mocked(execFile).mockImplementation(git as never);
       const server = new McpServer({ name: 'test', version: '1.0.0' });
       registerGitTools(server, makeConfig(), noopMiddleware());
       const { globalToolRegistry } = await import('./tool-utils.js');
@@ -632,11 +643,10 @@ describe('git-tools', () => {
 
     it('returns (no output) when both stdout and stderr are empty', async () => {
       const { execFile } = await import('node:child_process');
-      (execFile as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(
-        (_cmd: string, _args: string[], _opts: unknown, cb: Function) => {
-          cb(null, '', '');
-        }
-      );
+      const git = (_cmd: string, args: string[], _opts: unknown, cb: Function) => {
+        cb(null, args.includes('rev-parse') ? `${REPO}\n` : '', '');
+      };
+      vi.mocked(execFile).mockImplementation(git as never);
       const server = new McpServer({ name: 'test', version: '1.0.0' });
       registerGitTools(server, makeConfig(), noopMiddleware());
       const { globalToolRegistry } = await import('./tool-utils.js');

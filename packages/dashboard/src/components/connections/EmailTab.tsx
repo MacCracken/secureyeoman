@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
-import { useLocation } from 'react-router-dom';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Mail, Globe, HelpCircle, Loader2 } from 'lucide-react';
-import { claimGmailOAuth, createIntegration, startIntegration } from '../../api/client';
+import { useState } from 'react';
+import { Mail, Loader2 } from 'lucide-react';
 import type { IntegrationInfo } from '../../types';
+import { ErrorNote } from '../common/ErrorNote';
+import { ConnectForm } from './ConnectForm';
 import { IntegrationCard } from './IntegrationCard';
+import { configOf } from './platformMetadata';
+import { useConnectIntegration } from './useConnectIntegration';
 
 export function EmailTab({
   integrations,
@@ -14,6 +15,9 @@ export function EmailTab({
   isStarting,
   isStopping,
   isDeleting,
+  onTest,
+  isTesting,
+  testResult,
   availablePlatforms,
 }: {
   integrations: IntegrationInfo[];
@@ -23,19 +27,15 @@ export function EmailTab({
   isStarting: boolean;
   isStopping: boolean;
   isDeleting: boolean;
+  onTest: (id: string) => void;
+  isTesting: boolean;
+  testResult: { id: string; ok: boolean; message: string } | null;
   availablePlatforms: Set<string>;
 }) {
-  const queryClient = useQueryClient();
-  const location = useLocation();
-  const [showConfig, setShowConfig] = useState(false);
-  const [gmailForm, setGmailForm] = useState({
-    displayName: '',
-    enableRead: true,
-    enableSend: false,
-    labelFilter: 'all' as 'all' | 'label' | 'custom',
-    labelName: '',
+  const [gmailForm, setGmailForm] = useState<Record<string, string> | null>(null);
+  const gmail = useConnectIntegration(() => {
+    setGmailForm(null);
   });
-  const [claimError, setClaimError] = useState<string | null>(null);
   const [showImapForm, setShowImapForm] = useState(false);
   const [imapForm, setImapForm] = useState({
     displayName: '',
@@ -51,92 +51,29 @@ export function EmailTab({
     enableSend: false,
     preset: 'custom' as 'protonmail' | 'outlook' | 'yahoo' | 'custom',
   });
-  const [imapError, setImapError] = useState<string | null>(null);
-
-  // Parse OAuth callback params
-  const searchParams = new URLSearchParams(location.search);
-  const isConnected = searchParams.get('connected') === 'true';
-  const oauthEmail = searchParams.get('email') || '';
-  const connectionToken = searchParams.get('token') || '';
-  const oauthError = searchParams.get('error');
-
-  // Pre-fill display name from email
-  useEffect(() => {
-    if (oauthEmail && !gmailForm.displayName) {
-      setGmailForm((f) => ({ ...f, displayName: oauthEmail }));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [oauthEmail]);
-
-  // Show config form when we get a successful OAuth callback
-  useEffect(() => {
-    if (isConnected && connectionToken) {
-      setShowConfig(true);
-    }
-  }, [isConnected, connectionToken]);
-
-  const claimMut = useMutation({
-    mutationFn: async () => {
-      setClaimError(null);
-      const result = await claimGmailOAuth({
-        connectionToken,
-        displayName: gmailForm.displayName,
-        enableRead: gmailForm.enableRead,
-        enableSend: gmailForm.enableSend,
-        labelFilter: gmailForm.labelFilter,
-        labelName: gmailForm.labelFilter !== 'all' ? gmailForm.labelName : undefined,
-      });
-
-      // Create the integration using the claimed config
-      const integration = await createIntegration(result.config);
-      await startIntegration(integration.id);
-      return integration;
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-      setShowConfig(false);
-      // Clear URL params
-      window.history.replaceState({}, '', '/connections/email');
-    },
-    onError: (err: Error) => {
-      // Still refresh the list -- the integration was created even if start failed
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-      setClaimError(err.message || 'Failed to set up Gmail integration');
-    },
+  const imap = useConnectIntegration(() => {
+    setShowImapForm(false);
+    setImapForm((f) => ({ ...f, displayName: '', username: '', password: '' }));
   });
 
-  const imapCreateMut = useMutation({
-    mutationFn: async () => {
-      setImapError(null);
-      const integration = await createIntegration({
-        platform: 'email',
-        displayName: imapForm.displayName || 'Email (IMAP/SMTP)',
-        enabled: true,
-        config: {
-          imapHost: imapForm.imapHost,
-          imapPort: parseInt(imapForm.imapPort, 10),
-          smtpHost: imapForm.smtpHost,
-          smtpPort: parseInt(imapForm.smtpPort, 10),
-          username: imapForm.username,
-          password: imapForm.password,
-          tls: imapForm.tls,
-          rejectUnauthorized: imapForm.rejectUnauthorized,
-          enableRead: imapForm.enableRead,
-          enableSend: imapForm.enableSend,
-        },
-      });
-      await startIntegration(integration.id);
-      return integration;
-    },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['integrations'] });
-      setShowImapForm(false);
-      setImapForm((f) => ({ ...f, displayName: '', username: '', password: '' }));
-    },
-    onError: (err: Error) => {
-      setImapError(err.message || 'Failed to connect email');
-    },
-  });
+  const connectImap = () => {
+    imap.connect({
+      platform: 'email',
+      displayName: imapForm.displayName,
+      config: {
+        imapHost: imapForm.imapHost,
+        imapPort: parseInt(imapForm.imapPort, 10),
+        smtpHost: imapForm.smtpHost,
+        smtpPort: parseInt(imapForm.smtpPort, 10),
+        username: imapForm.username,
+        password: imapForm.password,
+        tls: imapForm.tls,
+        rejectUnauthorized: imapForm.rejectUnauthorized,
+        enableRead: imapForm.enableRead,
+        enableSend: imapForm.enableSend,
+      },
+    });
+  };
 
   const applyPreset = (preset: string) => {
     switch (preset) {
@@ -182,24 +119,17 @@ export function EmailTab({
     }
   };
 
-  const hasGmail = integrations.length > 0;
+  const gmailAvailable = availablePlatforms.has('gmail');
 
   return (
     <div className="space-y-6">
       <p className="text-sm text-muted-foreground">
-        Connect email accounts for direct email integration. SecureYeoman can read incoming emails
-        and optionally send replies on your behalf. Supports Gmail (OAuth) and any IMAP/SMTP
-        provider.
+        Connect email accounts for direct email integration. What a personality may do with an
+        account, reading only, drafting or sending, is set in its own settings.
       </p>
 
-      {oauthError && (
-        <div className="p-3 rounded-sm border border-destructive bg-destructive/10 text-destructive text-sm">
-          Gmail connection error: {decodeURIComponent(oauthError)}
-        </div>
-      )}
-
-      {/* Connected Gmail integrations */}
-      {hasGmail && (
+      {/* Connected email integrations */}
+      {integrations.length > 0 && (
         <div className="space-y-3">
           <h3 className="text-sm font-semibold text-foreground">Connected Accounts</h3>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
@@ -213,149 +143,38 @@ export function EmailTab({
                 isStarting={isStarting}
                 isStopping={isStopping}
                 isDeleting={isDeleting}
+                onTest={onTest}
+                isTesting={isTesting}
+                testResult={testResult?.id === integration.id ? testResult : null}
               />
             ))}
           </div>
         </div>
       )}
 
-      {/* Config form after OAuth callback */}
-      {showConfig && (
-        <div className="card p-4 border-primary border-2">
-          <div className="flex items-center gap-2 mb-3">
-            <Mail className="w-5 h-5 text-primary" />
-            <h3 className="font-medium text-sm">Configure Gmail — {oauthEmail}</h3>
-          </div>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              claimMut.mutate();
-            }}
-            className="space-y-4"
-          >
-            <div>
-              <label className="text-xs text-muted block mb-1">Display Name</label>
-              <input
-                type="text"
-                value={gmailForm.displayName}
-                onChange={(e) => {
-                  setGmailForm((f) => ({ ...f, displayName: e.target.value }));
-                }}
-                placeholder="e.g. My Gmail"
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <label className="flex items-center gap-2.5 p-3 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors">
-                <div className="flex-1">
-                  <span className="text-xs font-medium block">Read Emails</span>
-                  <span className="text-xs text-muted">Poll inbox for new messages</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={gmailForm.enableRead}
-                  onChange={(e) => {
-                    setGmailForm((f) => ({ ...f, enableRead: e.target.checked }));
-                  }}
-                  className="w-4 h-4 rounded-sm accent-primary"
-                />
-              </label>
-              <label className="flex items-center gap-2.5 p-3 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors">
-                <div className="flex-1">
-                  <span className="text-xs font-medium block">Send Emails</span>
-                  <span className="text-xs text-muted">Allow sending replies</span>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={gmailForm.enableSend}
-                  onChange={(e) => {
-                    setGmailForm((f) => ({ ...f, enableSend: e.target.checked }));
-                  }}
-                  className="w-4 h-4 rounded-sm accent-primary"
-                />
-              </label>
-            </div>
-
-            <div>
-              <label className="text-xs text-muted block mb-1">Inbox Filter</label>
-              <select
-                value={gmailForm.labelFilter}
-                onChange={(e) => {
-                  setGmailForm((f) => ({
-                    ...f,
-                    labelFilter: e.target.value as 'all' | 'label' | 'custom',
-                  }));
-                }}
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-              >
-                <option value="all">All Inbox</option>
-                <option value="label">Specific Label</option>
-                <option value="custom">Custom App Label (auto-created)</option>
-              </select>
-              <p className="text-xs text-muted mt-1 flex items-center gap-1">
-                <HelpCircle className="w-3 h-3" />
-                {gmailForm.labelFilter === 'all'
-                  ? 'Process all incoming inbox messages'
-                  : gmailForm.labelFilter === 'label'
-                    ? 'Only process messages with this Gmail label'
-                    : 'Auto-creates a dedicated label for SecureYeoman'}
-              </p>
-            </div>
-
-            {gmailForm.labelFilter !== 'all' && (
-              <div>
-                <label className="text-xs text-muted block mb-1">Label Name</label>
-                <input
-                  type="text"
-                  value={gmailForm.labelName}
-                  onChange={(e) => {
-                    setGmailForm((f) => ({ ...f, labelName: e.target.value }));
-                  }}
-                  placeholder={
-                    gmailForm.labelFilter === 'custom'
-                      ? `secureyeoman.${oauthEmail}`
-                      : 'e.g. SecureYeoman'
-                  }
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                />
-              </div>
-            )}
-
-            {claimError && <p className="text-xs text-red-400">{claimError}</p>}
-
-            <div className="flex gap-2">
-              <button
-                type="submit"
-                disabled={!gmailForm.displayName || claimMut.isPending}
-                className="btn btn-ghost text-xs px-3 py-1.5"
-              >
-                {claimMut.isPending ? (
-                  <span className="flex items-center gap-1">
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                    Setting up...
-                  </span>
-                ) : (
-                  'Finish Setup'
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowConfig(false);
-                  window.history.replaceState({}, '', '/connections/email');
-                }}
-                className="btn btn-ghost text-xs px-3 py-1.5"
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
-        </div>
+      {gmailForm && (
+        <ConnectForm
+          platform="gmail"
+          formData={gmailForm}
+          onFormDataChange={setGmailForm}
+          onSubmit={() => {
+            gmail.connect({
+              platform: 'gmail',
+              displayName: gmailForm.displayName,
+              config: configOf('gmail', gmailForm),
+            });
+          }}
+          onCancel={() => {
+            setGmailForm(null);
+            gmail.reset();
+          }}
+          isConnecting={gmail.isConnecting}
+          error={gmail.error}
+        />
       )}
 
       {/* Connect button */}
-      {!showConfig && (
+      {!gmailForm && (
         <div className="space-y-3">
           <h3 className="text-sm font-semibold text-foreground">Add Email Account</h3>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
@@ -368,42 +187,22 @@ export function EmailTab({
                   <div className="flex items-center justify-between">
                     <h3 className="font-medium text-sm">Gmail</h3>
                     <span className="text-xs px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
-                      Available
+                      {gmailAvailable ? 'Available' : 'Coming Soon'}
                     </span>
                   </div>
                   <p className="text-xs text-muted-foreground mt-1">
                     Connect your Gmail account for email messaging
                   </p>
-                  <div className="mt-3 p-3 bg-muted/20 rounded-md">
-                    <p className="text-xs font-medium text-muted-foreground mb-2">How it works</p>
-                    <ol className="text-xs space-y-1">
-                      <li className="flex gap-2">
-                        <span className="text-muted-foreground">1.</span>
-                        <span>Click &quot;Connect with Google&quot; to authorize</span>
-                      </li>
-                      <li className="flex gap-2">
-                        <span className="text-muted-foreground">2.</span>
-                        <span>Grant permissions to read and/or send emails</span>
-                      </li>
-                      <li className="flex gap-2">
-                        <span className="text-muted-foreground">3.</span>
-                        <span>Configure read/send preferences and label filter</span>
-                      </li>
-                      <li className="flex gap-2">
-                        <span className="text-muted-foreground">4.</span>
-                        <span>Gmail will be polled every 30 seconds for new messages</span>
-                      </li>
-                    </ol>
-                  </div>
-                  <button
-                    onClick={() => {
-                      window.location.href = '/api/v1/auth/oauth/gmail';
-                    }}
-                    className="btn btn-ghost text-xs px-3 py-1.5 mt-3 flex items-center gap-1.5"
-                  >
-                    <Globe className="w-3.5 h-3.5" />
-                    Connect with Google
-                  </button>
+                  {gmailAvailable && (
+                    <button
+                      onClick={() => {
+                        setGmailForm({});
+                      }}
+                      className="btn btn-ghost text-xs px-3 py-1.5 mt-3"
+                    >
+                      Connect Gmail
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -418,7 +217,7 @@ export function EmailTab({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    imapCreateMut.mutate();
+                    connectImap();
                   }}
                   className="space-y-4"
                 >
@@ -594,7 +393,7 @@ export function EmailTab({
                     </label>
                   </div>
 
-                  {imapError && <p className="text-xs text-red-400">{imapError}</p>}
+                  <ErrorNote error={imap.error} />
 
                   <div className="flex gap-2">
                     <button
@@ -604,11 +403,11 @@ export function EmailTab({
                         !imapForm.imapHost ||
                         !imapForm.username ||
                         !imapForm.password ||
-                        imapCreateMut.isPending
+                        imap.isConnecting
                       }
                       className="btn btn-ghost text-xs px-3 py-1.5"
                     >
-                      {imapCreateMut.isPending ? (
+                      {imap.isConnecting ? (
                         <span className="flex items-center gap-1">
                           <Loader2 className="w-3 h-3 animate-spin" />
                           Connecting...
@@ -621,6 +420,7 @@ export function EmailTab({
                       type="button"
                       onClick={() => {
                         setShowImapForm(false);
+                        imap.reset();
                       }}
                       className="btn btn-ghost text-xs px-3 py-1.5"
                     >
@@ -638,9 +438,7 @@ export function EmailTab({
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between">
                       <h3 className="font-medium text-sm">Email (IMAP/SMTP)</h3>
-                      <span
-                        className={`text-xs px-2 py-0.5 rounded-full ${availablePlatforms.has('email') ? 'bg-muted text-muted-foreground' : 'bg-muted text-muted-foreground'}`}
-                      >
+                      <span className="text-xs px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
                         {availablePlatforms.has('email') ? 'Available' : 'Coming Soon'}
                       </span>
                     </div>

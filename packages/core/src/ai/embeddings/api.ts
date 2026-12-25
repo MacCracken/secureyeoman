@@ -19,6 +19,7 @@ const DIMENSION_MAP: Record<string, number> = {
   'text-embedding-3-large': 3072,
   'text-embedding-ada-002': 1536,
   'models/text-embedding-004': 768,
+  'models/gemini-embedding-001': 3072,
 };
 
 export class ApiEmbeddingProvider extends BaseEmbeddingProvider {
@@ -31,9 +32,11 @@ export class ApiEmbeddingProvider extends BaseEmbeddingProvider {
   constructor(config: ApiEmbeddingConfig, logger?: SecureLogger) {
     super(config, logger);
     this.provider = config.provider ?? 'openai';
-    this.model =
+    // text-embedding-004, the default before, is no longer served
+    const model =
       config.model ??
-      (this.provider === 'openai' ? 'text-embedding-3-small' : 'models/text-embedding-004');
+      (this.provider === 'openai' ? 'text-embedding-3-small' : 'models/gemini-embedding-001');
+    this.model = this.provider === 'gemini' ? model.replace(/^(models\/)?/, 'models/') : model;
     this.apiKey = config.apiKey;
     this.name = `api-${this.provider}`;
 

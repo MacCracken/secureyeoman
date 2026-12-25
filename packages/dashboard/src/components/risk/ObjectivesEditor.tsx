@@ -18,7 +18,8 @@ interface Objective {
 
 interface ObjectivesEditorProps {
   objectives: Objective[];
-  onChange: (objectives: Objective[]) => void;
+  /** Saves the whole list. A rejection keeps the editor open and shows its message. */
+  onChange: (objectives: Objective[]) => Promise<unknown>;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -34,30 +35,53 @@ const PRIORITY_OPTIONS: Priority[] = ['high', 'medium', 'low'];
 // ─── Component ───────────────────────────────────────────────────────────────
 
 export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps) {
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  // What is typed stays here until Done: the server refuses an objective without a title, and
+  // saving every keystroke lets an older answer overwrite newer text.
+  const [draft, setDraft] = useState<{ index: number; objective: Objective } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  function handleAdd() {
-    const updated = [...objectives, { title: '', description: '', priority: 'medium' as Priority }];
-    onChange(updated);
-    setEditingIndex(updated.length - 1);
-  }
+  const isNew = draft?.index === objectives.length;
+  const rows = isNew ? [...objectives, draft.objective] : objectives;
 
-  function handleDelete(index: number) {
-    const updated = objectives.filter((_, i) => i !== index);
-    onChange(updated);
-    if (editingIndex === index) {
-      setEditingIndex(null);
-    } else if (editingIndex !== null && editingIndex > index) {
-      setEditingIndex(editingIndex - 1);
+  async function save(updated: Objective[]) {
+    setSaving(true);
+    setError(null);
+    try {
+      await onChange(updated);
+      setDraft(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'The objectives could not be saved');
+    } finally {
+      setSaving(false);
     }
   }
 
-  function handleUpdate(index: number, field: keyof Objective, value: string) {
-    const updated = objectives.map((obj, i) => {
-      if (i !== index) return obj;
-      return { ...obj, [field]: value };
+  function handleAdd() {
+    setDraft({
+      index: objectives.length,
+      objective: { title: '', description: '', priority: 'medium' },
     });
-    onChange(updated);
+  }
+
+  function handleDone() {
+    if (!draft) return;
+    const objective = { ...draft.objective, title: draft.objective.title.trim() };
+    void save(rows.map((obj, i) => (i === draft.index ? objective : obj)));
+  }
+
+  function handleCancel() {
+    setDraft(null);
+    setError(null);
+  }
+
+  function handleDelete(index: number) {
+    if (isNew && index === draft.index) handleCancel();
+    else void save(objectives.filter((_, i) => i !== index));
+  }
+
+  function handleUpdate(field: keyof Objective, value: string) {
+    setDraft((prev) => prev && { ...prev, objective: { ...prev.objective, [field]: value } });
   }
 
   return (
@@ -70,16 +94,23 @@ export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps
           <span className="text-xs text-muted-foreground">({objectives.length})</span>
         </div>
         <button
-          className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded-sm transition-colors"
+          className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 rounded-sm transition-colors disabled:opacity-50"
           onClick={handleAdd}
+          disabled={draft !== null || saving}
         >
           <Plus className="w-3.5 h-3.5" />
           Add
         </button>
       </div>
 
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+
       {/* Empty state */}
-      {objectives.length === 0 && (
+      {rows.length === 0 && (
         <div className="text-center py-6 text-muted-foreground">
           <p className="text-sm">No objectives defined. Click Add to create one.</p>
         </div>
@@ -87,8 +118,8 @@ export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps
 
       {/* Objectives list */}
       <div className="space-y-2">
-        {objectives.map((obj, index) => {
-          const isEditing = editingIndex === index;
+        {rows.map((obj, index) => {
+          const isEditing = draft?.index === index;
 
           return (
             <div key={index} className="border border-border rounded-lg bg-base-100 px-3 py-2">
@@ -100,18 +131,19 @@ export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps
                       type="text"
                       className="flex-1 text-sm border border-border rounded-sm px-2 py-1 bg-transparent focus:outline-hidden focus:ring-1 focus:ring-primary"
                       placeholder="Objective title"
-                      value={obj.title}
+                      value={draft.objective.title}
+                      maxLength={200}
                       onChange={(e) => {
-                        handleUpdate(index, 'title', e.target.value);
+                        handleUpdate('title', e.target.value);
                       }}
                       // eslint-disable-next-line jsx-a11y/no-autofocus
                       autoFocus
                     />
                     <select
                       className="text-xs border border-border rounded-sm px-2 py-1 bg-transparent focus:outline-hidden focus:ring-1 focus:ring-primary"
-                      value={obj.priority}
+                      value={draft.objective.priority}
                       onChange={(e) => {
-                        handleUpdate(index, 'priority', e.target.value);
+                        handleUpdate('priority', e.target.value);
                       }}
                     >
                       {PRIORITY_OPTIONS.map((p) => (
@@ -121,10 +153,11 @@ export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps
                       ))}
                     </select>
                     <button
-                      className="text-red-500 hover:text-red-700 transition-colors p-0.5"
+                      className="text-red-500 hover:text-red-700 transition-colors p-0.5 disabled:opacity-50"
                       onClick={() => {
                         handleDelete(index);
                       }}
+                      disabled={saving}
                       title="Delete objective"
                     >
                       <X className="w-4 h-4" />
@@ -134,26 +167,34 @@ export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps
                     className="w-full text-xs border border-border rounded-sm px-2 py-1 bg-transparent focus:outline-hidden focus:ring-1 focus:ring-primary resize-none"
                     placeholder="Description (optional)"
                     rows={2}
-                    value={obj.description ?? ''}
+                    value={draft.objective.description ?? ''}
                     onChange={(e) => {
-                      handleUpdate(index, 'description', e.target.value);
+                      handleUpdate('description', e.target.value);
                     }}
                   />
-                  <button
-                    className="text-xs text-primary hover:underline"
-                    onClick={() => {
-                      setEditingIndex(null);
-                    }}
-                  >
-                    Done
-                  </button>
+                  <div className="flex gap-3">
+                    <button
+                      className="text-xs text-primary hover:underline disabled:opacity-50"
+                      onClick={handleDone}
+                      disabled={!draft.objective.title.trim() || saving}
+                    >
+                      Done
+                    </button>
+                    <button
+                      className="text-xs text-muted-foreground hover:underline"
+                      onClick={handleCancel}
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               ) : (
                 /* ─── View mode ─── */
                 <div
                   className="flex items-center gap-2 cursor-pointer group"
                   onClick={() => {
-                    setEditingIndex(index);
+                    // Not while another objective is open: its text would be lost.
+                    if (!draft) setDraft({ index, objective: obj });
                   }}
                 >
                   <div className="flex-1 min-w-0">
@@ -174,11 +215,13 @@ export function ObjectivesEditor({ objectives, onChange }: ObjectivesEditorProps
                     )}
                   </div>
                   <button
-                    className="text-red-500 hover:text-red-700 opacity-0 group-hover:opacity-100 transition-opacity p-0.5"
+                    className="text-red-500 hover:text-red-700 opacity-0 group-hover:opacity-100 group-hover:disabled:opacity-50 transition-opacity p-0.5"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleDelete(index);
                     }}
+                    // Every save sends the whole list and closes the open objective
+                    disabled={draft !== null || saving}
                     title="Delete objective"
                   >
                     <X className="w-4 h-4" />

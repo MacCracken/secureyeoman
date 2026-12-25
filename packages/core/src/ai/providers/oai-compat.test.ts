@@ -7,9 +7,10 @@ import {
   mapOAIToolCalls,
   mapOAIResponse,
   buildOAIRequestBody,
-  mapOAIStreamChunk,
+  mapOAIStream,
+  type OAIStreamChunk,
 } from './oai-compat.js';
-import type { AIMessage, Tool } from '@secureyeoman/shared';
+import type { AIMessage, AIStreamChunk, Tool } from '@secureyeoman/shared';
 
 describe('oai-compat mappers', () => {
   describe('mapMessagesToOAI', () => {
@@ -129,7 +130,7 @@ describe('oai-compat mappers', () => {
       expect(result![0].arguments).toEqual({ key: 'value' });
     });
 
-    it('returns empty object for malformed JSON arguments', () => {
+    it('keeps malformed JSON arguments, for the call to be refused', () => {
       const result = mapOAIToolCalls([
         {
           id: 'call-1',
@@ -137,7 +138,7 @@ describe('oai-compat mappers', () => {
           function: { name: 'test', arguments: '{broken' },
         },
       ]);
-      expect(result![0].arguments).toEqual({});
+      expect(result![0].arguments).toEqual({ _raw: '{broken' });
     });
 
     it('returns undefined for empty array', () => {
@@ -225,65 +226,95 @@ describe('oai-compat mappers', () => {
     });
   });
 
-  describe('mapOAIStreamChunk', () => {
-    it('yields content_delta for content', () => {
-      const chunks = [
-        ...mapOAIStreamChunk({
-          id: 'x',
-          model: 'y',
-          choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }],
-        }),
-      ];
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0].type).toBe('content_delta');
+  describe('mapOAIStream', () => {
+    const chunk = (delta: object, finish_reason: string | null = null) => ({
+      id: 'x',
+      model: 'y',
+      choices: [{ index: 0, delta, finish_reason }],
     });
+    const usageOnly = {
+      id: 'x',
+      model: 'y',
+      choices: [],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    };
 
-    it('yields tool_call_delta for tool calls', () => {
-      const chunks = [
-        ...mapOAIStreamChunk({
-          id: 'x',
-          model: 'y',
-          choices: [
-            {
-              index: 0,
-              delta: {
-                tool_calls: [{ index: 0, id: 'call-1', function: { name: 'test', arguments: '' } }],
-              },
-              finish_reason: null,
-            },
-          ],
-        }),
-      ];
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0].type).toBe('tool_call_delta');
-    });
-
-    it('yields done with usage on finish', () => {
-      const chunks = [
-        ...mapOAIStreamChunk({
-          id: 'x',
-          model: 'y',
-          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
-        }),
-      ];
-      expect(chunks).toHaveLength(1);
-      expect(chunks[0].type).toBe('done');
-      if (chunks[0].type === 'done') {
-        expect(chunks[0].stopReason).toBe('end_turn');
-        expect(chunks[0].usage.totalTokens).toBe(15);
+    async function run(...chunks: OAIStreamChunk[]): Promise<AIStreamChunk[]> {
+      const out: AIStreamChunk[] = [];
+      for await (const c of mapOAIStream(
+        (async function* () {
+          yield* chunks;
+        })()
+      )) {
+        out.push(c);
       }
+      return out;
+    }
+
+    it('yields content as it comes, and done at the end', async () => {
+      const chunks = await run(
+        chunk({ content: 'Hel' }),
+        chunk({ content: 'lo' }),
+        chunk({}, 'stop')
+      );
+      expect(chunks).toEqual([
+        { type: 'content_delta', content: 'Hel' },
+        { type: 'content_delta', content: 'lo' },
+        { type: 'done', stopReason: 'end_turn', usage: undefined, toolCalls: undefined },
+      ]);
     });
 
-    it('yields nothing for empty choices', () => {
-      const chunks = [
-        ...mapOAIStreamChunk({
-          id: 'x',
-          model: 'y',
-          choices: [],
+    it('puts the pieces of two calls together, each with its own arguments', async () => {
+      const chunks = await run(
+        chunk({ tool_calls: [{ index: 0, id: 'a', function: { name: 'read', arguments: '' } }] }),
+        chunk({ tool_calls: [{ index: 0, function: { arguments: '{"path":' } }] }),
+        chunk({
+          tool_calls: [{ index: 1, id: 'b', function: { name: 'list', arguments: '{"n' } }],
         }),
-      ];
-      expect(chunks).toHaveLength(0);
+        chunk({ tool_calls: [{ index: 0, function: { arguments: '"/x"}' } }] }),
+        chunk({ tool_calls: [{ index: 1, function: { arguments: '":2}' } }] }),
+        chunk({}, 'tool_calls')
+      );
+      expect(chunks.at(-1)).toMatchObject({
+        type: 'done',
+        stopReason: 'tool_use',
+        toolCalls: [
+          { id: 'a', name: 'read', arguments: { path: '/x' } },
+          { id: 'b', name: 'list', arguments: { n: 2 } },
+        ],
+      });
+    });
+
+    it('keeps two calls apart that a server numbers alike', async () => {
+      const call = (id: string, name: string) => ({
+        tool_calls: [{ index: 0, id, function: { name, arguments: '{}' } }],
+      });
+      const chunks = await run(
+        chunk(call('a', 'read')),
+        chunk(call('b', 'list')),
+        chunk({}, 'stop')
+      );
+      expect(chunks.at(-1)).toMatchObject({ toolCalls: [{ id: 'a' }, { id: 'b' }] });
+    });
+
+    it('gives a call an id when the server sends none, and no arguments for an empty string', async () => {
+      const chunks = await run(
+        chunk({ tool_calls: [{ index: 0, function: { name: 'now', arguments: '' } }] }),
+        chunk({}, 'tool_calls')
+      );
+      expect(chunks.at(-1)).toMatchObject({
+        toolCalls: [{ id: expect.stringMatching(/./), name: 'now', arguments: {} }],
+      });
+    });
+
+    it('puts the usage that comes after the finish reason into done', async () => {
+      const chunks = await run(chunk({ content: 'Hi' }), chunk({}, 'stop'), usageOnly);
+      expect(chunks.at(-1)).toMatchObject({ type: 'done', usage: { totalTokens: 15 } });
+      expect(chunks.filter((c) => c.type === 'done')).toHaveLength(1);
+    });
+
+    it('yields no done for a stream that breaks off', async () => {
+      expect(await run(chunk({ content: 'Hel' }))).toHaveLength(1);
     });
   });
 });

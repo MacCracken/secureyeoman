@@ -119,12 +119,14 @@ export class AbTestManager {
     // Random assignment based on traffic_pct_b
     const variant: 'a' | 'b' = Math.random() * 100 < test.trafficPctB ? 'b' : 'a';
 
-    await this.deps.pool.query(
+    const { rowCount } = await this.deps.pool.query(
       `INSERT INTO training.ab_test_assignments (ab_test_id, conversation_id, assigned_model)
        VALUES ($1, $2, $3)
        ON CONFLICT (ab_test_id, conversation_id) DO NOTHING`,
       [test.id, conversationId, variant]
     );
+    // Another message of the conversation was assigned first: go by that
+    if (rowCount === 0) return this.resolveModel(personalityId, conversationId);
 
     // Update conversation counts
     const countCol = variant === 'a' ? 'conversations_a' : 'conversations_b';

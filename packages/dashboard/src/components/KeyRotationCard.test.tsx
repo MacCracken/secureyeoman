@@ -157,12 +157,12 @@ describe('KeyRotationCard', () => {
     expect(screen.getByText('Loading...')).toBeInTheDocument();
   });
 
-  it('should show disabled state when rotation manager unavailable', async () => {
-    vi.mocked(api.fetchKeyRotationStatus).mockRejectedValue(new Error('fail'));
+  it('should say why there is no state of the secrets', async () => {
+    const reason = 'Secret rotation is not implemented on this server yet';
+    vi.mocked(api.fetchKeyRotationStatus).mockRejectedValue(new Error(reason));
     renderCard();
-    await waitFor(() => {
-      expect(screen.getByText(/Key rotation is not enabled/)).toBeInTheDocument();
-    });
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason);
+    expect(screen.queryByText(/security\.rotation\.enabled/)).not.toBeInTheDocument();
   });
 
   it('should show empty state', async () => {

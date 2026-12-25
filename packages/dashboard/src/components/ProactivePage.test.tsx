@@ -233,7 +233,7 @@ describe('ProactivePage', () => {
     });
   });
 
-  it('renders suggestion list with approve/dismiss', async () => {
+  it('renders suggestion list', async () => {
     (mockApi.fetchSecurityPolicy as any).mockResolvedValue({
       allowSubAgents: false,
       allowA2A: false,
@@ -308,7 +308,7 @@ describe('ProactivePage', () => {
     fireEvent.click(screen.getByText('Patterns'));
 
     await waitFor(() => {
-      expect(screen.getByText(/Patterns are automatically detected/)).toBeTruthy();
+      expect(screen.getByText(/Patterns are recurring actions/)).toBeTruthy();
     });
   });
 });

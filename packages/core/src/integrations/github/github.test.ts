@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { IntegrationConfig } from '@secureyeoman/shared';
 import type { IntegrationDeps } from '../types.js';
@@ -19,7 +20,6 @@ vi.mock('@octokit/rest', () => {
 
 // Mock @octokit/webhooks
 const webhookHandlers: Record<string, Function> = {};
-const mockVerify = vi.fn();
 const mockVerifyAndReceive = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('@octokit/webhooks', () => {
@@ -27,7 +27,6 @@ vi.mock('@octokit/webhooks', () => {
     on = vi.fn((event: string, handler: Function) => {
       webhookHandlers[event] = handler;
     });
-    verify = mockVerify;
     verifyAndReceive = mockVerifyAndReceive;
     constructor(_opts?: any) {}
   }
@@ -160,15 +159,12 @@ describe('GitHubIntegration', () => {
 
   it('should verify webhook signature', async () => {
     await integration.init(makeConfig(), makeDeps());
-    mockVerify.mockReturnValue(undefined);
-    expect(integration.verifyWebhook('payload', 'sig')).toBe(true);
+    const signature = createHmac('sha256', 'secret123').update('payload').digest('hex');
+    expect(integration.verifyWebhook('payload', `sha256=${signature}`)).toBe(true);
   });
 
   it('should return false for invalid webhook signature', async () => {
     await integration.init(makeConfig(), makeDeps());
-    mockVerify.mockImplementation(() => {
-      throw new Error('bad sig');
-    });
     expect(integration.verifyWebhook('payload', 'bad')).toBe(false);
   });
 

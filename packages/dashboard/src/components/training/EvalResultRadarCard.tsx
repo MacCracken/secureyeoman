@@ -41,7 +41,7 @@ export function EvalResultRadarCard({
             stroke="var(--color-primary, #6366f1)"
             strokeWidth={2}
           />
-          <Tooltip formatter={(v: number) => `${v.toFixed(1)}%`} />
+          <Tooltip formatter={(v) => `${Number(v).toFixed(1)}%`} />
         </RadarChart>
       </ResponsiveContainer>
     </div>

@@ -5,14 +5,14 @@
  * the sy-agnos image (minimal, dm-verity, or TPM measured boot tiers).
  * Provides read-only root filesystem, memory/CPU limits, and network isolation.
  *
- * Falls back to in-process execution if container runtime is unavailable.
+ * A task is refused if the container runtime or the image is missing; it never runs in the
+ * gateway process instead. The container has no network, whatever the options of the task say.
  */
 
-import { execFileSync, execFile } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
-import * as path from 'node:path';
-import * as os from 'node:os';
+import { execFile, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
+import { buildTaskScript, findProgram, refused, runTaskProcess } from './task-process.js';
 import type {
   Sandbox,
   SandboxCapabilities,
@@ -79,18 +79,10 @@ export class SyAgnosSandbox implements Sandbox {
     const candidates = explicit ? [explicit] : ['docker', 'podman'];
 
     for (const bin of candidates) {
-      try {
-        const which = execFileSync('which', [bin], {
-          encoding: 'utf-8',
-          stdio: 'pipe',
-          timeout: 5000,
-        }).trim();
-        if (which) {
-          this.runtimeBinary = which;
-          return which;
-        }
-      } catch {
-        continue;
+      const found = findProgram(bin);
+      if (found) {
+        this.runtimeBinary = found;
+        return found;
       }
     }
 
@@ -182,8 +174,8 @@ export class SyAgnosSandbox implements Sandbox {
   }
 
   /**
-   * Verify AGNOS attestation — checks PCR values and HMAC signature.
-   * Returns true if attestation is valid, false otherwise.
+   * Check that an AGNOS attestation is complete: the PCR values and a signature are there and
+   * have the right form. The signature itself is not verified, so this is no proof of origin.
    */
   async verifyAttestation(agnosClient: AgnosClient): Promise<boolean> {
     try {
@@ -215,7 +207,7 @@ export class SyAgnosSandbox implements Sandbox {
 
       this.getLogger().info(
         { algorithm: attestation.algorithm, timestamp: attestation.timestamp },
-        'AGNOS attestation verified'
+        'AGNOS attestation is complete (signature not verified)'
       );
       return true;
     } catch (err) {
@@ -228,155 +220,66 @@ export class SyAgnosSandbox implements Sandbox {
   }
 
   async run<T>(fn: () => Promise<T>, opts?: SandboxOptions): Promise<SandboxResult<T>> {
-    if (!this.isAvailable()) {
-      this.getLogger().warn(
-        'sy-agnos sandbox not available, executing without container isolation'
-      );
-      return this.runFallback(fn, opts);
+    const runtime = this.detectRuntime();
+    const imageName = this.opts.imageName ?? 'sy-agnos:latest';
+    if (!runtime || !this.isAvailable()) {
+      return refused('sy-agnos', `it needs Docker or Podman and the image ${imageName}`);
     }
 
-    const startTime = Date.now();
-    const violations: SandboxViolation[] = [];
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'sy-agnos-'));
-
-    try {
-      // Serialize task to temp dir
-      const taskScript = `
-const fn = ${fn.toString()};
-(async () => {
-  try {
-    const result = await fn();
-    process.stdout.write(JSON.stringify({ success: true, result }));
-  } catch (err) {
-    process.stdout.write(JSON.stringify({
-      success: false,
-      error: err instanceof Error ? err.message : String(err),
-    }));
-  }
-})();
-`;
-      const scriptPath = path.join(tmpDir, 'task.mjs');
-      writeFileSync(scriptPath, taskScript);
-
-      const timeoutMs = opts?.timeoutMs ?? 30000;
-      const memorySizeMb = this.opts.memorySizeMb ?? 256;
-      const cpuLimit = this.opts.cpuLimit ?? 1;
-      const imageName = this.opts.imageName ?? 'sy-agnos:latest';
-      const runtime = this.detectRuntime()!;
-
-      const args = [
+    const container = `sy-task-${randomUUID()}`;
+    const memoryMb = opts?.resources?.maxMemoryMb ?? this.opts.memorySizeMb ?? 256;
+    const fileBytes = Math.floor((opts?.resources?.maxFileSizeMb ?? 0) * 1024 * 1024);
+    // Also stops a container whose time is up: ending the client of the runtime does not. And
+    // unlike `run --rm` it does not hold back the result while the runtime cleans up.
+    const removeContainer = () => {
+      execFile(runtime, ['rm', '--force', container], (err) => {
+        if (err) this.getLogger().debug({ error: err.message }, 'Failed to remove container');
+      });
+    };
+    const result = await runTaskProcess<T>({
+      technology: 'sy-agnos',
+      command: runtime,
+      args: [
         'run',
-        '--rm',
         '-i',
+        `--name=${container}`,
         '--read-only',
-        '--tmpfs',
-        '/tmp:size=256m',
-        `--memory=${memorySizeMb}m`,
-        `--cpus=${cpuLimit}`,
+        '--tmpfs=/tmp:size=256m',
+        `--memory=${memoryMb}m`,
+        // The sum of memory and swap: without it the task gets as much swap again
+        `--memory-swap=${memoryMb}m`,
+        `--cpus=${this.opts.cpuLimit ?? 1}`,
+        '--pids-limit=256',
+        ...(fileBytes ? [`--ulimit=fsize=${fileBytes}`] : []),
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges',
         '--network=none',
-        '-v',
-        `${tmpDir}:/task:ro`,
         imageName,
         'node',
-        '/task/task.mjs',
-      ];
+        '--input-type=module',
+        '-',
+      ],
+      // Over standard input, because the runtime may see other directories than the gateway
+      input: buildTaskScript(fn),
+      // The container does not get this environment; the runtime may need it to find its daemon
+      env: process.env,
+      timeoutMs: opts?.timeoutMs ?? 30000,
+      onGatewayExit: removeContainer,
+    });
 
-      const result = await new Promise<SandboxResult<T>>((resolve) => {
-        const timer = setTimeout(() => {
-          if (child?.pid) {
-            try {
-              process.kill(child.pid, 'SIGKILL');
-            } catch {
-              /* process may have already exited */
-            }
-          }
-          resolve({
-            success: false,
-            error: new Error(`sy-agnos execution timed out after ${timeoutMs}ms`),
-            resourceUsage: { memoryPeakMb: 0, cpuTimeMs: timeoutMs },
-            violations: [
-              { type: 'resource', description: 'Execution timeout', timestamp: Date.now() },
-            ],
-          });
-        }, timeoutMs);
+    removeContainer();
+    if (!result.success) return result;
 
-        const child = execFile(
-          runtime,
-          args,
-          {
-            timeout: timeoutMs + 5000,
-            maxBuffer: 10 * 1024 * 1024,
-          },
-          (err, stdout, stderr) => {
-            clearTimeout(timer);
-            const cpuTimeMs = Date.now() - startTime;
-
-            if (stderr && (stderr.includes('DENIED') || stderr.includes('violation'))) {
-              violations.push({
-                type: 'syscall',
-                description: stderr.trim(),
-                timestamp: Date.now(),
-              });
-            }
-
-            if (err) {
-              resolve({
-                success: false,
-                error: new Error(err.message),
-                resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                violations,
-              });
-              return;
-            }
-
-            // Run phylax scanning on output if available
-            void this.scanOutput(stdout, violations).then(() => {
-              try {
-                const parsed = JSON.parse(stdout);
-                // Check if phylax found HIGH+ violations and blocking is enabled
-                const hasHighSeverity = violations.some(
-                  (v) => v.type === 'scanning' && v.description.includes('HIGH')
-                );
-                if (hasHighSeverity && this.opts.blockHighSeverity) {
-                  resolve({
-                    success: false,
-                    error: new Error('Output blocked by phylax scanner: HIGH severity findings'),
-                    resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                    violations,
-                  });
-                  return;
-                }
-
-                resolve({
-                  success: parsed.success,
-                  result: parsed.success ? (parsed.result as T) : undefined,
-                  error: parsed.success
-                    ? undefined
-                    : new Error(parsed.error ?? 'Task failed in sy-agnos container'),
-                  resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                  violations,
-                });
-              } catch {
-                resolve({
-                  success: false,
-                  error: new Error(`Failed to parse sy-agnos output: ${stdout.slice(0, 200)}`),
-                  resourceUsage: { memoryPeakMb: 0, cpuTimeMs },
-                  violations,
-                });
-              }
-            });
-          }
-        );
-      });
-
-      return result;
-    } finally {
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-      } catch (e) {
-        this.getLogger().debug({ error: String(e), tmpDir }, 'Failed to clean up temp dir');
-      }
+    await this.scanOutput(JSON.stringify(result.result) ?? '', result.violations);
+    if (this.opts.blockHighSeverity && result.violations.some((v) => v.type === 'scanning')) {
+      return {
+        ...result,
+        success: false,
+        result: undefined,
+        error: new Error('Output blocked by phylax scanner: findings of HIGH severity or above'),
+      };
     }
+    return result;
   }
 
   /**
@@ -415,42 +318,6 @@ const fn = ${fn.toString()};
         { error: err instanceof Error ? err.message : String(err) },
         'Phylax scanning failed (non-fatal)'
       );
-    }
-  }
-
-  /**
-   * Fallback: run in-process when container runtime is unavailable.
-   */
-  private async runFallback<T>(
-    fn: () => Promise<T>,
-    _opts?: SandboxOptions
-  ): Promise<SandboxResult<T>> {
-    const startTime = Date.now();
-    const memBefore = process.memoryUsage().heapUsed;
-
-    try {
-      const result = await fn();
-      const endTime = Date.now();
-      const memAfter = process.memoryUsage().heapUsed;
-      return {
-        success: true,
-        result,
-        resourceUsage: {
-          memoryPeakMb: Math.max(memBefore, memAfter) / 1024 / 1024,
-          cpuTimeMs: endTime - startTime,
-        },
-        violations: [],
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-        resourceUsage: {
-          memoryPeakMb: process.memoryUsage().heapUsed / 1024 / 1024,
-          cpuTimeMs: Date.now() - startTime,
-        },
-        violations: [],
-      };
     }
   }
 }

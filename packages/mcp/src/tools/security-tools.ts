@@ -13,15 +13,17 @@
  * against MCP_ALLOWED_TARGETS before executing. Passive/offline tools skip it.
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { isIP, isIPv4 } from 'node:net';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, textResponse, errorResponse } from './tool-utils.js';
+import { wrapToolHandler, textResponse, errorResponse, type ToolResult } from './tool-utils.js';
 
 const MAX_OUTPUT = 10 * 1024 * 1024; // 10MB
 const TOOL_TIMEOUT = 120_000; // 2 minutes
+const SHODAN_TIMEOUT = 30_000;
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -44,11 +46,11 @@ class ScopeViolationError extends Error {
 export function isIpInCidr(ip: string, cidr: string): boolean {
   const [network, bitsStr] = cidr.split('/');
   if (bitsStr === undefined) return false;
-  const bits = parseInt(bitsStr, 10);
-  if (Number.isNaN(bits) || bits < 0 || bits > 32) return false;
-  // Require well-formed dotted-decimal for both operands
-  const ipv4Re = /^\d{1,3}(\.\d{1,3}){3}$/;
-  if (!ipv4Re.test(ip) || !network || !ipv4Re.test(network)) return false;
+  if (!/^\d{1,2}$/.test(bitsStr)) return false;
+  const bits = Number(bitsStr);
+  if (bits > 32) return false;
+  // Strict: a leading zero makes an octet octal for the tools, decimal for us.
+  if (!isIPv4(ip) || !network || !isIPv4(network)) return false;
   const toNum = (s: string): number =>
     s.split('.').reduce((acc, octet) => ((acc << 8) + parseInt(octet, 10)) >>> 0, 0) >>> 0;
   const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
@@ -58,20 +60,33 @@ export function isIpInCidr(ip: string, cidr: string): boolean {
 /**
  * Check whether a resolved target (IP or hostname) matches a single scope entry.
  * Entry forms:
- *   - `10.10.10.0/24`  → CIDR range match for IPv4 targets
+ *   - `10.10.10.0/24`  → CIDR range match for IPv4 targets and ranges
  *   - `.example.com`   → domain suffix match (includes the apex)
  *   - `example.com`    → exact hostname or subdomain
  *   - `10.10.10.5`     → exact IP
+ * A URL entry counts for its hostname if it has no path: no tool here can be
+ * held to a path.
  * Exported for unit testing.
  */
-export function matchesScope(target: string, entry: string): boolean {
+export function matchesScope(rawTarget: string, rawEntry: string): boolean {
+  const target = rawTarget.toLowerCase();
+  const entry = rawEntry.toLowerCase().replace(/^https?:\/\/([^/]+)\/?$/, '$1');
   if (entry === target) return true;
   // CIDR range
-  if (entry.includes('/')) return isIpInCidr(target, entry);
+  if (entry.includes('/')) {
+    const [address = '', bits] = target.split('/');
+    const isRangeWithin = bits === undefined || Number(bits) >= Number(entry.split('/')[1]);
+    return isRangeWithin && isIpInCidr(address, entry);
+  }
   // Domain suffix (entry starts with '.')
   if (entry.startsWith('.')) return target.endsWith(entry) || target === entry.slice(1);
-  // Exact hostname or subdomain of entry
-  return target === entry || target.endsWith(`.${entry}`);
+  // Subdomain of entry
+  return target.endsWith(`.${entry}`);
+}
+
+/** Wildcard — explicit lab/CTF acknowledgement */
+function isUnrestricted(config: McpServiceConfig): boolean {
+  return config.allowedTargets.includes('*');
 }
 
 function validateTarget(target: string, config: McpServiceConfig): void {
@@ -81,8 +96,7 @@ function validateTarget(target: string, config: McpServiceConfig): void {
     throw new ScopeViolationError(target, []);
   }
 
-  // Wildcard — explicit lab/CTF acknowledgement
-  if (allowedTargets.includes('*')) return;
+  if (isUnrestricted(config)) return;
 
   const ok = allowedTargets.some((entry) => matchesScope(target, entry));
 
@@ -91,39 +105,172 @@ function validateTarget(target: string, config: McpServiceConfig): void {
   }
 }
 
-function runTool(
-  config: McpServiceConfig,
-  toolBin: string,
-  args: string[]
-): Promise<{ stdout: string; stderr: string }> {
-  let cmd: string;
-  let cmdArgs: string[];
+const HOSTNAME = /^[a-z0-9_]([a-z0-9._-]*[a-z0-9_])?$/i;
 
-  if (config.securityToolsMode === 'docker-exec') {
-    cmd = 'docker';
-    cmdArgs = ['exec', '-i', config.securityToolsContainer, toolBin, ...args];
-  } else {
-    cmd = toolBin;
-    cmdArgs = args;
+/** A host, or an IPv4 range where the tool takes one, after the scope check. */
+function hostTarget(target: string, config: McpServiceConfig, allowRange = false): string {
+  const [network = '', bits, ...rest] = target.split('/');
+  const isRange =
+    allowRange && rest.length === 0 && isIPv4(network) && /^\d{1,2}$/.test(bits ?? '');
+  if (!isIP(target) && !HOSTNAME.test(target) && !isRange) {
+    throw new Error(
+      `"${target}" is not a valid target: give one hostname or IP address` +
+        (allowRange ? ' or an IPv4 CIDR range.' : '.')
+    );
   }
+  validateTarget(target, config);
+  return target;
+}
+
+/**
+ * A web target after the scope check. The tool receives the parsed form, so that
+ * it cannot read another host out of the text than the one checked here.
+ */
+function urlTarget(target: string, config: McpServiceConfig): { host: string; url: string } {
+  let url: URL;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(target) ? target : `http://${target}`);
+  } catch {
+    throw new Error(`"${target}" is not a valid URL or hostname.`);
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (!['http:', 'https:'].includes(url.protocol) || (!isIP(host) && !HOSTNAME.test(host))) {
+    throw new Error(`"${target}" is not a valid http(s) URL or hostname.`);
+  }
+  validateTarget(host, config);
+  // nuclei splits its target at commas.
+  return { host, url: url.href.replaceAll(',', '%2C') };
+}
+
+/** An argument the tool reads by position, where a leading dash makes it an option. */
+function positional(name: string, value: string): string {
+  if (!value || value.startsWith('-')) throw new Error(`Invalid ${name}: "${value}"`);
+  return value;
+}
+
+const NUMBER = /^\d+$/;
+const DURATION = /^\d+(\.\d+)?(ms|s|m|h)?$/;
+const PORTS = /^[\w:,[\]*-]+$/;
+
+/** nmap options without a value. */
+const NMAP_SWITCHES =
+  /^(-s[STAWMUNFXYZOnLVC]+|-P[nEPM]|-P[SAUY][\d,-]*|-T[0-5]|-v+|-[AFORnr6]|--(open|reason|traceroute|version-light|version-all|osscan-limit|osscan-guess|disable-arp-ping))$/;
+
+/**
+ * nmap options with a value, and what the value may look like. Options that name
+ * a host (-iL, -D, -S, -sI, -b, --proxies, --dns-servers), read or write files
+ * (-o*, --datadir) or pass data to scripts are left out on purpose.
+ */
+const NMAP_VALUES = new Map<string, RegExp>([
+  ['-p', PORTS],
+  ['--exclude-ports', PORTS],
+  ['--top-ports', NUMBER],
+  ['-T', /^[0-5]$/],
+  ['-g', NUMBER],
+  ['--source-port', NUMBER],
+  ['--exclude', /^[\w.,/-]+$/],
+  ['--script', /^[a-z0-9-]+(,[a-z0-9-]+)*$/],
+  ['--script-timeout', DURATION],
+  ['--version-intensity', /^\d$/],
+  ['--max-retries', NUMBER],
+  ['--max-os-tries', NUMBER],
+  ['--host-timeout', DURATION],
+  ['--scan-delay', DURATION],
+  ['--max-scan-delay', DURATION],
+  ['--initial-rtt-timeout', DURATION],
+  ['--min-rtt-timeout', DURATION],
+  ['--max-rtt-timeout', DURATION],
+  ['--min-rate', NUMBER],
+  ['--max-rate', NUMBER],
+  ['--min-parallelism', NUMBER],
+  ['--max-parallelism', NUMBER],
+  ['--min-hostgroup', NUMBER],
+  ['--max-hostgroup', NUMBER],
+]);
+
+/** Script groups that reach hosts besides the target (some "safe" ones broadcast) or attack it. */
+const NMAP_SCRIPTS_REFUSED =
+  /^(all|broadcast|discovery|dos|exploit|external|fuzzer|intrusive|safe|(broadcast|targets)-.*)$/;
+
+/**
+ * Turn the caller's flags into arguments nmap can only read as the options we
+ * know: any other word would be one more target, outside the scope check.
+ */
+function nmapFlags(flags: string, config: McpServiceConfig): string[] {
+  const args: string[] = [];
+  const words = flags.split(/\s+/).filter(Boolean);
+  while (words.length > 0) {
+    const word = words.shift()!;
+    if (NMAP_SWITCHES.test(word)) {
+      args.push(word);
+      continue;
+    }
+    const attached = /^(--[a-z-]+)=(.*)$/.exec(word) ?? /^(-p)(.+)$/.exec(word);
+    const option = attached?.[1] ?? word;
+    const pattern = NMAP_VALUES.get(option);
+    if (!pattern) throw new Error(`nmap flag not allowed: "${word}"`);
+    const value = attached?.[2] ?? words.shift() ?? '';
+    if (!pattern.test(value)) throw new Error(`Invalid value for nmap ${option}: "${value}"`);
+    if (option === '--script') {
+      for (const script of value.split(',')) {
+        if (NMAP_SCRIPTS_REFUSED.test(script)) {
+          throw new Error(`nmap script not allowed: "${script}"`);
+        }
+        if (/^(.+-)?brute$/.test(script) && !config.allowBruteForce) {
+          throw new Error(`nmap script "${script}" requires MCP_ALLOW_BRUTE_FORCE=true.`);
+        }
+      }
+    }
+    args.push(option, value);
+  }
+  return args;
+}
+
+interface ToolRun {
+  stdout: string;
+  stderr: string;
+  /** null when the process was ended by a signal. */
+  exitCode: number | null;
+  signal: string | null;
+  timedOut: boolean;
+}
+
+function toolCommand(config: McpServiceConfig, bin: string, args: string[]): [string, string[]] {
+  if (config.securityToolsMode !== 'docker-exec') return [bin, args];
+  // Ending `docker exec` leaves the process in the container running, so the
+  // limit has to be applied in there.
+  const limit = ['timeout', '-k', '5', String(TOOL_TIMEOUT / 1000)];
+  return ['docker', ['exec', '-i', config.securityToolsContainer, ...limit, bin, ...args]];
+}
+
+function runTool(config: McpServiceConfig, bin: string, args: string[]): Promise<ToolRun> {
+  const inContainer = config.securityToolsMode === 'docker-exec';
+  const [cmd, cmdArgs] = toolCommand(config, bin, args);
 
   return new Promise((resolve, reject) => {
-    execFile(
+    let child: ChildProcess | undefined;
+    // eslint-disable-next-line prefer-const -- the callback may run before the assignment
+    child = execFile(
       cmd,
       cmdArgs,
-      { maxBuffer: MAX_OUTPUT, timeout: TOOL_TIMEOUT },
-      (error: Error | null, stdout: string, stderr: string) => {
-        // Security tools often exit non-zero even on success (e.g. nmap, nikto)
-        // so we resolve as long as we have some output.
-        if (error && !stdout && !stderr) {
-          reject(error);
+      { maxBuffer: MAX_OUTPUT, timeout: inContainer ? TOOL_TIMEOUT + 15_000 : TOOL_TIMEOUT },
+      (error, stdout, stderr) => {
+        const code = error?.code as string | number | null | undefined;
+        // Too much output also ends the process; anything else with a text code
+        // means that it never started.
+        const overflowed = code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        if (error && typeof code === 'string' && !overflowed) {
+          reject(new Error(`Cannot run ${cmd}: ${error.message}`));
           return;
         }
+        const exitCode = typeof code === 'number' ? code : error ? null : 0;
         resolve({
-          stdout:
-            stdout.length > MAX_OUTPUT ? stdout.slice(0, MAX_OUTPUT) + '\n...[truncated]' : stdout,
-          stderr:
-            stderr.length > MAX_OUTPUT ? stderr.slice(0, MAX_OUTPUT) + '\n...[truncated]' : stderr,
+          stdout: overflowed ? `${stdout}\n...[truncated]` : stdout,
+          stderr,
+          exitCode,
+          signal: error?.signal ?? null,
+          // A tool may catch the signal and exit with 0, so the error alone does not tell.
+          timedOut: (child?.killed === true && !overflowed) || (inContainer && exitCode === 124),
         });
       }
     );
@@ -144,13 +291,6 @@ function formatSecResult(
   if (!stdout.trim() && !stderr.trim()) parts.push('(no output)');
   if (envelope) parts.push(`---JSON---\n${envelope}`);
   return parts.join('\n');
-}
-
-function buildCommandString(config: McpServiceConfig, toolBin: string, args: string[]): string {
-  if (config.securityToolsMode === 'docker-exec') {
-    return `docker exec -i ${config.securityToolsContainer} ${toolBin} ${args.join(' ')}`;
-  }
-  return `${toolBin} ${args.join(' ')}`;
 }
 
 // ─── Output Parsers ───────────────────────────────────────────────────────────
@@ -259,7 +399,7 @@ export function parseGobusterOutput(
   const found: string[] = [];
   const lines = text.split('\n');
   for (const line of lines) {
-    const trimmed = line.trim();
+    const trimmed = line.trim().replace(/^Found:\s*/i, '');
     if (
       trimmed.startsWith('/') ||
       (mode !== 'dir' && trimmed.length > 0 && !trimmed.startsWith('='))
@@ -293,20 +433,47 @@ export function parseHydraOutput(text: string): HydraResult {
   return result;
 }
 
-function buildEnvelope(
-  tool: string,
-  target: string,
-  command: string,
-  parsed: unknown,
-  exitCode: number
-): string {
-  return JSON.stringify({ tool, target, command, parsed, exit_code: exitCode });
+interface Scan {
+  bin: string;
+  /** What the report names as the target. */
+  target: string;
+  args: string[];
+  parse?: (stdout: string) => unknown;
+  /** Exit codes besides 0 with which the tool reports a finished run. */
+  finishedCodes?: number[];
+}
+
+/** Run a tool and report it; a run that failed or was cut short is an error, with its output. */
+async function runScan(config: McpServiceConfig, scan: Scan): Promise<ToolResult> {
+  const { bin, target, args } = scan;
+  const run = await runTool(config, bin, args);
+  const [cmd, cmdArgs] = toolCommand(config, bin, args);
+  const command = [cmd, ...cmdArgs].join(' ');
+  const finished =
+    run.exitCode !== null && [0, ...(scan.finishedCodes ?? [])].includes(run.exitCode);
+  const envelope = JSON.stringify({
+    tool: bin,
+    target,
+    command,
+    parsed: scan.parse?.(run.stdout) ?? null,
+    exit_code: run.exitCode,
+    signal: run.signal,
+    timed_out: run.timedOut,
+  });
+  const report = formatSecResult(bin, target, command, run.stdout, run.stderr, envelope);
+  if (finished && !run.timedOut) return textResponse(report);
+
+  const reason = run.timedOut
+    ? `was stopped at the ${TOOL_TIMEOUT / 1000} s limit`
+    : run.exitCode === null
+      ? 'was stopped before it finished'
+      : `failed with exit code ${run.exitCode}`;
+  return errorResponse(`${bin} ${reason}; anything reported below is incomplete.\n${report}`);
 }
 
 async function checkAvailable(config: McpServiceConfig, bin: string): Promise<boolean> {
   try {
-    await runTool(config, 'which', [bin]);
-    return true;
+    return (await runTool(config, 'which', [bin])).exitCode === 0;
   } catch {
     return false;
   }
@@ -372,11 +539,12 @@ export async function registerSecurityTools(
   const availability = await Promise.all(bins.map((b) => checkAvailable(config, b)));
   const available = new Map(bins.map((b, i) => [b, availability[i]]));
 
+  // To stderr: with the stdio transport, stdout carries the protocol.
   const log = (bin: string) => {
     const avail = available.get(bin);
     const status = avail ? 'available' : 'skipped (not found)';
     // eslint-disable-next-line no-console
-    console.info(`[security-tools] ${bin}: ${status}`);
+    console.error(`[security-tools] ${bin}: ${status}`);
   };
 
   // ── Active tools (require target scope validation) ─────────────────────────
@@ -395,16 +563,14 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_nmap', middleware, async (args) => {
-        validateTarget(args.target, config);
+        const target = hostTarget(args.target, config, true);
         const nmapArgs = ['-v', '-oX', '-'];
-        if (args.ports) nmapArgs.push('-p', args.ports);
-        if (args.flags) nmapArgs.push(...args.flags.split(/\s+/).filter(Boolean));
-        nmapArgs.push(args.target);
-        const { stdout, stderr } = await runTool(config, 'nmap', nmapArgs);
-        const cmd = buildCommandString(config, 'nmap', nmapArgs);
-        const parsed = parseNmapXml(stdout);
-        const envelope = buildEnvelope('nmap', args.target, cmd, parsed, 0);
-        return textResponse(formatSecResult('nmap', args.target, cmd, stdout, stderr, envelope));
+        if (args.ports) {
+          nmapArgs.push(...nmapFlags(`-p ${args.ports.replace(/\s+/g, '')}`, config));
+        }
+        if (args.flags) nmapArgs.push(...nmapFlags(args.flags, config));
+        nmapArgs.push(target);
+        return runScan(config, { bin: 'nmap', target, args: nmapArgs, parse: parseNmapXml });
       })
     );
   }
@@ -424,15 +590,14 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_gobuster', middleware, async (args) => {
-        validateTarget(args.target, config);
-        const gbArgs = [args.mode, '-u', args.target, '-w', args.wordlist, '-q'];
-        const { stdout, stderr } = await runTool(config, 'gobuster', gbArgs);
-        const cmd = buildCommandString(config, 'gobuster', gbArgs);
-        const parsed = parseGobusterOutput(stdout, args.mode);
-        const envelope = buildEnvelope('gobuster', args.target, cmd, parsed, 0);
-        return textResponse(
-          formatSecResult('gobuster', args.target, cmd, stdout, stderr, envelope)
-        );
+        const { host, url } = urlTarget(args.target, config);
+        const where = args.mode === 'dns' ? ['--domain', host] : ['-u', url];
+        return runScan(config, {
+          bin: 'gobuster',
+          target: host,
+          args: [positional('mode', args.mode), ...where, '-w', args.wordlist, '-q'],
+          parse: (stdout) => parseGobusterOutput(stdout, args.mode),
+        });
       })
     );
   }
@@ -452,20 +617,20 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_ffuf', middleware, async (args) => {
-        // Extract hostname from URL for scope validation
-        let target = args.url;
-        try {
-          target = new URL(args.url.replace('FUZZ', 'test')).hostname;
-        } catch {
-          /* keep raw */
+        const { host, url } = urlTarget(args.url, config);
+        const fuzzesHost = /^https?:\/\/[^/?#]*fuzz/i.test(url);
+        // The wordlist would choose the host, and nothing would check it.
+        if (fuzzesHost && !isUnrestricted(config)) {
+          return errorResponse('FUZZ must be in the path or query of the URL, not in the host.');
         }
-        validateTarget(target, config);
-        const ffufArgs = ['-u', args.url, '-w', args.wordlist, '-s'];
+        // ffuf reads "file:KEYWORD" as a second placeholder, which the host may contain.
+        if (/[:,]/.test(args.wordlist)) {
+          return errorResponse(`Invalid wordlist: "${args.wordlist}"`);
+        }
+        // Parsing puts the host in lower case, where ffuf does not find its keyword.
+        const ffufArgs = ['-u', fuzzesHost ? args.url : url, '-w', args.wordlist, '-s'];
         if (args.filter) ffufArgs.push('-fc', args.filter);
-        const { stdout, stderr } = await runTool(config, 'ffuf', ffufArgs);
-        const cmd = buildCommandString(config, 'ffuf', ffufArgs);
-        const envelope = buildEnvelope('ffuf', target, cmd, null, 0);
-        return textResponse(formatSecResult('ffuf', target, cmd, stdout, stderr, envelope));
+        return runScan(config, { bin: 'ffuf', target: host, args: ffufArgs });
       })
     );
   }
@@ -485,17 +650,11 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_sqlmap', middleware, async (args) => {
-        let target = args.url;
-        try {
-          target = new URL(args.url).hostname;
-        } catch {
-          /* keep raw */
-        }
-        validateTarget(target, config);
+        const { host, url } = urlTarget(args.url, config);
         // Explicitly block os-shell/os-cmd execution
         const sqlArgs = [
           '-u',
-          args.url,
+          url,
           '--level',
           String(args.level),
           '--risk',
@@ -503,11 +662,14 @@ export async function registerSecurityTools(
           '--batch',
           '--no-logging',
         ];
-        const { stdout, stderr } = await runTool(config, 'sqlmap', sqlArgs);
-        const cmd = buildCommandString(config, 'sqlmap', sqlArgs);
-        const parsed = parseSqlmapOutput(stdout);
-        const envelope = buildEnvelope('sqlmap', target, cmd, parsed, 0);
-        return textResponse(formatSecResult('sqlmap', target, cmd, stdout, stderr, envelope));
+        // --batch answers "yes" to a redirect, wherever it leads.
+        if (!isUnrestricted(config)) sqlArgs.push('--ignore-redirects');
+        return runScan(config, {
+          bin: 'sqlmap',
+          target: host,
+          args: sqlArgs,
+          parse: parseSqlmapOutput,
+        });
       })
     );
   }
@@ -524,12 +686,13 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_nikto', middleware, async (args) => {
-        validateTarget(args.target, config);
-        const niktoArgs = ['-h', args.target, '-nointeractive'];
-        const { stdout, stderr } = await runTool(config, 'nikto', niktoArgs);
-        const cmd = buildCommandString(config, 'nikto', niktoArgs);
-        const envelope = buildEnvelope('nikto', args.target, cmd, null, 0);
-        return textResponse(formatSecResult('nikto', args.target, cmd, stdout, stderr, envelope));
+        const { host, url } = urlTarget(args.target, config);
+        return runScan(config, {
+          bin: 'nikto',
+          target: host,
+          args: ['-h', url, '-nointeractive'],
+          finishedCodes: [1],
+        });
       })
     );
   }
@@ -547,20 +710,18 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_nuclei', middleware, async (args) => {
-        let scopeTarget = args.target;
-        try {
-          scopeTarget = new URL(args.target).hostname;
-        } catch {
-          /* keep raw */
-        }
-        validateTarget(scopeTarget, config);
-        const nucleiArgs = ['-u', args.target, '-silent', '-j'];
+        const { host, url } = urlTarget(args.target, config);
+        // Given only a host, nuclei looks for both http and https on it.
+        const nucleiArgs = ['-u', args.target === host ? host : url, '-silent', '-j'];
         if (args.tags) nucleiArgs.push('-tags', args.tags);
-        const { stdout, stderr } = await runTool(config, 'nuclei', nucleiArgs);
-        const cmd = buildCommandString(config, 'nuclei', nucleiArgs);
-        const parsed = parseNucleiJsonl(stdout);
-        const envelope = buildEnvelope('nuclei', scopeTarget, cmd, parsed, 0);
-        return textResponse(formatSecResult('nuclei', scopeTarget, cmd, stdout, stderr, envelope));
+        // Many templates follow redirects to any host.
+        if (!isUnrestricted(config)) nucleiArgs.push('-follow-host-redirects');
+        return runScan(config, {
+          bin: 'nuclei',
+          target: host,
+          args: nucleiArgs,
+          parse: parseNucleiJsonl,
+        });
       })
     );
   }
@@ -577,12 +738,10 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_whatweb', middleware, async (args) => {
-        validateTarget(args.target, config);
-        const wwArgs = [args.target, '--quiet'];
-        const { stdout, stderr } = await runTool(config, 'whatweb', wwArgs);
-        const cmd = buildCommandString(config, 'whatweb', wwArgs);
-        const envelope = buildEnvelope('whatweb', args.target, cmd, null, 0);
-        return textResponse(formatSecResult('whatweb', args.target, cmd, stdout, stderr, envelope));
+        const { host, url } = urlTarget(args.target, config);
+        // WhatWeb follows redirects to any host unless told otherwise.
+        const follow = `--follow-redirect=${isUnrestricted(config) ? 'always' : 'same-site'}`;
+        return runScan(config, { bin: 'whatweb', target: host, args: [url, follow, '--quiet'] });
       })
     );
   }
@@ -599,18 +758,13 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_wpscan', middleware, async (args) => {
-        let scopeTarget = args.target;
-        try {
-          scopeTarget = new URL(args.target).hostname;
-        } catch {
-          /* keep raw */
-        }
-        validateTarget(scopeTarget, config);
-        const wpArgs = ['--url', args.target, '--no-banner', '--quiet'];
-        const { stdout, stderr } = await runTool(config, 'wpscan', wpArgs);
-        const cmd = buildCommandString(config, 'wpscan', wpArgs);
-        const envelope = buildEnvelope('wpscan', scopeTarget, cmd, null, 0);
-        return textResponse(formatSecResult('wpscan', scopeTarget, cmd, stdout, stderr, envelope));
+        const { host, url } = urlTarget(args.target, config);
+        return runScan(config, {
+          bin: 'wpscan',
+          target: host,
+          args: ['--url', url, '--no-banner', '--quiet'],
+          finishedCodes: [5], // vulnerabilities found
+        });
       })
     );
   }
@@ -635,10 +789,19 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_hashcat', middleware, async (args) => {
-        const hcArgs = ['-m', String(args.mode), args.hash, args.wordlist, '--quiet'];
-        const { stdout, stderr } = await runTool(config, 'hashcat', hcArgs);
-        const cmd = buildCommandString(config, 'hashcat', hcArgs);
-        return textResponse(formatSecResult('hashcat', '(offline)', cmd, stdout, stderr));
+        const { mode, hash, wordlist } = args;
+        return runScan(config, {
+          bin: 'hashcat',
+          target: '(offline)',
+          args: [
+            '-m',
+            String(mode),
+            positional('hash', hash),
+            positional('wordlist', wordlist),
+            '--quiet',
+          ],
+          finishedCodes: [1], // wordlist exhausted, hash not cracked
+        });
       })
     );
   }
@@ -659,11 +822,9 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_john', middleware, async (args) => {
-        const johnArgs = [args.hashfile];
+        const johnArgs = [positional('hashfile', args.hashfile)];
         if (args.wordlist) johnArgs.push(`--wordlist=${args.wordlist}`);
-        const { stdout, stderr } = await runTool(config, 'john', johnArgs);
-        const cmd = buildCommandString(config, 'john', johnArgs);
-        return textResponse(formatSecResult('john', '(offline)', cmd, stdout, stderr));
+        return runScan(config, { bin: 'john', target: '(offline)', args: johnArgs });
       })
     );
   }
@@ -686,10 +847,11 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_theharvester', middleware, async (args) => {
-        const thArgs = ['-d', args.domain, '-b', args.sources ?? 'google,bing,dnsdumpster'];
-        const { stdout, stderr } = await runTool(config, 'theHarvester', thArgs);
-        const cmd = buildCommandString(config, 'theHarvester', thArgs);
-        return textResponse(formatSecResult('theHarvester', args.domain, cmd, stdout, stderr));
+        return runScan(config, {
+          bin: 'theHarvester',
+          target: args.domain,
+          args: ['-d', args.domain, '-b', args.sources ?? 'google,bing,dnsdumpster'],
+        });
       })
     );
   }
@@ -711,10 +873,15 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_dig', middleware, async (args) => {
-        const digArgs = [args.domain, args.type ?? 'A', '+short'];
-        const { stdout, stderr } = await runTool(config, 'dig', digArgs);
-        const cmd = buildCommandString(config, 'dig', digArgs);
-        return textResponse(formatSecResult('dig', args.domain, cmd, stdout, stderr));
+        // dig takes "@server" and "+option" in any position.
+        for (const value of [args.domain, args.type ?? 'A']) {
+          if (/^[-@+]/.test(value)) return errorResponse(`Invalid dig argument: "${value}"`);
+        }
+        return runScan(config, {
+          bin: 'dig',
+          target: args.domain,
+          args: [args.domain, args.type ?? 'A', '+short'],
+        });
       })
     );
   }
@@ -731,10 +898,11 @@ export async function registerSecurityTools(
         },
       },
       wrapToolHandler('sec_whois', middleware, async (args) => {
-        const whoisArgs = [args.domain];
-        const { stdout, stderr } = await runTool(config, 'whois', whoisArgs);
-        const cmd = buildCommandString(config, 'whois', whoisArgs);
-        return textResponse(formatSecResult('whois', args.domain, cmd, stdout, stderr));
+        return runScan(config, {
+          bin: 'whois',
+          target: args.domain,
+          args: [positional('domain', args.domain)],
+        });
       })
     );
   }
@@ -755,8 +923,9 @@ export async function registerSecurityTools(
           return errorResponse('Shodan lookup requires SHODAN_API_KEY to be configured.');
         }
         const url = `https://api.shodan.io/shodan/host/${encodeURIComponent(args.ip)}?key=${apiKey}`;
-        const res = await fetch(url);
+        const res = await fetch(url, { signal: AbortSignal.timeout(SHODAN_TIMEOUT) });
         const body = await res.text();
+        if (!res.ok) return errorResponse(`Shodan answered HTTP ${res.status}: ${body}`);
         const text = formatSecResult(
           'shodan',
           args.ip,
@@ -768,10 +937,10 @@ export async function registerSecurityTools(
       })
     );
     // eslint-disable-next-line no-console
-    console.info('[security-tools] shodan: available (API key configured)');
+    console.error('[security-tools] shodan: available (API key configured)');
   } else {
     // eslint-disable-next-line no-console
-    console.info('[security-tools] shodan: skipped (SHODAN_API_KEY not set)');
+    console.error('[security-tools] shodan: skipped (SHODAN_API_KEY not set)');
   }
 
   // sec_hydra (requires allowBruteForce=true in addition to exposeSecurityTools)
@@ -816,7 +985,12 @@ export async function registerSecurityTools(
             'sec_hydra requires MCP_ALLOW_BRUTE_FORCE=true. This is a separate opt-in beyond MCP_EXPOSE_SECURITY_TOOLS.'
           );
         }
-        validateTarget(args.target, config);
+        const target = hostTarget(args.target, config);
+        // Core's direct tool-call route does not apply the input schema, and
+        // this value stands in front of the host.
+        if (!/^[a-z-]+$/.test(args.service)) {
+          return errorResponse(`Invalid service: "${args.service}"`);
+        }
         const hydraArgs = [
           '-L',
           args.userlist,
@@ -826,12 +1000,8 @@ export async function registerSecurityTools(
           String(args.maxThreads ?? 4),
         ];
         if (args.port) hydraArgs.push('-s', String(args.port));
-        hydraArgs.push(`${args.service}://${args.target}`);
-        const { stdout, stderr } = await runTool(config, 'hydra', hydraArgs);
-        const cmd = buildCommandString(config, 'hydra', hydraArgs);
-        const parsed = parseHydraOutput(stdout);
-        const envelope = buildEnvelope('hydra', args.target, cmd, parsed, 0);
-        return textResponse(formatSecResult('hydra', args.target, cmd, stdout, stderr, envelope));
+        hydraArgs.push(`${args.service}://${isIP(target) === 6 ? `[${target}]` : target}`);
+        return runScan(config, { bin: 'hydra', target, args: hydraArgs, parse: parseHydraOutput });
       })
     );
   }

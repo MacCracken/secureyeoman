@@ -65,7 +65,7 @@ spec:
             description: "Rate limit hits: {{ "{{ $value }}" }} per second."
 
         - alert: SecureYeomanDown
-          expr: up{job="secureyeoman"} == 0
+          expr: up{job="{{ include "secureyeoman.fullname" . }}-core"} == 0
           for: 1m
           labels:
             severity: critical

@@ -5,7 +5,10 @@ import { useWebSocket } from './useWebSocket';
 
 vi.mock('../api/client', () => ({
   getAccessToken: vi.fn().mockReturnValue('test-token'),
+  refreshSession: vi.fn(),
 }));
+
+import * as api from '../api/client';
 
 class MockWebSocket {
   static OPEN = 1;
@@ -194,5 +197,160 @@ describe('useWebSocket', () => {
     unmount();
     // No error thrown — cleanup successful
     expect(true).toBe(true);
+  });
+});
+
+describe('useWebSocket connection life cycle', () => {
+  /** Delivers the close event after close() has returned, as browsers do. */
+  class FakeSocket {
+    static OPEN = 1;
+    static all: FakeSocket[] = [];
+    readyState = 0;
+    onopen: (() => void) | null = null;
+    onclose: ((event: { code: number }) => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(
+      readonly url: string,
+      readonly protocols?: string[]
+    ) {
+      FakeSocket.all.push(this);
+    }
+
+    static get open() {
+      return FakeSocket.all.filter((s) => s.readyState < 2);
+    }
+
+    static get last() {
+      return FakeSocket.all.at(-1)!;
+    }
+
+    send() {}
+
+    close() {
+      this.readyState = 2;
+      setTimeout(() => {
+        this.end(1005);
+      }, 0);
+    }
+
+    end(code: number) {
+      this.readyState = 3;
+      this.onclose?.({ code });
+    }
+
+    accept() {
+      this.readyState = FakeSocket.OPEN;
+      this.onopen?.();
+      this.onmessage?.({ data: '{"type":"ack"}' });
+    }
+
+    refuse() {
+      this.readyState = FakeSocket.OPEN;
+      this.onopen?.();
+      this.end(4401);
+    }
+  }
+
+  let token: string;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.stubGlobal('WebSocket', FakeSocket);
+    FakeSocket.all = [];
+    token = 'old';
+    vi.mocked(api.getAccessToken).mockImplementation(() => token);
+    vi.mocked(api.refreshSession).mockReset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it('opens nothing after it was unmounted', async () => {
+    const { unmount } = renderHook(() => useWebSocket('/ws'));
+    act(() => {
+      FakeSocket.last.accept();
+    });
+    unmount();
+    await pass(120_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(FakeSocket.open).toHaveLength(0);
+  });
+
+  it('comes back after a long outage', async () => {
+    const { result } = renderHook(() => useWebSocket('/ws'));
+    act(() => {
+      FakeSocket.last.accept();
+    });
+    const outageEnds = Date.now() + 10 * 60_000;
+    act(() => {
+      FakeSocket.last.end(1006);
+    });
+    while (Date.now() < outageEnds) {
+      const tried = FakeSocket.all.length;
+      await pass(30_000);
+      expect(FakeSocket.all.length).toBeGreaterThan(tried);
+      act(() => {
+        FakeSocket.last.end(1006);
+      });
+    }
+    expect(result.current).toMatchObject({ connected: false, reconnecting: true });
+    await pass(30_000);
+    act(() => {
+      FakeSocket.last.accept();
+    });
+    expect(result.current).toMatchObject({ connected: true, reconnecting: false });
+  });
+
+  it('renews a refused token before it connects again', async () => {
+    vi.mocked(api.refreshSession).mockImplementation(async () => {
+      token = 'new';
+      return true;
+    });
+    const { result } = renderHook(() => useWebSocket('/ws'));
+    act(() => {
+      FakeSocket.last.refuse();
+    });
+    await pass(2_000);
+    expect(FakeSocket.all.map((s) => s.protocols)).toEqual([['token.old'], ['token.new']]);
+    act(() => {
+      FakeSocket.last.accept();
+    });
+    expect(result.current.connected).toBe(true);
+  });
+
+  it('stops when the session is over', async () => {
+    vi.mocked(api.refreshSession).mockResolvedValue(false);
+    const { result } = renderHook(() => useWebSocket('/ws'));
+    act(() => {
+      FakeSocket.last.refuse();
+    });
+    await pass(120_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(result.current).toMatchObject({ connected: false, reconnecting: false });
+  });
+
+  it('waits longer each time the server refuses it', async () => {
+    // Renewed tokens that are refused as well.
+    vi.mocked(api.refreshSession).mockImplementation(async () => {
+      token += '+';
+      return true;
+    });
+    renderHook(() => useWebSocket('/ws'));
+    for (let elapsed = 0; elapsed < 50_000; elapsed += 1_000) {
+      if (FakeSocket.last.readyState === 0) {
+        act(() => {
+          FakeSocket.last.refuse();
+        });
+      }
+      await pass(1_000);
+    }
+    // The first one, and after 2, 4, 8 and 16 seconds; not every 2 seconds.
+    expect(FakeSocket.all).toHaveLength(5);
   });
 });

@@ -908,7 +908,10 @@ describe('TrainingTab', () => {
 
     it('subscribes to the live training stream', async () => {
       await goToLive();
-      expect(mockSubscribeTrainingStream).toHaveBeenCalledWith(expect.any(Function));
+      expect(mockSubscribeTrainingStream).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.any(Function)
+      );
     });
 
     it('shows stream events and closes the stream on unmount', async () => {

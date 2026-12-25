@@ -31,6 +31,7 @@ import {
 import {
   fetchIntent,
   updateIntent,
+  type IntentPolicyError,
   type OrgIntentDoc,
   type OrgIntentGoal,
   type OrgIntentSignal,
@@ -41,6 +42,7 @@ import {
   type OrgIntentPolicy,
   type OrgIntentDelegationTenant,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 // ─── Section types ─────────────────────────────────────────────────────────────
 
@@ -97,6 +99,57 @@ const inputCls =
   'w-full text-xs border border-border rounded-sm px-2 py-1.5 bg-background focus:outline-hidden focus:ring-1 focus:ring-primary';
 const textareaCls = inputCls + ' resize-y font-mono';
 const selectCls = inputCls;
+
+/**
+ * A list as text, separated by commas or by lines. The text stays as typed: rebuilt from the list
+ * it would lose the separator the user has just typed.
+ */
+function ListInput({
+  value,
+  onChange,
+  lines,
+  placeholder,
+}: {
+  value: string[];
+  onChange: (list: string[]) => void;
+  lines?: boolean;
+  placeholder?: string;
+}) {
+  const [text, setText] = useState('');
+  const parse = (typed: string) =>
+    typed
+      .split(lines ? '\n' : ',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  // Another item was opened when the text is not that of the list
+  const shown =
+    parse(text).join('\n') === value.join('\n') ? text : value.join(lines ? '\n' : ', ');
+  const change = (typed: string) => {
+    setText(typed);
+    onChange(parse(typed));
+  };
+
+  return lines ? (
+    <textarea
+      className={textareaCls}
+      rows={4}
+      value={shown}
+      onChange={(e) => {
+        change(e.target.value);
+      }}
+      placeholder={placeholder}
+    />
+  ) : (
+    <input
+      className={inputCls}
+      value={shown}
+      onChange={(e) => {
+        change(e.target.value);
+      }}
+      placeholder={placeholder}
+    />
+  );
+}
 
 function SliderField({
   label,
@@ -192,6 +245,7 @@ function GoalsSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={goals.map((g) => ({
           id: g.id,
           primary: g.name,
@@ -279,47 +333,26 @@ function GoalsSection({
             />
           </Field>
           <Field label="Skills (comma-separated IDs)" optional>
-            <input
-              className={inputCls}
-              value={draft.skills.join(', ')}
-              onChange={(e) => {
-                set(
-                  'skills',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.skills}
+              onChange={(list) => {
+                set('skills', list);
               }}
             />
           </Field>
           <Field label="Signal IDs (comma-separated)" optional>
-            <input
-              className={inputCls}
-              value={draft.signals.join(', ')}
-              onChange={(e) => {
-                set(
-                  'signals',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.signals}
+              onChange={(list) => {
+                set('signals', list);
               }}
             />
           </Field>
           <Field label="Authorized Action IDs (comma-separated)" optional>
-            <input
-              className={inputCls}
-              value={draft.authorizedActions.join(', ')}
-              onChange={(e) => {
-                set(
-                  'authorizedActions',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.authorizedActions}
+              onChange={(list) => {
+                set('authorizedActions', list);
               }}
             />
           </Field>
@@ -364,6 +397,7 @@ function SignalsSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((s) => ({
           id: s.id,
           primary: s.name,
@@ -456,17 +490,10 @@ function SignalsSection({
             </Field>
           </div>
           <Field label="Data Source IDs (comma-separated)" optional>
-            <input
-              className={inputCls}
-              value={draft.dataSources.join(', ')}
-              onChange={(e) => {
-                set(
-                  'dataSources',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.dataSources}
+              onChange={(list) => {
+                set('dataSources', list);
               }}
             />
           </Field>
@@ -504,6 +531,7 @@ function DataSourcesSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((ds) => ({
           id: ds.id,
           primary: ds.name,
@@ -631,6 +659,7 @@ function AuthorizedActionsSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((a) => ({
           id: a.id,
           primary: a.description,
@@ -695,48 +724,27 @@ function AuthorizedActionsSection({
             </Field>
           </div>
           <Field label="MCP Tools (comma-separated)" optional>
-            <input
-              className={inputCls}
-              value={draft.mcpTools.join(', ')}
-              onChange={(e) => {
-                set(
-                  'mcpTools',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.mcpTools}
+              onChange={(list) => {
+                set('mcpTools', list);
               }}
               placeholder="fs_read, http_get"
             />
           </Field>
           <Field label="Applies to Goal IDs (comma-separated)" optional>
-            <input
-              className={inputCls}
-              value={draft.appliesToGoals.join(', ')}
-              onChange={(e) => {
-                set(
-                  'appliesToGoals',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.appliesToGoals}
+              onChange={(list) => {
+                set('appliesToGoals', list);
               }}
             />
           </Field>
           <Field label="Applies to Signal IDs (comma-separated)" optional>
-            <input
-              className={inputCls}
-              value={draft.appliesToSignals.join(', ')}
-              onChange={(e) => {
-                set(
-                  'appliesToSignals',
-                  e.target.value
-                    .split(',')
-                    .map((s) => s.trim())
-                    .filter(Boolean)
-                );
+            <ListInput
+              value={draft.appliesToSignals}
+              onChange={(list) => {
+                set('appliesToSignals', list);
               }}
             />
           </Field>
@@ -784,6 +792,7 @@ function TradeoffProfilesSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((p) => ({
           id: p.id,
           primary: p.name,
@@ -908,6 +917,7 @@ function HardBoundariesSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((b) => ({ id: b.id, primary: b.rule, secondary: b.rationale }))}
         onEdit={(i) => {
           setDraft({ ...items[i] });
@@ -1007,6 +1017,7 @@ function PoliciesSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((p) => ({ id: p.id, primary: p.rule, secondary: p.enforcement }))}
         onEdit={(i) => {
           setDraft({ ...items[i] });
@@ -1109,6 +1120,7 @@ function DelegationSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((t) => ({
           id: t.id,
           primary: t.principle,
@@ -1154,18 +1166,11 @@ function DelegationSection({
             </Field>
           </div>
           <Field label="Decision Boundaries (one per line)">
-            <textarea
-              className={textareaCls}
-              rows={4}
-              value={draft.decisionBoundaries.join('\n')}
-              onChange={(e) => {
-                setDraft((d) => ({
-                  ...d,
-                  decisionBoundaries: e.target.value
-                    .split('\n')
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                }));
+            <ListInput
+              lines
+              value={draft.decisionBoundaries}
+              onChange={(decisionBoundaries) => {
+                setDraft((d) => ({ ...d, decisionBoundaries }));
               }}
             />
           </Field>
@@ -1198,6 +1203,7 @@ function ContextSection({
   return (
     <div className="space-y-3">
       <ItemList
+        editing={editIdx !== null}
         items={items.map((c) => ({ id: c.key, primary: c.key, secondary: c.value }))}
         onEdit={(i) => {
           setDraft({ ...items[i] });
@@ -1250,11 +1256,14 @@ function ContextSection({
 
 function ItemList({
   items,
+  editing,
   onEdit,
   onDelete,
   onAdd,
 }: {
   items: { id: string; primary: string; secondary: string }[];
+  /** An item is open. It is known by its place, so none may be deleted before it. */
+  editing: boolean;
   onEdit: (i: number) => void;
   onDelete: (i: number) => void;
   onAdd: () => void;
@@ -1289,7 +1298,8 @@ function ItemList({
               onClick={() => {
                 if (confirm('Delete this item?')) onDelete(i);
               }}
-              className="p-1 text-muted-foreground hover:text-destructive transition-colors"
+              disabled={editing}
+              className="p-1 text-muted-foreground hover:text-destructive transition-colors disabled:opacity-50"
               title="Delete"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -1338,6 +1348,35 @@ function EditForm({
   );
 }
 
+// ─── Refused Rego policies ─────────────────────────────────────────────────────
+
+/** The document is stored all the same, so this is no failed save. */
+export function PolicyErrors({
+  errors,
+  className = '',
+}: {
+  errors: IntentPolicyError[] | undefined;
+  className?: string;
+}) {
+  if (!errors?.length) return null;
+  return (
+    <div role="alert" className={`text-sm text-destructive wrap-break-word ${className}`}>
+      <p>
+        The document is stored, but the policy engine did not take the Rego of these boundaries and
+        policies. Until it does, the text of their rules is matched instead.
+      </p>
+      <ul className="list-disc ml-5">
+        {/* A boundary and a policy may have the same id */}
+        {errors.map((e, i) => (
+          <li key={i}>
+            <span className="font-mono">{e.id}</span>: {e.error}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 // ─── Main IntentDocEditor ──────────────────────────────────────────────────────
 
 export function IntentDocEditor({ intentId }: { intentId: string }) {
@@ -1346,25 +1385,25 @@ export function IntentDocEditor({ intentId }: { intentId: string }) {
   const [localDoc, setLocalDoc] = useState<OrgIntentDoc | null>(null);
   const [isDirty, setIsDirty] = useState(false);
 
-  const { data, isLoading } = useQuery({
+  const { data, error } = useQuery({
     queryKey: ['intent', intentId],
     queryFn: () => fetchIntent(intentId),
   });
 
   useEffect(() => {
-    if (data?.intent) {
-      setLocalDoc(data.intent);
-      setIsDirty(false);
-    }
-  }, [data]);
+    if (data?.intent && !isDirty) setLocalDoc(data.intent);
+  }, [data, isDirty]);
 
   const saveMutation = useMutation({
-    mutationFn: () => updateIntent(intentId, localDoc as unknown as Record<string, unknown>),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['intent', intentId] });
+    mutationFn: (doc: OrgIntentDoc) =>
+      updateIntent(intentId, doc as unknown as Record<string, unknown>),
+    onSuccess: (saved, sent) => {
+      queryClient.setQueryData(['intent', intentId], saved);
       void queryClient.invalidateQueries({ queryKey: ['activeIntent'] });
       void queryClient.invalidateQueries({ queryKey: ['intents'] });
-      setIsDirty(false);
+      void queryClient.invalidateQueries({ queryKey: ['signal'] });
+      // What was changed while this was being saved is still to be saved.
+      setIsDirty(localDoc !== sent);
     },
   });
 
@@ -1373,7 +1412,10 @@ export function IntentDocEditor({ intentId }: { intentId: string }) {
     setIsDirty(true);
   };
 
-  if (isLoading || !localDoc) {
+  if (!data || !localDoc) {
+    if (error) {
+      return <ErrorNote prefix="The intent document could not be loaded" error={error} />;
+    }
     return <p className="text-xs text-muted-foreground py-4">Loading intent document…</p>;
   }
 
@@ -1415,7 +1457,7 @@ export function IntentDocEditor({ intentId }: { intentId: string }) {
         </div>
         <button
           onClick={() => {
-            saveMutation.mutate();
+            saveMutation.mutate(localDoc);
           }}
           disabled={!isDirty || saveMutation.isPending}
           className="flex items-center gap-1.5 text-xs px-3 py-1.5 bg-primary text-primary-foreground rounded-sm hover:bg-primary/90 disabled:opacity-50 transition-colors"
@@ -1424,6 +1466,16 @@ export function IntentDocEditor({ intentId }: { intentId: string }) {
           {saveMutation.isPending ? 'Saving…' : 'Save All Changes'}
         </button>
       </div>
+
+      <ErrorNote
+        className="px-4 py-2 border-b border-border"
+        prefix="The changes were not saved"
+        error={saveMutation.error}
+      />
+      <PolicyErrors
+        className="px-4 py-2 border-b border-border"
+        errors={saveMutation.data?.policyErrors}
+      />
 
       {/* Body: sidebar + content */}
       <div className="flex min-h-[400px]">

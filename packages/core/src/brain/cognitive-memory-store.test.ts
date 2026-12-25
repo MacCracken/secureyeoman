@@ -37,16 +37,6 @@ describe('CognitiveMemoryStorage', () => {
     });
   });
 
-  describe('recordMemoryAccess', () => {
-    it('increments access_count and updates last_accessed_at', async () => {
-      await store.recordMemoryAccess('mem-1');
-      expect(mockQuery).toHaveBeenCalledWith(
-        expect.stringContaining('UPDATE brain.memories'),
-        expect.arrayContaining(['mem-1'])
-      );
-    });
-  });
-
   describe('recordCoActivation', () => {
     it('upserts association with consistent ordering', async () => {
       await store.recordCoActivation('b-id', 'a-id', 0.1);

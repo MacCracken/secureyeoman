@@ -1,0 +1,1086 @@
+# The audit chain (src/audit_chain.cyr): its format against the TypeScript chain that defines it, and
+# appending, verification, tampering, retention and queries on a real patra file; and the routes' query
+# strings (src/audit.cyr).
+#
+# tests/oracle/audit.txt is what packages/core/src/logging/audit-chain.ts answers, printed by
+# tests/oracle/audit.sh. The first document and the first entry are also the fixtures of the Rust
+# tests in crates/sy-core/src/db/audit.rs; the store tests follow crates/sy-core/tests/db_audit_chain.rs.
+
+include "src/httpd.cyr"
+include "src/tee.cyr"
+include "src/crypto.cyr"
+include "src/permissions.cyr"
+include "src/db.cyr"
+include "src/jwt.cyr"
+include "src/revocation.cyr"
+include "src/auth.cyr"
+include "src/audit_chain.cyr"
+include "src/audit.cyr"
+
+var TEST_DB = "yeo-test-audit.patra";
+var KEY = "a-signing-key-that-is-at-least-32-chars";
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+fn parse(s: Str): i64 { return json_v_parse_buf(str_data(s), str_len(s)); }
+fn same(got: Str, want: Str, what): i64 {
+    var ok = 0;
+    if (got != 0) { ok = str_eq(got, want); }
+    if (ok == 0) {
+        if (got != 0) { print("  got:  ", 8); str_println(got); }
+        print("  want: ", 8);
+        str_println(want);
+    }
+    return assert_eq(ok, 1, what);
+}
+fn is(got: Str, want, what): i64 { return same(got, S(want), what); }
+# The string a JSON literal stands for: the one way here to write a NUL.
+fn text(literal): Str { return bayan_json_v_str(parse(S(literal))); }
+
+# ── format ──
+
+# What follows `label` on `line`, or 0 when the line starts otherwise.
+fn after_label(line: Str, label): Str {
+    if (str_starts_with(line, S(label)) == 0) { return 0; }
+    return str_sub(line, strlen(label), str_len(line) - strlen(label));
+}
+
+fn opt(v, name): Str { return bayan_json_v_str(bayan_json_v_obj_get_by_cstr(v, name)); }
+
+fn entry_of(v): *AuditEntry {
+    var e: AuditEntry = alloc(sizeof(AuditEntry));
+    e.id = opt(v, "id");
+    e.correlation_id = opt(v, "correlationId");
+    e.event = opt(v, "event");
+    e.level = opt(v, "level");
+    e.message = opt(v, "message");
+    e.user_id = opt(v, "userId");
+    e.task_id = opt(v, "taskId");
+    var m = bayan_json_v_obj_get_by_cstr(v, "metadata");
+    e.metadata = 0;
+    if (audit_metadata_present(m) == 1) { e.metadata = audit_canonical_json(m); }
+    e.timestamp = bayan_json_v_int(bayan_json_v_obj_get_by_cstr(v, "timestamp"));
+    return e;
+}
+
+fn test_format(): i64 {
+    test_group("documents, numbers, hashes and signatures, as TypeScript writes them");
+    var raw = alloc(65536);
+    var n = file_read_all("tests/oracle/audit.txt", raw, 65536);
+    var lines = str_split(str_new(raw, n), 10);
+    var previous = S(AUDIT_GENESIS);
+    var docs = 0;
+    var entries = 0;
+    var i = 0;
+    while (i + 1 < vec_len(lines)) {
+        var doc = after_label(vec_get(lines, i), "doc: ");
+        if (doc != 0) {
+            var want = after_label(vec_get(lines, i + 1), "is: ");
+            var got = audit_canonical_json(parse(doc));
+            same(got, want, str_cstr(doc));
+            same(audit_canonical_json(parse(got)), want, "  and again");
+            docs = docs + 1;
+        }
+        var entry = after_label(vec_get(lines, i), "entry: ");
+        if (entry != 0) {
+            var hash = audit_entry_hash(entry_of(parse(entry)));
+            same(hash, after_label(vec_get(lines, i + 1), "hash: "), "entry hash");
+            same(audit_sign(hash, previous, S(KEY)), after_label(vec_get(lines, i + 2), "signature: "),
+              "entry signature");
+            previous = hash;
+            entries = entries + 1;
+        }
+        var numbers = after_label(vec_get(lines, i), "numbers: ");
+        if (numbers != 0) {
+            var sb = str_builder_new();
+            var x = 1;
+            var j = 0;
+            while (j < 20000) {
+                x = x * 6364136223846793005 + 1442695040888963407;
+                var bits = x;
+                if ((j & 1) == 1) { bits = (x & 0x800FFFFFFFFFFFFF) | ((999 + ((x >> 52) & 0x7FF) % 97) << 52); }
+                str_builder_add(sb, audit_canonical_json(json_v_float_new(bits)));
+                str_builder_putc(sb, 10);
+                j = j + 1;
+            }
+            same(crypto_sha256(str_builder_build(sb)), numbers, "20,000 doubles");
+        }
+        i = i + 1;
+    }
+    assert_eq(docs, 12, "documents compared");
+    assert_eq(entries, 5, "entries compared");
+
+    # The parser refuses a repeated key, but json_v_obj_set can make one: the last wins, as in JavaScript.
+    var twice = json_v_obj_new();
+    json_v_obj_set(twice, S("a"), json_v_int_new(1));
+    json_v_obj_set(twice, S("b"), json_v_int_new(2));
+    json_v_obj_set(twice, S("a"), json_v_int_new(3));
+    is(audit_canonical_json(twice), "{\"a\":3,\"b\":2}", "a repeated key");
+
+    # Falsy metadata is left out of the hash, as if absent.
+    var head = "{\"id\":\"i\",\"event\":\"e\",\"level\":\"l\",\"message\":\"m\",\"timestamp\":1";
+    var bare = audit_entry_hash(entry_of(parse(str_cat(S(head), S("}")))));
+    var falsy = str_split(S("null|false|0|-0|0.0|\"\""), '|');
+    i = 0;
+    while (i < vec_len(falsy)) {
+        var text = str_cat(str_cat(str_cat(S(head), S(",\"metadata\":")), vec_get(falsy, i)), S("}"));
+        same(audit_entry_hash(entry_of(parse(text))), bare, str_cstr(vec_get(falsy, i)));
+        i = i + 1;
+    }
+    var truthy = str_split(S("true|1|-0.5|\"0\"|[]|{}|18446744073709551615"), '|');
+    i = 0;
+    while (i < vec_len(truthy)) {
+        assert_eq(audit_metadata_present(parse(vec_get(truthy, i))), 1, str_cstr(vec_get(truthy, i))); i = i + 1;
+    }
+    return 0;
+}
+
+# ── the chain in patra ──
+
+# A handle that does not sync each statement to the disk: nothing here has to survive a power loss.
+fn open_db(): i64 {
+    var d = patra_open(TEST_DB);
+    patra_set_sync_mode(d, PATRA_SYNC_BATCH);
+    return d;
+}
+
+fn add(d, event, message, user, metadata): *AuditEntry {
+    var u: Str = 0;
+    var m = 0;
+    if (user != 0) { u = S(user); }
+    if (metadata != 0) { m = parse(S(metadata)); }
+    return audit_append(d, S(KEY), S(event), S("info"), S(message), u, 0, 0, m);
+}
+
+fn expect_valid(d, entries, what): i64 {
+    var v: *Verification = audit_verify_chain(d, S(KEY));
+    assert_eq(v.valid, 1, what);
+    assert_eq(v.entries_checked, entries, "  entries checked");
+    assert_eq((v.broken_at == 0) && (v.error == 0), 1, "  no error");
+    return 0;
+}
+
+fn expect_broken(d, entries, at: Str, error, what): i64 {
+    var v: *Verification = audit_verify_chain(d, S(KEY));
+    assert_eq(v.valid, 0, what);
+    assert_eq(v.entries_checked, entries, "  stops there");
+    same(v.broken_at, at, "  names the entry");
+    is(v.error, error, "  says why");
+    return 0;
+}
+
+fn sql(d, statement): i64 { return assert_eq(patra_exec(d, statement), PATRA_OK, statement); }
+
+# `statement` with its one '?' bound to a text, or to a number.
+fn sql_str(d, statement, value: Str): i64 {
+    var stmt = patra_prepare(d, statement);
+    _bind_str(stmt, 0, value);
+    assert_eq(patra_exec_prepared(d, stmt), PATRA_OK, statement);
+    return patra_finalize(stmt);
+}
+fn sql_int(d, statement, value): i64 {
+    var stmt = patra_prepare(d, statement);
+    patra_bind_int(stmt, 0, value);
+    assert_eq(patra_exec_prepared(d, stmt), PATRA_OK, statement);
+    return patra_finalize(stmt);
+}
+
+# What someone who can write the file but has no key can add: a row 'forged' at `seq`.
+fn forge(d, seq, event, metadata: Str): i64 {
+    var stmt = patra_prepare(d, "INSERT INTO audit_entries (seq, id, correlation_id, event, level, message, user_id, " +
+      "task_id, metadata, timestamp, version, signature, previous_hash, tenant_id) " +
+      "VALUES (?, 'forged', '', ?, 'info', 'x', 'eve', '', ?, 1, '1.0.0', 'x', 'x', 'default')");
+    patra_bind_int(stmt, 0, seq);
+    _bind_str(stmt, 1, S(event));
+    _bind_str(stmt, 2, metadata);
+    assert_eq(patra_exec_prepared(d, stmt), PATRA_OK, "a row written without the key");
+    return patra_finalize(stmt);
+}
+
+# The metadata of a retention record that makes `e` the first entry.
+fn anchor_at(e: *AuditEntry): i64 {
+    var m = json_v_obj_new();
+    json_v_obj_set(m, S("firstRetainedId"), json_v_str_new(e.id));
+    json_v_obj_set(m, S("firstRetainedPreviousHash"), json_v_str_new(e.previous_hash));
+    return m;
+}
+
+var FORGED = "Signature verification failed";
+var UNLINKED = "Chain link broken: previous hash mismatch";
+var OUTSIDE = "Entries outside the chain";
+var UNREADABLE = "Entry could not be read";
+var MISPLACED = "Entry out of place";
+const HIGHEST = 0x7FFFFFFFFFFFFFFF;
+const LOWEST = 0 - 0x7FFFFFFFFFFFFFFF - 1;
+const DAY_MS = 86400000;
+
+fn test_append(d): i64 {
+    test_group("appending links and signs");
+    expect_valid(d, 0, "an empty chain verifies");
+    is(audit_head(d), AUDIT_GENESIS, "its head is genesis");
+    assert_eq(audit_oldest_timestamp(d), 0 - 1, "no oldest entry");
+    var before = audit_now_ms();
+    var a: *AuditEntry = add(d, "auth_success", "first", "u1", 0);
+    var b: *AuditEntry = add(d, "config_change", "it's; \"second\" -- é", 0,
+      "{\"nul\":\"a\\u0000b\",\"changes\":[\"allowSwarms\"],\"big\":1e21}");
+    var c: *AuditEntry = add(d, "task_completed", "third", 0, "false");
+    is(a.previous_hash, AUDIT_GENESIS, "the first links to genesis");
+    same(b.previous_hash, audit_entry_hash(a), "the second links to the first");
+    same(c.previous_hash, audit_entry_hash(b), "the third links to the second");
+    same(a.signature, audit_sign(audit_entry_hash(a), S(AUDIT_GENESIS), S(KEY)), "signature");
+    assert_eq((a.seq == 1) && (b.seq == 2) && (c.seq == 3), 1, "sequence");
+    assert_eq((a.timestamp >= before) && (a.timestamp <= audit_now_ms()), 1, "timestamp");
+    assert_eq((str_len(a.id) == 36) && (load8(str_data(a.id) + 14) == '7'), 1, "the id is a UUID v7");
+    is(b.metadata, "{\"big\":1e+21,\"changes\":[\"allowSwarms\"],\"nul\":\"a\xEF\xBF\xBDb\"}",
+      "a NUL is recorded as U+FFFD");
+    assert_eq(c.metadata, 0, "falsy metadata is absent");
+    same(audit_head(d), audit_entry_hash(c), "the head is the last entry's hash");
+    expect_valid(d, 3, "a written chain verifies");
+    var v: *Verification = audit_verify_chain(d, S("another-key-that-is-at-least-32-bytes"));
+    assert_eq(v.valid, 0, "but not under another key");
+    is(v.error, "Signature verification failed", "  says why");
+
+    # Every field reads back as written.
+    var e, found = audit_get_a(default_alloc(), d, S(KEY), b.id);
+    assert_eq(found, 1, "found by id");
+    same(json_v_build(audit_entry_json_a(default_alloc(), e)), json_v_build(audit_entry_json_a(default_alloc(), b)),
+      "reads back whole");
+
+    # What could not be listed again is refused, and leaves the chain as it was.
+    assert_eq(audit_append(d, S(KEY), S("e"), S("info"), S("bad \xFF utf-8"), 0, 0, 0, 0), 0,
+      "a message that is not UTF-8");
+    var long = alloc(300);
+    memset(long, 'x', 300);
+    assert_eq(audit_append(d, S(KEY), str_new(long, 300), S("info"), S("m"), 0, 0, 0, 0), 0,
+      "an event name over 255 bytes");
+    expect_valid(d, 3, "after refusals");
+
+    # A NUL anywhere is recorded as U+FFFD.
+    var nul = text("\"a\\u0000b\"");
+    var m = parse(S("{\"k\\u0000\":[\"i\\u0000\",{\"\\u0000n\":\"\\u0000\\u0000\"}]}"));
+    assert_eq(audit_append(d, S(KEY), nul, nul, nul, nul, nul, nul, m) != 0, 1, "an entry with a NUL in every field");
+    var rows, total = audit_list_a(default_alloc(), d, audit_filter_new(), 1, 0);
+    var r: AuditEntry = vec_get(rows, 0);
+    is(r.event, "a\xEF\xBF\xBDb", "  event");
+    is(r.level, "a\xEF\xBF\xBDb", "  level");
+    is(r.message, "a\xEF\xBF\xBDb", "  message");
+    is(r.user_id, "a\xEF\xBF\xBDb", "  user");
+    is(r.task_id, "a\xEF\xBF\xBDb", "  task");
+    is(r.correlation_id, "a\xEF\xBF\xBDb", "  correlation id");
+    is(r.metadata, "{\"k\xEF\xBF\xBD\":[\"i\xEF\xBF\xBD\",{\"\xEF\xBF\xBDn\":\"\xEF\xBF\xBD\xEF\xBF\xBD\"}]}",
+      "  metadata's keys, items and values");
+    expect_valid(d, 4, "  and it verifies");
+    sql(d, "DELETE FROM audit_entries WHERE seq = 4");
+    return 0;
+}
+
+# Rewrites the type of the page of the database file that holds `content`. patra reads a long text only
+# from pages of type PAGE_BYTES.
+fn set_page_type(content, kind): i64 {
+    var n = 0;
+    var file = file_read_whole(TEST_DB, &n);
+    var at = _mem_find(file, n, content, strlen(content));
+    if (at < 0) { return assert_eq(0, 1, "the text is in the file"); }
+    var type_bytes[8];
+    store64(&type_bytes, kind);
+    var fd = file_open(TEST_DB, 1, 0);
+    sys_lseek(fd, at / PAGE_SIZE * PAGE_SIZE, 0);
+    assert_eq(file_write(fd, &type_bytes, 8), 8, "the page's type is rewritten");
+    return file_close(fd);
+}
+
+# Takes the row `seq` out of patra's index on that column, and leaves it in the table.
+fn unindex(seq): i64 {
+    var n = 0;
+    var file = file_read_whole(TEST_DB, &n);
+    var hidden = 0;
+    var none[8];
+    store64(&none, 0 - 1);
+    var fd = file_open(TEST_DB, 1, 0);
+    var page = 0;
+    while (page + PAGE_SIZE <= n) {
+        var p = file + page;
+        var i = 0;
+        while ((load32(p + BT_TYPE) == PAGE_BTREE) && (load64(p + BT_LEAF) == 1) && (i < load64(p + BT_NKEYS))) {
+            if (load64(p + BT_KEYS + i * 8) == seq) {
+                sys_lseek(fd, page + BT_VALS + i * 8, 0);
+                hidden = hidden + (file_write(fd, &none, 8) == 8);
+            }
+            i = i + 1;
+        }
+        page = page + PAGE_SIZE;
+    }
+    file_close(fd);
+    return assert_eq(hidden > 0, 1, "a row taken out of the index");
+}
+
+# patra's index on seq is one leaf here. Its page, and where each row is, as the index has it.
+var g_leaf: i64[1];
+var g_row: i64[8];
+
+fn read_index(): i64 {
+    var size = 0;
+    var file = file_read_whole(TEST_DB, &size);
+    var leaf = 0;
+    while ((load32(file + leaf + BT_TYPE) != PAGE_BTREE) || (load64(file + leaf + BT_LEAF) != 1)) {
+        leaf = leaf + PAGE_SIZE;
+        if (leaf + PAGE_SIZE > size) { return assert_eq(0, 1, "the index has a leaf"); }
+    }
+    g_leaf[0] = leaf;
+    for (var i = 0; i < load64(file + leaf + BT_NKEYS); i = i + 1) {
+        var key = load64(file + leaf + BT_KEYS + i * 8);
+        var row = load64(file + leaf + BT_VALS + i * 8);
+        if ((key > 0) && (key < 8) && (row > 0)) { g_row[key] = row; }      # not one of a deleted row
+    }
+    return 0;
+}
+
+# Makes the index `n` entries long: keys[i] leads to the row that had seq rows[i], or nowhere for 0.
+fn write_index(keys, rows, n): i64 {
+    var fd = file_open(TEST_DB, 1, 0);
+    var word[8];
+    store64(&word, n);
+    sys_lseek(fd, g_leaf[0] + BT_NKEYS, 0);
+    var written = file_write(fd, &word, 8);
+    for (var i = 0; i < n; i = i + 1) {
+        sys_lseek(fd, g_leaf[0] + BT_KEYS + i * 8, 0);
+        written = written + file_write(fd, keys + i * 8, 8);
+        store64(&word, g_row[load64(rows + i * 8)]);
+        sys_lseek(fd, g_leaf[0] + BT_VALS + i * 8, 0);
+        written = written + file_write(fd, &word, 8);
+    }
+    assert_eq(written, 8 + n * 16, "the index is rewritten");
+    return file_close(fd);
+}
+
+fn listed(d): i64 {
+    var rows, total = audit_list_a(default_alloc(), d, audit_filter_new(), 1000, 0);
+    return total;
+}
+
+var IN_ORDER: i64[6] = {1, 2, 3, 4, 5, 6};
+var FIRST_KEY_HIGHEST: i64[6] = {0x7FFFFFFFFFFFFFFF, 2, 3, 4, 5, 6};
+var WITHOUT_LAST: i64[5] = {1, 2, 3, 4, 5};
+var THIRD_NOWHERE: i64[5] = {1, 2, 0, 4, 5};
+var WITHOUT_FIRST: i64[5] = {2, 3, 4, 5, 6};
+var FOURTH_NOWHERE: i64[5] = {2, 3, 0, 5, 6};
+var FOUR_KEYS: i64[5] = {0, 1, 2, 3, 5};
+var FOUR_ROWS: i64[5] = {0, 1, 2, 3, 4};
+
+# Nothing signs the index, and it decides which rows a query sees.
+fn test_index(d): i64 {
+    test_group("an edited index");
+    # Each with its own time, by which the first is told from the second.
+    for (var n = 1; n < 5; n = n + 1) { add(d, "e", "m", 0, 0); sleep_ms(2); }
+    var fifth: *AuditEntry = add(d, "e", "m", 0, 0);
+    add(d, "e", "m", 0, 0);
+    read_index();
+    write_index(&IN_ORDER, &IN_ORDER, 6);
+    expect_valid(d, 6, "the index as it was");
+    write_index(&FIRST_KEY_HIGHEST, &IN_ORDER, 6);
+    assert_eq(listed(d), 0, "one word can empty the listing");
+    expect_broken(d, 0, S(""), OUTSIDE, "  and is caught");
+    # This one leads a walk from the start past the last two rows, which a listing shows.
+    write_index(&IN_ORDER, &IN_ORDER, 6);
+    sql(d, "UPDATE audit_entries SET message = 'edited' WHERE seq > 4");
+    write_index(&FOUR_KEYS, &FOUR_ROWS, 5);
+    assert_eq(listed(d), 6, "an index of four rows");
+    expect_broken(d, 5, fifth.id, FORGED, "  does not hide that others were edited");
+    write_index(&IN_ORDER, &IN_ORDER, 6);
+    sql(d, "UPDATE audit_entries SET message = 'm' WHERE seq > 4");
+    expect_valid(d, 6, "the index and the rows restored");
+    # A listing that meets an entry leading nowhere reads the table instead; the queries for the last and the
+    # first entry do not meet it.
+    var head = audit_head(d);
+    var oldest = audit_oldest_timestamp(d);
+    write_index(&WITHOUT_LAST, &THIRD_NOWHERE, 5);
+    assert_eq((listed(d) == 6) && (str_eq(audit_head(d), head) == 0), 1, "a wrong head beside a right listing");
+    expect_broken(d, 6, S(""), OUTSIDE, "  is caught");
+    write_index(&WITHOUT_FIRST, &FOURTH_NOWHERE, 5);
+    assert_eq((listed(d) == 6) && (audit_oldest_timestamp(d) != oldest), 1, "a wrong first entry beside it");
+    expect_broken(d, 6, S(""), OUTSIDE, "  is caught too");
+    write_index(&IN_ORDER, &IN_ORDER, 6);
+    expect_valid(d, 6, "the index restored");
+    return patra_exec(d, "DELETE FROM audit_entries");
+}
+
+fn test_tampering(d): i64 {
+    test_group("tampering is caught, at the entry");
+    var f: *AuditFilter = audit_filter_new();
+    var rows, total = audit_list_a(default_alloc(), d, f, 10, 0);
+    var c: AuditEntry = vec_get(rows, 0);
+    var b: AuditEntry = vec_get(rows, 1);
+    var a: AuditEntry = vec_get(rows, 2);
+
+    sql(d, "UPDATE audit_entries SET message = 'edited' WHERE seq = 1");
+    expect_broken(d, 1, a.id, FORGED, "an edited message");
+    sql(d, "UPDATE audit_entries SET message = 'first' WHERE seq = 1");
+    sql(d, "UPDATE audit_entries SET user_id = 'u2' WHERE seq = 1");
+    expect_broken(d, 1, a.id, FORGED, "an edited user");
+    sql(d, "UPDATE audit_entries SET user_id = 'u1' WHERE seq = 1");
+    sql(d, "UPDATE audit_entries SET metadata = '{}' WHERE seq = 3");
+    expect_broken(d, 3, c.id, FORGED, "added metadata");
+    sql(d, "UPDATE audit_entries SET metadata = '' WHERE seq = 3");
+    sql(d, "UPDATE audit_entries SET timestamp = 5 WHERE seq = 2");
+    expect_broken(d, 2, b.id, FORGED, "an edited time");
+    sql_int(d, "UPDATE audit_entries SET timestamp = ? WHERE seq = 2", b.timestamp);
+    expect_valid(d, 3, "restored");
+
+    sql(d, "UPDATE audit_entries SET signature = '' WHERE seq = 2");
+    expect_broken(d, 2, b.id, FORGED, "an emptied signature");
+    sql_str(d, "UPDATE audit_entries SET signature = ? WHERE seq = 2", str_sub(b.signature, 0, 63));
+    expect_broken(d, 2, b.id, FORGED, "a signature without its last digit");
+    sql_str(d, "UPDATE audit_entries SET signature = ? WHERE seq = 2", c.signature);
+    expect_broken(d, 2, b.id, FORGED, "another entry's signature");
+    sql_str(d, "UPDATE audit_entries SET signature = ? WHERE seq = 2", b.signature);
+    sql(d, "UPDATE audit_entries SET previous_hash = '' WHERE seq = 3");
+    expect_broken(d, 3, c.id, UNLINKED, "a cut link");
+    sql_str(d, "UPDATE audit_entries SET previous_hash = ? WHERE seq = 3", c.previous_hash);
+    expect_valid(d, 3, "restored again");
+
+    sql(d, "UPDATE audit_entries SET seq = 9 WHERE seq = 1");
+    expect_broken(d, 1, b.id, UNLINKED, "a reordered chain");
+    sql(d, "UPDATE audit_entries SET seq = 1 WHERE seq = 9");
+    expect_valid(d, 3, "in order again");
+    sql_int(d, "UPDATE audit_entries SET seq = ? WHERE seq = 3", HIGHEST);
+    expect_broken(d, 2, S(""), OUTSIDE, "a last entry moved to where no listing looks");
+    sql_int(d, "UPDATE audit_entries SET seq = 3 WHERE seq = ?", HIGHEST);
+    sql(d, "UPDATE audit_entries SET seq = 0 WHERE seq = 1");
+    expect_broken(d, 1, a.id, MISPLACED, "a first entry moved to 0");
+    var none, all = audit_enforce_retention(d, S(KEY), 90, 1000, 0);
+    assert_eq((none == 0) && (all == 3), 1, "  where retention would not see it as young");
+    sql(d, "UPDATE audit_entries SET seq = 1 WHERE seq = 0");
+    expect_valid(d, 3, "in order once more");
+    forge(d, 9, "e", 0);
+    var row, signed = audit_get_a(default_alloc(), d, S(KEY), S("forged"));
+    assert_eq(signed, 0 - 2, "a forged row is not given out as an entry");
+    unindex(9);
+    var hidden, there = audit_get_a(default_alloc(), d, S(KEY), S("forged"));
+    assert_eq(there, 0, "  nor found where no listing shows it");
+    expect_broken(d, 3, S(""), OUTSIDE, "  is caught");
+    sql(d, "DELETE FROM audit_entries WHERE id = 'forged'");
+    forge(d, 0 - 1, "e", 0);
+    unindex(0 - 1);
+    var none2, all2 = audit_enforce_retention(d, S(KEY), 90, 1000, 0);
+    assert_eq(none2, 0 - 1, "  and retention does not take one before the first for an old entry");
+    sql(d, "DELETE FROM audit_entries WHERE id = 'forged'");
+    expect_valid(d, 3, "without it");
+    sql(d, "DELETE FROM audit_entries WHERE seq = 2");
+    expect_broken(d, 2, c.id, UNLINKED, "a removed middle entry");
+    sql(d, "DELETE FROM audit_entries WHERE seq = 1");
+    expect_broken(d, 1, c.id, UNLINKED, "a removed start");
+    # A record that would excuse it, before the walk's first row.
+    forge(d, 0 - 1, AUDIT_RETENTION_EVENT, json_v_build(anchor_at(c)));
+    expect_broken(d, 1, S("forged"), MISPLACED, "a removed start with a forged retention record at -1");
+    add(d, "e", "later", 0, 0);
+    expect_broken(d, 1, S("forged"), MISPLACED, "  and after another entry");
+    sql(d, "DELETE FROM audit_entries");
+    forge(d, 0 - 1, "e", 0);
+    expect_broken(d, 1, S("forged"), MISPLACED, "a forged row in place of all history");
+    sql(d, "DELETE FROM audit_entries");
+
+    # The metadata is hashed as the text it is stored as, so this row's hash is the original's.
+    var t: *AuditEntry = audit_append(d, S(KEY), S("task_failed"), S("warn"), S("m"), S("mallory"), S("t-9"), 0,
+      parse(S("{\"cmd\":\"x\"}")));
+    expect_valid(d, 1, "an entry with a task");
+    sql_str(d, "UPDATE audit_entries SET metadata = ? WHERE seq = 1", S("{\"cmd\":\"x\"},\"taskId\":\"t-9\""));
+    sql(d, "UPDATE audit_entries SET task_id = '' WHERE seq = 1");
+    var moved, found = audit_get_a(default_alloc(), d, S(KEY), t.id);
+    same(audit_entry_hash(moved), audit_entry_hash(t), "its task moved into the metadata hashes the same");
+    expect_broken(d, 1, t.id, UNREADABLE, "  and is caught");
+    sql(d, "DELETE FROM audit_entries");
+
+    # An entry that cannot be read is reported, also where nothing after it would show the gap.
+    add(d, "e", "m", 0, 0);
+    t = add(d, "e", "a text on its own page", 0, 0);
+    set_page_type("a text on its own page", PAGE_FREE);
+    expect_broken(d, 2, t.id, UNREADABLE, "a last entry whose message cannot be read");
+    var e1, one = audit_get_a(default_alloc(), d, S(KEY), t.id);
+    var rows1, listed = audit_list_a(default_alloc(), d, f, 10, 0);
+    assert_eq((one == 0 - 1) && (listed == 0 - 1), 1, "  asking for it and listing it are faults");
+    assert_eq((audit_head(d) == 0) && (add(d, "e", "next", 0, 0) == 0), 1, "  and nothing can be linked to it");
+    set_page_type("a text on its own page", PAGE_BYTES);
+    expect_valid(d, 2, "  readable again");
+    sql_str(d, "UPDATE audit_entries SET previous_hash = ? WHERE seq = 2", S("\xFF"));
+    expect_broken(d, 2, t.id, UNREADABLE, "a link that is not UTF-8");
+    sql_str(d, "UPDATE audit_entries SET previous_hash = ? WHERE seq = 2", t.previous_hash);
+    sql_str(d, "UPDATE audit_entries SET id = ? WHERE seq = 1", S("\xFF"));
+    expect_broken(d, 1, S(""), UNREADABLE, "nor can such an id be named");
+    sql(d, "DELETE FROM audit_entries");
+    return 0;
+}
+
+# How many entries a listing from `since` to `until` finds.
+fn between(d, since, until): i64 {
+    var f: *AuditFilter = audit_filter_new();
+    f.since = since;
+    f.until = until;
+    var rows, total = audit_list_a(default_alloc(), d, f, 10, 0);
+    return total;
+}
+
+# Moves the entries 241 to 450, which are at `from` more, to `to` more.
+fn renumber(d, from, to): i64 {
+    var stmt = patra_prepare(d, "UPDATE audit_entries SET seq = ? WHERE seq = ?");
+    var moved = 0;
+    for (var i = 241; i <= 450; i = i + 1) {
+        patra_bind_int(stmt, 0, i + to);
+        patra_bind_int(stmt, 1, i + from);
+        patra_exec_prepared(d, stmt);
+        moved = moved + patra_rows_affected(d);
+    }
+    patra_finalize(stmt);
+    return assert_eq(moved, 210, "entries with other numbers");
+}
+
+fn test_queries(d): i64 {
+    test_group("listing: filters, newest first, totals");
+    var i = 0;
+    while (i < 4) { add(d, "e", "m", 0, 0); i = i + 1; }
+    sql(d, "UPDATE audit_entries SET timestamp = 1000 WHERE seq = 1");
+    sql(d, "UPDATE audit_entries SET timestamp = 2000 WHERE seq > 1");
+    sql(d, "UPDATE audit_entries SET timestamp = 3000 WHERE seq = 4");
+    assert_eq(between(d, 1000, 3000), 4, "both ends of a period are in it");
+    assert_eq(between(d, 2000, 2000), 2, "  also when they are the same");
+    assert_eq(between(d, 1001, 2999), 2, "  but nothing outside");
+    assert_eq(between(d, LOWEST, 999) + between(d, 3001, 0x7FFFFFFFFFFFFFFF), 0, "  on either side");
+    sql(d, "DELETE FROM audit_entries");
+    i = 0;
+    while (i < 450) {
+        var user = "u1";
+        if (i % 3 == 0) { user = 0; }
+        var level = "info";
+        if (i % 10 == 0) { level = "warn"; }
+        var event = "even";
+        if (i % 2 == 1) { event = "odd"; }
+        var u: Str = 0;
+        if (user != 0) { u = S(user); }
+        audit_append(d, S(KEY), S(event), S(level), str_from_int(i), u, 0, 0, 0);
+        i = i + 1;
+    }
+    assert_eq(audit_count(d), 450, "count");
+    expect_valid(d, 450, "longer than two pages");
+    var gone, left = audit_enforce_retention(d, S(KEY), 90, 450, 0);
+    assert_eq((gone == 0) && (left == 450), 1, "  and retention counts them all");
+    var f: *AuditFilter = audit_filter_new();
+    var rows, total = audit_list_a(default_alloc(), d, f, 3, 199);
+    assert_eq((total == 450) && (vec_len(rows) == 3), 1, "the total counts every match, not the page");
+    var e: AuditEntry = vec_get(rows, 0);
+    is(e.message, "250", "newest first, across a page boundary");
+    e = vec_get(rows, 2);
+    is(e.message, "248", "  and on");
+    f.user_id = S("u1");
+    var r2, t2 = audit_list_a(default_alloc(), d, f, 1000, 0);
+    assert_eq((t2 == 300) && (vec_len(r2) == 300), 1, "by user");
+    vec_push(f.levels, S("warn"));
+    vec_push(f.events, S("odd"));
+    vec_push(f.events, S("even"));
+    var r3, t3 = audit_list_a(default_alloc(), d, f, 1000, 0);
+    assert_eq(t3, 30, "by user, level and either event");
+    f = audit_filter_new();
+    f.task_id = S("none");
+    var r4, t4 = audit_list_a(default_alloc(), d, f, 10, 0);
+    assert_eq((t4 == 0) && (vec_len(r4) == 0), 1, "no match");
+    f = audit_filter_new();
+    f.until = audit_oldest_timestamp(d) - 1;
+    var r5, t5 = audit_list_a(default_alloc(), d, f, 10, 0);
+    assert_eq(t5, 0, "nothing before the oldest");
+    f = audit_filter_new();
+    f.since = audit_oldest_timestamp(d);
+    var r6, t6 = audit_list_a(default_alloc(), d, f, 10, 445);
+    assert_eq((t6 == 450) && (vec_len(r6) == 5), 1, "the last page is short");
+    var last: AuditEntry = vec_get(r6, 4);
+    var its, there = audit_get_a(default_alloc(), d, S(KEY), last.id);
+    assert_eq(there, 1, "  and its last entry is found by its id");
+    var g, found = audit_get_a(default_alloc(), d, S(KEY), S("' OR 1=1"));
+    assert_eq((found == 0) && (g == 0), 1, "an unknown id");
+    # patra compares no text over 255 bytes; no entry can have such an id.
+    var long = alloc(2000);
+    memset(long, 'a', 2000);
+    var g1, found1 = audit_get_a(default_alloc(), d, S(KEY), str_new(long, 255));
+    var g2, found2 = audit_get_a(default_alloc(), d, S(KEY), str_new(long, 256));
+    var g3, found3 = audit_get_a(default_alloc(), d, S(KEY), str_new(long, 2000));
+    assert_eq((found1 == 0) && (g1 == 0), 1, "an id of 255 bytes");
+    assert_eq((found2 == 0) && (g2 == 0), 1, "  of 256");
+    assert_eq((found3 == 0) && (g3 == 0), 1, "  of 2,000");
+
+    # The chain is read 200 rows at a time from the end, so of two rows with seq 251 it meets the one patra
+    # answers first, the genuine one.
+    forge(d, 251, "e", 0);
+    expect_broken(d, 450, S(""), OUTSIDE, "a second row with the last seq of a page");
+    sql(d, "DELETE FROM audit_entries WHERE id = 'forged'");
+    forge(d, 400, "e", 0);
+    expect_broken(d, 400, S("forged"), MISPLACED, "a second row with a seq inside a page");
+    sql(d, "DELETE FROM audit_entries WHERE id = 'forged'");
+    forge(d, 0 - 1, "e", 0);
+    expect_broken(d, 1, S("forged"), MISPLACED, "a forged row at seq -1");
+    sql(d, "DELETE FROM audit_entries WHERE id = 'forged'");
+    forge(d, LOWEST, "e", 0);
+    expect_broken(d, 1, S("forged"), MISPLACED, "a forged row at the lowest seq");
+    sql(d, "DELETE FROM audit_entries WHERE id = 'forged'");
+    expect_valid(d, 450, "without them");
+    renumber(d, 0, 5000);
+    expect_valid(d, 450, "a gap of 5,000 in seq inside a page");
+    renumber(d, 5000, 0);
+    # These two fall on either side of a page, and a listing skips one.
+    sql(d, "UPDATE audit_entries SET seq = 251 WHERE seq = 250");
+    var r7, t7 = audit_list_a(default_alloc(), d, audit_filter_new(), 1000, 0);
+    assert_eq(t7, 449, "of two entries with one seq a listing can miss one");
+    var v: *Verification = audit_verify_chain(d, S(KEY));
+    assert_eq(v.valid, 0, "  and the chain does not verify");
+    return 0;
+}
+
+fn test_retention(d): i64 {
+    test_group("retention keeps the chain verifiable");
+    # Thirty are enough: patra syncs every page a transaction changes.
+    sql(d, "DELETE FROM audit_entries");
+    var i = 0;
+    while (i < 30) { add(d, "e", "m", "u1", 0); i = i + 1; }
+    var deleted, remaining = audit_enforce_retention(d, S(KEY), 3650, 1000, S("admin"));
+    assert_eq((deleted == 0) && (remaining == 30), 1, "nothing to remove, nothing recorded");
+    var d0, r0 = audit_enforce_retention(d, S(KEY), 0x7FFFFFFFFFFFFFFF, 1000, S("admin"));
+    assert_eq((d0 == 0) && (r0 == 30), 1, "nor for an age no time reaches back to");
+    # The record cannot be stored under a user id that is not UTF-8, so nothing is removed either.
+    var d1, r1 = audit_enforce_retention(d, S(KEY), 3650, 10, S("\xFF"));
+    assert_eq((d1 == 0 - 1) && (r1 == 0 - 1), 1, "a refused record is a fault");
+    assert_eq(audit_count(d), 30, "  and every entry is still there");
+    expect_valid(d, 30, "  in a valid chain");
+    var d8, r8 = audit_enforce_retention(d, S(KEY), 3650, 30, S("admin"));
+    assert_eq((d8 == 0) && (r8 == 30), 1, "a chain at its limit stays as it is");
+    var d2, r2 = audit_enforce_retention(d, S(KEY), 3650, 10, S("admin"));
+    assert_eq((d2 == 21) && (r2 == 10), 1, "keeps max - 1 and the record");
+    expect_valid(d, 10, "verifies from its new start");
+    var f: *AuditFilter = audit_filter_new();
+    var rows, total = audit_list_a(default_alloc(), d, f, 10, 0);
+    var rec: AuditEntry = vec_get(rows, 0);
+    var first: AuditEntry = vec_get(rows, 9);
+    is(rec.event, "audit_retention_applied", "the record's event");
+    is(rec.message, "Audit retention removed 21 entries", "  message");
+    is(rec.user_id, "admin", "  user");
+    var want = str_cat(S("{\"deleted\":21,\"firstRetainedId\":\""), first.id);
+    want = str_cat(str_cat(want, S("\",\"firstRetainedPreviousHash\":\"")), first.previous_hash);
+    same(rec.metadata, str_cat(want, S("\",\"maxAgeDays\":3650,\"maxEntries\":10}")), "  metadata");
+    var d3, r3 = audit_enforce_retention(d, S(KEY), 3650, 5, 0);
+    assert_eq((d3 == 6) && (r3 == 5), 1, "a second time, by no one named");
+    expect_valid(d, 5, "verifies again");
+
+    # Someone else moving the start is caught, and so is a record they wrote themselves.
+    sql(d, "DELETE FROM audit_entries WHERE seq = 28");
+    var v: *Verification = audit_verify_chain(d, S(KEY));
+    assert_eq((v.valid == 0) && (v.entries_checked == 1), 1, "a deleted start is caught");
+    is(v.error, "Chain link broken: previous hash mismatch", "  as a broken link");
+    rows, total = audit_list_a(default_alloc(), d, f, 10, 0);
+    first = vec_get(rows, vec_len(rows) - 1);
+    var forged: *AuditEntry = audit_append(d, S("not-the-key-the-server-signs-with!!"), S(AUDIT_RETENTION_EVENT),
+      S("info"), S("m"), 0, 0, 0, anchor_at(first));
+    expect_broken(d, total + 1, forged.id, FORGED, "a forged retention record is caught");
+    sql(d, "DELETE FROM audit_entries WHERE event = 'audit_retention_applied'");
+    var other = anchor_at(first);
+    json_v_obj_set(other, S("firstRetainedId"), json_v_str_new(S("another")));
+    audit_append(d, S(KEY), S(AUDIT_RETENTION_EVENT), S("info"), S("m"), 0, 0, 0, other);
+    expect_broken(d, 1, first.id, UNLINKED, "a signed one excuses only the entry it names");
+    sql(d, "DELETE FROM audit_entries");
+
+    # The age limit, from both sides. The clock only moves the limit forward, so the first is past it.
+    add(d, "e", "just too old", 0, 0);
+    add(d, "e", "just young enough", 0, 0);
+    add(d, "e", "new", 0, 0);
+    var limit = audit_now_ms() - 30 * DAY_MS;
+    sql_int(d, "UPDATE audit_entries SET timestamp = ? WHERE seq = 1", limit - 1);
+    sql_int(d, "UPDATE audit_entries SET timestamp = ? WHERE seq = 2", limit + 60000);
+    var d7, r7 = audit_enforce_retention(d, S(KEY), 30, 1000, 0);
+    assert_eq((d7 == 1) && (r7 == 3), 1, "one entry is past 30 days");
+    assert_eq(audit_oldest_timestamp(d), limit + 60000, "  and the one a minute younger stays");
+    sql_int(d, "UPDATE audit_entries SET timestamp = ? WHERE seq = 2", limit - 1);
+    var d9, r9 = audit_enforce_retention(d, S(KEY), 30, 2, 0);
+    assert_eq((d9 == 2) && (r9 == 2), 1, "the record of a removal by age takes a place under the limit");
+    sql(d, "DELETE FROM audit_entries");
+
+    # By age: everything before the first entry young enough goes, and only that.
+    add(d, "e", "old", 0, 0);
+    add(d, "e", "older clock", 0, 0);
+    add(d, "e", "new", 0, 0);
+    add(d, "e", "clock set back", 0, 0);
+    sql(d, "UPDATE audit_entries SET timestamp = 1000 WHERE seq < 3");
+    sql(d, "UPDATE audit_entries SET timestamp = 2000 WHERE seq = 4");
+    var d4, r4 = audit_enforce_retention(d, S(KEY), 30, 1000, 0);
+    assert_eq((d4 == 2) && (r4 == 3), 1, "no hole where the clock was set back");
+    # Nothing young enough: the whole chain goes, and the record starts a new one.
+    sql(d, "UPDATE audit_entries SET timestamp = 1000 WHERE seq > 0");
+    var d5, r5 = audit_enforce_retention(d, S(KEY), 30, 1000, 0);
+    assert_eq((d5 == 3) && (r5 == 1), 1, "an entirely expired chain");
+    expect_valid(d, 1, "starts over");
+    # A limit of one leaves only the record.
+    add(d, "e", "m", 0, 0);
+    var d6, r6 = audit_enforce_retention(d, S(KEY), 30, 0, 0);
+    assert_eq((d6 == 2) && (r6 == 1), 1, "a limit below one");
+    expect_valid(d, 1, "starts over again");
+    return 0;
+}
+
+# ── indexes that the file did not have ──
+
+# Leaves `key`'s entry alone in its leaf of an index.
+fn only_entry(key): i64 {
+    var n = 0;
+    var file = file_read_whole(TEST_DB, &n);
+    for (var page = 0; page + PAGE_SIZE <= n; page = page + PAGE_SIZE) {
+        var p = file + page;
+        if ((load32(p + BT_TYPE) != PAGE_BTREE) || (load64(p + BT_LEAF) != 1)) { continue; }
+        for (var i = 0; i < load64(p + BT_NKEYS); i = i + 1) {
+            if (load64(p + BT_KEYS + i * 8) == key) {
+                store64(p + BT_KEYS, key);
+                store64(p + BT_VALS, load64(p + BT_VALS + i * 8));
+                store64(p + BT_NKEYS, 1);
+                var fd = file_open(TEST_DB, 1, 0);
+                sys_lseek(fd, page, 0);
+                assert_eq(file_write(fd, p, PAGE_SIZE), PAGE_SIZE, "an index with one entry");
+                return file_close(fd);
+            }
+        }
+    }
+    return assert_eq(0, 1, "the index has the entry");
+}
+
+# A new file with a chain of six, each with its own time.
+fn six_entries(): i64 {
+    sys_unlink(TEST_DB);
+    var d = open_db();
+    audit_chain_init(d);
+    for (var n = 1; n < 7; n = n + 1) { add(d, "e", "m", 0, 0); sleep_ms(2); }
+    return d;
+}
+
+var GAP_KEYS: i64[4] = {1, 4, 5, 6};
+var GAP_ROWS: i64[4] = {1, 4, 0, 6};
+var ENDS_KEYS: i64[6] = {1, 1, 6, 6, 6, 0x7FFFFFFFFFFFFFFF};
+var ENDS_ROWS: i64[6] = {1, 1, 6, 6, 6, 0};
+
+# patra uses any index that the file declares, and nothing signs one. What verification has found valid has to be
+# what retention counts, and what asking for one entry finds.
+fn test_added_indexes(): i64 {
+    test_group("retention and single entries beside an edited index");
+    var d = six_entries();
+    var rows, total = audit_list_a(default_alloc(), d, audit_filter_new(), 10, 0);
+    var last: AuditEntry = vec_get(rows, 0);
+    var first: AuditEntry = vec_get(rows, 5);
+    sql(d, "CREATE INDEX by_time ON audit_entries (timestamp)");
+    only_entry(last.timestamp);
+    expect_valid(d, 6, "times of which only the last is indexed");
+    var d1, r1 = audit_enforce_retention(d, S(KEY), 90, 1000, 0);
+    assert_eq((d1 == 0) && (r1 == 6), 1, "  make no entry too old");
+    sql(d, "CREATE INDEX by_id ON audit_entries (id)");
+    unindex(_str_hash64(str_data(first.id), str_len(first.id)));
+    var e, found = audit_get_a(default_alloc(), d, S(KEY), first.id);
+    assert_eq(found, 1, "an index on id does not hide an entry");
+    patra_close(d);
+
+    d = six_entries();
+    read_index();
+    write_index(&ENDS_KEYS, &ENDS_ROWS, 6);
+    expect_valid(d, 6, "an index that repeats the first and the last entry");
+    var d2, r2 = audit_enforce_retention(d, S(KEY), 90, 4, 0);
+    assert_eq((d2 == 0 - 1) && (r2 == 0 - 1), 1, "  leads the deletion elsewhere, which is a fault");
+    expect_valid(d, 6, "  and nothing is removed");
+    write_index(&GAP_KEYS, &GAP_ROWS, 4);
+    expect_valid(d, 6, "an index without the second and third entry");
+    var d3, r3 = audit_enforce_retention(d, S(KEY), 90, 4, 0);
+    assert_eq((d3 == 0 - 1) && (r3 == 0 - 1), 1, "  hides them from the deletion, which is a fault");
+    expect_valid(d, 6, "  and nothing is removed");
+    return patra_close(d);
+}
+
+# ── threads, each on its own handle ──
+
+var g_started = 0;
+var g_appending = 0;       # appenders not done yet
+var g_stored = 0;          # entries they stored
+var g_walks = 0;           # verifications
+var g_broken = 0;          # and how many of those did not find the chain valid
+
+fn _count(what): i64 { return atomic_fetch_add(what, 1); }
+
+fn _appender(n): i64 {
+    var d = open_db();
+    _count(&g_started);
+    var i = 0;
+    while (i < n) {
+        if (audit_append(d, S(KEY), S("race"), S("info"), S("m"), 0, 0, 0, 0) != 0) { _count(&g_stored); }
+        sleep_ms(2);                # room for the others: a mutex is not fair
+        i = i + 1;
+    }
+    atomic_fetch_add(&g_appending, 0 - 1);
+    return patra_close(d);
+}
+
+# Verifies once, and then for as long as there are appenders.
+fn _verifier(n): i64 {
+    var d = open_db();
+    _count(&g_started);
+    loop {
+        var v: *Verification = audit_verify_chain(d, S(KEY));
+        if (v == 0) { _count(&g_broken); } elif (v.valid == 0) { _count(&g_broken); }
+        _count(&g_walks);
+        if (atomic_load(&g_appending) == 0) { break; }
+    }
+    return patra_close(d);
+}
+
+fn _retainer(max_entries): i64 {
+    var d = open_db();
+    _count(&g_started);
+    audit_enforce_retention(d, S(KEY), 3650, max_entries, 0);
+    return patra_close(d);
+}
+
+# The second half of a retention, once it is known what goes: here the oldest `n` entries.
+fn _remover(n): i64 {
+    var d = open_db();
+    _count(&g_started);
+    _remove_before(d, S(KEY), db_int(d, "SELECT seq FROM audit_entries ORDER BY seq LIMIT 1") + n, n, 90, 10, 0);
+    return patra_close(d);
+}
+
+# Waits until `n` threads run and have had time for what a lock should stop.
+fn let_try(n): i64 {
+    while (atomic_load(&g_started) < n) { sleep_ms(1); }
+    sleep_ms(150);
+    return 0;
+}
+
+fn test_concurrency(d): i64 {
+    test_group("appending, verifying and retention at the same time");
+    sql(d, "DELETE FROM audit_entries");
+    var i = 0;
+    while (i < 20) { add(d, "e", "m", 0, 0); i = i + 1; }
+    # Retention holds the walk lock throughout and takes the append lock twice: to count, with the first page, and
+    # to delete, with its record. While another has the lock it waits, and so does what the lock is for.
+    mutex_lock(g_audit_append_lock);
+    var remover = thread_create(&_remover, 4);
+    let_try(1);
+    assert_eq(audit_count(d), 20, "nothing is deleted while an entry is being appended");
+    mutex_unlock(g_audit_append_lock);
+    thread_join(remover);
+    assert_eq(audit_count(d), 17, "  only after that: 4 go, and the record comes");
+    expect_valid(d, 17, "  with a valid chain");
+
+    g_started = 0;
+    g_appending = 1;
+    mutex_lock(g_audit_append_lock);
+    var retainer = thread_create(&_retainer, 10);
+    var other = thread_create(&_appender, 1);
+    let_try(2);
+    assert_eq(audit_count(d), 17, "nothing is added or counted for removal meanwhile either");
+    mutex_unlock(g_audit_append_lock);
+    thread_join(retainer);
+    thread_join(other);
+    assert_eq((g_stored == 1) && (audit_count(d) < 17), 1, "  only after that");
+
+    g_started = 0;
+    var before = audit_count(d);
+    mutex_lock(g_audit_walk_lock);
+    retainer = thread_create(&_retainer, 5);
+    other = thread_create(&_verifier, 0);
+    let_try(2);
+    assert_eq(audit_count(d), before, "nothing is removed while the chain is being walked");
+    assert_eq(atomic_load(&g_walks), 0, "  nor is it walked twice at once");
+    mutex_unlock(g_audit_walk_lock);
+    thread_join(retainer);
+    thread_join(other);
+    assert_eq((g_walks == 1) && (g_broken == 0) && (audit_count(d) == 5), 1, "  only after that");
+    expect_valid(d, 5, "  and the chain is valid");
+
+    # All of it at once. Every entry stored is there at the end or was counted as removed.
+    sql(d, "DELETE FROM audit_entries");
+    g_appending = 4;
+    g_stored = 0;
+    var threads = vec_new();
+    vec_push(threads, thread_create(&_verifier, 0));
+    i = 0;
+    while (i < 4) { vec_push(threads, thread_create(&_appender, 25)); i = i + 1; }
+    var faults = 0;
+    var records = 0;
+    var removed = 0;
+    while (atomic_load(&g_appending) > 0) {
+        # By turns it keeps nine, and nothing but what is appended while it runs.
+        var deleted, remaining = audit_enforce_retention(d, S(KEY), 3650, (records & 1) * 10, 0);
+        if (deleted < 0) { faults = faults + 1; }
+        if (deleted > 0) { records = records + 1; removed = removed + deleted; }
+    }
+    i = 0;
+    while (i < vec_len(threads)) { thread_join(vec_get(threads, i)); i = i + 1; }
+    assert_eq(g_stored, 100, "four appenders of 25");
+    assert_eq(g_broken, 0, "a verifier, which never sees a broken chain");
+    assert_eq(faults, 0, "and retention, beside each other");
+    expect_valid(d, 100 + records - removed, "no entry is lost");
+    return 0;
+}
+
+# ── query strings ──
+# The answers are those of axum's Query on sy-core's AuditQuery, and of Rust's str::parse::<i64>.
+
+# The parameter `name` of the path /a followed by `query`: `want`, absent, or refused.
+fn param_is(query, name, want): i64 {
+    var once, got = _query_a(default_alloc(), str_cstr(str_cat(S("/a"), S(query))), name);
+    assert_eq(once, 1, query);
+    return is(got, want, query);
+}
+fn param_absent(query, name): i64 {
+    var once, got = _query_a(default_alloc(), str_cstr(str_cat(S("/a"), S(query))), name);
+    return assert_eq((once == 1) && (got == 0), 1, query);
+}
+fn param_refused(query, name): i64 {
+    var once, got = _query_a(default_alloc(), str_cstr(str_cat(S("/a"), S(query))), name);
+    return assert_eq(once, 0, query);
+}
+
+fn number_is(digits, want): i64 {
+    var ok, n = _parse_int(S(digits));
+    return assert_eq((ok == 1) && (n == want), 1, digits);
+}
+
+fn limit_is(query, want_ok, want): i64 {
+    var ok, n = _query_int_a(default_alloc(), str_cstr(str_cat(S("/a"), S(query))), "limit", 50);
+    return assert_eq((ok == want_ok) && (n == want), 1, query);
+}
+
+# The items of `level`, each followed by a '|'.
+fn levels_are(query, want): i64 {
+    var ok, items = _query_list_a(default_alloc(), str_cstr(str_cat(S("/a"), S(query))), "level");
+    assert_eq(ok, 1, query);
+    var sb = str_builder_new();
+    var i = 0;
+    while (i < vec_len(items)) { str_builder_add(sb, vec_get(items, i)); str_builder_putc(sb, '|'); i = i + 1; }
+    return is(str_builder_build(sb), want, query);
+}
+
+fn test_query_strings(): i64 {
+    test_group("query strings, as sy-core reads them");
+    param_absent("", "userId");
+    param_absent("?", "userId");
+    param_absent("?userid=a", "userId");
+    param_absent("?xuserId=a&userIdx=b&user+Id=c", "userId");
+    param_is("?userId=u1", "userId", "u1");
+    param_is("?userId=", "userId", "");
+    param_is("?userId", "userId", "");
+    param_is("?&&userId=u1&", "userId", "u1");
+    param_is("?limit=1&userId=u1&taskId=t", "userId", "u1");
+    param_is("?userId=a=b", "userId", "a=b");
+    param_is("?userId=a?userId=b", "userId", "a?userId=b");
+    param_is("?user%49d=u1", "userId", "u1");
+    param_is("?userId=a+b%2Bc%20d", "userId", "a b+c d");
+    param_is("?userId=a%26taskId%3Db", "userId", "a&taskId=b");
+    param_absent("?userId=a%26taskId%3Db", "taskId");
+    param_is("?userId=%C3%A9%c3%a9", "userId", "\xC3\xA9\xC3\xA9");
+    param_is("?userId=50%25&taskId=100%", "userId", "50%");
+    param_is("?userId=50%25&taskId=100%", "taskId", "100%");
+    param_is("?userId=%zz%4", "userId", "%zz%4");
+    param_is("?zzz=1&zzz=2&userId=u1", "userId", "u1");
+    param_refused("?userId=a&userId=b", "userId");
+    param_refused("?userId=a&userId=a", "userId");
+    param_refused("?userId&userId", "userId");
+    param_refused("?userId=&userId=a", "userId");
+    param_refused("?userId=a&limit=1&user%49d=b", "userId");
+
+    number_is("0", 0);
+    number_is("7", 7);
+    number_is("+7", 7);
+    number_is("-7", 0 - 7);
+    number_is("-0", 0);
+    number_is("+0", 0);
+    number_is("-000000000000000000000000012", 0 - 12);
+    number_is("00000000000000000000000000000000000012", 12);
+    number_is("1000000000000000000", 1000000000000000000);
+    number_is("9223372036854775799", 0x7FFFFFFFFFFFFFF7);
+    number_is("9223372036854775807", 0x7FFFFFFFFFFFFFFF);
+    number_is("+9223372036854775807", 0x7FFFFFFFFFFFFFFF);
+    number_is("-9223372036854775808", LOWEST);
+    var refused = str_split(S(";-;+;--5;++5;+-5;-+5; 5;5 ;5-;1 2;1_000;1,000;5.0;1e3;0x10;/;:;5/;5:;five;\t5;5\n;" +
+        "9223372036854775808;9223372036854775810;-9223372036854775809;-9223372036854775810;92233720368547758070;" +
+        "10000000000000000000;-10000000000000000000;18446744073709551616;18446744073709551621;" +
+        "-18446744073709551616;99999999999999999999"), ';');
+    var i = 0;
+    while (i < vec_len(refused)) {
+        var ok, n = _parse_int(vec_get(refused, i));
+        assert_eq((ok == 0) && (n == 0), 1, str_cstr(str_cat(S("no integer: "), vec_get(refused, i))));
+        i = i + 1;
+    }
+
+    limit_is("?offset=3", 1, 50);
+    limit_is("?limit=0", 1, 0);
+    limit_is("?limit=%2B5", 1, 5);
+    limit_is("?%6Cimit=7", 1, 7);
+    limit_is("?limit=-9223372036854775808", 1, LOWEST);
+    limit_is("?limit", 0, 0);
+    limit_is("?limit=", 0, 0);
+    limit_is("?limit=+5", 0, 0);
+    limit_is("?limit=5+", 0, 0);
+    limit_is("?limit=abc", 0, 0);
+    limit_is("?limit=9223372036854775808", 0, 0);
+    limit_is("?limit=5&limit=5", 0, 0);
+    limit_is("?limit=5&%6Cimit=6", 0, 0);
+
+    levels_are("", "");
+    levels_are("?level", "");
+    levels_are("?level=", "");
+    levels_are("?level=,", "");
+    levels_are("?level=info", "info|");
+    levels_are("?level=info,warn", "info|warn|");
+    levels_are("?level=info%2Cwarn", "info|warn|");
+    levels_are("?level=+info+,,%09warn%0D%0A,+,", "info|warn|");
+    levels_are("?level=a+b,%2B", "a b|+|");
+    var twice, none = _query_list_a(default_alloc(), "/a?level=info&level=warn", "level");
+    assert_eq(twice, 0, "level given twice");
+    return 0;
+}
+
+# The server's trail: the key it derives, what it remembers, what it records.
+fn test_trail(d): i64 {
+    test_group("the server's trail");
+    sql(d, "DELETE FROM audit_entries");
+    g_dbpath = TEST_DB;
+    assert_eq(audit_init(S("test-secret-that-is-at-least-32-bytes!!")), 1, "starts on an empty chain");
+    is(g_audit_key, "2e9260de59f78363e239277ebd32b6576d111014a51cebd3230fd6ae9829dab3",
+      "without a signing key, one derived from the JWT secret");
+    var first: *Verification = audit_last_or_verify(d);
+    assert_eq((first.valid == 1) && (first.entries_checked == 0), 1, "verified at startup");
+    var m = json_v_obj_new();
+    json_v_obj_set(m, S("ip"), json_v_str_new(S("127.0.0.1")));
+    assert_eq(audit_event("auth_failure", "warn", S("Invalid admin password"), 0, m), 1, "records an event");
+    assert_eq(audit_last_or_verify(d) == first, 1, "answers from the last verification");
+    var v: *Verification = audit_verify_now(d);
+    assert_eq((v.valid == 1) && (v.entries_checked == 1), 1, "until asked to walk the chain");
+    assert_eq(audit_last_or_verify(d) == v, 1, "and then from that one");
+    is(audit_rfc3339(1766620800123), "2025-12-25T00:00:00.123+00:00", "a time as chrono writes it");
+    is(audit_rfc3339(1766620800000), "2025-12-25T00:00:00+00:00", "without a fraction when it is zero");
+    assert_eq(audit_event("e", "info", S("\xFF"), 0, 0), 0, "an event that cannot be stored is reported");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    fl_init();
+    patra_init();
+    test_format();
+    sys_unlink(TEST_DB);
+    var d = open_db();
+    assert_eq(audit_chain_init(d), 1, "creates its table");
+    assert_eq(audit_chain_init(d), 1, "and accepts it when it is there");
+    test_append(d);
+    test_tampering(d);
+    test_index(d);
+    test_queries(d);
+    test_retention(d);
+    test_concurrency(d);
+    test_query_strings();
+    test_trail(d);
+    patra_close(d);
+    test_added_indexes();
+    sys_unlink(TEST_DB);
+    var failed = assert_summary();
+    if (failed > 255) { failed = 255; }
+    return failed;
+}
+
+var r = main();
+sys_exit_group(r);

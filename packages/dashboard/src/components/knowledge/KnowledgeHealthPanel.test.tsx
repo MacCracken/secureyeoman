@@ -1,85 +1,116 @@
 // @vitest-environment jsdom
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { KnowledgeHealthPanel } from './KnowledgeHealthPanel';
+import { KbScopeProvider, type KbScope } from './KnowledgeBaseContext';
 
-vi.mock('../../api/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../api/client')>();
-  return {
-    ...actual,
-    fetchKnowledgeHealth: vi.fn(),
-    fetchPersonalities: vi.fn(),
-  };
+/** A row of GET /api/v1/brain/documents (crates/sy-core/src/routes/brain.rs) */
+const doc = (id: string, over: object = {}) => ({
+  id,
+  personalityId: null,
+  title: id,
+  filename: null,
+  format: 'md',
+  sourceUrl: null,
+  visibility: 'private',
+  status: 'ready',
+  chunkCount: 10,
+  errorMessage: null,
+  createdAt: 1700000000000,
+  updatedAt: 1700000000000,
+  ...over,
 });
 
-import * as api from '../../api/client';
+let answer: () => Response;
+let asked: string[];
 
-const mockFetchHealth = vi.mocked(api.fetchKnowledgeHealth);
-const mockFetchPersonalities = vi.mocked(api.fetchPersonalities);
+beforeEach(() => {
+  asked = [];
+  answer = () =>
+    Response.json({
+      documents: [
+        doc('a'),
+        doc('b', { chunkCount: 5 }),
+        doc('c', { format: 'txt', status: 'processing', chunkCount: 0 }),
+        doc('d', { format: 'txt', status: 'error', chunkCount: 0, errorMessage: 'No chunk' }),
+      ],
+      total: 4,
+    });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((url: string) => {
+      if (url.startsWith('/api/v1/soul/personalities')) {
+        return Promise.resolve(Response.json({ personalities: [{ id: 'p-1', name: 'FRIDAY' }] }));
+      }
+      asked.push(url);
+      return Promise.resolve(answer());
+    })
+  );
+});
 
-function createQC() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-}
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
-function renderPanel() {
-  return render(
-    <QueryClientProvider client={createQC()}>
-      <KnowledgeHealthPanel />
+function renderPanel(scope: KbScope = 'personality') {
+  render(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      <KbScopeProvider value={scope}>
+        <KnowledgeHealthPanel />
+      </KbScopeProvider>
     </QueryClientProvider>
   );
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
-  mockFetchPersonalities.mockResolvedValue({
-    personalities: [{ id: 'p-1', name: 'FRIDAY' } as any],
-  });
-  mockFetchHealth.mockResolvedValue({
-    totalDocuments: 42,
-    totalChunks: 156,
-    avgTopScore: 0.85,
-    coveragePercent: 78,
-    lowScoreQueries: [],
-    byFormat: { markdown: 30, pdf: 12 },
-    byStatus: { ready: 40, processing: 2 },
-  } as any);
-});
+const figureOf = (label: string) => screen.getByText(label).nextElementSibling!.textContent;
 
 describe('KnowledgeHealthPanel', () => {
-  it('renders personality filter', async () => {
+  it('counts the documents that the server lists', async () => {
     renderPanel();
-    await waitFor(() => {
-      expect(screen.getByText('All')).toBeInTheDocument();
-    });
+    await screen.findByText('Documents');
+    expect(asked).toEqual(['/api/v1/brain/documents']);
+    expect(['Documents', 'Chunks', 'In Progress', 'Failed'].map(figureOf)).toEqual([
+      '4',
+      '15',
+      '1',
+      '1',
+    ]);
+    expect(screen.getByText('md').parentElement).toHaveTextContent('md2');
+    expect(screen.getByText('txt').parentElement).toHaveTextContent('txt2');
+    expect(screen.getByText(/does not record the searches/)).toBeInTheDocument();
   });
 
-  it('shows personality option', async () => {
+  it('counts the documents of one personality', async () => {
     renderPanel();
-    await waitFor(() => {
-      expect(screen.getByText('FRIDAY')).toBeInTheDocument();
-    });
+    await screen.findByRole('option', { name: 'FRIDAY' });
+    await userEvent.selectOptions(screen.getByLabelText('Personality:'), 'p-1');
+    await screen.findByText('Documents');
+    expect(asked.at(-1)).toBe('/api/v1/brain/documents?personalityId=p-1');
   });
 
-  it('shows KPI cards', async () => {
-    renderPanel();
-    await waitFor(() => {
-      expect(screen.getByText('42')).toBeInTheDocument();
-    });
+  it('counts only shared documents for the organization', async () => {
+    renderPanel('organization');
+    await screen.findByText('Documents');
+    expect(asked).toEqual(['/api/v1/brain/documents?visibility=shared']);
+    expect(screen.queryByLabelText('Personality:')).not.toBeInTheDocument();
   });
 
-  it('shows average score', async () => {
+  it('says when there are more documents than it counts', async () => {
+    answer = () => Response.json({ documents: [doc('a')], total: 1001 });
     renderPanel();
-    await waitFor(() => {
-      expect(screen.getByText('85.0%')).toBeInTheDocument();
-    });
+    await screen.findByText('Documents');
+    expect(figureOf('Documents')).toBe('1001');
+    expect(screen.getByText(/newest documents only \(1\)/)).toBeInTheDocument();
   });
 
-  it('shows refresh button', async () => {
+  it('does not show a failed request as an empty knowledge base', async () => {
+    answer = () => Response.json({ error: 'Database not available' }, { status: 503 });
     renderPanel();
-    await waitFor(() => {
-      const buttons = screen.getAllByRole('button');
-      expect(buttons.length).toBeGreaterThanOrEqual(1);
-    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(screen.queryByText('Documents')).not.toBeInTheDocument();
   });
 });

@@ -1,13 +1,23 @@
-//! Auth routes — login, refresh, logout, token management, roles, OAuth, SSO, WebAuthn.
+//! Auth routes — login, refresh, logout, token management, OAuth, SSO, WebAuthn;
+//! roles and break-glass access in modules of their own.
+
+mod break_glass;
+mod roles;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use crate::auth::jwt::{issue_access_token, issue_refresh_token, validate_token};
+use super::respond::{
+    bad_request, db_unavailable, error, internal_error, not_found, not_implemented,
+};
+use crate::auth::jwt::{JwtConfig, issue_access_token, issue_refresh_token, validate_token};
+use crate::auth::middleware::{AuthContext, AuthMethod};
+use crate::auth::permissions::{canonical_role, is_builtin_role};
+use crate::auth::principal::{self, Refusal};
 use crate::db::audit::NewAuditEntry;
 use crate::db::auth;
 use crate::state::AppState;
@@ -21,7 +31,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/auth/verify", post(verify))
         .route("/api/v1/auth/reset-password", post(reset_password))
-        .route("/api/v1/auth/break-glass", post(break_glass))
         // API keys
         .route("/api/v1/auth/api-keys", get(list_api_keys))
         .route("/api/v1/auth/api-keys", post(create_api_key))
@@ -31,64 +40,49 @@ pub fn router() -> Router<AppState> {
             "/api/v1/auth/api-keys/usage/summary",
             get(get_usage_summary),
         )
-        // Users
-        .route("/api/v1/auth/users", get(list_users))
-        .route("/api/v1/auth/users", post(create_user))
-        .route("/api/v1/auth/users/{id}", put(update_user_role))
-        // Roles
-        .route("/api/v1/auth/roles", get(list_roles))
-        .route("/api/v1/auth/roles", post(create_role))
-        .route("/api/v1/auth/roles/{id}", get(get_role))
-        .route("/api/v1/auth/roles/{id}", put(update_role))
-        .route("/api/v1/auth/roles/{id}", delete(delete_role))
-        // Role assignments
-        .route("/api/v1/auth/assignments", get(list_role_assignments))
-        .route("/api/v1/auth/assignments", post(create_assignment))
-        .route(
-            "/api/v1/auth/assignments/{userId}",
-            get(get_user_role_assignments),
-        )
-        .route(
-            "/api/v1/auth/assignments/{userId}",
-            delete(delete_assignment),
-        )
         // Federation auth
         .route("/api/v1/auth/federation/token", post(federation_token))
         .route("/api/v1/auth/federation/verify", post(federation_verify))
         // OAuth
         .route("/api/v1/auth/oauth/config", get(oauth_config))
-        .route("/api/v1/auth/oauth/claim", post(oauth_claim))
+        .route("/api/v1/auth/oauth/claim", post(oauth_not_implemented))
         .route("/api/v1/auth/oauth/disconnect", post(oauth_disconnect))
-        .route("/api/v1/auth/oauth/reload", post(oauth_reload))
+        // Nothing to reload: the answer is always the current configuration.
+        .route("/api/v1/auth/oauth/reload", post(oauth_config))
         .route("/api/v1/auth/oauth/tokens", get(list_oauth_tokens))
         .route("/api/v1/auth/oauth/tokens/{id}", get(get_oauth_token))
-        .route(
-            "/api/v1/auth/oauth/tokens/{id}",
-            delete(delete_oauth_token_by_id),
-        )
+        .route("/api/v1/auth/oauth/tokens/{id}", delete(delete_oauth_token))
         .route(
             "/api/v1/auth/oauth/tokens/{id}/refresh",
-            post(refresh_oauth_token),
+            post(oauth_not_implemented),
         )
         .route(
             "/api/v1/auth/oauth/{provider}/callback",
-            get(oauth_callback),
+            get(oauth_not_implemented),
         )
-        .route("/api/v1/auth/oauth/{provider}", get(oauth_initiate))
-        // SSO/SAML
-        .route("/api/v1/auth/sso/providers", get(list_sso_providers))
-        .route("/api/v1/auth/sso/providers", post(create_sso_provider))
-        .route("/api/v1/auth/sso/providers/{id}", get(get_sso_provider))
-        .route("/api/v1/auth/sso/providers/{id}", put(update_sso_provider))
+        .route("/api/v1/auth/oauth/{provider}", get(oauth_not_implemented))
+        // SSO
+        .route(
+            "/api/v1/auth/sso/providers",
+            get(list_sso_providers).post(sso_provider_not_stored),
+        )
         .route(
             "/api/v1/auth/sso/providers/{id}",
-            delete(delete_sso_provider),
+            get(get_sso_provider)
+                .put(sso_provider_not_stored)
+                .delete(sso_provider_not_stored),
         )
         .route("/api/v1/auth/sso/authorize/{id}", get(sso_authorize))
-        .route("/api/v1/auth/sso/callback/{id}", get(sso_callback))
+        .route(
+            "/api/v1/auth/sso/callback/{id}",
+            get(sso_callback_not_implemented),
+        )
         .route("/api/v1/auth/sso/exchange", post(sso_exchange))
-        .route("/api/v1/auth/sso/saml/{id}/metadata", get(saml_metadata))
-        .route("/api/v1/auth/sso/saml/{id}/acs", post(saml_acs))
+        .route(
+            "/api/v1/auth/sso/saml/{id}/metadata",
+            get(saml_not_implemented),
+        )
+        .route("/api/v1/auth/sso/saml/{id}/acs", post(saml_not_implemented))
         // WebAuthn
         .route(
             "/api/v1/auth/webauthn/register/options",
@@ -116,6 +110,8 @@ pub fn router() -> Router<AppState> {
         )
         // Settings
         .route("/api/v1/auth/settings", get(get_auth_settings))
+        .merge(roles::router())
+        .merge(break_glass::router())
 }
 
 // ── Core auth handlers ───────────────────────────────────────────────────
@@ -133,6 +129,16 @@ struct LoginRequest {
 const REMEMBER_ME_ACCESS_SECS: u64 = 3600;
 const REMEMBER_ME_REFRESH_SECS: u64 = 30 * 86_400;
 
+/// The token lifetimes of a session.
+fn session_config(state: &AppState, remember_me: bool) -> JwtConfig {
+    let mut config = state.jwt_config().clone();
+    if remember_me {
+        config.access_token_expiry_secs = REMEMBER_ME_ACCESS_SECS;
+        config.refresh_token_expiry_secs = REMEMBER_ME_REFRESH_SECS;
+    }
+    config
+}
+
 /// Whether any admin credential is configured (an Argon2 hash, or a plaintext
 /// password as a discouraged fallback).
 fn admin_password_configured() -> bool {
@@ -144,15 +150,10 @@ fn admin_password_configured() -> bool {
 /// `SECUREYEOMAN_ADMIN_PASSWORD_HASH` (no plaintext at rest); otherwise falls back
 /// to a constant-time comparison against the plaintext `SECUREYEOMAN_ADMIN_PASSWORD`.
 fn verify_admin_password(submitted: &str) -> bool {
-    use argon2::{Argon2, PasswordHash, PasswordVerifier};
     if let Ok(hash) = std::env::var("SECUREYEOMAN_ADMIN_PASSWORD_HASH") {
         let hash = hash.trim();
         if !hash.is_empty() {
-            return PasswordHash::new(hash).ok().is_some_and(|ph| {
-                Argon2::default()
-                    .verify_password(submitted.as_bytes(), &ph)
-                    .is_ok()
-            });
+            return matches_argon2_hash(submitted, hash);
         }
     }
     match std::env::var("SECUREYEOMAN_ADMIN_PASSWORD") {
@@ -161,6 +162,17 @@ fn verify_admin_password(submitted: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `submitted` matches an Argon2 PHC hash (`$argon2id$v=19$…`). The
+/// variant and costs come from the hash; anything unparsable matches nothing.
+fn matches_argon2_hash(submitted: &str, phc: &str) -> bool {
+    use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    PasswordHash::new(phc).is_ok_and(|hash| {
+        Argon2::default()
+            .verify_password(submitted.as_bytes(), &hash)
+            .is_ok()
+    })
 }
 
 async fn login(
@@ -204,15 +216,7 @@ async fn login(
             .into_response();
     }
 
-    let jwt_config = if body.remember_me {
-        &crate::auth::jwt::JwtConfig {
-            access_token_expiry_secs: REMEMBER_ME_ACCESS_SECS,
-            refresh_token_expiry_secs: REMEMBER_ME_REFRESH_SECS,
-            ..state.jwt_config().clone()
-        }
-    } else {
-        state.jwt_config()
-    };
+    let jwt_config = &session_config(&state, body.remember_me);
     let permissions = vec!["*:*".to_string()];
 
     let access_token = match issue_access_token(jwt_config, "admin", "admin", &permissions) {
@@ -261,6 +265,10 @@ struct RefreshRequest {
     refresh_token: String,
 }
 
+fn refusal_response(refusal: Refusal) -> Response {
+    error(refusal.status(), refusal.message())
+}
+
 /// Exchange a refresh token for a new access + refresh token pair. Refresh
 /// tokens are single-use: the presented one is revoked as it is redeemed, so a
 /// stolen-and-replayed or logged-out refresh token is refused.
@@ -280,17 +288,35 @@ async fn refresh(
         }
     };
 
+    // Checked before the token is used up, so a database fault costs nobody
+    // their session. The new tokens carry the role signed in with: one that is
+    // assigned applies on top, for as long as it is assigned.
+    if let Err(refusal) = principal::resolve(&state, &claims.sub, &claims.role).await {
+        return refusal_response(refusal);
+    }
+
     let expires_at_ms = (claims.exp as i64).saturating_mul(1000);
-    if !state
+    match state
         .consume_token(&claims.jti, &claims.sub, expires_at_ms)
         .await
     {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Refresh token has been revoked"})),
-        )
-            .into_response();
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::UNAUTHORIZED, "Refresh token has been revoked"),
+        // Not a 401, which tells the client that the session is over: the
+        // token is still good once the database is back.
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The session could not be refreshed: the database is unavailable. Try again shortly",
+            );
+        }
     }
+
+    // A "remember me" session stays one: its refresh token is the one that
+    // was issued for longer than usual.
+    let lifetime = claims.exp.saturating_sub(claims.iat);
+    let remember_me = lifetime > jwt_config.refresh_token_expiry_secs;
+    let jwt_config = &session_config(&state, remember_me);
 
     let token_error = |e: String| {
         (
@@ -330,7 +356,7 @@ struct LogoutRequest {
 /// keep minting access tokens until it expires).
 async fn logout(
     State(state): State<AppState>,
-    auth: Option<axum::Extension<crate::auth::middleware::AuthContext>>,
+    auth: Option<axum::Extension<AuthContext>>,
     // Lenient: a missing or malformed body must never block a logout.
     body: Result<Json<LogoutRequest>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
@@ -369,9 +395,7 @@ async fn logout(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn me(
-    axum::Extension(auth): axum::Extension<crate::auth::middleware::AuthContext>,
-) -> impl IntoResponse {
+async fn me(axum::Extension(auth): axum::Extension<AuthContext>) -> impl IntoResponse {
     Json(serde_json::json!({
         "userId": auth.user_id,
         "role": auth.role,
@@ -394,165 +418,59 @@ struct VerifyRequest {
     action: Option<String>,
 }
 
-/// Validate a token the way the auth middleware does: a live, unrevoked
-/// access token. Refresh tokens and logged-out tokens are refused, as the TS
-/// `AuthService.validateToken` did.
-async fn verify_access_token(
-    state: &AppState,
-    token: &str,
-) -> Result<crate::auth::jwt::TokenClaims, axum::response::Response> {
-    let refuse = |status: StatusCode, error: &str| {
-        (
-            status,
-            Json(serde_json::json!({"valid": false, "error": error})),
-        )
-            .into_response()
-    };
-    let claims = validate_token(state.jwt_config(), token)
-        .map_err(|e| refuse(StatusCode::UNAUTHORIZED, &e))?;
-    if claims.token_type != "access" {
-        return Err(refuse(StatusCode::UNAUTHORIZED, "Not an access token"));
-    }
-    match state.is_token_revoked(&claims.jti).await {
-        Ok(false) => Ok(claims),
-        Ok(true) => Err(refuse(StatusCode::UNAUTHORIZED, "Token has been revoked")),
-        Err(_) => Err(refuse(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Token revocation status is unavailable",
-        )),
-    }
+fn invalid_token(refusal: Refusal) -> Response {
+    (
+        refusal.status(),
+        Json(serde_json::json!({"valid": false, "error": refusal.message()})),
+    )
+        .into_response()
 }
 
-async fn verify(
-    State(state): State<AppState>,
-    Json(body): Json<VerifyRequest>,
-) -> impl IntoResponse {
-    let claims = match verify_access_token(&state, &body.token).await {
-        Ok(claims) => claims,
-        Err(refusal) => return refusal,
+/// POST /api/v1/auth/verify — check a token as the auth middleware does, and
+/// say who it stands for. Refresh tokens and logged-out tokens are refused, as
+/// the TS `AuthService.validateToken` did. An API key is accepted too, since an
+/// MCP client may sign in with either.
+async fn verify(State(state): State<AppState>, Json(body): Json<VerifyRequest>) -> Response {
+    let (auth, token_type, iat) = match principal::authenticate(&state, &body.token).await {
+        Ok((claims, principal)) => {
+            let iat = claims.iat;
+            (
+                AuthContext::of_token(claims, principal),
+                "access",
+                Some(iat),
+            )
+        }
+        Err(refusal @ Refusal::Invalid(_)) => match state.validate_api_key(&body.token).await {
+            Ok(auth) => (auth, "api_key", None),
+            Err(Refusal::Invalid(_)) => return invalid_token(refusal),
+            Err(of_key) => return invalid_token(of_key),
+        },
+        Err(refusal) => return invalid_token(refusal),
     };
     let mut out = serde_json::json!({
         "valid": true,
-        "sub": claims.sub,
-        "userId": claims.sub,
-        "role": claims.role,
-        "permissions": claims.permissions,
-        "tokenType": claims.token_type,
-        "exp": claims.exp,
-        "iat": claims.iat,
-        "jti": claims.jti,
+        "sub": auth.user_id,
+        "userId": auth.user_id,
+        "role": auth.role,
+        "permissions": auth.permissions,
+        "tokenType": token_type,
+        "exp": auth.exp,
+        "iat": iat,
+        "jti": auth.jti,
     });
     if let (Some(resource), Some(action)) = (&body.resource, &body.action) {
-        use crate::auth::permissions::{check_permission, check_permission_strings};
-        out["authorized"] = serde_json::Value::Bool(
-            check_permission(&claims.role, resource, action)
-                && (claims.permissions.is_empty()
-                    || check_permission_strings(&claims.permissions, resource, action)),
-        );
+        out["authorized"] = auth.can(resource, action).into();
     }
     Json(out).into_response()
 }
 
-// ── Password Reset ───────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ResetPasswordRequest {
-    username: String,
-}
-
-async fn reset_password(
-    State(state): State<AppState>,
-    Json(body): Json<ResetPasswordRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-
-    // Generate a reset token hash (placeholder — real impl would email a link)
-    let token_hash = uuid::Uuid::now_v7().to_string();
-    // Look up user to get their ID; for now use username as a proxy
-    if let Err(e) = auth::create_password_reset(pool, &body.username, &token_hash, "default").await
-    {
-        tracing::warn!("Password reset recording failed: {e}");
-    }
-
-    // Always return success to avoid user enumeration
-    Json(serde_json::json!({
-        "message": "If the account exists, a password reset link has been sent.",
-    }))
-    .into_response()
-}
-
-// ── Break-glass ──────────────────────────────────────────────────────────
-
-#[derive(Deserialize)]
-struct BreakGlassRequest {
-    reason: String,
-}
-
-async fn break_glass(
-    State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
-    Json(body): Json<BreakGlassRequest>,
-) -> impl IntoResponse {
-    let jwt_config = state.jwt_config();
-    let session_id = uuid::Uuid::now_v7().to_string();
-    let permissions = vec!["*:*".to_string()];
-
-    // Short-lived admin token: 15 minutes
-    let expires_secs = 900u64;
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let expires_at_ms = ((now_secs + expires_secs) * 1000) as i64;
-
-    let token = match issue_access_token(jwt_config, &auth_ctx.user_id, "admin", &permissions) {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": format!("Token generation failed: {e}")})),
-            )
-                .into_response();
-        }
-    };
-
-    // Record the break-glass session if DB is available
-    if let Some(pool) = state.db()
-        && let Err(e) = auth::create_break_glass_session(
-            pool,
-            &session_id,
-            &auth_ctx.user_id,
-            &body.reason,
-            expires_at_ms,
-            "default",
-        )
-        .await
-    {
-        tracing::warn!("Failed to record break-glass session: {e}");
-    }
-
-    tracing::warn!(
-        user_id = %auth_ctx.user_id,
-        session_id = %session_id,
-        reason = %body.reason,
-        "Break-glass session created"
-    );
-
-    Json(serde_json::json!({
-        "sessionId": session_id,
-        "accessToken": token,
-        "expiresIn": expires_secs,
-        "tokenType": "Bearer",
-        "warning": "This is an emergency break-glass session. All actions are audited.",
-    }))
-    .into_response()
+/// POST /api/v1/auth/reset-password — the password is part of the server's
+/// environment, which a request cannot change for good.
+async fn reset_password() -> Response {
+    not_implemented(
+        "The admin password cannot be changed over the API. Set SECUREYEOMAN_ADMIN_PASSWORD_HASH \
+         (or SECUREYEOMAN_ADMIN_PASSWORD) in the server environment and restart the server.",
+    )
 }
 
 // ── API key handlers ─────────────────────────────────────────────────────
@@ -581,12 +499,24 @@ fn api_key_json(row: &auth::ApiKeyRow) -> serde_json::Value {
     })
 }
 
-/// Whether `caller_role` may mint a key carrying `requested_role`: the role
-/// must exist, and a key can never hold more than its creator (admin may issue
-/// any role; everyone else only their own).
-fn may_issue_key_role(caller_role: &str, requested_role: &str) -> bool {
-    let known = !crate::auth::permissions::role_permissions(requested_role).is_empty();
-    known && (caller_role == "admin" || caller_role == requested_role)
+/// Whether the caller may mint a key carrying `role`: a key can never hold
+/// more than its creator (admin may issue any role; everyone else only their
+/// own). Keys have no scope, so a caller limited by one cannot mint any.
+fn may_issue_key_role(caller: &AuthContext, role: &str) -> bool {
+    caller.is_unlimited_admin() || (caller.role == role && caller.in_scope("*", "*"))
+}
+
+/// Whether there is such a role, built in or stored.
+async fn role_exists(state: &AppState, role: &str) -> Result<bool, Response> {
+    if is_builtin_role(role) {
+        return Ok(true);
+    }
+    // Without a database there are no stored roles.
+    let Some(pool) = state.db() else {
+        return Ok(false);
+    };
+    let role = auth::get_role(pool, role).await.map_err(internal_error)?;
+    Ok(role.is_some())
 }
 
 async fn list_api_keys(State(state): State<AppState>) -> impl IntoResponse {
@@ -621,21 +551,19 @@ struct CreateApiKeyRequest {
 
 async fn create_api_key(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
     Json(body): Json<CreateApiKeyRequest>,
 ) -> impl IntoResponse {
-    let bad_request = |msg: &str| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": msg})),
-        )
-            .into_response()
-    };
     let name = body.name.trim();
     if name.is_empty() || name.len() > 200 {
         return bad_request("name must be 1-200 characters");
     }
-    if !may_issue_key_role(&auth_ctx.role, &body.role) {
+    let role = canonical_role(&body.role);
+    let known = match role_exists(&state, &role).await {
+        Ok(known) => known,
+        Err(response) => return response,
+    };
+    if !known || !may_issue_key_role(&auth_ctx, &role) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -670,7 +598,7 @@ async fn create_api_key(
         name,
         key_hash: &key_hash,
         key_prefix: &raw_key[..8],
-        role: &body.role,
+        role: &role,
         user_id: &auth_ctx.user_id,
         expires_at,
         tenant_id: "default",
@@ -699,7 +627,7 @@ async fn create_api_key(
 
 async fn revoke_api_key(
     State(state): State<AppState>,
-    auth_ctx: Option<axum::Extension<crate::auth::middleware::AuthContext>>,
+    auth_ctx: Option<axum::Extension<AuthContext>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
@@ -772,427 +700,6 @@ async fn get_usage_summary(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
-// ── User handlers ────────────────────────────────────────────────────────
-
-async fn list_users(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::list_users(pool, "default").await {
-        Ok(rows) => Json(serde_json::json!({"users": rows})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateUserRequest {
-    username: String,
-    #[serde(default = "default_role")]
-    role: String,
-}
-
-fn default_role() -> String {
-    "viewer".to_string()
-}
-
-async fn create_user(
-    State(state): State<AppState>,
-    Json(body): Json<CreateUserRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match auth::create_user(pool, &id, &body.username, &body.role, "default").await {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateUserRoleRequest {
-    role: String,
-}
-
-async fn update_user_role(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateUserRoleRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::update_user_role(pool, &id, &body.role, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "User not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// ── Roles ────────────────────────────────────────────────────────────────
-
-async fn list_roles(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::list_roles(pool, "default").await {
-        Ok(rows) => Json(serde_json::json!({"roles": rows})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_role(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::get_role(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Role not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// ── Role write handlers ──────────────────────────────────────────────────
-
-const BUILTIN_ROLE_NAMES: &[&str] = &["admin", "viewer", "operator", "auditor", "superadmin"];
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateRoleRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default = "default_role_permissions")]
-    permissions: serde_json::Value,
-}
-
-/// A role created without an explicit permission list grants nothing.
-fn default_role_permissions() -> serde_json::Value {
-    serde_json::json!([])
-}
-
-async fn create_role(
-    State(state): State<AppState>,
-    Json(body): Json<CreateRoleRequest>,
-) -> impl IntoResponse {
-    // Block creation of roles that shadow builtins
-    if BUILTIN_ROLE_NAMES.contains(&body.name.to_lowercase().as_str()) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                serde_json::json!({"error": "Cannot create a role with a reserved built-in name"}),
-            ),
-        )
-            .into_response();
-    }
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match auth::create_role(
-        pool,
-        &id,
-        &body.name,
-        &body.description,
-        &body.permissions,
-        "default",
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateRoleRequest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    permissions: Option<serde_json::Value>,
-}
-
-async fn update_role(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateRoleRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    // Fetch first to check is_system
-    match auth::get_role(pool, &id, "default").await {
-        Ok(Some(existing)) if existing.is_system => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "Cannot modify a system role"})),
-            )
-                .into_response();
-        }
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "Role not found"})),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
-        Ok(Some(_)) => {}
-    }
-    match auth::update_role(
-        pool,
-        &id,
-        body.name.as_deref(),
-        body.description.as_deref(),
-        body.permissions.as_ref(),
-        "default",
-    )
-    .await
-    {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Role not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn delete_role(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match auth::get_role(pool, &id, "default").await {
-        Ok(Some(existing)) if existing.is_system => {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({"error": "Cannot delete a system role"})),
-            )
-                .into_response();
-        }
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "Role not found"})),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response();
-        }
-        Ok(Some(_)) => {}
-    }
-    match auth::delete_role(pool, &id, "default").await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Role not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// ── Role Assignments ─────────────────────────────────────────────────────
-
-async fn list_role_assignments(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::list_role_assignments(pool, "default").await {
-        Ok(rows) => Json(serde_json::json!({"assignments": rows})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_user_role_assignments(
-    State(state): State<AppState>,
-    Path(user_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::get_user_role_assignments(pool, &user_id, "default").await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// ── Role assignment write handlers ───────────────────────────────────────
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateAssignmentRequest {
-    user_id: String,
-    role_id: String,
-}
-
-async fn create_assignment(
-    State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
-    Json(body): Json<CreateAssignmentRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match auth::create_role_assignment(
-        pool,
-        &id,
-        &body.user_id,
-        &body.role_id,
-        &auth_ctx.user_id,
-        "default",
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn delete_assignment(
-    State(state): State<AppState>,
-    Path(user_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match auth::delete_role_assignment(pool, &user_id, "default").await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "No role assignments found for this user"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
 // ── Federation Auth ──────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -1205,7 +712,7 @@ struct FederationTokenRequest {
 
 async fn federation_token(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
     Json(body): Json<FederationTokenRequest>,
 ) -> impl IntoResponse {
     let jwt_config = state.jwt_config();
@@ -1214,11 +721,23 @@ async fn federation_token(
     } else {
         body.scopes
     };
+    // The token may outlive what limits its caller: a scope, or the role of a
+    // key whose owner has a wider one.
+    let held = |scope: &String| {
+        let (resource, actions) = scope.split_once(':').unwrap_or((scope, "*"));
+        actions.split(',').all(|a| auth_ctx.can(resource, a))
+    };
+    if !permissions.iter().all(held) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "The requested scopes exceed your own permissions",
+        );
+    }
 
     let token = match issue_access_token(
         jwt_config,
         &auth_ctx.user_id,
-        &auth_ctx.role,
+        &auth_ctx.base_role,
         &permissions,
     ) {
         Ok(t) => t,
@@ -1253,85 +772,39 @@ async fn federation_verify(
     State(state): State<AppState>,
     Json(body): Json<FederationVerifyRequest>,
 ) -> impl IntoResponse {
-    match verify_access_token(&state, &body.token).await {
-        Ok(claims) => Json(serde_json::json!({
+    match principal::authenticate(&state, &body.token).await {
+        Ok((claims, principal)) => Json(serde_json::json!({
             "valid": true,
             "sub": claims.sub,
-            "role": claims.role,
+            "role": principal.role,
             "permissions": claims.permissions,
             "instanceId": body.instance_id,
             "exp": claims.exp,
         }))
         .into_response(),
-        Err(refusal) => refusal,
+        Err(refusal) => invalid_token(refusal),
     }
 }
 
 // ── OAuth handlers ───────────────────────────────────────────────────────
 
+/// The providers an account can be connected with, which are none until the
+/// authorization flow is ported. The dashboard shows a "Connect" button for
+/// each provider listed here.
 async fn oauth_config() -> impl IntoResponse {
-    // Stub: return configured OAuth providers
-    Json(serde_json::json!({
-        "providers": [
-            {
-                "id": "google",
-                "name": "Google",
-                "enabled": false,
-                "clientId": null,
-            },
-            {
-                "id": "github",
-                "name": "GitHub",
-                "enabled": false,
-                "clientId": null,
-            },
-        ],
-    }))
+    Json(serde_json::json!({ "providers": [] }))
 }
 
-async fn oauth_initiate(Path(provider): Path<String>) -> impl IntoResponse {
-    // Stub: construct OAuth redirect URL
-    let state_param = uuid::Uuid::now_v7().to_string();
-    let redirect_url = format!(
-        "https://{provider}.example.com/oauth/authorize?client_id=placeholder&state={state_param}&redirect_uri=http://localhost:3000/api/v1/auth/oauth/{provider}/callback"
-    );
-
-    Json(serde_json::json!({
-        "redirectUrl": redirect_url,
-        "state": state_param,
-        "provider": provider,
-    }))
-}
-
-async fn oauth_callback(Path(provider): Path<String>) -> impl IntoResponse {
-    // Stub: handle OAuth callback — in production this exchanges the code for tokens
+/// Every step of connecting an account: starting it, the provider's callback,
+/// claiming the result and refreshing a token.
+async fn oauth_not_implemented() -> impl IntoResponse {
     (
-        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_IMPLEMENTED,
         Json(serde_json::json!({
-            "error": "OAuth callback not fully implemented",
-            "provider": provider,
-            "hint": "Exchange the authorization code for tokens via the provider's token endpoint",
+            "error": "Connecting an account through OAuth is not implemented in this server. \
+                      Add an integration with an access token instead.",
         })),
     )
-        .into_response()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OAuthClaimRequest {
-    provider: String,
-    code: String,
-    #[serde(default)]
-    redirect_uri: Option<String>,
-}
-
-async fn oauth_claim(Json(body): Json<OAuthClaimRequest>) -> impl IntoResponse {
-    // Stub: claim an OAuth account by exchanging an authorization code
-    Json(serde_json::json!({
-        "provider": body.provider,
-        "claimed": false,
-        "message": "OAuth claim not fully implemented — code exchange pending",
-    }))
 }
 
 #[derive(Deserialize)]
@@ -1340,329 +813,149 @@ struct OAuthDisconnectRequest {
     provider: String,
 }
 
+/// POST /api/v1/auth/oauth/disconnect — forget every account connected with a
+/// provider: `{ message, disconnected }`, the number of accounts.
 async fn oauth_disconnect(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    auth_ctx: Option<axum::Extension<AuthContext>>,
     Json(body): Json<OAuthDisconnectRequest>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match auth::delete_oauth_token(pool, &auth_ctx.user_id, &body.provider, "default").await {
-        Ok(true) => Json(serde_json::json!({
-            "disconnected": true,
-            "provider": body.provider,
-        }))
-        .into_response(),
-        Ok(false) => (
+    match auth::delete_provider_oauth_tokens(pool, &body.provider).await {
+        Ok(0) => error(
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "No OAuth connection found for this provider"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+            "No OAuth connection found for this provider",
+        ),
+        Ok(disconnected) => {
+            super::audit_action(
+                &state,
+                auth_ctx,
+                "oauth_disconnected",
+                &format!("OAuth provider disconnected: {}", body.provider),
+                serde_json::json!({ "provider": body.provider, "accounts": disconnected }),
+            );
+            Json(serde_json::json!({
+                "message": format!("Disconnected from {}", body.provider),
+                "disconnected": disconnected,
+            }))
+            .into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
-async fn oauth_reload() -> impl IntoResponse {
-    // Stub: reload OAuth configuration from config/env
-    Json(serde_json::json!({
-        "reloaded": true,
-        "message": "OAuth configuration reloaded",
+/// GET /api/v1/auth/oauth/tokens — `{ tokens, total }`: the connected accounts,
+/// never their tokens.
+async fn list_oauth_tokens(State(state): State<AppState>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match auth::list_oauth_tokens(pool).await {
+        Ok(rows) => {
+            Json(serde_json::json!({ "tokens": rows, "total": rows.len() })).into_response()
+        }
+        Err(e) => internal_error(e),
+    }
+}
+
+/// GET /api/v1/auth/oauth/tokens/{id} — `{ token }`, as in the list.
+async fn get_oauth_token(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match auth::get_oauth_token(pool, &id).await {
+        Ok(Some(row)) => Json(serde_json::json!({ "token": row })).into_response(),
+        Ok(None) => not_found("Token"),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// DELETE /api/v1/auth/oauth/tokens/{id} — forget one connected account:
+/// `{ message }`.
+async fn delete_oauth_token(
+    State(state): State<AppState>,
+    auth_ctx: Option<axum::Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match auth::delete_oauth_token(pool, &id).await {
+        Ok(Some((provider, email))) => {
+            super::audit_action(
+                &state,
+                auth_ctx,
+                "oauth_disconnected",
+                &format!("OAuth account disconnected: {provider}"),
+                serde_json::json!({ "provider": provider, "email": email, "tokenId": id }),
+            );
+            Json(serde_json::json!({ "message": "Token revoked" })).into_response()
+        }
+        Ok(None) => not_found("Token"),
+        Err(e) => internal_error(e),
+    }
+}
+
+// ── SSO handlers ─────────────────────────────────────────────────────────
+
+/// The id of the one identity provider there can be: the one in the
+/// environment (`OIDC_*`).
+const OIDC_PROVIDER_ID: &str = "oidc";
+
+/// The configured provider as clients see it: never its client secret.
+fn oidc_provider(state: &AppState) -> Option<serde_json::Value> {
+    let config = state.oidc()?.config();
+    Some(serde_json::json!({
+        "id": OIDC_PROVIDER_ID,
+        "name": "OpenID Connect",
+        "type": "oidc",
+        "issuerUrl": config.issuer,
+        "clientId": config.client_id,
+        "enabled": true,
+        "autoProvision": true,
+        "defaultRole": sso_default_role(),
     }))
 }
 
-async fn list_oauth_tokens(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::list_oauth_tokens(pool, "default").await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+/// GET /api/v1/auth/sso/providers — `{ providers, total }`: what a user can
+/// sign in with.
+async fn list_sso_providers(State(state): State<AppState>) -> Response {
+    let providers: Vec<_> = oidc_provider(&state).into_iter().collect();
+    Json(serde_json::json!({ "providers": providers, "total": providers.len() })).into_response()
+}
+
+/// GET /api/v1/auth/sso/providers/{id} — `{ provider }`.
+async fn get_sso_provider(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match oidc_provider(&state).filter(|_| id == OIDC_PROVIDER_ID) {
+        Some(provider) => Json(serde_json::json!({ "provider": provider })).into_response(),
+        None => not_found("Provider"),
     }
 }
 
-async fn get_oauth_token(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::get_oauth_token(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "OAuth token not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn delete_oauth_token_by_id(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match auth::delete_oauth_token_by_id(pool, &id, "default").await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "OAuth token not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn refresh_oauth_token(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-
-    // Stub: In production, this would use the stored refresh token to get new tokens
-    // from the OAuth provider, then update the DB. For now, return the current state.
-    match auth::get_oauth_token(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::json!({
-            "refreshed": false,
-            "message": "OAuth token refresh not fully implemented — provider token exchange pending",
-            "tokenId": row.id,
-            "provider": row.provider,
-        }))
-        .into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "OAuth token not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// ── SSO/SAML handlers ───────────────────────────────────────────────────
-
-async fn list_sso_providers(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::list_sso_providers(pool, "default").await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_sso_provider(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::get_sso_provider(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "SSO provider not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-// NOTE: SSO write operations are license-gated in the TypeScript implementation.
-// These routes are wired but the license check should be enforced at the middleware
-// layer once the licensing crate integration is in place.
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateSsoProviderRequest {
-    name: String,
-    protocol: String,
-    issuer_url: String,
-    client_id: String,
-    #[serde(default)]
-    metadata_url: Option<String>,
-    #[serde(default)]
-    acs_url: Option<String>,
-    #[serde(default)]
-    config: serde_json::Value,
-}
-
-async fn create_sso_provider(
-    State(state): State<AppState>,
-    Json(body): Json<CreateSsoProviderRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match auth::create_sso_provider(
-        pool,
-        &id,
-        &body.name,
-        &body.protocol,
-        &body.issuer_url,
-        &body.client_id,
-        body.metadata_url.as_deref(),
-        body.acs_url.as_deref(),
-        &body.config,
-        "default",
+/// Adding, changing and removing providers. A stored one would never be used
+/// for a sign-in, so none is stored.
+async fn sso_provider_not_stored() -> Response {
+    not_implemented(
+        "This server signs users in through the one OpenID Connect provider in its environment \
+         (OIDC_ISSUER_URL, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, OIDC_REDIRECT_URI). Change it there.",
     )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateSsoProviderRequest {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    issuer_url: Option<String>,
-    #[serde(default)]
-    client_id: Option<String>,
-    #[serde(default)]
-    metadata_url: Option<String>,
-    #[serde(default)]
-    acs_url: Option<String>,
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    config: Option<serde_json::Value>,
-}
-
-async fn update_sso_provider(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateSsoProviderRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match auth::update_sso_provider(
-        pool,
-        &id,
-        body.name.as_deref(),
-        body.issuer_url.as_deref(),
-        body.client_id.as_deref(),
-        body.metadata_url.as_deref(),
-        body.acs_url.as_deref(),
-        body.enabled,
-        body.config.as_ref(),
-        "default",
+/// The provider returns to `OIDC_REDIRECT_URI`, whose page completes the
+/// sign-in at /sso/exchange.
+async fn sso_callback_not_implemented() -> Response {
+    not_implemented(
+        "This server does not take the provider's callback itself. Send the code and state from \
+         OIDC_REDIRECT_URI to POST /api/v1/auth/sso/exchange.",
     )
-    .await
-    {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "SSO provider not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
 }
 
-async fn delete_sso_provider(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match auth::delete_sso_provider(pool, &id, "default").await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "SSO provider not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
+/// Nothing here can validate a SAML assertion, so no metadata invites an
+/// identity provider to send one.
+async fn saml_not_implemented() -> Response {
+    not_implemented("SAML sign-in is not available on this server; use OpenID Connect.")
 }
 
 /// Begin an OIDC login: build the IdP authorization URL (PKCE + CSRF + nonce) and
@@ -1726,19 +1019,6 @@ async fn sso_authorize(State(state): State<AppState>, Path(id): Path<String>) ->
         "providerId": id,
     }))
     .into_response()
-}
-
-async fn sso_callback(Path(id): Path<String>) -> impl IntoResponse {
-    // Stub: handle SSO callback — exchange code for tokens
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({
-            "error": "SSO callback not fully implemented",
-            "providerId": id,
-            "hint": "Exchange the authorization code via the SSO provider's token endpoint",
-        })),
-    )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1842,8 +1122,21 @@ async fn sso_exchange(
 
     // Map to a local identity keyed on (issuer, subject) — `sub` is only unique
     // per-issuer. Role is clamped to a non-admin default (see sso_default_role).
-    let user_id = format!("oidc:{}|{}", identity.issuer, identity.subject);
+    let user_id = auth::oidc_user_id(&identity.issuer, &identity.subject);
     let role = sso_default_role();
+
+    // The names tie the session to the user's SCIM record, now and later.
+    if let Err(e) = auth::record_sso_identity(pool, &user_id, &identity.names).await {
+        return internal_error(e);
+    }
+    if let Err(refusal) = principal::resolve(&state, &user_id, &role).await {
+        state.audit_event(
+            NewAuditEntry::new("auth_failure", "warn", "OIDC login refused")
+                .user(&user_id)
+                .metadata(serde_json::json!({ "method": "oidc", "reason": refusal.message() })),
+        );
+        return refusal_response(refusal);
+    }
 
     let jwt_config = state.jwt_config();
     let access_token = match issue_access_token(jwt_config, &user_id, &role, &[]) {
@@ -1884,70 +1177,6 @@ async fn sso_exchange(
         "providerId": body.provider_id,
     }))
     .into_response()
-}
-
-/// Provider ids are interpolated into XML attributes and URLs, so they are
-/// restricted to a plain identifier alphabet (UUIDs and slugs fit).
-fn is_safe_provider_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-async fn saml_metadata(Path(id): Path<String>) -> impl IntoResponse {
-    // This route is public: never reflect an unvetted path segment into XML.
-    if !is_safe_provider_id(&id) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Invalid provider id"})),
-        )
-            .into_response();
-    }
-    // Return minimal SAML SP metadata XML
-    let entity_id = format!("urn:secureyeoman:sp:{id}");
-    let acs_url = format!("http://localhost:3000/api/v1/auth/sso/saml/{id}/acs");
-
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"
-    entityID="{entity_id}">
-  <md:SPSSODescriptor
-      AuthnRequestsSigned="false"
-      WantAssertionsSigned="true"
-      protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-    <md:AssertionConsumerService
-        Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"
-        Location="{acs_url}"
-        index="0"
-        isDefault="true"/>
-  </md:SPSSODescriptor>
-</md:EntityDescriptor>"#
-    );
-
-    (
-        StatusCode::OK,
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "application/samlmetadata+xml",
-        )],
-        xml,
-    )
-        .into_response()
-}
-
-async fn saml_acs(Path(id): Path<String>) -> impl IntoResponse {
-    // Stub: SAML Assertion Consumer Service — in production, validates the SAML response
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({
-            "error": "SAML ACS not fully implemented",
-            "providerId": id,
-            "hint": "Parse and validate the SAML response assertion",
-        })),
-    )
-        .into_response()
 }
 
 // ── WebAuthn handlers ───────────────────────────────────────────────────
@@ -2004,7 +1233,7 @@ async fn load_user_passkeys(pool: &sqlx::PgPool, user_id: &str) -> Vec<Passkey> 
 /// keyed by the authenticated user.
 async fn webauthn_register_options(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
         return (
@@ -2049,7 +1278,7 @@ async fn webauthn_register_options(
 /// ceremony state and persists the resulting `Passkey`.
 async fn webauthn_register_verify(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
     Json(reg): Json<RegisterPublicKeyCredential>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
@@ -2110,7 +1339,7 @@ async fn webauthn_register_verify(
 /// the W3C `RequestChallengeResponse` and stashes ceremony state.
 async fn webauthn_authenticate_options(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
         return (
@@ -2149,9 +1378,17 @@ async fn webauthn_authenticate_options(
 /// access token for the SAME authenticated identity (no privilege change).
 async fn webauthn_authenticate_verify(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
     Json(cred): Json<PublicKeyCredential>,
 ) -> impl IntoResponse {
+    // A token acts with the role assigned to its user, a key with the narrower
+    // one it was made for.
+    if auth_ctx.auth_method == AuthMethod::ApiKey {
+        return error(
+            StatusCode::FORBIDDEN,
+            "An API key cannot be exchanged for a session",
+        );
+    }
     let Some(pool) = state.db() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2198,8 +1435,12 @@ async fn webauthn_authenticate_verify(
     }
 
     let jwt_config = state.jwt_config();
-    let token = match issue_access_token(jwt_config, user_id, &auth_ctx.role, &auth_ctx.permissions)
-    {
+    let token = match issue_access_token(
+        jwt_config,
+        user_id,
+        &auth_ctx.base_role,
+        &auth_ctx.permissions,
+    ) {
         Ok(t) => t,
         Err(e) => {
             return (
@@ -2221,7 +1462,7 @@ async fn webauthn_authenticate_verify(
 
 async fn list_webauthn_credentials(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
         return (
@@ -2242,7 +1483,7 @@ async fn list_webauthn_credentials(
 
 async fn delete_webauthn_credential(
     State(state): State<AppState>,
-    axum::Extension(auth_ctx): axum::Extension<crate::auth::middleware::AuthContext>,
+    axum::Extension(auth_ctx): axum::Extension<AuthContext>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
@@ -2266,14 +1507,10 @@ async fn delete_webauthn_credential(
 // ── Settings ─────────────────────────────────────────────────────────────
 
 async fn get_auth_settings(State(state): State<AppState>) -> impl IntoResponse {
-    let has_admin_password = std::env::var("SECUREYEOMAN_ADMIN_PASSWORD")
-        .map(|p| !p.is_empty())
-        .unwrap_or(false);
-
     let has_db = state.db().is_some();
 
     Json(serde_json::json!({
-        "adminPasswordConfigured": has_admin_password,
+        "adminPasswordConfigured": admin_password_configured(),
         "databaseAvailable": has_db,
         "jwtEnabled": true,
         "apiKeyAuthEnabled": has_db,
@@ -2310,21 +1547,30 @@ mod tests {
 
     #[test]
     fn key_roles_never_exceed_their_creator() {
-        assert!(may_issue_key_role("admin", "operator"));
-        assert!(may_issue_key_role("admin", "admin"));
-        assert!(may_issue_key_role("operator", "operator"));
-        assert!(!may_issue_key_role("operator", "admin"));
-        assert!(!may_issue_key_role("viewer", "service"));
-        assert!(!may_issue_key_role("admin", "superuser")); // unknown role
-    }
-
-    #[test]
-    fn provider_ids_are_plain_identifiers() {
-        assert!(is_safe_provider_id("okta-prod_1"));
-        assert!(is_safe_provider_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"));
-        assert!(!is_safe_provider_id(""));
-        assert!(!is_safe_provider_id("x\"><md:Evil/>"));
-        assert!(!is_safe_provider_id(&"a".repeat(65)));
+        let caller = |role: &str, scope: &[&str]| AuthContext {
+            user_id: "u".into(),
+            role: role.into(),
+            role_grants: vec![],
+            base_role: role.into(),
+            permissions: scope.iter().map(|s| s.to_string()).collect(),
+            auth_method: crate::auth::middleware::AuthMethod::Jwt,
+            jti: None,
+            exp: None,
+        };
+        assert!(may_issue_key_role(&caller("admin", &[]), "operator"));
+        assert!(may_issue_key_role(&caller("admin", &["*:*"]), "admin"));
+        assert!(may_issue_key_role(&caller("operator", &[]), "operator"));
+        assert!(!may_issue_key_role(&caller("operator", &[]), "admin"));
+        assert!(!may_issue_key_role(&caller("viewer", &[]), "service"));
+        // The key would not carry the limits of the token that makes it.
+        assert!(!may_issue_key_role(
+            &caller("admin", &["auth:write"]),
+            "admin"
+        ));
+        assert!(!may_issue_key_role(
+            &caller("admin", &["auth:write"]),
+            "viewer"
+        ));
     }
 
     #[test]
@@ -2339,28 +1585,40 @@ mod tests {
     }
 
     #[test]
-    fn argon2_hash_verifies_correctly() {
-        // Validates the Argon2 PHC verification path used by verify_admin_password:
-        // a matching password verifies, a wrong one does not.
-        use argon2::password_hash::{PasswordHasher, SaltString};
-        use argon2::{Argon2, PasswordHash, PasswordVerifier};
+    fn passkeys_stored_by_earlier_releases_still_load() {
+        // Serialized by webauthn-rs 0.5, which 0.5.x releases shipped. A row
+        // that no longer parses is skipped at login, so a format change would
+        // silently take the user's passkeys away.
+        let stored = r#"{"cred":{"cred_id":"AQID-vv8","cred":{"type_":"ES256","key":{"EC_EC2":{"curve":"SECP256R1","x":"axfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpY","y":"T-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"}}},"counter":7,"transports":["internal","hybrid"],"user_verified":true,"backup_eligible":true,"backup_state":false,"registration_policy":"required","extensions":{"cred_protect":"NotRequested","hmac_create_secret":"NotRequested","appid":"NotRequested","cred_props":"NotRequested"},"attestation":{"data":"None","metadata":"None"},"attestation_format":"none"}}"#;
+        let passkey: Passkey = serde_json::from_str(stored).unwrap();
+        assert_eq!(passkey.cred_id().as_slice(), [1, 2, 3, 250, 251, 252]);
+        // Written back after a login (the counter moves), it must load again.
+        let rewritten = serde_json::to_string(&passkey).unwrap();
+        assert!(serde_json::from_str::<Passkey>(&rewritten).is_ok());
+    }
 
-        let salt = SaltString::from_b64("dGVzdHNhbHR0ZXN0c2FsdA").unwrap();
-        let hash = Argon2::default()
-            .hash_password(b"correct horse", &salt)
+    #[test]
+    fn argon2_hashes_from_earlier_releases_still_verify() {
+        // Made with argon2 0.5, which 0.5.x releases shipped: an upgrade must
+        // not lock out an admin whose hash is in SECUREYEOMAN_ADMIN_PASSWORD_HASH.
+        let id = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHR0ZXN0c2FsdA$H5kte1C04nHVC+PRVIQedqq4M3OynSCRYypnKjz9uLU";
+        let i = "$argon2i$v=19$m=65536,t=3,p=4$dGVzdHNhbHR0ZXN0c2FsdA$vRZL+XLBL50B1mPiouGfi2wcT3GyxRZbDoK5ts1OAlA";
+        for hash in [id, i] {
+            assert!(matches_argon2_hash("correct horse", hash), "{hash}");
+            assert!(!matches_argon2_hash("wrong password", hash), "{hash}");
+        }
+        assert!(!matches_argon2_hash("correct horse", "not a hash"));
+        assert!(!matches_argon2_hash("", ""));
+    }
+
+    #[test]
+    fn argon2_hashes_made_now_verify() {
+        use argon2::PasswordHasher;
+        let hash = argon2::Argon2::default()
+            .hash_password(b"correct horse")
             .unwrap()
             .to_string();
-
-        let parsed = PasswordHash::new(&hash).unwrap();
-        assert!(
-            Argon2::default()
-                .verify_password(b"correct horse", &parsed)
-                .is_ok()
-        );
-        assert!(
-            Argon2::default()
-                .verify_password(b"wrong password", &parsed)
-                .is_err()
-        );
+        assert!(matches_argon2_hash("correct horse", &hash));
+        assert!(!matches_argon2_hash("wrong password", &hash));
     }
 }

@@ -80,6 +80,8 @@ export interface WsServerEvent {
       output_tokens?: number;
       total_tokens?: number;
     };
+    /** Why a response failed */
+    error?: { type?: string; code?: string; message?: string } | null;
   };
   /** Streaming content delta */
   delta?: string;
@@ -193,6 +195,7 @@ export class OpenAIWsTransport {
         // Terminal events
         if (
           event.type === 'response.completed' ||
+          event.type === 'response.incomplete' ||
           event.type === 'response.failed' ||
           event.type === 'response.cancelled' ||
           event.type === 'error'
@@ -264,6 +267,15 @@ export class OpenAIWsTransport {
   }
 
   /**
+   * Give up a connection whose response is still running: the rest of it would arrive in
+   * the middle of the next request.
+   */
+  discard(conn: WsConnection): void {
+    this.destroyConnection(conn);
+    if (this.pool.get(conn.sessionKey) === conn) this.pool.delete(conn.sessionKey);
+  }
+
+  /**
    * Get pool statistics for monitoring.
    */
   getPoolStats(): {
@@ -331,9 +343,17 @@ export class OpenAIWsTransport {
         conn.state = 'open';
         this.pool.set(sessionKey, conn);
 
-        // Start keepalive pings
+        // Start keepalive pings. A connection that died without a close answers none, and a
+        // request on it would wait forever
+        let answered = true;
+        ws.on('pong', () => {
+          answered = true;
+        });
         conn.pingTimer = setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
+          if (!answered) {
+            ws.terminate();
+          } else if (ws.readyState === WebSocket.OPEN) {
+            answered = false;
             ws.ping();
           }
         }, this.config.pingIntervalMs);
@@ -380,7 +400,8 @@ export class OpenAIWsTransport {
         if (
           TRANSIENT_CLOSE_CODES.has(code) &&
           conn.reconnectAttempts < this.config.maxReconnectAttempts &&
-          !this.disposed
+          !this.disposed &&
+          this.pool.get(sessionKey) === conn
         ) {
           conn.reconnectAttempts++;
           this.pool.delete(sessionKey);
@@ -395,7 +416,7 @@ export class OpenAIWsTransport {
               'OpenAI WS reconnection failed'
             );
           });
-        } else {
+        } else if (this.pool.get(sessionKey) === conn) {
           this.pool.delete(sessionKey);
         }
       });

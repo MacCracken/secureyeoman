@@ -1,7 +1,7 @@
 /**
  * Northflank Tools — trigger builds and deployments on the Northflank PaaS.
  *
- * Requires exposeNorthflank=true and a configured northflankApiKey.
+ * Requires MCP_EXPOSE_NORTHFLANK=true and NORTHFLANK_API_KEY.
  * Auth: Authorization: Bearer <northflankApiKey>.
  *
  * Phase 90: CI/CD Integration
@@ -11,7 +11,13 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse, errorResponse, checkHttpOk } from './tool-utils.js';
+import {
+  wrapToolHandler,
+  jsonResponse,
+  errorResponse,
+  checkHttpOk,
+  pathSegment,
+} from './tool-utils.js';
 
 const NORTHFLANK_BASE = 'https://api.northflank.com/v1';
 
@@ -48,7 +54,7 @@ async function northflankFetch(
 }
 
 const NORTHFLANK_DISABLED_MSG =
-  'Northflank tools are disabled. Set exposeNorthflank=true and configure northflankApiKey in MCP config.';
+  'Northflank tools are disabled. Set MCP_EXPOSE_NORTHFLANK=true and NORTHFLANK_API_KEY to enable them.';
 
 function disabled() {
   return errorResponse(NORTHFLANK_DISABLED_MSG);
@@ -70,7 +76,7 @@ export function registerNorthflankTools(
     },
     wrapToolHandler('northflank_list_services', middleware, async ({ projectId }) => {
       if (!config.exposeNorthflank) return disabled();
-      const result = await northflankFetch(config, `/projects/${projectId}/services`);
+      const result = await northflankFetch(config, `/projects/${pathSegment(projectId)}/services`);
       return checkHttpOk(result, 'Northflank API error') ?? jsonResponse(result.body);
     })
   );
@@ -95,7 +101,7 @@ export function registerNorthflankTools(
         if (sha) payload.sha = sha;
         const result = await northflankFetch(
           config,
-          `/projects/${projectId}/services/${serviceId}/builds`,
+          `/projects/${pathSegment(projectId)}/services/${pathSegment(serviceId)}/builds`,
           {
             method: 'POST',
             body: JSON.stringify(payload),
@@ -122,7 +128,7 @@ export function registerNorthflankTools(
         if (!config.exposeNorthflank) return disabled();
         const result = await northflankFetch(
           config,
-          `/projects/${projectId}/services/${serviceId}/builds/${buildId}`
+          `/projects/${pathSegment(projectId)}/services/${pathSegment(serviceId)}/builds/${pathSegment(buildId)}`
         );
         return checkHttpOk(result, 'Northflank API error') ?? jsonResponse(result.body);
       }
@@ -138,7 +144,10 @@ export function registerNorthflankTools(
     },
     wrapToolHandler('northflank_list_deployments', middleware, async ({ projectId }) => {
       if (!config.exposeNorthflank) return disabled();
-      const result = await northflankFetch(config, `/projects/${projectId}/deployments`);
+      const result = await northflankFetch(
+        config,
+        `/projects/${pathSegment(projectId)}/deployments`
+      );
       return checkHttpOk(result, 'Northflank API error') ?? jsonResponse(result.body);
     })
   );
@@ -161,7 +170,7 @@ export function registerNorthflankTools(
         if (imageTag) payload.imageTag = imageTag;
         const result = await northflankFetch(
           config,
-          `/projects/${projectId}/deployments/${deploymentId}/deploy`,
+          `/projects/${pathSegment(projectId)}/deployments/${pathSegment(deploymentId)}/deploy`,
           {
             method: 'POST',
             body: JSON.stringify(payload),

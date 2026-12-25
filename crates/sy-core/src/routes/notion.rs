@@ -1,26 +1,32 @@
-//! Notion proxy routes — Notion API v1.
+//! Notion proxy routes — Notion API.
 //!
-//! Credentials: Bearer token from integration config `apiToken` field, or
-//! `NOTION_API_KEY` env var when the typed client is configured.
-//! Requires Notion-Version header.
+//! Credentials: an integration token from the integration config (`apiKey`)
+//! or from `NOTION_API_KEY`.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use reqwest::Method;
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 
-use crate::integrations::proxy::{self, AuthMode};
+use crate::integrations::access::{self, Account};
+use crate::integrations::message::{Message, created_id};
+use crate::integrations::upstream::{Refusal, Upstream, missing, set};
 use crate::state::AppState;
 
-const NOTION_API: &str = "https://api.notion.com/v1";
+/// The last version whose databases can be queried directly.
 const NOTION_VERSION: &str = "2022-06-28";
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/integrations/notion/search", get(search))
-        .route("/api/v1/integrations/notion/pages/{id}", get(get_page))
+        .route("/api/v1/integrations/notion/search", post(search))
+        .route("/api/v1/integrations/notion/pages", post(create_page))
+        .route(
+            "/api/v1/integrations/notion/pages/{id}",
+            get(get_page).put(update_page),
+        )
         .route(
             "/api/v1/integrations/notion/pages/{id}/blocks",
             get(get_page_blocks).post(append_blocks),
@@ -39,211 +45,207 @@ pub fn router() -> Router<AppState> {
         ))
 }
 
-async fn resolve_auth(state: &AppState) -> Result<AuthMode, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
-    ))?;
-    let token = proxy::resolve_bearer_token(pool, "notion", "apiToken").await?;
-    Ok(AuthMode::Bearer(token))
+fn api(account: &Account) -> Result<Upstream, Refusal> {
+    let token = account.require(&["apiKey"])?;
+    Ok(
+        Upstream::at("SY_NOTION_API_URL", "https://api.notion.com/v1")
+            .bearer(token)
+            .header("notion-version", NOTION_VERSION),
+    )
 }
 
-/// Notion search requires POST with Notion-Version header.
-/// We use a custom fetch here since proxy_post doesn't add extra headers.
-async fn notion_post(auth: &AuthMode, path: &str, body: &serde_json::Value) -> impl IntoResponse {
-    let url = format!("{NOTION_API}{path}");
-    let client = crate::net::client();
-    let mut req = client
-        .post(&url)
-        .header("Notion-Version", NOTION_VERSION)
-        .json(body);
-
-    req = match auth {
-        AuthMode::Bearer(token) => req.bearer_auth(token),
-        _ => req,
-    };
-
-    match req.send().await {
-        Ok(res) if res.status().is_success() => {
-            let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!(null));
-            (StatusCode::OK, Json(body)).into_response()
-        }
-        Ok(res) => {
-            let status = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            (
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                Json(serde_json::json!({"error": body})),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": format!("Notion request failed: {e}")})),
-        )
-            .into_response(),
-    }
+/// Ask Notion which bot the token belongs to.
+pub(crate) async fn check(account: &Account) -> Result<(), Refusal> {
+    api(account)?.get(&["users", "me"], &[]).await.map(drop)
 }
 
-/// Notion GET with Notion-Version header.
-async fn notion_get(auth: &AuthMode, path: &str) -> impl IntoResponse {
-    let url = format!("{NOTION_API}{path}");
-    let client = crate::net::client();
-    let mut req = client.get(&url).header("Notion-Version", NOTION_VERSION);
+/// Most characters of a page's title, and of one piece of text in it, which is
+/// Notion's limit.
+const TITLE_CHARS: usize = 100;
+const TEXT_CHARS: usize = 2000;
 
-    req = match auth {
-        AuthMode::Bearer(token) => req.bearer_auth(token),
-        _ => req,
-    };
+/// Add a page with the text to the database `chat_id`.
+pub(crate) async fn send(account: &Account, message: &Message<'_>) -> Result<String, Refusal> {
+    let database = message
+        .place(account, "databaseId")
+        .ok_or_else(|| missing("chatId"))?;
+    let title: String = message.text.chars().take(TITLE_CHARS).collect();
+    let characters: Vec<char> = message.text.chars().collect();
+    let pieces: Vec<Value> = characters
+        .chunks(TEXT_CHARS)
+        .map(|piece| json!({ "text": { "content": piece.iter().collect::<String>() } }))
+        .collect();
+    let page = json!({
+        "parent": { "database_id": database },
+        "properties": { "title": { "title": [{ "text": { "content": title } }] } },
+        "children": [{
+            "object": "block",
+            "type": "paragraph",
+            "paragraph": { "rich_text": pieces },
+        }],
+    });
+    created_id(&api(account)?.post(&["pages"], &page).await?, "/id")
+}
 
-    match req.send().await {
-        Ok(res) if res.status().is_success() => {
-            let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!(null));
-            (StatusCode::OK, Json(body)).into_response()
-        }
-        Ok(res) => {
-            let status = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            (
-                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                Json(serde_json::json!({"error": body})),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": format!("Notion request failed: {e}")})),
-        )
-            .into_response(),
-    }
+async fn notion(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account(state, "notion").await?)
+}
+
+/// The API for a change.
+async fn writable_notion(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account_for_write(state, "notion").await?)
 }
 
 #[derive(Deserialize)]
-struct SearchQuery {
+#[serde(rename_all = "camelCase")]
+struct Search {
     query: Option<String>,
+    /// `page` or `database`.
+    filter: Option<String>,
+    page_size: Option<u32>,
 }
 
-async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> impl IntoResponse {
-    if let Some(client) = state.notion() {
-        let query_str = q.query.as_deref().unwrap_or("");
-        return match client.search(query_str, None).await {
-            Ok(result) => Json(serde_json::to_value(result).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    let body = serde_json::json!({
-        "query": q.query.unwrap_or_default(),
-    });
-    notion_post(&auth, "/search", &body).await.into_response()
+async fn search(
+    State(state): State<AppState>,
+    Json(search): Json<Search>,
+) -> Result<Json<Value>, Refusal> {
+    let mut body = json!({});
+    set(&mut body, "query", search.query);
+    set(
+        &mut body,
+        "filter",
+        search
+            .filter
+            .map(|kind| json!({ "value": kind, "property": "object" })),
+    );
+    set(&mut body, "page_size", search.page_size);
+    let notion = notion(&state).await?;
+    notion.post(&["search"], &body).await.map(Json)
 }
 
-async fn get_page(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if let Some(client) = state.notion() {
-        return match client.get_page(&id).await {
-            Ok(page) => Json(serde_json::to_value(page).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePage {
+    parent_database_id: Option<String>,
+    title: Option<String>,
+    #[serde(default)]
+    properties: Map<String, Value>,
+}
+
+async fn create_page(
+    State(state): State<AppState>,
+    Json(page): Json<CreatePage>,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    let (Some(database), Some(title)) = (page.parent_database_id, page.title) else {
+        return Err(missing("parentDatabaseId, title"));
     };
-    notion_get(&auth, &format!("/pages/{id}"))
+    // Every database has one title property; `title` is its id whatever it is
+    // called.
+    let mut properties = json!({ "title": { "title": [{ "text": { "content": title } }] } });
+    for (name, value) in page.properties {
+        properties[name] = value;
+    }
+    let body = json!({ "parent": { "database_id": database }, "properties": properties });
+    let created = writable_notion(&state)
+        .await?
+        .post(&["pages"], &body)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let notion = notion(&state).await?;
+    notion.get(&["pages", &id], &[]).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct UpdatePage {
+    properties: Option<Map<String, Value>>,
+}
+
+async fn update_page(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(page): Json<UpdatePage>,
+) -> Result<Json<Value>, Refusal> {
+    let properties = page.properties.ok_or_else(|| missing("properties"))?;
+    let notion = writable_notion(&state).await?;
+    notion
+        .send(
+            Method::PATCH,
+            &["pages", &id],
+            &[],
+            Some(&json!({ "properties": properties })),
+        )
         .await
-        .into_response()
-}
-
-async fn get_database(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    if let Some(client) = state.notion() {
-        return match client.get_database(&id).await {
-            Ok(db) => Json(serde_json::to_value(db).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    notion_get(&auth, &format!("/databases/{id}"))
-        .await
-        .into_response()
+        .map(Json)
 }
 
 async fn get_page_blocks(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(client) = state.notion() {
-        return match client.get_blocks(&id).await {
-            Ok(blocks) => Json(serde_json::to_value(blocks).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    notion_get(&auth, &format!("/blocks/{id}/children"))
+) -> Result<Json<Value>, Refusal> {
+    let notion = notion(&state).await?;
+    notion
+        .get(&["blocks", &id, "children"], &[])
         .await
-        .into_response()
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct AppendBlocks {
+    children: Option<Vec<Value>>,
 }
 
 async fn append_blocks(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    notion_post(&auth, &format!("/blocks/{id}/children"), &body)
+    Json(blocks): Json<AppendBlocks>,
+) -> Result<Json<Value>, Refusal> {
+    let children = blocks.children.ok_or_else(|| missing("children"))?;
+    let notion = writable_notion(&state).await?;
+    notion
+        .send(
+            Method::PATCH,
+            &["blocks", &id, "children"],
+            &[],
+            Some(&json!({ "children": children })),
+        )
         .await
-        .into_response()
+        .map(Json)
+}
+
+async fn get_database(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let notion = notion(&state).await?;
+    notion.get(&["databases", &id], &[]).await.map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseQuery {
+    filter: Option<Value>,
+    sorts: Option<Vec<Value>>,
+    page_size: Option<u32>,
 }
 
 async fn query_database(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    if let Some(client) = state.notion() {
-        let filter = body.get("filter");
-        let sorts = body.get("sorts");
-        return match client.query_database(&id, filter, sorts).await {
-            Ok(result) => Json(serde_json::to_value(result).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    notion_post(&auth, &format!("/databases/{id}/query"), &body)
+    Json(query): Json<DatabaseQuery>,
+) -> Result<Json<Value>, Refusal> {
+    let mut body = json!({});
+    set(&mut body, "filter", query.filter);
+    set(&mut body, "sorts", query.sorts);
+    set(&mut body, "page_size", query.page_size);
+    let notion = notion(&state).await?;
+    notion
+        .post(&["databases", &id, "query"], &body)
         .await
-        .into_response()
+        .map(Json)
 }

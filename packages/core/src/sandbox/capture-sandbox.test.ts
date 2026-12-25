@@ -76,7 +76,6 @@ describe('LinuxCaptureSandbox', () => {
 
       expect(result.success).toBe(true);
       expect(result.result).toBe('success');
-      expect(result.violations).toEqual([]);
     });
 
     it('should catch and return errors', async () => {
@@ -109,6 +108,12 @@ describe('LinuxCaptureSandbox', () => {
       expect(violations).toHaveLength(1);
       expect(violations[0].type).toBe('filesystem');
       expect(violations[0].severity).toBe('high');
+    });
+
+    it('blocks what a pattern in the home directory matches', () => {
+      const home = new LinuxCaptureSandbox({ allowedPaths: ['~'], blockedPaths: ['~/.ssh*'] });
+      expect(home.validatePath('~/notes', 'read')).toBe(true);
+      expect(home.validatePath('~/.ssh/id_ed25519', 'read')).toBe(false);
     });
 
     it('should allow write paths matching patterns', () => {

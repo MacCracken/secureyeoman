@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# The server serves HTTPS (:8443) and needs an Ed25519 cert+key. Mint them if
+# The server serves HTTPS (:8443) and needs a certificate and its key. Mint them if
 # absent so a clean checkout's build→run flow just works (they're gitignored).
 if [ ! -f cert.pem ] || [ ! -f key.pem ]; then
   echo "▸ Minting TLS cert (cert.pem/key.pem)…"
@@ -24,7 +24,9 @@ shopt -s nullglob
 for f in web/*.tsx; do
   out="web/$(basename "${f%.tsx}").js"
   if cyrius build --target=js "$f" "$out" </dev/null; then
-    node --check "$out" 2>/dev/null && echo "  ✓ $f → $out (node --check OK)"
+    # The emitter can exit 0 on output that does not parse (FINDINGS), so this check must stop us.
+    node --check "$out"
+    echo "  ✓ $f → $out (node --check OK)"
   else
     echo "  ✗ $f failed to emit" >&2
     exit 1

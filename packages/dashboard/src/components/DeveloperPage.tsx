@@ -1,4 +1,4 @@
-import { useState, lazy, Suspense } from 'react';
+import { lazy, Suspense } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Puzzle, FlaskConical, BookOpen, Brain, Lock, BarChart2, Bell } from 'lucide-react';
 import { ExtensionsPage } from './ExtensionsPage';
@@ -7,6 +7,8 @@ import { StorybookPage } from './StorybookPage';
 import { TrainingTab } from './TrainingTab';
 import { GatewayAnalyticsTab } from './gateway/GatewayAnalyticsTab';
 import { fetchSecurityPolicy } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
+import { useTabParam } from '../hooks/useTabParam';
 
 const AlertRulesTab = lazy(() =>
   import('./telemetry/AlertRulesTab').then((m) => ({ default: m.AlertRulesTab }))
@@ -15,9 +17,12 @@ const AlertRulesTab = lazy(() =>
 type DevTab = 'extensions' | 'experiments' | 'storybook' | 'training' | 'gateway' | 'alerts';
 
 export function DeveloperPage() {
-  const [activeTab, setActiveTab] = useState<DevTab>('extensions');
+  const [activeTab, setActiveTab] = useTabParam<DevTab>(
+    ['extensions', 'experiments', 'storybook', 'training', 'gateway', 'alerts'],
+    'extensions'
+  );
 
-  const { data: policy } = useQuery({
+  const { data: policy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     retry: false,
@@ -50,14 +55,14 @@ export function DeveloperPage() {
         </p>
       </div>
 
-      <div className="flex gap-1 p-1 bg-muted/50 rounded-lg w-fit">
+      <div className="flex gap-1 p-1 bg-muted/50 rounded-lg w-fit max-w-full overflow-x-auto scrollbar-hide">
         {visibleTabs.map((tab) => (
           <button
             key={tab.id}
             onClick={() => {
               setActiveTab(tab.id);
             }}
-            className={`flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium transition-all ${
+            className={`flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
               activeTab === tab.id
                 ? 'bg-background shadow-xs text-foreground'
                 : 'text-muted-foreground hover:text-foreground'
@@ -76,7 +81,9 @@ export function DeveloperPage() {
       ) : activeTab === 'training' ? (
         trainingEnabled ? (
           <TrainingTab />
-        ) : (
+        ) : policyError ? (
+          <ErrorNote error={policyError} prefix="Could not load the security settings" />
+        ) : !policy ? null : (
           <div className="flex flex-col items-center justify-center py-16 text-muted-foreground gap-3">
             <Lock className="w-8 h-8" />
             <p className="text-sm">Training export is disabled. Enable it in Security settings.</p>

@@ -2,8 +2,18 @@
  * Browser Command — Manage browser automation sessions.
  */
 
+import type { BrowserSession } from '../../browser/storage.js';
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, formatTable, apiCall } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  extractFlag,
+  formatCount,
+  formatTable,
+  formatTime,
+  apiCall,
+  apiErrorMessage,
+} from '../utils.js';
 
 export const browserCommand: Command = {
   name: 'browser',
@@ -20,13 +30,15 @@ export const browserCommand: Command = {
 Usage: ${this.usage}
 
 Commands:
-  list              List all browser sessions
+  list              List browser sessions, newest first
   stats             Show browser session statistics
   config            Show browser configuration
   session <id>      Get details of a specific session
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
+  --limit <n>       Number of sessions to list (default: 20, at most 100)
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `);
@@ -34,41 +46,44 @@ Options:
     }
     argv = helpResult.rest;
 
-    const { baseUrl, json, rest: argvAfterFlags } = extractCommonFlags(argv);
-    argv = argvAfterFlags;
+    const { baseUrl, token, json, rest: argvAfterFlags } = extractCommonFlags(argv);
+    const limitResult = extractFlag(argvAfterFlags, 'limit');
+    argv = limitResult.rest;
     const subcommand = argv[0];
 
     try {
       if (!subcommand || subcommand === 'list') {
-        const result = await apiCall(baseUrl, '/api/v1/browser/sessions');
+        const query = limitResult.value ? `?limit=${encodeURIComponent(limitResult.value)}` : '';
+        const result = await apiCall(baseUrl, `/api/v1/browser/sessions${query}`, { token });
         if (!result.ok) {
-          ctx.stderr.write(`Failed to fetch sessions: HTTP ${result.status}\n`);
+          ctx.stderr.write(`Failed to fetch sessions: ${apiErrorMessage(result)}\n`);
           return 1;
         }
-        const sessions = result.data as { id: string; status: string; created_at: string }[];
         if (json) {
-          ctx.stdout.write(JSON.stringify(sessions, null, 2) + '\n');
+          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
           return 0;
         }
+        const { sessions, total } = result.data as { sessions: BrowserSession[]; total: number };
         if (sessions.length === 0) {
-          ctx.stdout.write('No active browser sessions.\n');
+          ctx.stdout.write('No browser sessions.\n');
           return 0;
         }
+        ctx.stdout.write(`\nBrowser sessions: ${formatCount(sessions.length, total)}\n`);
         ctx.stdout.write(
-          '\n' +
-            formatTable(
-              sessions.map((s) => ({
-                id: s.id,
-                status: s.status,
-                created: new Date(s.created_at).toLocaleString(),
-              }))
-            ) +
-            '\n'
+          formatTable(
+            sessions.map((s) => ({
+              id: s.id,
+              status: s.status,
+              tool: s.toolName,
+              created: formatTime(s.createdAt),
+              url: s.url ?? '',
+            }))
+          ) + '\n'
         );
       } else if (subcommand === 'stats') {
-        const result = await apiCall(baseUrl, '/api/v1/browser/sessions/stats');
+        const result = await apiCall(baseUrl, '/api/v1/browser/sessions/stats', { token });
         if (!result.ok) {
-          ctx.stderr.write(`Failed to fetch stats: HTTP ${result.status}\n`);
+          ctx.stderr.write(`Failed to fetch stats: ${apiErrorMessage(result)}\n`);
           return 1;
         }
         const stats = result.data as Record<string, unknown>;
@@ -82,29 +97,29 @@ Options:
         }
         ctx.stdout.write('\n');
       } else if (subcommand === 'config') {
-        const result = await apiCall(baseUrl, '/api/v1/browser/config');
+        const result = await apiCall(baseUrl, '/api/v1/browser/config', { token });
         if (!result.ok) {
-          ctx.stderr.write(`Failed to fetch config: HTTP ${result.status}\n`);
+          ctx.stderr.write(`Failed to fetch config: ${apiErrorMessage(result)}\n`);
           return 1;
         }
-        if (json) {
-          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-          return 0;
-        }
-        ctx.stdout.write('\nBrowser Configuration:\n');
+        if (!json) ctx.stdout.write('\nBrowser Configuration:\n');
         ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-      } else if (subcommand === 'session' && argv[1]) {
+      } else if (subcommand === 'session') {
         const sessionId = argv[1];
-        const result = await apiCall(baseUrl, `/api/v1/browser/sessions/${sessionId}`);
-        if (!result.ok) {
-          ctx.stderr.write(`Session not found: HTTP ${result.status}\n`);
+        if (!sessionId) {
+          ctx.stderr.write('Usage: secureyeoman browser session <id>\n');
           return 1;
         }
-        if (json) {
-          ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-          return 0;
+        const result = await apiCall(
+          baseUrl,
+          `/api/v1/browser/sessions/${encodeURIComponent(sessionId)}`,
+          { token }
+        );
+        if (!result.ok) {
+          ctx.stderr.write(`Failed to fetch session: ${apiErrorMessage(result)}\n`);
+          return 1;
         }
-        ctx.stdout.write('\nSession Details:\n');
+        if (!json) ctx.stdout.write('\nSession Details:\n');
         ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
       } else {
         ctx.stderr.write(`Unknown subcommand: ${subcommand}\n`);

@@ -9,7 +9,7 @@
 #   1. Validate version format
 #   2. Run tests
 #   3. Run build
-#   4. Bump version in all package.json files
+#   4. Bump the version everywhere (scripts/set-version.sh)
 #   5. Create git tag
 #   6. Print next steps
 # ──────────────────────────────────────────────────────────────
@@ -35,7 +35,7 @@ if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$'; the
 fi
 
 echo "╔══════════════════════════════════════════╗"
-echo "║       SecureYeoman Release: v$VERSION"
+echo "║       SecureYeoman Release: $VERSION"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 
@@ -64,20 +64,16 @@ echo ""
 
 # ── Bump Version ─────────────────────────────────────────────
 
+# The release commit takes every changed file, so only the bump may change any.
+if ! git diff --quiet; then
+  echo "ERROR: The tests or the build changed tracked files:"
+  git diff --name-only
+  exit 1
+fi
+
 echo "── Bumping version to $VERSION..."
 
-for pkg in package.json packages/shared/package.json packages/core/package.json packages/dashboard/package.json packages/mcp/package.json; do
-  if [ -f "$pkg" ]; then
-    # Use node to safely update JSON
-    node -e "
-      const fs = require('fs');
-      const pkg = JSON.parse(fs.readFileSync('$pkg', 'utf8'));
-      pkg.version = '$VERSION';
-      fs.writeFileSync('$pkg', JSON.stringify(pkg, null, 2) + '\n');
-    "
-    echo "  Updated $pkg"
-  fi
-done
+bash scripts/set-version.sh "$VERSION"
 
 echo "✓ Version bumped"
 echo ""
@@ -85,10 +81,10 @@ echo ""
 # ── Create Git Tag ───────────────────────────────────────────
 
 echo "── Creating git commit and tag..."
-git add package.json packages/*/package.json
-git commit -m "release: v$VERSION"
-git tag -a "v$VERSION" -m "Release v$VERSION"
-echo "✓ Tag v$VERSION created"
+git commit -a -m "release: $VERSION"
+# No "v" prefix: the release workflow starts on tags that begin with a digit.
+git tag -a "$VERSION" -m "Release $VERSION"
+echo "✓ Tag $VERSION created"
 echo ""
 
 # ── Summary ──────────────────────────────────────────────────
@@ -96,13 +92,13 @@ echo ""
 echo "╔══════════════════════════════════════════╗"
 echo "║           Release Ready!                  ║"
 echo "╠══════════════════════════════════════════╣"
-echo "║  Version: v$VERSION"
-echo "║  Tag:     v$VERSION"
+echo "║  Version: $VERSION"
+echo "║  Tag:     $VERSION"
 echo "╚══════════════════════════════════════════╝"
 echo ""
 echo "Next steps:"
 echo "  git push origin main"
-echo "  git push origin v$VERSION"
+echo "  git push origin $VERSION"
 echo ""
 echo "To build Docker image:"
 echo "  docker build -t secureyeoman:$VERSION ."

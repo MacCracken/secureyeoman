@@ -44,13 +44,27 @@ export class VaultBackend {
     const res = await this.request('GET', this.dataPath(key));
     if (res.status === 404) return undefined;
     if (!res.ok) await this.throwVaultError(res, `GET ${key}`);
-    const body = (await res.json()) as { data?: { data?: { value?: string } } };
-    return body?.data?.data?.value;
+    const body = (await res.json()) as { data?: { data?: { value?: unknown } } };
+    const value = body?.data?.data?.value;
+    if (typeof value !== 'string' || !value) {
+      // Not "none": a caller would store one of its own over what somebody put there
+      throw new Error(`VaultBackend: ${key} exists, but has no text under "value"`);
+    }
+    return value;
   }
 
   async set(key: string, value: string): Promise<void> {
     const res = await this.request('POST', this.dataPath(key), { data: { value } });
     if (!res.ok) await this.throwVaultError(res, `SET ${key}`);
+  }
+
+  /** Stores the first version of a secret; fails when there is one already. */
+  async create(key: string, value: string): Promise<void> {
+    const res = await this.request('POST', this.dataPath(key), {
+      options: { cas: 0 },
+      data: { value },
+    });
+    if (!res.ok) await this.throwVaultError(res, `CREATE ${key}`);
   }
 
   async delete(key: string): Promise<boolean> {

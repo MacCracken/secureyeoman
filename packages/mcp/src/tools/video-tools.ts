@@ -17,22 +17,10 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, errorResponse, pathSegment } from './tool-utils.js';
 
 const NOT_ENABLED_MSG =
   'Video Streaming tools are not enabled. Enable Desktop Control and Video Streaming in Security Settings.';
-
-function textResponse(data: unknown) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
-  };
-}
-
-function errorResponse(message: string) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }],
-  };
-}
 
 export function registerVideoStreamTools(
   server: McpServer,
@@ -83,8 +71,7 @@ export function registerVideoStreamTools(
       },
     },
     wrapToolHandler('video_stream_start', middleware, async (args) => {
-      if (!guard())
-        return { content: [{ type: 'text' as const, text: NOT_ENABLED_MSG }], isError: true };
+      if (!guard()) return errorResponse(NOT_ENABLED_MSG);
       try {
         const result = await client.post('/api/v1/video/stream/start', args);
         await middleware.auditLogger.log({
@@ -96,7 +83,7 @@ export function registerVideoStreamTools(
             source: (args as Record<string, unknown>).source,
           },
         });
-        return textResponse(result);
+        return jsonResponse(result);
       } catch (err) {
         return errorResponse(err instanceof Error ? err.message : String(err));
       }
@@ -114,18 +101,17 @@ export function registerVideoStreamTools(
       },
     },
     wrapToolHandler('video_stream_stop', middleware, async (args) => {
-      if (!guard())
-        return { content: [{ type: 'text' as const, text: NOT_ENABLED_MSG }], isError: true };
+      if (!guard()) return errorResponse(NOT_ENABLED_MSG);
       try {
         const { sessionId } = args as { sessionId: string };
-        const result = await client.post(`/api/v1/video/stream/${sessionId}/stop`, {});
+        const result = await client.post(`/api/v1/video/stream/${pathSegment(sessionId)}/stop`, {});
         await middleware.auditLogger.log({
           event: 'video_stream_stop',
           level: 'info',
           message: `Video stream stopped: ${sessionId}`,
           metadata: { tool: 'video_stream_stop', sessionId },
         });
-        return textResponse(result);
+        return jsonResponse(result);
       } catch (err) {
         return errorResponse(err instanceof Error ? err.message : String(err));
       }
@@ -142,11 +128,10 @@ export function registerVideoStreamTools(
       inputSchema: {},
     },
     wrapToolHandler('video_stream_sessions', middleware, async () => {
-      if (!guard())
-        return { content: [{ type: 'text' as const, text: NOT_ENABLED_MSG }], isError: true };
+      if (!guard()) return errorResponse(NOT_ENABLED_MSG);
       try {
         const result = await client.get('/api/v1/video/stream/sessions');
-        return textResponse(result);
+        return jsonResponse(result);
       } catch (err) {
         return errorResponse(err instanceof Error ? err.message : String(err));
       }
@@ -163,11 +148,10 @@ export function registerVideoStreamTools(
       inputSchema: {},
     },
     wrapToolHandler('video_stream_sources', middleware, async () => {
-      if (!guard())
-        return { content: [{ type: 'text' as const, text: NOT_ENABLED_MSG }], isError: true };
+      if (!guard()) return errorResponse(NOT_ENABLED_MSG);
       try {
         const result = await client.get('/api/v1/video/stream/sources');
-        return textResponse(result);
+        return jsonResponse(result);
       } catch (err) {
         return errorResponse(err instanceof Error ? err.message : String(err));
       }
@@ -186,12 +170,11 @@ export function registerVideoStreamTools(
       },
     },
     wrapToolHandler('video_stream_snapshot', middleware, async (args) => {
-      if (!guard())
-        return { content: [{ type: 'text' as const, text: NOT_ENABLED_MSG }], isError: true };
+      if (!guard()) return errorResponse(NOT_ENABLED_MSG);
       try {
         const { sessionId } = args as { sessionId: string };
-        const result = await client.get(`/api/v1/video/stream/${sessionId}`);
-        return textResponse(result);
+        const result = await client.get(`/api/v1/video/stream/${pathSegment(sessionId)}`);
+        return jsonResponse(result);
       } catch (err) {
         return errorResponse(err instanceof Error ? err.message : String(err));
       }

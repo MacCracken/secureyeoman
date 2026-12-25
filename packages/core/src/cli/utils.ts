@@ -3,6 +3,9 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { createInterface } from 'node:readline';
+import { Writable } from 'node:stream';
+import type { Personality } from '@secureyeoman/shared';
 
 // ─── ANSI Color Support ──────────────────────────────────────────────────────
 
@@ -14,9 +17,14 @@ const ANSI_GREEN = '\x1b[32m';
 const ANSI_YELLOW = '\x1b[33m';
 const ANSI_CYAN = '\x1b[36m';
 
+/** Returns true when the stream is a terminal. */
+export function isTerminal(stream: NodeJS.WritableStream): boolean {
+  return 'isTTY' in stream && stream.isTTY === true;
+}
+
 /** Returns true when the stream supports ANSI colors and NO_COLOR is unset. */
 function isTTYStream(stream: NodeJS.WritableStream): boolean {
-  return !process.env.NO_COLOR && (stream as NodeJS.WriteStream).isTTY;
+  return !process.env.NO_COLOR && isTerminal(stream);
 }
 
 /**
@@ -69,6 +77,8 @@ export class Spinner {
       this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
       this.stream.write(`\r  ${SPINNER_FRAMES[this.frame]!} ${message}`);
     }, 80);
+    // A command that fails before stop() must still end.
+    this.timer.unref();
   }
 
   stop(finalMessage: string, success = true): void {
@@ -88,7 +98,7 @@ export class Spinner {
   }
 }
 
-/** Extract a --flag value pair from argv, returning value and remaining args. */
+/** Extract a `--flag value` or `--flag=value` from argv, returning value and remaining args. */
 export function extractFlag(
   argv: string[],
   flag: string,
@@ -100,6 +110,8 @@ export function extractFlag(
     const arg = argv[i];
     if ((arg === `--${flag}` || (alias && arg === `-${alias}`)) && i + 1 < argv.length) {
       value = argv[++i];
+    } else if (arg?.startsWith(`--${flag}=`)) {
+      value = arg.slice(flag.length + 3);
     } else if (arg !== undefined) {
       rest.push(arg);
     }
@@ -139,6 +151,17 @@ export function formatUptime(ms: number): string {
   return parts.join(' ');
 }
 
+/** A timestamp of the server as "2026-01-31 23:59:59" (UTC), or "n/a". */
+export function formatTime(time: number | string | null | undefined): string {
+  const date = new Date(time ?? Number.NaN);
+  return Number.isNaN(date.getTime()) ? 'n/a' : date.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+/** "3", or "50 of 320" when the server sent only a part of the list. */
+export function formatCount(shown: number, total: number | undefined): string {
+  return total !== undefined && total > shown ? `${shown} of ${total}` : String(shown);
+}
+
 /** Format rows as aligned columns. */
 export function formatTable(rows: Record<string, string>[], columns?: string[]): string {
   if (rows.length === 0) return '(no results)';
@@ -175,6 +198,32 @@ export function prompt(
   });
 }
 
+/** Reads one line from the terminal, without echo, or from a pipe; empty at the end of the input. */
+export function readSecret(question: string, stderr: NodeJS.WritableStream): Promise<string> {
+  if (process.stdin.isTTY) stderr.write(`${question}: `);
+  const rl = createInterface({
+    input: process.stdin,
+    // Swallows the echo.
+    output: new Writable({
+      write: (_chunk, _encoding, done) => {
+        done();
+      },
+    }),
+    terminal: process.stdin.isTTY,
+  });
+  return new Promise((resolve) => {
+    let secret = '';
+    rl.once('line', (line) => {
+      secret = line.trim();
+      rl.close();
+    });
+    rl.once('close', () => {
+      if (process.stdin.isTTY) stderr.write('\n');
+      resolve(secret);
+    });
+  });
+}
+
 /** Prompt the user to pick from a numbered list of choices. */
 export function promptChoice(
   rl: import('node:readline').Interface,
@@ -198,10 +247,10 @@ export function promptChoice(
 /**
  * Returns the base URL for SecureYeoman API calls.
  * Reads the SECUREYEOMAN_URL environment variable first, falling back to
- * the provided default (http://127.0.0.1:3000 if not specified).
+ * the provided default (http://127.0.0.1:18789 if not specified).
  */
-export function defaultBaseUrl(fallback = 'http://127.0.0.1:3000'): string {
-  return process.env.SECUREYEOMAN_URL ?? fallback;
+export function defaultBaseUrl(fallback = 'http://127.0.0.1:18789'): string {
+  return process.env.SECUREYEOMAN_URL || fallback;
 }
 
 /**
@@ -210,12 +259,14 @@ export function defaultBaseUrl(fallback = 'http://127.0.0.1:3000'): string {
  * and the remaining argv after all three flags have been consumed.
  *
  * The resolved baseUrl prefers --url, then SECUREYEOMAN_URL env var, then the
- * built-in fallback (http://127.0.0.1:3000).  Commands that do not use --token
- * or --json simply ignore those fields in the return value.
+ * built-in fallback (http://127.0.0.1:18789). The token prefers --token, then the
+ * SECUREYEOMAN_TOKEN env var, which other users cannot read in the process list.
+ * Commands that do not use --token or --json simply ignore those fields in the
+ * return value.
  */
 export function extractCommonFlags(
   argv: string[],
-  fallbackUrl = 'http://127.0.0.1:3000'
+  fallbackUrl = 'http://127.0.0.1:18789'
 ): { baseUrl: string; token: string | undefined; json: boolean; rest: string[] } {
   let rest = argv;
   const urlResult = extractFlag(rest, 'url');
@@ -225,11 +276,37 @@ export function extractCommonFlags(
   const jsonResult = extractBoolFlag(rest, 'json');
   rest = jsonResult.rest;
   return {
-    baseUrl: urlResult.value ?? defaultBaseUrl(fallbackUrl),
-    token: tokenResult.value,
+    // Paths start with a slash, and "//api/…" is no route.
+    baseUrl: (urlResult.value || defaultBaseUrl(fallbackUrl)).replace(/\/+$/, ''),
+    token: tokenResult.value || process.env.SECUREYEOMAN_TOKEN || undefined,
     json: jsonResult.value,
     rest,
   };
+}
+
+/**
+ * The header that carries `token`: a JWT goes into Authorization, but the server
+ * looks for API keys, which start with "sck_", only in X-API-Key.
+ */
+export function authHeaders(token: string | undefined): Record<string, string> {
+  if (!token) return {};
+  return token.startsWith('sck_') ? { 'X-API-Key': token } : { Authorization: `Bearer ${token}` };
+}
+
+/** For requests that wait for a model or a program, which take longer than the others. */
+export const LONG_TIMEOUT_MS = 300_000;
+
+/** What fetch throws, for the user: it says "fetch failed", and hides the reason in the cause. */
+export function connectionError(url: string, err: unknown): Error {
+  const msg = err instanceof Error ? err.message : String(err);
+  const cause = err instanceof Error ? (err.cause as NodeJS.ErrnoException | undefined) : undefined;
+  if (cause?.message && cause.code !== 'ECONNREFUSED') {
+    return new Error(`Cannot reach ${url}: ${cause.message}`, { cause: err });
+  }
+  if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed')) {
+    return new Error(`Connection refused: ${url} — is the server running?`, { cause: err });
+  }
+  return new Error(`HTTP request failed: ${msg}`, { cause: err });
 }
 
 /** Wrapper around fetch for CLI HTTP calls. */
@@ -240,18 +317,18 @@ export async function apiCall(
     method?: string;
     body?: unknown;
     token?: string;
+    timeoutMs?: number;
   } = {}
 ): Promise<{ ok: boolean; status: number; data: unknown }> {
   const url = `${baseUrl}${path}`;
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    ...authHeaders(options.token),
   };
 
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
-
-  if (options.body !== undefined) {
+  // fetch gives a form its own content type.
+  const form = options.body instanceof FormData ? options.body : undefined;
+  if (options.body !== undefined && !form) {
     headers['Content-Type'] = 'application/json';
   }
 
@@ -260,15 +337,11 @@ export async function apiCall(
     response = await fetch(url, {
       method: options.method ?? 'GET',
       headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      signal: AbortSignal.timeout(15_000),
+      body: form ?? (options.body !== undefined ? JSON.stringify(options.body) : undefined),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
     });
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed')) {
-      throw new Error(`Connection refused: ${baseUrl} — is the server running?`, { cause: err });
-    }
-    throw new Error(`HTTP request failed: ${msg}`, { cause: err });
+    throw connectionError(baseUrl, err);
   }
 
   let data: unknown;
@@ -280,6 +353,56 @@ export async function apiCall(
   }
 
   return { ok: response.ok, status: response.status, data };
+}
+
+/** The object in an answer: the gateway sends `{ team }` where sy-core may send the team itself. */
+// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-parameters -- names the shape, as a cast would
+export function unwrap<T>(data: unknown, key: string): T {
+  const wrapped = typeof data === 'object' && data !== null && key in data;
+  return (wrapped ? (data as Record<string, unknown>)[key] : data) as T;
+}
+
+/**
+ * Why a request failed, for the user. The gateway puts the reason in `message`,
+ * next to the name of the status in `error`; sy-core has the reason in `error`.
+ */
+export function apiErrorMessage(result: { status: number; data: unknown }): string {
+  const { status, data } = result;
+  const body = (typeof data === 'object' && data !== null ? data : { message: data }) as {
+    message?: unknown;
+    error?: unknown;
+  };
+  const reason = [body.message, body.error].find(
+    (text) => typeof text === 'string' && text !== '' && !text.startsWith('<')
+  );
+  const http = `HTTP ${String(status)}`;
+  const text = reason ? `${String(reason)} (${http})` : http;
+  return status === 401 ? `${text}. Pass --token or set SECUREYEOMAN_TOKEN.` : text;
+}
+
+/** Finds a personality by name (in any case) or ID; throws when there is none. */
+export async function findPersonality(
+  baseUrl: string,
+  token: string | undefined,
+  nameOrId: string
+): Promise<Personality> {
+  for (let offset = 0; ;) {
+    const path = `/api/v1/soul/personalities?limit=100&offset=${offset}`;
+    const res = await apiCall(baseUrl, path, { token });
+    if (!res.ok) throw new Error(`Failed to fetch personalities: ${apiErrorMessage(res)}`);
+    const { personalities, total = 0 } = res.data as {
+      personalities: Personality[];
+      total?: number;
+    };
+    const match = personalities.find(
+      (p) => p.id === nameOrId || p.name.toLowerCase() === nameOrId.toLowerCase()
+    );
+    if (match) return match;
+    offset += personalities.length;
+    if (personalities.length === 0 || offset >= total) {
+      throw new Error(`Personality not found: ${nameOrId}`);
+    }
+  }
 }
 
 /**

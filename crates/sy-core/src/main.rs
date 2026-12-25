@@ -20,6 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load defaults → TOML file (if present) → env var overrides
     let config = sy_core::types::CoreConfig::load(None)?;
+    config.check_supported()?;
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
 
     // Refuse to boot an *exposed* server (non-loopback bind or remote access
@@ -44,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let db_url = config.database_url.clone();
+    let db_configured = config.database_configured();
     let mut app_state = state::AppState::new(config);
 
     // Connect to database — retry a few times for embedded PG startup
@@ -56,7 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool_result = {
         let mut result = connect().await;
         for attempt in 1..=5 {
-            if result.is_ok() {
+            // Without a configured database there is nothing to wait for.
+            if result.is_ok() || !db_configured {
                 break;
             }
             info!("Database not ready, retrying ({attempt}/5)...");
@@ -69,41 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(pool) => {
             info!("Connected to PostgreSQL");
 
-            // Run migrations from /usr/local/bin/migrations/ if they exist. An
-            // unreadable directory is reported, never swapped for another one.
-            let migrations_dir = std::path::Path::new("/usr/local/bin/migrations");
-            let entries = if migrations_dir.exists() {
-                std::fs::read_dir(migrations_dir)
-                    .map_err(
-                        |e| tracing::error!(error = %e, "cannot read the migrations directory"),
-                    )
-                    .ok()
-            } else {
-                None
-            };
-            if let Some(entries) = entries {
-                let mut files: Vec<_> = entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("sql"))
-                    .collect();
-                files.sort_by_key(|e| e.file_name());
-
-                for entry in &files {
-                    let sql = std::fs::read_to_string(entry.path()).unwrap_or_default();
-                    if sql.is_empty() {
-                        continue;
-                    }
-                    match sqlx::raw_sql(&sql).execute(&pool).await {
-                        Ok(_) => info!(file = ?entry.file_name(), "migration applied"),
-                        Err(e) => {
-                            // Ignore "already exists" errors (idempotent migrations)
-                            let msg = e.to_string();
-                            if !msg.contains("already exists") && !msg.contains("duplicate key") {
-                                tracing::warn!(file = ?entry.file_name(), error = %e, "migration warning");
-                            }
-                        }
-                    }
-                }
+            if let Err(e) = db::migrate::run(&pool, db::migrate::MIGRATIONS).await {
+                tracing::error!(error = %e, "could not apply the database migrations");
             }
 
             // Seed default data if DB is empty (first boot)
@@ -115,6 +85,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if personality_count.0 == 0 {
                 info!("First boot — seeding default personalities and agents");
                 crate::db::seed::seed_defaults(&pool).await;
+            }
+
+            if let Err(e) = db::models::prune_usage(&pool).await {
+                tracing::warn!(error = %e, "old usage records not removed");
             }
 
             // Load persisted secrets from DB and set as env vars
@@ -156,6 +130,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             app_state = app_state.with_db(pool);
 
+            if let Some(pool) = app_state.db().cloned() {
+                // What the TS gateway added to the library at every start.
+                if let Err(e) = sy_core::db::sra::seed_builtins(&pool).await {
+                    tracing::warn!(error = %e, "could not add the built-in security blueprints");
+                }
+                if let Err(e) = sy_core::db::iac::seed_builtins(&pool).await {
+                    tracing::warn!(error = %e, "could not add the built-in IaC templates");
+                }
+                tokio::spawn(sy_core::routes::dlp::purge_daily(pool.clone()));
+                tokio::spawn(sy_core::routes::brain::expire_hourly(pool.clone()));
+                tokio::spawn(sy_core::orchestration::running::watch(pool));
+            }
+
             // Verify the audit chain once at boot, off the startup path:
             // health and analytics report this result until the next
             // verification is requested.
@@ -174,8 +161,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
         }
+        // Serving without the configured database would last until someone
+        // noticed: exit, so that the supervisor starts over once it is back.
+        Err(e) if db_configured => {
+            tracing::error!("giving up on the configured database: {e}");
+            return Err(e.into());
+        }
         Err(e) => {
-            info!("No database connection: {e} — brain/soul routes will return 503");
+            tracing::warn!("No database configured ({e}) — routes that need one will return 503");
         }
     }
 

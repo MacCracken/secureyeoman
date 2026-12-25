@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
-import { executeTerminalCommand, sendChatMessage } from '../api/client';
+import { sendChatMessage } from '../api/client';
+import { runCommand } from '../components/editor/shared';
 
 const MAX_DIFF_CHARS = 5000;
 
@@ -11,19 +12,17 @@ Diff stats:
 export function useAiCommitMessage(cwd: string, personalityId?: string | null) {
   const [message, setMessage] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
+  const [error, setError] = useState('');
 
   const generate = useCallback(async () => {
     setIsGenerating(true);
+    setError('');
     try {
-      const statResult = await executeTerminalCommand('git diff --cached --stat', cwd);
-      const diffResult = await executeTerminalCommand('git diff --cached', cwd);
-
-      const stat = statResult.output || '';
-      const diff = (diffResult.output || '').substring(0, MAX_DIFF_CHARS);
+      const stat = await runCommand('git diff --cached --stat', cwd);
+      const diff = (await runCommand('git diff --cached', cwd)).substring(0, MAX_DIFF_CHARS);
 
       if (!stat.trim() && !diff.trim()) {
-        setMessage('');
-        return;
+        throw new Error('There are no staged changes to describe');
       }
 
       const prompt = `${PROMPT_PREFIX}${stat}\n\nDiff:\n${diff}`;
@@ -41,13 +40,20 @@ export function useAiCommitMessage(cwd: string, personalityId?: string | null) {
         .replace(/^["']|["']$/g, '')
         .trim();
 
+      if (!cleaned) throw new Error('The model gave no message');
       setMessage(cleaned);
-    } catch {
-      setMessage('');
+    } catch (err) {
+      // The message keeps what was typed
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsGenerating(false);
     }
   }, [cwd, personalityId]);
 
-  return { generate, message, setMessage, isGenerating };
+  const typeMessage = useCallback((text: string) => {
+    setMessage(text);
+    setError('');
+  }, []);
+
+  return { generate, message, setMessage: typeMessage, isGenerating, error };
 }

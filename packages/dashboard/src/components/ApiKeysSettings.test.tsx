@@ -201,4 +201,38 @@ describe('ApiKeysSettings', () => {
 
     expect(screen.queryByText('Revoke API Key')).not.toBeInTheDocument();
   });
+
+  it('says why a key was not created, and keeps what was typed', async () => {
+    mockFetchApiKeys.mockResolvedValue({ keys: [] });
+    mockCreateApiKey.mockRejectedValue(new Error('expiresInDays must be between 0 and 3650'));
+    renderComponent();
+    fireEvent.click(await screen.findByText('Create Key'));
+    fireEvent.change(screen.getByPlaceholderText('e.g. CI Pipeline'), { target: { value: 'CI' } });
+    fireEvent.change(screen.getByPlaceholderText('90'), { target: { value: '9000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(
+      await screen.findByText('Could not create the key: expiresInDays must be between 0 and 3650')
+    ).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('e.g. CI Pipeline')).toHaveValue('CI');
+  });
+
+  it('says why a key was not revoked', async () => {
+    mockFetchApiKeys.mockResolvedValue({ keys: [createApiKey({ id: 'k1', name: 'CI' })] });
+    mockRevokeApiKey.mockRejectedValue(new Error('API key not found'));
+    renderComponent();
+    fireEvent.click(await screen.findByLabelText('Revoke API key CI'));
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    expect(
+      await screen.findByText('Could not revoke the key: API key not found')
+    ).toBeInTheDocument();
+  });
+
+  it('does not show a failed request as "no keys"', async () => {
+    mockFetchApiKeys.mockRejectedValue(new Error('Database not available'));
+    renderComponent();
+    expect(
+      await screen.findByText('Could not load the keys: Database not available')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No API keys created yet.')).not.toBeInTheDocument();
+  });
 });

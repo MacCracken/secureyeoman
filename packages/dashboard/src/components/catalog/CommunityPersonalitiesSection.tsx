@@ -9,27 +9,34 @@ import { Search, Loader2, RefreshCw, UserCircle } from 'lucide-react';
 import { fetchMarketplaceSkills } from '../../api/client';
 import type { CatalogSkill } from '../../types';
 import { SkillCard, CategoryFilter } from './shared';
+import { FailureNote } from '../personality/shared';
 import type { useCatalogInstall, useCommunitySync } from './hooks';
 
 interface CommunityPersonalitiesSectionProps {
-  selectedPersonalityId: string;
+  isInstalled: (skill: CatalogSkill) => boolean;
   catalog: ReturnType<typeof useCatalogInstall>;
   sync: ReturnType<typeof useCommunitySync>;
   onPreview: (skill: CatalogSkill) => void;
+  onInstall: (skill: CatalogSkill) => void;
+  onUninstall: (skill: CatalogSkill) => void;
 }
 
 export function CommunityPersonalitiesSection({
-  selectedPersonalityId,
+  isInstalled,
   catalog,
   sync,
   onPreview,
+  onInstall,
+  onUninstall,
 }: CommunityPersonalitiesSectionProps) {
   const [personalityQuery, setPersonalityQuery] = useState('');
   const [selectedPersonalityCategory, setSelectedPersonalityCategory] = useState('');
 
-  const canInstall = !!selectedPersonalityId;
-
-  const { data: personalitiesSkillData, isLoading: personalitiesSkillLoading } = useQuery({
+  const {
+    data: personalitiesSkillData,
+    isLoading: personalitiesSkillLoading,
+    error,
+  } = useQuery({
     queryKey: ['marketplace-community-personalities', personalityQuery],
     queryFn: () =>
       fetchMarketplaceSkills(
@@ -43,11 +50,15 @@ export function CommunityPersonalitiesSection({
       ),
   });
 
-  const allPersonalities = personalitiesSkillData?.skills ?? [];
+  // The catalog's own flag is about skills made from an item.
+  const allPersonalities = (personalitiesSkillData?.skills ?? []).map((skill) => ({
+    ...skill,
+    installed: isInstalled(skill),
+  }));
 
   const getSubCategory = (s: CatalogSkill) => {
-    const tag = s.tags?.find((t) => t.startsWith('personality:'));
-    return tag ? tag.replace('personality:', '') : 'general';
+    const [, directory] = s.category.split('personality:');
+    return directory || 'general';
   };
 
   const subCategoryCounts = allPersonalities.reduce<Record<string, number>>((acc, s) => {
@@ -87,6 +98,8 @@ export function CommunityPersonalitiesSection({
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <FailureNote errors={[error]} />
       ) : allPersonalities.length === 0 ? (
         <div className="card p-12 text-center space-y-3">
           <UserCircle className="w-12 h-12 mx-auto text-muted-foreground" />
@@ -128,19 +141,10 @@ export function CommunityPersonalitiesSection({
                   onPreview(skill);
                 }}
                 onInstall={() => {
-                  if (!canInstall) return;
-                  catalog.setInstallingId(skill.id);
-                  catalog.installMut.mutate({
-                    id: skill.id,
-                    personalityId: selectedPersonalityId,
-                  });
+                  onInstall(skill);
                 }}
                 onUninstall={() => {
-                  catalog.setUninstallingId(skill.id);
-                  catalog.uninstallMut.mutate({
-                    id: skill.id,
-                    personalityId: selectedPersonalityId || undefined,
-                  });
+                  onUninstall(skill);
                 }}
               />
             ))}

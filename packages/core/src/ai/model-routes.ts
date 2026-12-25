@@ -13,6 +13,9 @@ import os from 'os';
 
 const LOCAL_PROVIDERS = new Set(['ollama', 'lmstudio', 'localai']);
 
+/** The dashboard gives up after a minute without a word. */
+const PULL_KEEP_ALIVE_MS = 10_000;
+
 async function pingLocalProvider(
   provider: string,
   baseUrl: string
@@ -321,6 +324,12 @@ export function registerModelRoutes(app: FastifyInstance, opts: ModelRoutesOptio
 
   // ── Ollama Model Lifecycle ─────────────────────────────────────────────────
 
+  // A download takes hours, and the gateway waits for open answers when it stops
+  const stopping = new AbortController();
+  app.addHook('preClose', async () => {
+    stopping.abort(new Error('The server is stopping'));
+  });
+
   app.post(
     '/api/v1/model/ollama/pull',
     async (request: FastifyRequest<{ Body: { model: string } }>, reply: FastifyReply) => {
@@ -341,22 +350,38 @@ export function registerModelRoutes(app: FastifyInstance, opts: ModelRoutesOptio
 
       const ollamaBaseUrl = baseUrl ?? 'http://localhost:11434';
 
+      // Whoever goes away wants the download no more: that is how the command line
+      // and the dashboard cancel it.
+      const left = new AbortController();
+      reply.raw.on('close', () => {
+        left.abort();
+      });
+
       // SSE stream
       void reply.raw.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
+      // Ollama says nothing while it checks a large file. The clients and any proxy
+      // between take a silent connection for a dead one.
+      const keepAlive = setInterval(() => {
+        reply.raw.write(': keep-alive\n\n');
+      }, PULL_KEEP_ALIVE_MS);
 
       try {
-        for await (const progress of OllamaProvider.pull(ollamaBaseUrl, model)) {
+        for await (const progress of OllamaProvider.pull(ollamaBaseUrl, model, {
+          signal: AbortSignal.any([left.signal, stopping.signal]),
+        })) {
           reply.raw.write(`data: ${JSON.stringify(progress)}\n\n`);
         }
         reply.raw.write(`data: ${JSON.stringify({ status: 'done' })}\n\n`);
       } catch (err) {
-        const message = toErrorMessage(err);
-        reply.raw.write(`data: ${JSON.stringify({ error: message })}\n\n`);
+        if (!left.signal.aborted) {
+          reply.raw.write(`data: ${JSON.stringify({ error: toErrorMessage(err) })}\n\n`);
+        }
       } finally {
+        clearInterval(keepAlive);
         reply.raw.end();
       }
       return reply;
@@ -475,7 +500,7 @@ export function registerModelRoutes(app: FastifyInstance, opts: ModelRoutesOptio
                 const memGb = (totalMem / 1e9).toFixed(1);
                 memoryWarning =
                   `Model "${model}" (${sizeGb} GB) may exceed available RAM (${memGb} GB). ` +
-                  `Consider a lower quantization (e.g. Q4_K_M). See docs/guides/model-quantization.md`;
+                  `Consider a lower quantization (e.g. Q4_K_M).`;
               }
             }
           } catch {

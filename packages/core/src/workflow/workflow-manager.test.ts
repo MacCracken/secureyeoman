@@ -9,12 +9,15 @@ import { WorkflowManager } from './workflow-manager.js';
 import type { WorkflowStorage } from './workflow-storage.js';
 import type { WorkflowDefinition, WorkflowRun, WorkflowStepRun } from '@secureyeoman/shared';
 
+const cancelWork = vi.hoisted(() => vi.fn());
+
 // ── Mock WorkflowEngine so setImmediate execution doesn't run real logic ──────
 
 vi.mock('./workflow-engine.js', () => ({
   // Must use `function` (not arrow) so `new WorkflowEngine(...)` works as a constructor call.
   WorkflowEngine: vi.fn(function (this: Record<string, unknown>) {
     this.execute = vi.fn().mockResolvedValue(undefined);
+    this.cancel = cancelWork;
   }),
 }));
 
@@ -177,8 +180,9 @@ describe('WorkflowManager.updateDefinition', () => {
     const storage = makeStorage();
     const manager = new WorkflowManager({ storage, logger: makeLogger() });
 
-    const result = await manager.updateDefinition('wf-1', { name: 'Updated' });
-    expect(storage.updateDefinition).toHaveBeenCalledWith('wf-1', { name: 'Updated' });
+    const setUpBy = { userId: 'ada', role: 'admin' };
+    const result = await manager.updateDefinition('wf-1', { name: 'Updated' }, setUpBy);
+    expect(storage.updateDefinition).toHaveBeenCalledWith('wf-1', { name: 'Updated' }, setUpBy);
     expect(result).not.toBeNull();
   });
 
@@ -296,6 +300,16 @@ describe('WorkflowManager.cancelRun', () => {
 
     await manager.cancelRun('run-1');
     expect(storage.updateRun).toHaveBeenCalled();
+    expect(cancelWork).toHaveBeenCalledWith('run-1');
+  });
+
+  it('returns the run as it is when it has ended meanwhile', async () => {
+    const getRun = vi
+      .fn()
+      .mockResolvedValueOnce(makeRun({ status: 'running' }))
+      .mockResolvedValue(makeRun({ status: 'completed' }));
+    const manager = buildManager({ getRun, updateRun: vi.fn().mockResolvedValue(null) });
+    expect(await manager.cancelRun('run-1')).toMatchObject({ status: 'completed' });
   });
 
   it('returns run as-is when already completed (no update)', async () => {

@@ -15,6 +15,7 @@ import {
   createStrategy,
   deleteStrategy,
 } from '../api/client';
+import { FailureNote } from './personality/shared';
 import type { Personality, SoulConfig } from '../types';
 
 const LEARNING_MODE_LABELS: Record<string, string> = {
@@ -39,7 +40,7 @@ const STRATEGY_CATEGORIES = [
 export function SoulSystemTab() {
   const queryClient = useQueryClient();
 
-  const { data: soulConfig } = useQuery({
+  const { data: soulConfig, error: configError } = useQuery({
     queryKey: ['soulConfig'],
     queryFn: fetchSoulConfig,
   });
@@ -68,7 +69,7 @@ export function SoulSystemTab() {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['soulConfig'] }),
   });
 
-  const { data: personalitiesData } = useQuery({
+  const { data: personalitiesData, error: personalitiesError } = useQuery({
     queryKey: ['personalities'],
     queryFn: fetchPersonalities,
   });
@@ -100,6 +101,8 @@ export function SoulSystemTab() {
 
   return (
     <>
+      <FailureNote errors={[configError, personalitiesError]} />
+
       {/* ── Soul System ───────────────────────────────────────── */}
       {soulConfig && (
         <div className="card p-4 space-y-4">
@@ -123,6 +126,7 @@ export function SoulSystemTab() {
               onClick={() => {
                 setFormEnabled(!formEnabled);
               }}
+              aria-label="Enabled"
               className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-hidden ${
                 formEnabled ? 'bg-primary' : 'bg-muted'
               }`}
@@ -171,6 +175,7 @@ export function SoulSystemTab() {
                 onChange={(e) => {
                   setFormMaxSkills(Number(e.target.value));
                 }}
+                aria-label="Max Skills"
                 className="w-full px-2 py-1.5 text-sm rounded-sm border bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary"
               />
               <p className="text-[10px] text-muted-foreground mt-0.5">
@@ -188,6 +193,7 @@ export function SoulSystemTab() {
                 onChange={(e) => {
                   setFormMaxPromptTokens(Number(e.target.value));
                 }}
+                aria-label="Default Prompt Budget"
                 className="w-full px-2 py-1.5 text-sm rounded-sm border bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary"
               />
               <p className="text-[10px] text-muted-foreground mt-0.5">
@@ -335,7 +341,7 @@ function SoulRow({ personality: p, globalMaxPromptTokens }: SoulRowProps) {
 
 function StrategyManagementCard() {
   const queryClient = useQueryClient();
-  const { data: strategiesData } = useQuery({
+  const { data: strategiesData, error: loadError } = useQuery({
     queryKey: ['strategies'],
     queryFn: () => fetchStrategies(),
   });
@@ -456,13 +462,11 @@ function StrategyManagementCard() {
               {createMutation.isPending ? 'Creating…' : 'Create'}
             </button>
           </div>
-          {createMutation.isError && (
-            <p className="text-xs text-destructive">
-              {createMutation.error instanceof Error ? createMutation.error.message : 'Failed'}
-            </p>
-          )}
+          <FailureNote errors={[createMutation.error]} />
         </div>
       )}
+
+      <FailureNote errors={[loadError, deleteMutation.error]} />
 
       <div className="space-y-1">
         {strategies.map((s) => (
@@ -495,7 +499,7 @@ function StrategyManagementCard() {
             )}
           </div>
         ))}
-        {strategies.length === 0 && (
+        {strategiesData && strategies.length === 0 && (
           <p className="text-xs text-muted-foreground py-2">No strategies found.</p>
         )}
       </div>

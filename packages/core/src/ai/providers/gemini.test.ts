@@ -260,7 +260,7 @@ describe('GeminiProvider', () => {
   });
 
   describe('message mapping', () => {
-    it('maps tool role messages to function role', async () => {
+    it('maps tool role messages to user role', async () => {
       mockGenerateContent.mockResolvedValue({
         response: {
           candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
@@ -279,7 +279,7 @@ describe('GeminiProvider', () => {
       };
       await provider.chat(request);
       const callArgs = mockGenerateContent.mock.calls[0][0];
-      expect(callArgs.contents[0].role).toBe('function');
+      expect(callArgs.contents[0].role).toBe('user');
       expect(callArgs.contents[0].parts[0].functionResponse.name).toBe('search_fn');
     });
 

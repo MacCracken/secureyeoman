@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Action Types ─────────────────────────────────────────────────────────────
 
@@ -62,7 +63,7 @@ export const RoutingRuleCreateSchema = RoutingRuleSchema.omit({
 
 export type RoutingRuleCreate = z.infer<typeof RoutingRuleCreateSchema>;
 
-export const RoutingRuleUpdateSchema = RoutingRuleCreateSchema.partial();
+export const RoutingRuleUpdateSchema = partialWithoutDefaults(RoutingRuleCreateSchema);
 export type RoutingRuleUpdate = z.infer<typeof RoutingRuleUpdateSchema>;
 
 // ─── Rule Match Result ────────────────────────────────────────────────────────

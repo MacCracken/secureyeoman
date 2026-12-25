@@ -4,14 +4,11 @@ import { ChevronDown, ChevronRight, Check, Loader2, X, Cpu, Download, Trash2 } f
 import {
   fetchModelInfo,
   switchModel,
-  patchModelConfig,
   fetchOllamaPull,
   deleteOllamaModel,
-  fetchProviderHealth,
+  fetchModelHealth,
 } from '../api/client';
-import type { ModelInfo } from '../types';
-
-const LOCAL_PROVIDER_KEYS = new Set(['ollama', 'lmstudio', 'localai']);
+import type { ModelInfoResponse, Personality } from '../types';
 
 function formatDiskSize(bytes: number): string {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
@@ -19,7 +16,12 @@ function formatDiskSize(bytes: number): string {
   return `${(bytes / 1e3).toFixed(0)} KB`;
 }
 
+/** For so long the server answers with the list it has, whatever was downloaded since. */
+const MODEL_LIST_AGE_MS = 10_000;
+
 interface ModelWidgetProps {
+  /** The personality in use, when it has a model of its own. */
+  ownModelOf?: Pick<Personality, 'name' | 'defaultModel'>;
   onClose: () => void;
   onModelSwitch?: () => void;
 }
@@ -32,22 +34,23 @@ const PROVIDER_LABELS: Record<string, string> = {
   opencode: 'OpenCode (Zen)',
 };
 
-function formatPrice(inputPer1M: number, outputPer1M: number): string {
+function formatPrice(inputPer1M: number | null, outputPer1M: number | null): string {
+  if (inputPer1M === null || outputPer1M === null) return 'Price not known';
   if (inputPer1M === 0 && outputPer1M === 0) return 'Free';
   return `$${inputPer1M} / $${outputPer1M} per 1M tokens`;
 }
 
-export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
+export function ModelWidget({ ownModelOf, onClose, onModelSwitch }: ModelWidgetProps) {
   const queryClient = useQueryClient();
 
-  const { data, isLoading } = useQuery({
+  const { data, error, isLoading } = useQuery({
     queryKey: ['model-info'],
     queryFn: fetchModelInfo,
   });
 
-  const { data: healthData } = useQuery({
-    queryKey: ['provider-health'],
-    queryFn: fetchProviderHealth,
+  const { data: health } = useQuery({
+    queryKey: ['model-health'],
+    queryFn: fetchModelHealth,
     refetchInterval: 30_000,
   });
 
@@ -72,13 +75,6 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
     },
   });
 
-  const localFirstMutation = useMutation({
-    mutationFn: patchModelConfig,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['model-info'] });
-    },
-  });
-
   const [pullModel, setPullModel] = useState('');
   const [pullStatus, setPullStatus] = useState<string | null>(null);
   const [pullProgress, setPullProgress] = useState<number | null>(null);
@@ -87,10 +83,18 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
 
   const deleteMutation = useMutation({
     mutationFn: deleteOllamaModel,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['model-info'] });
+    onSuccess: (_result, deleted) => {
+      // Not refetched: for some seconds the server still answers with the list from before.
+      queryClient.setQueryData<ModelInfoResponse>(['model-info'], (old) => {
+        if (!old) return old;
+        const { ollama = [], ...others } = old.available;
+        const left = ollama.filter((m) => m.model !== deleted);
+        return { ...old, available: left.length > 0 ? { ...others, ollama: left } : others };
+      });
     },
   });
+
+  const refetchModels = () => void queryClient.invalidateQueries({ queryKey: ['model-info'] });
 
   const handlePull = async () => {
     if (!pullModel.trim() || isPulling) return;
@@ -100,17 +104,14 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
     setPullError(null);
     try {
       for await (const progress of fetchOllamaPull(pullModel.trim())) {
-        if (progress.error) {
-          setPullError(progress.error);
-          setIsPulling(false);
-          return;
-        }
-        if (progress.status === 'done') {
-          setPullStatus('done');
+        if (progress.error) throw new Error(progress.error);
+        if (progress.status === 'success') {
+          setPullStatus('success');
           setPullProgress(100);
-          void queryClient.invalidateQueries({ queryKey: ['model-info'] });
+          refetchModels();
+          setTimeout(refetchModels, MODEL_LIST_AGE_MS);
           setPullModel('');
-          break;
+          return;
         }
         if (progress.total && progress.completed !== undefined) {
           setPullProgress(Math.round((progress.completed / progress.total) * 100));
@@ -119,6 +120,7 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
           setPullStatus(progress.status);
         }
       }
+      throw new Error('The download ended before it was complete');
     } catch (err) {
       setPullError(err instanceof Error ? err.message : 'Pull failed');
     } finally {
@@ -153,12 +155,26 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
     );
   }
 
-  if (!data) return null;
+  if (!data) {
+    return (
+      <div className="card p-4 w-80 shadow-lg flex items-start justify-between gap-2">
+        <p role="alert" className="text-xs text-destructive">
+          The models could not be loaded{error ? `: ${error.message}` : ''}
+        </p>
+        <button onClick={onClose} className="btn-ghost p-1 rounded-sm" aria-label="Close">
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+    );
+  }
 
   const currentProvider = data.current.provider;
   const currentModel = data.current.model;
-  const localFirst = data.current.localFirst ?? false;
-  const hasLocalProvider = Object.keys(data.available).some((p) => LOCAL_PROVIDER_KEYS.has(p));
+  // An Ollama without models is not listed, but the first one has to be pulled somewhere.
+  const available =
+    health?.ollama === 'ok' && !data.available.ollama
+      ? { ...data.available, ollama: [] }
+      : data.available;
 
   return (
     <div className="card w-80 shadow-lg max-h-[500px] overflow-hidden flex flex-col">
@@ -183,42 +199,21 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
           </span>
         </p>
         <p className="text-xs text-muted-foreground">
-          max tokens: {data.current.maxTokens} | temp: {data.current.temperature}
+          max tokens: {data.current.maxTokens}
+          {data.current.temperature !== null && ` | temp: ${data.current.temperature}`}
         </p>
+        {ownModelOf?.defaultModel && (
+          <p className="text-xs text-warning mt-1">
+            {ownModelOf.name} has a model of its own and answers with{' '}
+            {ownModelOf.defaultModel.provider}/{ownModelOf.defaultModel.model}, whatever is chosen
+            here. It is set in the personality.
+          </p>
+        )}
       </div>
-
-      {/* Local-first toggle */}
-      {hasLocalProvider && (
-        <div className="px-3 py-2 border-b flex items-start justify-between gap-2">
-          <div>
-            <p className="text-xs font-medium">Local-first mode</p>
-            <p className="text-xs text-muted-foreground">
-              Try local model before cloud. Falls back to cloud if local is unreachable.
-            </p>
-          </div>
-          <button
-            role="switch"
-            aria-checked={localFirst}
-            onClick={() => {
-              localFirstMutation.mutate({ localFirst: !localFirst });
-            }}
-            disabled={localFirstMutation.isPending}
-            className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors shrink-0 mt-0.5 ${
-              localFirst ? 'bg-primary' : 'bg-muted'
-            }`}
-          >
-            <span
-              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
-                localFirst ? 'translate-x-4' : 'translate-x-0.5'
-              }`}
-            />
-          </button>
-        </div>
-      )}
 
       {/* Model list */}
       <div className="overflow-y-auto flex-1">
-        {Object.entries(data.available).map(([provider, models]) => (
+        {Object.entries(available).map(([provider, models]) => (
           <div key={provider}>
             <button
               onClick={() => {
@@ -232,15 +227,11 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
                 <ChevronRight className="w-3 h-3" />
               )}
               {PROVIDER_LABELS[provider] ?? provider}
-              {healthData?.[provider] && (
+              {provider === 'ollama' && health && (
                 <span
-                  title={`${healthData[provider].status} — ${(healthData[provider].errorRate * 100).toFixed(1)}% errors, p95 ${healthData[provider].p95LatencyMs}ms`}
+                  title={health.ollama === 'ok' ? 'Ollama is running' : 'Ollama does not answer'}
                   className={`inline-block w-2 h-2 rounded-full ${
-                    healthData[provider].status === 'healthy'
-                      ? 'bg-green-500'
-                      : healthData[provider].status === 'degraded'
-                        ? 'bg-amber-500'
-                        : 'bg-red-500'
+                    health.ollama === 'ok' ? 'bg-green-500' : 'bg-red-500'
                   }`}
                 />
               )}
@@ -258,7 +249,6 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
                   const isDeleting =
                     deleteMutation.isPending && deleteMutation.variables === m.model;
                   const isOllama = provider === 'ollama';
-                  const modelSize = (m as ModelInfo & { size?: number }).size;
 
                   return (
                     <div
@@ -275,9 +265,9 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
                         <div className="flex items-center justify-between">
                           <span className="font-mono text-xs">{m.model}</span>
                           <div className="flex items-center gap-1">
-                            {isOllama && modelSize && (
+                            {isOllama && m.size && (
                               <span className="text-xs text-muted-foreground">
-                                {formatDiskSize(modelSize)}
+                                {formatDiskSize(m.size)}
                               </span>
                             )}
                             {isActive && <Check className="w-3 h-3 text-primary" />}
@@ -355,10 +345,14 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
                         )}
                       </div>
                     )}
-                    {pullStatus === 'done' && (
+                    {pullStatus === 'success' && (
                       <p className="text-xs text-green-600 mt-1">✓ Pulled successfully</p>
                     )}
-                    {pullError && <p className="text-xs text-destructive mt-1">{pullError}</p>}
+                    {pullError && (
+                      <p role="alert" className="text-xs text-destructive mt-1">
+                        {pullError}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -369,8 +363,13 @@ export function ModelWidget({ onClose, onModelSwitch }: ModelWidgetProps) {
 
       {/* Error feedback */}
       {switchMutation.isError && (
-        <div className="px-3 py-2 bg-destructive/10 border-t text-xs text-destructive">
+        <div role="alert" className="px-3 py-2 bg-destructive/10 border-t text-xs text-destructive">
           Failed to switch model: {switchMutation.error.message}
+        </div>
+      )}
+      {deleteMutation.isError && (
+        <div role="alert" className="px-3 py-2 bg-destructive/10 border-t text-xs text-destructive">
+          Failed to remove {deleteMutation.variables}: {deleteMutation.error.message}
         </div>
       )}
     </div>

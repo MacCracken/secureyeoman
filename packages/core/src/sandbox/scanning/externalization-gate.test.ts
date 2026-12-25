@@ -113,6 +113,18 @@ describe('ExternalizationGate', () => {
     expect(result.sandboxResult.result).toBe('redacted content');
   });
 
+  it('redacts the texts inside an object', async () => {
+    const secretsScanner = { redact: (text: string) => text.replace('secret', '***') };
+    deps.pipeline = makePipeline(makeScanResult('warn', { worstSeverity: 'medium' }));
+    deps.secretsScanner = secretsScanner as any;
+    gate = new ExternalizationGate(deps);
+    const { sandboxResult } = await gate.gate(
+      makeSandboxResult({ list: ['a secret'], count: 1, none: null }),
+      { sourceContext: 'test' }
+    );
+    expect(sandboxResult.result).toEqual({ list: ['a ***'], count: 1, none: null });
+  });
+
   it('handles warn verdict without redaction', async () => {
     deps.pipeline = makePipeline(makeScanResult('warn'));
     deps.policy.redactSecrets = false;
@@ -144,6 +156,7 @@ describe('ExternalizationGate', () => {
     expect(result.scanReport?.gateDecision).toBe('quarantine');
     expect(result.scanReport?.quarantineId).toBe('q-123');
     expect(result.sandboxResult.success).toBe(false);
+    expect(result.sandboxResult.result).toBeUndefined();
     expect(quarantineStorage.quarantine).toHaveBeenCalled();
   });
 
@@ -167,6 +180,7 @@ describe('ExternalizationGate', () => {
     const result = await gate.gate(makeSandboxResult('exploit'), { sourceContext: 'test' });
     expect(result.scanReport?.gateDecision).toBe('block');
     expect(result.sandboxResult.success).toBe(false);
+    expect(result.sandboxResult.result).toBeUndefined();
   });
 
   it('adds scanning violation on quarantine', async () => {

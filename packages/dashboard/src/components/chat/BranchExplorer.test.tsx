@@ -32,9 +32,8 @@ vi.mock('./BranchTreeView', () => ({
   BranchTreeView: () => <div data-testid="tree-view-inner">Tree View</div>,
 }));
 
-vi.mock('reactflow', () => ({
-  __esModule: true,
-  default: () => null,
+vi.mock('@xyflow/react', () => ({
+  ReactFlow: () => null,
   Position: { Top: 'top', Bottom: 'bottom' },
   MarkerType: { ArrowClosed: 'arrowclosed' },
 }));
@@ -43,6 +42,8 @@ function renderWithQuery(ui: React.ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
 }
+
+const { fetchBranchTree } = await import('../../api/client');
 
 describe('BranchExplorer', () => {
   const defaultProps = {
@@ -86,6 +87,14 @@ describe('BranchExplorer', () => {
     renderWithQuery(<BranchExplorer {...defaultProps} />);
     fireEvent.click(screen.getByTestId('tab-compare'));
     expect(screen.getByTestId('tab-compare').className).toContain('border-primary');
+  });
+
+  it('says so when the branches cannot be loaded', async () => {
+    vi.mocked(fetchBranchTree).mockRejectedValueOnce(new Error('Database not available'));
+    renderWithQuery(<BranchExplorer {...defaultProps} />);
+    fireEvent.click(screen.getByTestId('tab-timeline'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database not available');
+    expect(screen.queryByTestId('branch-timeline-empty')).not.toBeInTheDocument();
   });
 
   it('calls onClose when close button clicked', () => {

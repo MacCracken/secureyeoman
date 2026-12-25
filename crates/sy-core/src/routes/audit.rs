@@ -1,21 +1,21 @@
 //! Audit routes — log entries query and streaming export.
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
-use axum::{Json, Router};
-use futures::stream;
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use std::convert::Infallible;
 
+use crate::auth::middleware::AuthContext;
 use crate::db::audit;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/audit", get(list_entries))
+        .route("/api/v1/audit", get(list_entries).post(record_tool_event))
         .route("/api/v1/audit/entries", get(list_entries))
         .route("/api/v1/audit/entries/{id}", get(get_entry))
         .route("/api/v1/audit/stats", get(get_stats))
@@ -139,6 +139,96 @@ async fn list_entries(
     }
 }
 
+/// The events the MCP service may add to the chain: every tool call, and what
+/// the more sensitive tools record on top of that.
+const TOOL_EVENTS: &[&str] = &[
+    "mcp_tool_call",
+    "desktop_capture",
+    "desktop_input",
+    "desktop_clipboard",
+    "diagnostic_call",
+    "twingate_key_create",
+    "twingate_key_revoke",
+    "twingate_mcp_tool_call",
+    "video_stream_start",
+    "video_stream_stop",
+];
+/// Longest message and largest metadata kept from a client.
+const MAX_CLIENT_MESSAGE_CHARS: usize = 1000;
+const MAX_CLIENT_METADATA_BYTES: usize = 16 * 1024;
+
+#[derive(Deserialize)]
+struct ToolRecord {
+    event: String,
+    level: String,
+    message: String,
+    #[serde(default)]
+    metadata: serde_json::Map<String, serde_json::Value>,
+}
+
+/// POST /api/v1/audit — the MCP service records what its tools did.
+///
+/// Only its own events, with the actor and the source set here: a service key
+/// must not be able to write entries that pass for sy-core's. Oversized
+/// arguments are left out rather than refused, as a refusal would let a caller
+/// keep a call off the record by padding it.
+async fn record_tool_event(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Json(body): Json<ToolRecord>,
+) -> impl IntoResponse {
+    let (Some(pool), Some(trail)) = (state.db(), state.audit()) else {
+        return db_unavailable();
+    };
+    if !TOOL_EVENTS.contains(&body.event.as_str()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "event must be one the MCP service records (mcp_tool_call, ...)",
+        );
+    }
+    let level = match body.level.as_str() {
+        level @ ("info" | "warn" | "error") => level,
+        // What the Twingate tools send.
+        "warning" => "warn",
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "level must be one of: info, warn, error",
+            );
+        }
+    };
+    let message: String = body
+        .message
+        .chars()
+        .take(MAX_CLIENT_MESSAGE_CHARS)
+        .collect();
+    let mut metadata = body.metadata;
+    let size = serde_json::Value::Object(metadata.clone())
+        .to_string()
+        .len();
+    if size > MAX_CLIENT_METADATA_BYTES {
+        metadata.retain(|key, value| {
+            matches!(key.as_str(), "toolName" | "tool" | "duration" | "success")
+                && value.as_str().is_none_or(|s| s.len() <= 256)
+                && !value.is_object()
+                && !value.is_array()
+        });
+        metadata.insert("truncatedBytes".into(), size.into());
+    }
+    metadata.insert("source".into(), "mcp".into());
+    let entry = audit::NewAuditEntry::new(&body.event, level, &message)
+        .user(&auth.user_id)
+        .metadata(metadata.into());
+    match audit::append(pool, trail.signing_key(), &entry).await {
+        Ok(row) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": row.id })),
+        )
+            .into_response(),
+        Err(e) => internal_error(e),
+    }
+}
+
 async fn get_entry(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
     let Some(pool) = state.db() else {
         return db_unavailable();
@@ -210,7 +300,7 @@ struct RetentionRequest {
 /// where the chain now starts so it still verifies.
 async fn set_retention(
     State(state): State<AppState>,
-    auth: Option<axum::Extension<crate::auth::middleware::AuthContext>>,
+    auth: Option<Extension<AuthContext>>,
     Json(body): Json<RetentionRequest>,
 ) -> impl IntoResponse {
     let max_age_days = body.max_age_days.unwrap_or(90);
@@ -310,7 +400,7 @@ fn format_csv(row: &audit::AuditEntryRow) -> String {
 /// spreadsheet formula injection: a cell that begins with `=`, `+`, `-`, `@`, or
 /// a leading tab/CR is executed as a formula by Excel/Sheets even when quoted, so
 /// such values are prefixed with a single quote to force text interpretation.
-fn csv_safe(value: &str) -> String {
+pub(crate) fn csv_safe(value: &str) -> String {
     let guarded = if value
         .chars()
         .next()
@@ -372,65 +462,60 @@ fn sd_param_value(v: &str) -> String {
     out
 }
 
-/// POST /api/v1/audit/export — stream audit entries as JSONL, CSV, or syslog.
-///
-/// Uses SSE for streaming: each entry is sent as a `data` event, allowing the
-/// client to process rows incrementally without buffering the entire export.
+/// POST /api/v1/audit/export — the matching entries as a JSONL, CSV or syslog
+/// file, oldest first.
 async fn export_entries(
     State(state): State<AppState>,
     Json(body): Json<ExportBody>,
 ) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-
-    let fmt = body.format.as_deref().unwrap_or("jsonl");
-    if !["jsonl", "csv", "syslog"].contains(&fmt) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(
-                serde_json::json!({"error": "Invalid format. Must be one of: jsonl, csv, syslog"}),
-            ),
-        )
-            .into_response();
-    }
-
-    let limit = body.limit.unwrap_or(100_000);
     let hostname = state.config().host.clone();
-    let fmt_owned = fmt.to_string();
-
-    // Fetch entries (capped at limit)
-    let rows = match audit::export_entries(pool, body.from, body.to, body.user_id.as_deref(), limit)
-        .await
-    {
+    let (extension, content_type, csv_header, format): (_, _, _, fn(&_, &str) -> String) =
+        match body.format.as_deref().unwrap_or("jsonl") {
+            "jsonl" => ("jsonl", "application/x-ndjson", "", |row, _| {
+                format_jsonl(row)
+            }),
+            "csv" => ("csv", "text/csv; charset=utf-8", CSV_HEADER, |row, _| {
+                format_csv(row)
+            }),
+            "syslog" => ("log", "text/plain; charset=utf-8", "", format_syslog),
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid format. Must be one of: jsonl, csv, syslog",
+                );
+            }
+        };
+    let levels = body.level.unwrap_or_default();
+    let events = body.event.unwrap_or_default();
+    let filter = audit::EntryFilter {
+        from: body.from,
+        to: body.to,
+        levels: levels.iter().map(String::as_str).collect(),
+        events: events.iter().map(String::as_str).collect(),
+        user_id: body.user_id.as_deref(),
+        task_id: None,
+    };
+    let rows = match audit::export_entries(pool, &filter, body.limit.unwrap_or(100_000)).await {
         Ok(rows) => rows,
         Err(e) => return internal_error(e),
     };
-
-    // Build SSE event list: optional CSV header + one event per row
-    let mut events: Vec<Result<Event, Infallible>> = Vec::with_capacity(rows.len() + 1);
-
-    if fmt_owned == "csv" {
-        events.push(Ok(Event::default().data(CSV_HEADER.trim_end())));
-    }
-
-    for row in &rows {
-        let line = match fmt_owned.as_str() {
-            "csv" => format_csv(row),
-            "syslog" => format_syslog(row, &hostname),
-            _ => format_jsonl(row),
-        };
-        events.push(Ok(Event::default().data(line.trim_end())));
-    }
-
-    let event_stream = stream::iter(events);
-
-    Sse::new(event_stream)
-        .keep_alive(KeepAlive::default())
+    // Formatted as it is sent, so a large export is held in memory once.
+    let lines = std::iter::once(csv_header.to_string())
+        .chain(rows.into_iter().map(move |row| format(&row, &hostname)))
+        .map(Ok::<_, Infallible>);
+    (
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"audit-export.{extension}\""),
+            ),
+        ],
+        Body::from_stream(futures::stream::iter(lines)),
+    )
         .into_response()
 }
 
@@ -451,7 +536,12 @@ async fn export_backup(
         return db_unavailable();
     };
     let limit = q.limit.filter(|l| *l >= 1).unwrap_or(100_000).min(100_000);
-    let rows = match audit::export_entries(pool, q.from, q.to, None, limit).await {
+    let filter = audit::EntryFilter {
+        from: q.from,
+        to: q.to,
+        ..Default::default()
+    };
+    let rows = match audit::export_entries(pool, &filter, limit).await {
         Ok(rows) => rows,
         Err(e) => return internal_error(e),
     };
@@ -464,12 +554,9 @@ async fn export_backup(
     let filename = format!("secureyeoman-audit-{}.json", now.format("%Y-%m-%d"));
     (
         [
+            (header::CONTENT_TYPE, "application/json".to_string()),
             (
-                axum::http::header::CONTENT_TYPE,
-                "application/json".to_string(),
-            ),
-            (
-                axum::http::header::CONTENT_DISPOSITION,
+                header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{filename}\""),
             ),
         ],

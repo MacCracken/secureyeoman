@@ -6,13 +6,14 @@
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import { promisify } from 'node:util';
 import { existsSync, readFileSync, writeFileSync, statSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { getLogger } from '../logging/logger.js';
 import { buildSafeEnv } from '../utils/process-env.js';
+import { isFileInFolder, isWorkspaceTree } from './workspace-path.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -58,13 +59,16 @@ interface ReplaceResult {
   totalReplacements: number;
 }
 
+interface GrepOutput {
+  stdout?: string;
+  stderr?: string;
+}
+
 const MAX_MATCHES = 500;
 const MAX_LINE_LENGTH = 500;
 
-function isPathSafe(cwd: string, target: string): boolean {
-  const resolved = resolvePath(cwd, target);
-  return resolved.startsWith(resolvePath(cwd));
-}
+const FOLDER_NOT_ALLOWED =
+  'Working directory is not allowed. Must be within project directory or standard system paths.';
 
 export function registerSearchRoutes(app: FastifyInstance): void {
   const log = getLogger();
@@ -102,6 +106,9 @@ export function registerSearchRoutes(app: FastifyInstance): void {
       }
 
       const resolvedCwd = resolvePath(cwd);
+      if (!isWorkspaceTree(resolvedCwd)) {
+        return sendError(reply, 403, FOLDER_NOT_ALLOWED);
+      }
       if (!existsSync(resolvedCwd)) {
         return sendError(reply, 400, 'cwd does not exist');
       }
@@ -113,7 +120,7 @@ export function registerSearchRoutes(app: FastifyInstance): void {
 
       try {
         // Build grep command
-        const flags: string[] = ['-rn', '--color=never', '-C', '1'];
+        const flags: string[] = ['-rns', '--color=never', '-C', '1'];
         if (!caseSensitive) flags.push('-i');
         if (!regex) flags.push('-F');
         if (glob) {
@@ -138,9 +145,12 @@ export function registerSearchRoutes(app: FastifyInstance): void {
           timeout: 10_000,
           env: buildSafeEnv(),
         }).catch((err: unknown) => {
+          const { code, stdout = '', stderr } = err as Partial<ExecFileException> & GrepOutput;
           // grep returns exit code 1 when no matches found
-          if (err instanceof Error && 'code' in err && (err as { code: unknown }).code === 1)
-            return { stdout: '' };
+          if (code === 1) return { stdout: '' };
+          // Code 2 without a message: some files could not be read (-s keeps grep quiet about
+          // those only). What it found in the others still counts.
+          if (code === 2 && stderr === '') return { stdout };
           throw err;
         });
 
@@ -205,6 +215,9 @@ export function registerSearchRoutes(app: FastifyInstance): void {
       }
 
       const resolvedCwd = resolvePath(cwd);
+      if (!isWorkspaceTree(resolvedCwd)) {
+        return sendError(reply, 403, FOLDER_NOT_ALLOWED);
+      }
       const results: ReplaceFileResult[] = [];
       let totalReplacements = 0;
 
@@ -219,46 +232,56 @@ export function registerSearchRoutes(app: FastifyInstance): void {
         }
 
         for (const file of files) {
-          if (!isPathSafe(resolvedCwd, file)) {
+          if (!isFileInFolder(resolvedCwd, file)) {
             continue; // Skip files outside cwd
           }
 
           const fullPath = resolvePath(resolvedCwd, file);
           if (!existsSync(fullPath)) continue;
 
-          const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
-          const fileSize = statSync(fullPath).size;
-          if (fileSize > MAX_FILE_SIZE) {
-            log.warn(
-              { file, fileSize },
-              'Skipping file exceeding 10 MB size limit in search-replace'
-            );
-            results.push({ file, replacements: 0, skipped: 'File exceeds 10 MB limit' });
-            continue;
-          }
+          try {
+            const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
+            const fileSize = statSync(fullPath).size;
+            if (fileSize > MAX_FILE_SIZE) {
+              log.warn(
+                { file, fileSize },
+                'Skipping file exceeding 10 MB size limit in search-replace'
+              );
+              results.push({ file, replacements: 0, skipped: 'File exceeds 10 MB limit' });
+              continue;
+            }
 
-          const content = readFileSync(fullPath, 'utf-8');
-          let newContent: string;
-          let count = 0;
+            const content = readFileSync(fullPath, 'utf-8');
+            let newContent: string;
+            let count = 0;
 
-          if (searchPattern) {
-            newContent = content.replace(searchPattern, () => {
-              count++;
-              return replace;
+            if (searchPattern) {
+              newContent = content.replace(searchPattern, () => {
+                count++;
+                return replace;
+              });
+            } else {
+              // Fixed string replace (all occurrences)
+              const parts = caseSensitive
+                ? content.split(search)
+                : content.split(new RegExp(escapeRegExp(search), 'gi'));
+              count = parts.length - 1;
+              newContent = parts.join(replace);
+            }
+
+            if (count > 0) {
+              writeFileSync(fullPath, newContent, 'utf-8');
+              results.push({ file, replacements: count });
+              totalReplacements += count;
+            }
+          } catch (err) {
+            // Files before this one may be changed already: the caller has to hear of those
+            log.warn({ file, error: toErrorMessage(err) }, 'Skipping file in search-replace');
+            results.push({
+              file,
+              replacements: 0,
+              skipped: 'File cannot be read, or cannot be written',
             });
-          } else {
-            // Fixed string replace (all occurrences)
-            const parts = caseSensitive
-              ? content.split(search)
-              : content.split(new RegExp(escapeRegExp(search), 'gi'));
-            count = parts.length - 1;
-            newContent = parts.join(replace);
-          }
-
-          if (count > 0) {
-            writeFileSync(fullPath, newContent, 'utf-8');
-            results.push({ file, replacements: count });
-            totalReplacements += count;
           }
         }
 

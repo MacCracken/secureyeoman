@@ -1,0 +1,1140 @@
+ApiError	{"error":"not found","statusCode":404}	{"error":"not found","statusCode":404}
+ApiError	{"statusCode":404,"error":"not found"}	{"error":"not found","statusCode":404}
+ApiError	{"statusCode":404}	-
+ApiError	{"error":null,"statusCode":404}	-
+ApiError	{"error":"x","statusCode":404}	{"error":"x","statusCode":404}
+ApiError	{"error":1,"statusCode":404}	-
+ApiError	{"error":-1,"statusCode":404}	-
+ApiError	{"error":1.5,"statusCode":404}	-
+ApiError	{"error":true,"statusCode":404}	-
+ApiError	{"error":[],"statusCode":404}	-
+ApiError	{"error":{},"statusCode":404}	-
+ApiError	{"error":"not found","statusCode":404,"error":"not found"}	-
+ApiError	{"error":"not found"}	-
+ApiError	{"error":"not found","statusCode":null}	-
+ApiError	{"error":"not found","statusCode":"x"}	-
+ApiError	{"error":"not found","statusCode":1}	{"error":"not found","statusCode":1}
+ApiError	{"error":"not found","statusCode":-1}	-
+ApiError	{"error":"not found","statusCode":1.5}	-
+ApiError	{"error":"not found","statusCode":true}	-
+ApiError	{"error":"not found","statusCode":[]}	-
+ApiError	{"error":"not found","statusCode":{}}	-
+ApiError	{"error":"not found","statusCode":404,"statusCode":404}	-
+ApiError	[]	-
+ApiError	["not found"]	-
+ApiError	["not found",404]	{"error":"not found","statusCode":404}
+ApiError	["not found",404,null]	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}
+HealthResponse	{"environment":"production","uptimeSeconds":12.5,"version":"0.5.5","status":"ok"}	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}
+HealthResponse	{"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":null,"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"x","version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	{"status":"x","version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}
+HealthResponse	{"status":1,"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":-1,"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":1.5,"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":true,"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":[],"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":{},"version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production","status":"ok"}	-
+HealthResponse	{"status":"ok","uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":null,"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"x","uptimeSeconds":12.5,"environment":"production"}	{"status":"ok","version":"x","uptimeSeconds":12.5,"environment":"production"}
+HealthResponse	{"status":"ok","version":1,"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":-1,"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":1.5,"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":true,"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":[],"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":{},"uptimeSeconds":12.5,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production","version":"0.5.5"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":null,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":"x","environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":1,"environment":"production"}	{"status":"ok","version":"0.5.5","uptimeSeconds":1.0,"environment":"production"}
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":-1,"environment":"production"}	{"status":"ok","version":"0.5.5","uptimeSeconds":-1.0,"environment":"production"}
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":1.5,"environment":"production"}	{"status":"ok","version":"0.5.5","uptimeSeconds":1.5,"environment":"production"}
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":true,"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":[],"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":{},"environment":"production"}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production","uptimeSeconds":12.5}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5}	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5}
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":null}	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5}
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"x"}	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"x"}
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":1}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":-1}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":1.5}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":true}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":[]}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":{}}	-
+HealthResponse	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production","environment":"production"}	-
+HealthResponse	[]	-
+HealthResponse	["ok"]	-
+HealthResponse	["ok","0.5.5"]	-
+HealthResponse	["ok","0.5.5",12.5]	-
+HealthResponse	["ok","0.5.5",12.5,"production"]	{"status":"ok","version":"0.5.5","uptimeSeconds":12.5,"environment":"production"}
+HealthResponse	["ok","0.5.5",12.5,"production",null]	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":20}	{"items":[],"total":3,"offset":2,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"limit":20,"offset":2,"total":3,"items":[]}	{"items":[],"total":3,"offset":2,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":null,"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":"x","total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":1,"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":-1,"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":1.5,"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":true,"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":20}	{"items":[],"total":3,"offset":2,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"items":{},"total":3,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":20,"items":[]}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":null,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":"x","offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":1,"offset":2,"limit":20}	{"items":[],"total":1,"offset":2,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":-1,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":1.5,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":true,"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":[],"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":{},"offset":2,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":20,"total":3}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":null,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":"x","limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":1,"limit":20}	{"items":[],"total":3,"offset":1,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":-1,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":1.5,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":true,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":[],"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":{},"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":20,"offset":2}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":null}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":"x"}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":1}	{"items":[],"total":3,"offset":2,"limit":1}
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":-1}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":1.5}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":true}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":[]}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":{}}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[],"total":3,"offset":2,"limit":20,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	[]	-
+PaginatedResponse<KnowledgeEntry>	[[]]	-
+PaginatedResponse<KnowledgeEntry>	[[],3]	-
+PaginatedResponse<KnowledgeEntry>	[[],3,2]	-
+PaginatedResponse<KnowledgeEntry>	[[],3,2,20]	{"items":[],"total":3,"offset":2,"limit":20}
+PaginatedResponse<KnowledgeEntry>	[[],3,2,20,null]	-
+PaginationQuery	{"offset":40,"limit":50}	40 50 50
+PaginationQuery	{"limit":50,"offset":40}	40 50 50
+PaginationQuery	{"limit":50}	0 50 50
+PaginationQuery	{"offset":null,"limit":50}	-
+PaginationQuery	{"offset":"x","limit":50}	-
+PaginationQuery	{"offset":1,"limit":50}	1 50 50
+PaginationQuery	{"offset":-1,"limit":50}	-
+PaginationQuery	{"offset":1.5,"limit":50}	-
+PaginationQuery	{"offset":true,"limit":50}	-
+PaginationQuery	{"offset":[],"limit":50}	-
+PaginationQuery	{"offset":{},"limit":50}	-
+PaginationQuery	{"offset":40,"limit":50,"offset":40}	-
+PaginationQuery	{"offset":40}	40 20 20
+PaginationQuery	{"offset":40,"limit":null}	-
+PaginationQuery	{"offset":40,"limit":"x"}	-
+PaginationQuery	{"offset":40,"limit":1}	40 1 1
+PaginationQuery	{"offset":40,"limit":-1}	-
+PaginationQuery	{"offset":40,"limit":1.5}	-
+PaginationQuery	{"offset":40,"limit":true}	-
+PaginationQuery	{"offset":40,"limit":[]}	-
+PaginationQuery	{"offset":40,"limit":{}}	-
+PaginationQuery	{"offset":40,"limit":50,"limit":50}	-
+PaginationQuery	[]	0 20 20
+PaginationQuery	[40]	40 20 20
+PaginationQuery	[40,50]	40 50 50
+PaginationQuery	[40,50,null]	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1"}	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1"}
+AuthUser	{"tenantId":"t-1","displayName":"Zoë","role":"operator","userId":"u-1"}	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1"}
+AuthUser	{"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":null,"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"x","role":"operator","displayName":"Zoë","tenantId":"t-1"}	{"userId":"x","role":"operator","displayName":"Zoë","tenantId":"t-1"}
+AuthUser	{"userId":1,"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":-1,"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":1.5,"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":true,"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":[],"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":{},"role":"operator","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1","userId":"u-1"}	-
+AuthUser	{"userId":"u-1","displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":null,"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"x","displayName":"Zoë","tenantId":"t-1"}	{"userId":"u-1","role":"x","displayName":"Zoë","tenantId":"t-1"}
+AuthUser	{"userId":"u-1","role":1,"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":-1,"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":1.5,"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":true,"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":[],"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":{},"displayName":"Zoë","tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1","role":"operator"}	-
+AuthUser	{"userId":"u-1","role":"operator","tenantId":"t-1"}	{"userId":"u-1","role":"operator","tenantId":"t-1"}
+AuthUser	{"userId":"u-1","role":"operator","displayName":null,"tenantId":"t-1"}	{"userId":"u-1","role":"operator","tenantId":"t-1"}
+AuthUser	{"userId":"u-1","role":"operator","displayName":"x","tenantId":"t-1"}	{"userId":"u-1","role":"operator","displayName":"x","tenantId":"t-1"}
+AuthUser	{"userId":"u-1","role":"operator","displayName":1,"tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":-1,"tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":1.5,"tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":true,"tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":[],"tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":{},"tenantId":"t-1"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1","displayName":"Zoë"}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë"}	{"userId":"u-1","role":"operator","displayName":"Zoë"}
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":null}	{"userId":"u-1","role":"operator","displayName":"Zoë"}
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"x"}	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"x"}
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":1}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":-1}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":1.5}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":true}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":[]}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":{}}	-
+AuthUser	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1","tenantId":"t-1"}	-
+AuthUser	[]	-
+AuthUser	["u-1"]	-
+AuthUser	["u-1","operator"]	-
+AuthUser	["u-1","operator","Zoë"]	-
+AuthUser	["u-1","operator","Zoë","t-1"]	{"userId":"u-1","role":"operator","displayName":"Zoë","tenantId":"t-1"}
+AuthUser	["u-1","operator","Zoë","t-1",null]	-
+Permission	{"resource":"brain","action":"read"}	{"resource":"brain","action":"read"}
+Permission	{"action":"read","resource":"brain"}	{"resource":"brain","action":"read"}
+Permission	{"action":"read"}	-
+Permission	{"resource":null,"action":"read"}	-
+Permission	{"resource":"x","action":"read"}	{"resource":"x","action":"read"}
+Permission	{"resource":1,"action":"read"}	-
+Permission	{"resource":-1,"action":"read"}	-
+Permission	{"resource":1.5,"action":"read"}	-
+Permission	{"resource":true,"action":"read"}	-
+Permission	{"resource":[],"action":"read"}	-
+Permission	{"resource":{},"action":"read"}	-
+Permission	{"resource":"brain","action":"read","resource":"brain"}	-
+Permission	{"resource":"brain"}	-
+Permission	{"resource":"brain","action":null}	-
+Permission	{"resource":"brain","action":"x"}	{"resource":"brain","action":"x"}
+Permission	{"resource":"brain","action":1}	-
+Permission	{"resource":"brain","action":-1}	-
+Permission	{"resource":"brain","action":1.5}	-
+Permission	{"resource":"brain","action":true}	-
+Permission	{"resource":"brain","action":[]}	-
+Permission	{"resource":"brain","action":{}}	-
+Permission	{"resource":"brain","action":"read","action":"read"}	-
+Permission	[]	-
+Permission	["brain"]	-
+Permission	["brain","read"]	{"resource":"brain","action":"read"}
+Permission	["brain","read",null]	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"cors":{"enabled":false},"tls":{"enabled":true},"environment":"test","databaseUrl":"postgres://db/sy","port":8080,"host":"0.0.0.0"}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"127.0.0.1","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":null,"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"x","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"x","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":1,"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":-1,"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":1.5,"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":true,"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":[],"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":{},"port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false},"host":"0.0.0.0"}	-
+CoreConfig	{"host":"0.0.0.0","databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":18789,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":null,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":"x","databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":1,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":1,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":-1,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":1.5,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":true,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":[],"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":{},"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false},"port":8080}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":null,"environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":null,"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":null,"environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"x","environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"x","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":1,"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":-1,"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":1.5,"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":true,"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":[],"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":{},"environment":"test","tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false},"databaseUrl":"postgres://db/sy"}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"development","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":null,"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"x","tls":{"enabled":true},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"x","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":1,"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":-1,"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":1.5,"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":true,"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":[],"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":{},"tls":{"enabled":true},"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false},"environment":"test"}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":null,"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":"x","cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":1,"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":-1,"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":1.5,"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":true,"cors":{"enabled":false}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":[],"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{},"cors":{"enabled":false}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false},"tls":{"enabled":true}}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":null}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":"x"}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":1}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":-1}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":1.5}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":true}	-
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":[]}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{}}	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true},"cors":{"enabled":false},"cors":{"enabled":false}}	-
+CoreConfig	[]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0"]	{"host":"0.0.0.0","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0",8080]	{"host":"0.0.0.0","port":8080,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0",8080,"postgres://db/sy"]	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0",8080,"postgres://db/sy","test"]	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0",8080,"postgres://db/sy","test",{"enabled":true}]	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0",8080,"postgres://db/sy","test",{"enabled":true},{"enabled":false}]	{"host":"0.0.0.0","port":8080,"databaseUrl":"postgres://db/sy","environment":"test","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	["0.0.0.0",8080,"postgres://db/sy","test",{"enabled":true},{"enabled":false},null]	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"caPath":"/ca.pem","keyPath":"/k.pem","certPath":"/c.pem","enabled":true}	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	{"enabled":false,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"enabled":null,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":"x","certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":1,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":-1,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":1.5,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"enabled":[],"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":{},"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem","enabled":true}	-
+TlsConfig	{"enabled":true,"keyPath":"/k.pem","caPath":"/ca.pem"}	{"enabled":true,"certPath":null,"keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"enabled":true,"certPath":null,"keyPath":"/k.pem","caPath":"/ca.pem"}	{"enabled":true,"certPath":null,"keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"enabled":true,"certPath":"x","keyPath":"/k.pem","caPath":"/ca.pem"}	{"enabled":true,"certPath":"x","keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	{"enabled":true,"certPath":1,"keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":-1,"keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":1.5,"keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":true,"keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":[],"keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":{},"keyPath":"/k.pem","caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem","certPath":"/c.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","caPath":"/ca.pem"}	{"enabled":true,"certPath":"/c.pem","keyPath":null,"caPath":"/ca.pem"}
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":null,"caPath":"/ca.pem"}	{"enabled":true,"certPath":"/c.pem","keyPath":null,"caPath":"/ca.pem"}
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"x","caPath":"/ca.pem"}	{"enabled":true,"certPath":"/c.pem","keyPath":"x","caPath":"/ca.pem"}
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":1,"caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":-1,"caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":1.5,"caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":true,"caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":[],"caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":{},"caPath":"/ca.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem","keyPath":"/k.pem"}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem"}	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":null}
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":null}	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":null}
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"x"}	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"x"}
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":1}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":-1}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":1.5}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":true}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":[]}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":{}}	-
+TlsConfig	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem","caPath":"/ca.pem"}	-
+TlsConfig	[]	{"enabled":false,"certPath":null,"keyPath":null,"caPath":null}
+TlsConfig	[true]	{"enabled":true,"certPath":null,"keyPath":null,"caPath":null}
+TlsConfig	[true,"/c.pem"]	{"enabled":true,"certPath":"/c.pem","keyPath":null,"caPath":null}
+TlsConfig	[true,"/c.pem","/k.pem"]	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":null}
+TlsConfig	[true,"/c.pem","/k.pem","/ca.pem"]	{"enabled":true,"certPath":"/c.pem","keyPath":"/k.pem","caPath":"/ca.pem"}
+TlsConfig	[true,"/c.pem","/k.pem","/ca.pem",null]	-
+CorsConfig	{"enabled":false,"allowedOrigins":["https://a.example","https://b.example"]}	{"enabled":false,"allowedOrigins":["https://a.example","https://b.example"]}
+CorsConfig	{"allowedOrigins":["https://a.example","https://b.example"],"enabled":false}	{"enabled":false,"allowedOrigins":["https://a.example","https://b.example"]}
+CorsConfig	{"allowedOrigins":["https://a.example","https://b.example"]}	{"enabled":true,"allowedOrigins":["https://a.example","https://b.example"]}
+CorsConfig	{"enabled":null,"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":"x","allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":1,"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":-1,"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":1.5,"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":true,"allowedOrigins":["https://a.example","https://b.example"]}	{"enabled":true,"allowedOrigins":["https://a.example","https://b.example"]}
+CorsConfig	{"enabled":[],"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":{},"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	{"enabled":false,"allowedOrigins":["https://a.example","https://b.example"],"enabled":false}	-
+CorsConfig	{"enabled":false}	{"enabled":false,"allowedOrigins":[]}
+CorsConfig	{"enabled":false,"allowedOrigins":null}	-
+CorsConfig	{"enabled":false,"allowedOrigins":"x"}	-
+CorsConfig	{"enabled":false,"allowedOrigins":1}	-
+CorsConfig	{"enabled":false,"allowedOrigins":-1}	-
+CorsConfig	{"enabled":false,"allowedOrigins":1.5}	-
+CorsConfig	{"enabled":false,"allowedOrigins":true}	-
+CorsConfig	{"enabled":false,"allowedOrigins":[]}	{"enabled":false,"allowedOrigins":[]}
+CorsConfig	{"enabled":false,"allowedOrigins":{}}	-
+CorsConfig	{"enabled":false,"allowedOrigins":["https://a.example","https://b.example"],"allowedOrigins":["https://a.example","https://b.example"]}	-
+CorsConfig	[]	{"enabled":true,"allowedOrigins":[]}
+CorsConfig	[false]	{"enabled":false,"allowedOrigins":[]}
+CorsConfig	[false,["https://a.example","https://b.example"]]	{"enabled":false,"allowedOrigins":["https://a.example","https://b.example"]}
+CorsConfig	[false,["https://a.example","https://b.example"],null]	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"updatedAt":1700000000001,"createdAt":1700000000000,"expiresAt":1800000000000,"lastAccessedAt":1700000000002,"accessCount":7,"importance":0.5,"context":{"a":"1","b":"2"},"source":"chat","content":"text","type":"semantic","personalityId":"p-1","id":"m-1"}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":null,"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"x","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"x","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":1,"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":-1,"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":1.5,"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":true,"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":[],"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":{},"personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"id":"m-1"}	-
+Memory	{"id":"m-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":null,"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"x","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"x","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":1,"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":-1,"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":1.5,"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":true,"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":[],"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":{},"type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"personalityId":"p-1"}	-
+Memory	{"id":"m-1","personalityId":"p-1","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":null,"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"x","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":1,"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":-1,"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":1.5,"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":true,"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":[],"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":{},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"type":"semantic"}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":null,"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"x","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"x","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":1,"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":-1,"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":1.5,"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":true,"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":[],"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":{},"source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"content":"text"}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":null,"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"x","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"x","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":1,"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":-1,"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":1.5,"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":true,"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":[],"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":{},"context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"source":"chat"}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":null,"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":"x","importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":1,"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":-1,"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":1.5,"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":true,"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":[],"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"context":{"a":"1","b":"2"}}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":null,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":"x","accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":1,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":1.0,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":-1,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":-1.0,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":1.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":1.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":true,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":[],"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":{},"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"importance":0.5}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":null,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":"x","lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":1,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":1,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":-1,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":1.5,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":true,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":[],"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":{},"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"accessCount":7}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":null,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":"x","expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":-1,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1.5,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":true,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":[],"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":{},"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"lastAccessedAt":1700000000002}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":null,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":"x","createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":-1,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1.5,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":true,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":[],"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":{},"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"expiresAt":1800000000000}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":null,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":"x","updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":-1,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1.5,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":true,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":[],"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":{},"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"createdAt":1700000000000}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":null}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":"x"}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":-1}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1.5}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":true}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":[]}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":{}}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001,"updatedAt":1700000000001}	-
+Memory	[]	-
+Memory	["m-1"]	-
+Memory	["m-1","p-1"]	-
+Memory	["m-1","p-1","semantic"]	-
+Memory	["m-1","p-1","semantic","text"]	-
+Memory	["m-1","p-1","semantic","text","chat"]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"}]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5,7]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5,7,1700000000002]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5,7,1700000000002,1800000000000]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5,7,1700000000002,1800000000000,1700000000000]	-
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5,7,1700000000002,1800000000000,1700000000000,1700000000001]	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	["m-1","p-1","semantic","text","chat",{"a":"1","b":"2"},0.5,7,1700000000002,1800000000000,1700000000000,1700000000001,null]	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"updatedAt":1700000000001,"createdAt":1700000000000,"supersedes":"k-0","confidence":0.75,"source":"doc","content":"a\nb","topic":"Käse","personalityId":"p-1","id":"k-1"}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":null,"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"x","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"x","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":1,"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":-1,"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":1.5,"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":true,"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":[],"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":{},"personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"id":"k-1"}	-
+KnowledgeEntry	{"id":"k-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":null,"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"x","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"x","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":1,"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":-1,"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":1.5,"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":true,"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":[],"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":{},"topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"personalityId":"p-1"}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":null,"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"x","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"x","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":1,"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":-1,"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":1.5,"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":true,"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":[],"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":{},"content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"topic":"Käse"}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":null,"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"x","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"x","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":1,"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":-1,"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":1.5,"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":true,"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":[],"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":{},"source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"content":"a\nb"}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":null,"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"x","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"x","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":1,"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":-1,"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":1.5,"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":true,"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":[],"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":{},"confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"source":"doc"}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":null,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":"x","supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":1,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":1.0,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":-1,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":-1.0,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":1.5,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":1.5,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":true,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":[],"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":{},"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"confidence":0.75}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":null,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"x","createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"x","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":1,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":-1,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":1.5,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":true,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":[],"createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":{},"createdAt":1700000000000,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"supersedes":"k-0"}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":null,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":"x","updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1,"updatedAt":1700000000001}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1,"updatedAt":1700000000001}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":-1,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1.5,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":true,"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":[],"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":{},"updatedAt":1700000000001}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"createdAt":1700000000000}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":null}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":"x"}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1}	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1}
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":-1}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1.5}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":true}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":[]}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":{}}	-
+KnowledgeEntry	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001,"updatedAt":1700000000001}	-
+KnowledgeEntry	[]	-
+KnowledgeEntry	["k-1"]	-
+KnowledgeEntry	["k-1","p-1"]	-
+KnowledgeEntry	["k-1","p-1","Käse"]	-
+KnowledgeEntry	["k-1","p-1","Käse","a\nb"]	-
+KnowledgeEntry	["k-1","p-1","Käse","a\nb","doc"]	-
+KnowledgeEntry	["k-1","p-1","Käse","a\nb","doc",0.75]	-
+KnowledgeEntry	["k-1","p-1","Käse","a\nb","doc",0.75,"k-0"]	-
+KnowledgeEntry	["k-1","p-1","Käse","a\nb","doc",0.75,"k-0",1700000000000]	-
+KnowledgeEntry	["k-1","p-1","Käse","a\nb","doc",0.75,"k-0",1700000000000,1700000000001]	{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}
+KnowledgeEntry	["k-1","p-1","Käse","a\nb","doc",0.75,"k-0",1700000000000,1700000000001,null]	-
+ApiError		-
+ApiError	 	-
+ApiError	null	-
+ApiError	true	-
+ApiError	1	-
+ApiError	"x"	-
+ApiError	{	-
+ApiError	}	-
+ApiError	[	-
+ApiError	{}x	-
+ApiError	[]	-
+ApiError	{}	-
+ApiError	{"error"	-
+ApiError	{"error":	-
+ApiError	{"error":"x"	-
+ApiError	{"error":"x",	-
+ApiError	{"error":"x",}	-
+ApiError	{"error":"x","statusCode":1,}	-
+ApiError	{,"error":"x","statusCode":1}	-
+ApiError	{"error":"x" "statusCode":1}	-
+ApiError	{"error" "x","statusCode":1}	-
+ApiError	{"error","x","statusCode":1}	-
+ApiError	{"error":"x","statusCode":1]	-
+ApiError	{error:"x","statusCode":1}	-
+ApiError	{'error':'x','statusCode':1}	-
+ApiError	{"error":"x","statusCode":1} 	{"error":"x","statusCode":1}
+ApiError	~0A~09~0D {~0A~09~0D "error"~0A~09~0D :~0A~09~0D "x"~0A~09~0D ,~0A~09~0D "statusCode"~0A~09~0D :~0A~09~0D 1~0A~09~0D }~0A~09~0D 	{"error":"x","statusCode":1}
+ApiError	{"error":"x","statusCode":1}~0B	-
+ApiError	~0C{"error":"x","statusCode":1}	-
+ApiError	{"error":"x","statusCode":1}~00	-
+ApiError	﻿{"error":"x","statusCode":1}	-
+ApiError	{"error":"x","statusCode":1}{}	-
+ApiError	{"error":"x","statusCode":1}//	-
+ApiError	["x",1]	{"error":"x","statusCode":1}
+ApiError	[ "x" , 1 ]	{"error":"x","statusCode":1}
+ApiError	["x" 1]	-
+ApiError	["x",1,]	-
+ApiError	["x",1}	-
+ApiError	["x",1,2]	-
+ApiError	[,"x",1]	-
+ApiError	["x",]	-
+ApiError	{"error":"x","status_code":1}	-
+ApiError	{"error":"x","StatusCode":1}	-
+ApiError	{"error":"x","statusCode ":1}	-
+ApiError	{"\u0065rror":"x","statusCode":1}	{"error":"x","statusCode":1}
+ApiError	{"\u0065rror":"x","error":"y","statusCode":1}	-
+ApiError	{"x":1,"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":null,"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":{"a":[1,{"b":null}]},"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":[],"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":{},"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":[1,2,],"error":"e","statusCode":1}	-
+ApiError	{"x":[1 2],"error":"e","statusCode":1}	-
+ApiError	{"x":[1},"error":"e","statusCode":1}	-
+ApiError	{"x":{"a":1],"error":"e","statusCode":1}	-
+ApiError	{"x":{"a"},"error":"e","statusCode":1}	-
+ApiError	{"x":{"a",1},"error":"e","statusCode":1}	-
+ApiError	{"x":{"a":},"error":"e","statusCode":1}	-
+ApiError	{"x":{1:2},"error":"e","statusCode":1}	-
+ApiError	{"x":{"a":1,},"error":"e","statusCode":1}	-
+ApiError	{"x":{"a":1,"a":2},"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":nul,"error":"e","statusCode":1}	-
+ApiError	{"x":nulls,"error":"e","statusCode":1}	-
+ApiError	{"x":True,"error":"e","statusCode":1}	-
+ApiError	{"x":tru,"error":"e","statusCode":1}	-
+ApiError	{"x":falsy,"error":"e","statusCode":1}	-
+ApiError	{"x":1e999,"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":-1e999,"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":123456789012345678901234567890,"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":-,"error":"e","statusCode":1}	-
+ApiError	{"x":01,"error":"e","statusCode":1}	-
+ApiError	{"x":1.,"error":"e","statusCode":1}	-
+ApiError	{"x":.5,"error":"e","statusCode":1}	-
+ApiError	{"x":1e,"error":"e","statusCode":1}	-
+ApiError	{"x":1e+,"error":"e","statusCode":1}	-
+ApiError	{"x":+1,"error":"e","statusCode":1}	-
+ApiError	{"x":-0,"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":0x1,"error":"e","statusCode":1}	-
+ApiError	{"x":--1,"error":"e","statusCode":1}	-
+ApiError	{"x":1.5.5,"error":"e","statusCode":1}	-
+ApiError	{"x":"\ud800","error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":"\ud800\u0041","error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":"\udc00","error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":"\u12g4","error":"e","statusCode":1}	-
+ApiError	{"x":"\u123g","error":"e","statusCode":1}	-
+ApiError	{"x":"\u123","error":"e","statusCode":1}	-
+ApiError	{"x":"\x41","error":"e","statusCode":1}	-
+ApiError	{"x":"\,"error":"e","statusCode":1}	-
+ApiError	{"x":","error":"e","statusCode":1}	-
+ApiError	{"x":"a~09b","error":"e","statusCode":1}	-
+ApiError	{"x":"a~00b","error":"e","statusCode":1}	-
+ApiError	{"x":"~1F","error":"e","statusCode":1}	-
+ApiError	{"x":" ","error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":{"\ud800":1},"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":{"a~09b":1},"error":"e","statusCode":1}	-
+ApiError	{"x":"\"\\\/\b\f\n\r\t\uABCD","error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":[[],[],{}],"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":[[[1],[2]],[[3]]],"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],"error":"e","statusCode":1}	{"error":"e","statusCode":1}
+ApiError	{"x":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],"error":"e","statusCode":1}	-
+ApiError	{"error":"e","\ud800":1,"statusCode":1,"\ud800":2}	-
+ApiError	{"error":"e","é":1,"statusCode":1,"é":2}	{"error":"e","statusCode":1}
+ApiError	{"error":"e","":1,"statusCode":1,"":2}	{"error":"e","statusCode":1}
+ApiError	{"error":"e","\q":1,"statusCode":1,"\q":2}	-
+ApiError	{"error":"e","error\u0000":1,"statusCode":1,"error\u0000":2}	{"error":"e","statusCode":1}
+ApiError	{"error":"a~FFb","statusCode":1}	-
+ApiError	{"error":"e","statusCode":1,"x":"a~FFb"}	{"error":"e","statusCode":1}
+ApiError	{"error":"e","statusCode":1,"x":{"a~FFb":1}}	{"error":"e","statusCode":1}
+ApiError	{"error":"e","statusCode":1,"a~FFb":1}	-
+ApiError	{"error":"~C0~AF","statusCode":1}	-
+ApiError	{"error":"~ED~A0~80","statusCode":1}	-
+ApiError	{"error":"~F4~90~80~80","statusCode":1}	-
+ApiError	{"error":"~E2~82","statusCode":1}	-
+ApiError	~FF	-
+ApiError	{"error":"","statusCode":1}	{"error":"","statusCode":1}
+ApiError	{"error":"é ☕ 𝄞 中文","statusCode":1}	{"error":"é ☕ 𝄞 中文","statusCode":1}
+ApiError	{"error":"\u00e9\u2615\ud834\udd1e","statusCode":1}	{"error":"é☕𝄞","statusCode":1}
+ApiError	{"error":"\"\\\/\b\f\n\r\t","statusCode":1}	{"error":"\"\\/\b\f\n\r\t","statusCode":1}
+ApiError	{"error":"\u0000\u0001\u001f\u007f","statusCode":1}	{"error":"\u0000\u0001\u001f","statusCode":1}
+ApiError	{"error":"/","statusCode":1}	{"error":"/","statusCode":1}
+ApiError	{"error":"","statusCode":1}	{"error":"","statusCode":1}
+ApiError	{"error":"  ","statusCode":1}	{"error":"  ","statusCode":1}
+ApiError	{"error":"<script>&'","statusCode":1}	{"error":"<script>&'","statusCode":1}
+ApiError	{"error":"\ud800","statusCode":1}	-
+ApiError	{"error":"\udc00","statusCode":1}	-
+ApiError	{"error":"\ud800x","statusCode":1}	-
+ApiError	{"error":"\ud800\n","statusCode":1}	-
+ApiError	{"error":"\ud800\u0041","statusCode":1}	-
+ApiError	{"error":"\udc00\ud800","statusCode":1}	-
+ApiError	{"error":"\uD834\uDD1E","statusCode":1}	{"error":"𝄞","statusCode":1}
+ApiError	{"error":"\u12g4","statusCode":1}	-
+ApiError	{"error":"\u12","statusCode":1}	-
+ApiError	{"error":"\a","statusCode":1}	-
+ApiError	{"error":"\","statusCode":1}	-
+ApiError	{"error":"~0A","statusCode":1}	-
+ApiError	{"error":"~09","statusCode":1}	-
+ApiError	{"error":"~7E","statusCode":1}	{"error":"~7E","statusCode":1}
+ApiError	{"error":"a\u0022b","statusCode":1}	{"error":"a\"b","statusCode":1}
+ApiError	{"error":"�￿􏿿","statusCode":1}	{"error":"�￿􏿿","statusCode":1}
+ApiError	["e",0]	{"error":"e","statusCode":0}
+ApiError	["e",65535]	{"error":"e","statusCode":65535}
+ApiError	["e",65536]	-
+ApiError	["e",-0]	-
+ApiError	["e",-1]	-
+ApiError	["e",1.0]	-
+ApiError	["e",1e2]	-
+ApiError	["e",00]	-
+ApiError	["e",01]	-
+ApiError	["e",4294967297]	-
+ApiError	["e",18446744073709551615]	-
+ApiError	["e",18446744073709551616]	-
+ApiError	["e",1e]	-
+ApiError	["e",1 ]	{"error":"e","statusCode":1}
+PaginationQuery	{"offset":0,"limit":0}	0 0 1
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":0,"createdAt":0,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":0,"createdAt":0,"updatedAt":1700000000001}
+PaginationQuery	{"offset":9223372036854775807,"limit":9223372036854775807}	9223372036854775807 9223372036854775807 1000
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":9223372036854775807,"createdAt":9223372036854775807,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":9223372036854775807,"createdAt":9223372036854775807,"updatedAt":1700000000001}
+PaginationQuery	{"offset":9223372036854775808,"limit":9223372036854775808}	9223372036854775808 9223372036854775808 1000
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":9223372036854775808,"createdAt":9223372036854775808,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":9223372036854775808,"createdAt":9223372036854775808,"updatedAt":1700000000001}
+PaginationQuery	{"offset":18446744073709551615,"limit":18446744073709551615}	18446744073709551615 18446744073709551615 1000
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":18446744073709551615,"createdAt":18446744073709551615,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":18446744073709551615,"createdAt":18446744073709551615,"updatedAt":1700000000001}
+PaginationQuery	{"offset":18446744073709551616,"limit":18446744073709551616}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":18446744073709551616,"createdAt":18446744073709551616,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":99999999999999999999999,"limit":99999999999999999999999}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":99999999999999999999999,"createdAt":99999999999999999999999,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":-0,"limit":-0}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":-0,"createdAt":-0,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":-1,"limit":-1}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":-1,"createdAt":-1,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":-9223372036854775808,"limit":-9223372036854775808}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":-9223372036854775808,"createdAt":-9223372036854775808,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":1.0,"limit":1.0}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1.0,"createdAt":1.0,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":1e3,"limit":1e3}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1e3,"createdAt":1e3,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":007,"limit":007}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":007,"createdAt":007,"updatedAt":1700000000001}	-
+PaginationQuery	{"offset":1000,"limit":1000}	1000 1000 1000
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1000,"createdAt":1000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1000,"createdAt":1000,"updatedAt":1700000000001}
+PaginationQuery	{"offset":1001,"limit":1001}	1001 1001 1000
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1001,"createdAt":1001,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1001,"createdAt":1001,"updatedAt":1700000000001}
+HealthResponse	["ok","1",0,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",-0,null]	{"status":"ok","version":"1","uptimeSeconds":-0.0}
+HealthResponse	["ok","1",0.0,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",-0.0,null]	{"status":"ok","version":"1","uptimeSeconds":-0.0}
+HealthResponse	["ok","1",1,null]	{"status":"ok","version":"1","uptimeSeconds":1.0}
+HealthResponse	["ok","1",-1,null]	{"status":"ok","version":"1","uptimeSeconds":-1.0}
+HealthResponse	["ok","1",100,null]	{"status":"ok","version":"1","uptimeSeconds":100.0}
+HealthResponse	["ok","1",1.0,null]	{"status":"ok","version":"1","uptimeSeconds":1.0}
+HealthResponse	["ok","1",1.50,null]	{"status":"ok","version":"1","uptimeSeconds":1.5}
+HealthResponse	["ok","1",0.1,null]	{"status":"ok","version":"1","uptimeSeconds":0.1}
+HealthResponse	["ok","1",-0.1,null]	{"status":"ok","version":"1","uptimeSeconds":-0.1}
+HealthResponse	["ok","1",3.14159,null]	{"status":"ok","version":"1","uptimeSeconds":3.14159}
+HealthResponse	["ok","1",0.30000000000000004,null]	{"status":"ok","version":"1","uptimeSeconds":0.30000000000000004}
+HealthResponse	["ok","1",1e5,null]	{"status":"ok","version":"1","uptimeSeconds":100000.0}
+HealthResponse	["ok","1",1E5,null]	{"status":"ok","version":"1","uptimeSeconds":100000.0}
+HealthResponse	["ok","1",1e+5,null]	{"status":"ok","version":"1","uptimeSeconds":100000.0}
+HealthResponse	["ok","1",1e-5,null]	{"status":"ok","version":"1","uptimeSeconds":0.00001}
+HealthResponse	["ok","1",12345.678e3,null]	{"status":"ok","version":"1","uptimeSeconds":12345678.0}
+HealthResponse	["ok","1",0.00001,null]	{"status":"ok","version":"1","uptimeSeconds":0.00001}
+HealthResponse	["ok","1",0.00002,null]	{"status":"ok","version":"1","uptimeSeconds":0.00002}
+HealthResponse	["ok","1",0.000001,null]	{"status":"ok","version":"1","uptimeSeconds":1e-6}
+HealthResponse	["ok","1",0.0000015,null]	{"status":"ok","version":"1","uptimeSeconds":1.5e-6}
+HealthResponse	["ok","1",1e-7,null]	{"status":"ok","version":"1","uptimeSeconds":1e-7}
+HealthResponse	["ok","1",999999999999999,null]	{"status":"ok","version":"1","uptimeSeconds":999999999999999.0}
+HealthResponse	["ok","1",9999999999999998,null]	{"status":"ok","version":"1","uptimeSeconds":9999999999999998.0}
+HealthResponse	["ok","1",1e15,null]	{"status":"ok","version":"1","uptimeSeconds":1000000000000000.0}
+HealthResponse	["ok","1",1e16,null]	{"status":"ok","version":"1","uptimeSeconds":1e+16}
+HealthResponse	["ok","1",1.5e16,null]	{"status":"ok","version":"1","uptimeSeconds":1.5e+16}
+HealthResponse	["ok","1",1e17,null]	{"status":"ok","version":"1","uptimeSeconds":1e+17}
+HealthResponse	["ok","1",1e20,null]	{"status":"ok","version":"1","uptimeSeconds":1e+20}
+HealthResponse	["ok","1",1e21,null]	{"status":"ok","version":"1","uptimeSeconds":1e+21}
+HealthResponse	["ok","1",1e22,null]	{"status":"ok","version":"1","uptimeSeconds":1e+22}
+HealthResponse	["ok","1",1e23,null]	{"status":"ok","version":"1","uptimeSeconds":1e+23}
+HealthResponse	["ok","1",1.2e34,null]	{"status":"ok","version":"1","uptimeSeconds":1.2e+34}
+HealthResponse	["ok","1",9007199254740993,null]	{"status":"ok","version":"1","uptimeSeconds":9007199254740992.0}
+HealthResponse	["ok","1",9223372036854775807,null]	{"status":"ok","version":"1","uptimeSeconds":9.223372036854776e+18}
+HealthResponse	["ok","1",9223372036854775808,null]	{"status":"ok","version":"1","uptimeSeconds":9.223372036854776e+18}
+HealthResponse	["ok","1",18446744073709551615,null]	{"status":"ok","version":"1","uptimeSeconds":1.8446744073709552e+19}
+HealthResponse	["ok","1",18446744073709551616,null]	{"status":"ok","version":"1","uptimeSeconds":1.8446744073709552e+19}
+HealthResponse	["ok","1",-9223372036854775808,null]	{"status":"ok","version":"1","uptimeSeconds":-9.223372036854776e+18}
+HealthResponse	["ok","1",-9223372036854775809,null]	{"status":"ok","version":"1","uptimeSeconds":-9.223372036854776e+18}
+HealthResponse	["ok","1",-18446744073709551616,null]	{"status":"ok","version":"1","uptimeSeconds":-1.8446744073709552e+19}
+HealthResponse	["ok","1",184467440737095516150,null]	{"status":"ok","version":"1","uptimeSeconds":1.844674407370955e+20}
+HealthResponse	["ok","1",1844674407370955161.5,null]	{"status":"ok","version":"1","uptimeSeconds":1.8446744073709553e+18}
+HealthResponse	["ok","1",1844674407370955161.6,null]	{"status":"ok","version":"1","uptimeSeconds":1.8446744073709553e+18}
+HealthResponse	["ok","1",18446744073709551616.5,null]	{"status":"ok","version":"1","uptimeSeconds":1.8446744073709552e+19}
+HealthResponse	["ok","1",18446744073709551616.6,null]	{"status":"ok","version":"1","uptimeSeconds":1.8446744073709552e+19}
+HealthResponse	["ok","1",184467440737095516169.9,null]	{"status":"ok","version":"1","uptimeSeconds":1.844674407370955e+20}
+HealthResponse	["ok","1",12345678901234567890123,null]	{"status":"ok","version":"1","uptimeSeconds":1.2345678901234568e+22}
+HealthResponse	["ok","1",12345678901234567890123.25,null]	{"status":"ok","version":"1","uptimeSeconds":1.2345678901234568e+22}
+HealthResponse	["ok","1",123456789012345678901234567890e-10,null]	{"status":"ok","version":"1","uptimeSeconds":1.2345678901234567e+19}
+HealthResponse	["ok","1",0.12345678901234567890123,null]	{"status":"ok","version":"1","uptimeSeconds":0.12345678901234568}
+HealthResponse	["ok","1",0.1234567890123456789012345678901234567890e10,null]	{"status":"ok","version":"1","uptimeSeconds":1234567890.1234567}
+HealthResponse	["ok","1",1.7976931348623157e308,null]	{"status":"ok","version":"1","uptimeSeconds":1.7976931348623157e+308}
+HealthResponse	["ok","1",1.7976931348623158e308,null]	-
+HealthResponse	["ok","1",1.7976931348623159e308,null]	-
+HealthResponse	["ok","1",17976931348623157e292,null]	{"status":"ok","version":"1","uptimeSeconds":1.7976931348623157e+308}
+HealthResponse	["ok","1",1e308,null]	{"status":"ok","version":"1","uptimeSeconds":1e+308}
+HealthResponse	["ok","1",1e309,null]	-
+HealthResponse	["ok","1",-1e309,null]	-
+HealthResponse	["ok","1",10e307,null]	{"status":"ok","version":"1","uptimeSeconds":1e+308}
+HealthResponse	["ok","1",10e308,null]	-
+HealthResponse	["ok","1",0.1e309,null]	{"status":"ok","version":"1","uptimeSeconds":1e+308}
+HealthResponse	["ok","1",5e-324,null]	{"status":"ok","version":"1","uptimeSeconds":5e-324}
+HealthResponse	["ok","1",4.9e-324,null]	{"status":"ok","version":"1","uptimeSeconds":5e-324}
+HealthResponse	["ok","1",2e-324,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",2.2250738585072014e-308,null]	{"status":"ok","version":"1","uptimeSeconds":2.2250738585072014e-308}
+HealthResponse	["ok","1",2.225073858507201e-308,null]	{"status":"ok","version":"1","uptimeSeconds":2.225073858507201e-308}
+HealthResponse	["ok","1",1e-308,null]	{"status":"ok","version":"1","uptimeSeconds":1e-308}
+HealthResponse	["ok","1",1e-309,null]	{"status":"ok","version":"1","uptimeSeconds":1e-309}
+HealthResponse	["ok","1",123e-310,null]	{"status":"ok","version":"1","uptimeSeconds":1.23e-308}
+HealthResponse	["ok","1",1e-400,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",-1e-400,null]	{"status":"ok","version":"1","uptimeSeconds":-0.0}
+HealthResponse	["ok","1",0e999,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",0e99999999999,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",0.0e-99999999999,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",1e99999999999,null]	-
+HealthResponse	["ok","1",1e-99999999999,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",1e2147483647,null]	-
+HealthResponse	["ok","1",1e2147483648,null]	-
+HealthResponse	["ok","1",0e2147483648,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",1e-2147483648,null]	{"status":"ok","version":"1","uptimeSeconds":0.0}
+HealthResponse	["ok","1",8.41e21,null]	{"status":"ok","version":"1","uptimeSeconds":8.41e+21}
+HealthResponse	["ok","1",2.0919495182368195e19,null]	{"status":"ok","version":"1","uptimeSeconds":2.0919495182368195e+19}
+HealthResponse	["ok","1",6.02214076e23,null]	{"status":"ok","version":"1","uptimeSeconds":6.02214076e+23}
+HealthResponse	["ok","1",6.62607015e-34,null]	{"status":"ok","version":"1","uptimeSeconds":6.62607015e-34}
+HealthResponse	["ok","1",0.7,null]	{"status":"ok","version":"1","uptimeSeconds":0.7}
+HealthResponse	["ok","1",0.07,null]	{"status":"ok","version":"1","uptimeSeconds":0.07}
+HealthResponse	["ok","1",1234567.891,null]	{"status":"ok","version":"1","uptimeSeconds":1234567.891}
+HealthResponse	["ok","1",2.718281828459045,null]	{"status":"ok","version":"1","uptimeSeconds":2.718281828459045}
+HealthResponse	["ok","1",4.35,null]	{"status":"ok","version":"1","uptimeSeconds":4.35}
+HealthResponse	["ok","1",0.045,null]	{"status":"ok","version":"1","uptimeSeconds":0.045}
+HealthResponse	["ok","1",1.,null]	-
+HealthResponse	["ok","1",.1,null]	-
+HealthResponse	["ok","1",1.e5,null]	-
+HealthResponse	["ok","1",1e,null]	-
+HealthResponse	["ok","1",1e-,null]	-
+HealthResponse	["ok","1",01.5,null]	-
+HealthResponse	["ok","1",NaN,null]	-
+HealthResponse	["ok","1",Infinity,null]	-
+HealthResponse	["ok","1",-,null]	-
+HealthResponse	["ok","1",1_000,null]	-
+HealthResponse	["ok","1",1,5,null]	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"episodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"episodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"procedural","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"procedural","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"preference","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"preference","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"Episodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"EPISODIC","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"episodic ","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"\u0065pisodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"episodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":0,"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":{"episodic":null},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"episodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":{ "episodic" : null },"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"episodic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":{"episodic":{}},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":{"episodic":1},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":{"episodic":null,"x":1},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":{"episodic":null,},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":{"nope":null},"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":["episodic"],"content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"\ud800","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"v"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"v"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"b":"1","a":"2","c":"3"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"2","b":"1","c":"3"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"v","k":"w"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"w"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"v","\u006b":"w"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"w"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"":""},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"":""},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"é":"\u0000"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"é":"\u0000"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":1},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":null},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":{}},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"k":"\ud800"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"\ud800":"v"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":["k","v"],"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":[["k","v"]],"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":"","importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	-
+Memory	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"aa":"1","a":"2","é":"3","z":"4","Z":"5"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}	{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"Z":"5","a":"2","aa":"1","z":"4","é":"3"},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}
+PaginatedResponse<KnowledgeEntry>	{"items":[{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}],"total":1,"offset":0,"limit":20}	{"items":[{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}],"total":1,"offset":0,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"items":[{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001},{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}],"total":1,"offset":0,"limit":20}	{"items":[{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001},{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001}],"total":1,"offset":0,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"items":[{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001},],"total":1,"offset":0,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[{"id":"k-1","personalityId":"p-1","topic":"Käse","content":"a\nb","source":"doc","confidence":0.75,"supersedes":"k-0","createdAt":1700000000000,"updatedAt":1700000000001},null],"total":1,"offset":0,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[{}],"total":1,"offset":0,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[null],"total":1,"offset":0,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[1],"total":1,"offset":0,"limit":20}	-
+PaginatedResponse<KnowledgeEntry>	{"items":[["i",null,"t","c","s",1,null,2,3]],"total":1,"offset":0,"limit":20}	{"items":[{"id":"i","topic":"t","content":"c","source":"s","confidence":1.0,"createdAt":2,"updatedAt":3}],"total":1,"offset":0,"limit":20}
+PaginatedResponse<KnowledgeEntry>	{"items":[["i","t","c","s",1,2,3]],"total":1,"offset":0,"limit":20}	-
+PaginatedResponse<Memory>	[[{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001},{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":null,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}],2,0,20]	{"items":[{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001},{"id":"m-1","personalityId":"p-1","type":"semantic","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}],"total":2,"offset":0,"limit":20}
+PaginatedResponse<Memory>	[[{"id":"m-1","personalityId":"p-1","type":"x","content":"text","source":"chat","context":{},"importance":0.5,"accessCount":7,"lastAccessedAt":1700000000002,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001},{"id":"m-1","personalityId":"p-1","type":"x","content":"text","source":"chat","context":{"a":"1","b":"2"},"importance":0.5,"accessCount":7,"lastAccessedAt":null,"expiresAt":1800000000000,"createdAt":1700000000000,"updatedAt":1700000000001}],2,0,20]	-
+CoreConfig	null	-
+CoreConfig	{"database_url":"x"}	{"host":"127.0.0.1","port":18789,"databaseUrl":"x","environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"databaseUrl":"x","database_url":"y"}	-
+CoreConfig	{"databaseUrl":null,"database_url":null}	-
+CoreConfig	{"database_url":null}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"databaseurl":"x"}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"port":0}	{"host":"127.0.0.1","port":0,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"port":65535}	{"host":"127.0.0.1","port":65535,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"port":65536}	-
+CoreConfig	{"port":"80"}	-
+CoreConfig	{"host":null}	-
+CoreConfig	{"tls":null}	-
+CoreConfig	{"tls":[]}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"tls":[true]}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"tls":[true,"c",null,"a"]}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":"c","keyPath":null,"caPath":"a"},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"tls":[true,"c",null,"a",1]}	-
+CoreConfig	{"tls":{"cert_path":"c","key_path":"k","ca_path":"a"}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":"c","keyPath":"k","caPath":"a"},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"tls":{"certPath":"c","cert_path":"d"}}	-
+CoreConfig	{"tls":{"enabled":1}}	-
+CoreConfig	{"tls":{"nope":"\ud800"}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"tls":{"nope":{"certPath":1}}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"tls":{},"tls":{}}	-
+CoreConfig	{"cors":{}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"cors":{"allowed_origins":["a","b"]}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":["a","b"]}}
+CoreConfig	{"cors":{"allowed_origins":[],"allowedOrigins":[]}}	-
+CoreConfig	{"cors":{"allowedOrigins":null}}	-
+CoreConfig	{"cors":{"allowedOrigins":[null]}}	-
+CoreConfig	{"cors":{"allowedOrigins":["a",1]}}	-
+CoreConfig	{"cors":{"allowedOrigins":"a"}}	-
+CoreConfig	{"cors":{"allowedOrigins":["a",]}}	-
+CoreConfig	{"cors":{"allowedOrigins":[["a"]]}}	-
+CoreConfig	{"cors":{"allowedOrigins":["\ud800"]}}	-
+CoreConfig	{"cors":[]}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+CoreConfig	{"cors":[false]}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+CoreConfig	{"cors":[false,["é"]]}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":["é"]}}
+CoreConfig	["h",1,"d","e",[true],[false,["a"]]]	{"host":"h","port":1,"databaseUrl":"d","environment":"e","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":["a"]}}
+TlsConfig	{"cert_path":"x"}	{"enabled":false,"certPath":"x","keyPath":null,"caPath":null}
+TlsConfig	{"cert_path":"x","certPath":"y"}	-
+TlsConfig	{"key_path":"x"}	{"enabled":false,"certPath":null,"keyPath":"x","caPath":null}
+TlsConfig	{"key_path":"x","keyPath":"y"}	-
+TlsConfig	{"ca_path":"x"}	{"enabled":false,"certPath":null,"keyPath":null,"caPath":"x"}
+TlsConfig	{"ca_path":"x","caPath":"y"}	-
+toml	~0Ahost = "0.0.0.0"~0Aport = 9000~0Adatabase_url = "postgres://localhost/sy"~0Aenvironment = "production"~0A~0A[tls]~0Aenabled = true~0Acert_path = "/tls/fullchain.pem"~0Akey_path = "/tls/privkey.pem"~0A~0A[cors]~0Aenabled = true~0Aallowed_origins = ["https://dashboard.example.com"]~0A	{"host":"0.0.0.0","port":9000,"databaseUrl":"postgres://localhost/sy","environment":"production","tls":{"enabled":true,"certPath":"/tls/fullchain.pem","keyPath":"/tls/privkey.pem","caPath":null},"cors":{"enabled":true,"allowedOrigins":["https://dashboard.example.com"]}}
+toml	~0AdatabaseUrl = "postgres://db/sy"~0A~0A[tls]~0AcertPath = "/etc/cert.pem"~0A	{"host":"127.0.0.1","port":18789,"databaseUrl":"postgres://db/sy","environment":"development","tls":{"enabled":false,"certPath":"/etc/cert.pem","keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml		{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	# only a comment	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 12345	{"host":"127.0.0.1","port":12345,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = "not-a-number"	-
+toml	port = 0	{"host":"127.0.0.1","port":0,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 65535	{"host":"127.0.0.1","port":65535,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 65536	-
+toml	port = -1	-
+toml	port = 80.0	-
+toml	port = 0x50	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 0o120	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 0b1010000	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = +80	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 8_0	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	port = 080	-
+toml	port = 99999999999999999999	-
+toml	port = inf	-
+toml	port = true	-
+toml	port =	-
+toml	port	-
+toml	port = 80 80	-
+toml	port = 80~0Aport = 81	-
+toml	port = 80~0D~0Ahost = 'h'~0D~0A	{"host":"h","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	﻿port = 80	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = 'C:\x'	{"host":"C:\\x","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = """~0Aa\~0A   b"""	{"host":"ab","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = "\u00e9 é"	{"host":"é é","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = "\ud800"	-
+toml	host = "\q"	-
+toml	host = 1	-
+toml	host = true	-
+toml	host = ["h"]	-
+toml	host = 1979-05-27	-
+toml	host = 07:32:00	-
+toml	host = 1979-05-27T07:32:00Z	-
+toml	host = nan	-
+toml	host = {}	-
+toml	databaseUrl = nan	-
+toml	databaseUrl = -inf	-
+toml	databaseUrl = 1979-05-27	-
+toml	database_url = "a"~0AdatabaseUrl = "b"	-
+toml	port = nan	-
+toml	port = 1979-05-27	-
+toml	tls = true	-
+toml	tls = {}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = { enabled = true, certPath = "c" }	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":"c","keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = 1979-05-27	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = 07:32:00	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = inf	-
+toml	tls = []	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = [true]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = [true, "c"]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":"c","keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = [true, "c", "k", "a"]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":"c","keyPath":"k","caPath":"a"},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = [true, "c", "k", "a", 5]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":"c","keyPath":"k","caPath":"a"},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = ["c"]	-
+toml	tls.enabled = true~0Atls.certPath = "c"	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":"c","keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls.enabled = 1979-05-27	-
+toml	tls.enabled = 1	-
+toml	[tls]~0A[tls]	-
+toml	[[tls]]~0Aenabled = true	-
+toml	[tls]~0Aenabled = "true"	-
+toml	[tls]~0Aport = 1~0Ax = [1, 2.5, inf, 1979-05-27, {a = 1}]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	[tls.x]~0Ay = 1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	cors = []	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	cors = [false]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":[]}}
+toml	cors = [false, ["a"], 1]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":false,"allowedOrigins":["a"]}}
+toml	cors = 1979-05-27	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	[cors]~0Aallowed_origins = ["a", 'b',~0A # c~0A "d",~0A]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":["a","b","d"]}}
+toml	[cors]~0Aallowed_origins = "a"	-
+toml	[cors]~0Aallowed_origins = [1]	-
+toml	[cors]~0Aallowed_origins = ["a", 1979-05-27]	-
+toml	[cors]~0Aallowed_origins = 1979-05-27	-
+toml	[cors]~0Aallowed_origins = []~0AallowedOrigins = []	-
+toml	[cors]~0Aenabled = 0	-
+toml	x = 1e400	-
+toml	host = """a~0D~0Ab"""	{"host":"a\r\nb","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = 9223372036854775807	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = 9223372036854775808	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = [1, "a"]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	é = 1	-
+toml	"é" = 1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	"port" = 80	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	'port' = 80	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	p~00ort = 80	-
+toml	host = "a~01"	-
+toml	= 1	-
+toml	[	-
+toml	tls = { enabled = true, }	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = {~0A enabled = true~0A}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":true,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = "\x41"	{"host":"A","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = "\e"	{"host":"\u001b","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = 07:32	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = 1979-05-27 07:32	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = 0000-01-01	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = 23:59:60	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	tls = 0000-01-01	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	host = "~FF"	-
+toml	port = 80 # ~FF	-
+toml	x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = {a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a=1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a = 1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = {a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a=1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a = 1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+toml	x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]	-
+toml	x = {a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a=1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}	-
+toml	a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a = 1	-
+toml	x = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]	-
+toml	x = {a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a={a=1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}	-
+toml	a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a = 1	-
+load		{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_HOST=0.0.0.0	{"host":"0.0.0.0","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_HOST=	{"host":"","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_HOST=~7EFF	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_PORT=9000	{"host":"127.0.0.1","port":9000,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=9001	{"host":"127.0.0.1","port":9001,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_PORT=9000 PORT=9001	{"host":"127.0.0.1","port":9000,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_PORT=x PORT=9001	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_PORT= PORT=9001	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_PORT=~7EFF PORT=9001	{"host":"127.0.0.1","port":9001,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=0	{"host":"127.0.0.1","port":0,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=65535	{"host":"127.0.0.1","port":65535,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=65536	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=+80	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=+	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=-1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=-0	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=0080	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=0000000000000000000000080	{"host":"127.0.0.1","port":80,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=80~7E20	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=8_0	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=80.0	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	DATABASE_URL=postgres://x	{"host":"127.0.0.1","port":18789,"databaseUrl":"postgres://x","environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	DATABASE_URL=	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	DATABASE_URL=~7EFF	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_ENVIRONMENT=production	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"production","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_ENVIRONMENT=	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_ENVIRONMENT=é	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"é","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	./secureyeoman.toml=1	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	home/.secureyeoman/config.toml=2	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	HOME=home home/.secureyeoman/config.toml=2	{"host":"127.0.0.1","port":2,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	HOME=home/ home/.secureyeoman/config.toml=2	{"host":"127.0.0.1","port":2,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	HOME= ./.secureyeoman/config.toml=3	{"host":"127.0.0.1","port":3,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	HOME=home ./secureyeoman.toml=1 home/.secureyeoman/config.toml=2	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_CONFIG=c/x.toml c/x.toml=4 ./secureyeoman.toml=1	{"host":"127.0.0.1","port":4,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_CONFIG=c/y.toml c/x.toml=4 ./secureyeoman.toml=1	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_CONFIG=c c/x.toml=4 ./secureyeoman.toml=1	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	SECUREYEOMAN_CONFIG= ./secureyeoman.toml=1	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=9 ./secureyeoman.toml=1	{"host":"127.0.0.1","port":9,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	PORT=x ./secureyeoman.toml=1	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	./secureyeoman.toml=x	config TOML parse error
+load	PORT=9 ./secureyeoman.toml=x	config TOML parse error
+load	./secureyeoman.toml=1~7E23é	{"host":"127.0.0.1","port":1,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	./secureyeoman.toml=1~7E23~7EFF	config I/O error
+load	./secureyeoman.toml=x~7EFF	config I/O error
+load	explicit=a/b.toml a/b.toml=5 ./secureyeoman.toml=1 PORT=x	{"host":"127.0.0.1","port":5,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	explicit=a/c.toml a/b.toml=5 ./secureyeoman.toml=1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	explicit=a a/b.toml=5 ./secureyeoman.toml=1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	explicit= ./secureyeoman.toml=1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}
+load	explicit=/proc/self/mem	config I/O error
+load	explicit=/proc/self/status	config TOML parse error
+load	explicit=/dev/null ./secureyeoman.toml=1	{"host":"127.0.0.1","port":18789,"databaseUrl":null,"environment":"development","tls":{"enabled":false,"certPath":null,"keyPath":null,"caPath":null},"cors":{"enabled":true,"allowedOrigins":[]}}

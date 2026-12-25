@@ -241,11 +241,13 @@ describe('WorkflowVersionManager', () => {
       });
       manager = new WorkflowVersionManager({ versionStorage, workflowStorage });
 
-      const result = await manager.rollback('wf-1', 'wv-old');
+      const setUpBy = { userId: 'ada', role: 'admin' };
+      const result = await manager.rollback('wf-1', 'wv-old', 'ada', setUpBy);
 
       expect(workflowStorage.updateDefinition).toHaveBeenCalledWith(
         'wf-1',
-        expect.objectContaining({ name: 'Old Workflow' })
+        expect.objectContaining({ name: 'Old Workflow' }),
+        setUpBy
       );
       expect(result.id).toBe('wv-new');
     });

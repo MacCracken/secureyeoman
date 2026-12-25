@@ -81,6 +81,9 @@ function rowToDelivery(row: DeliveryRow): EventDelivery {
   };
 }
 
+/** For how long a delivery belongs to the server that attempts it. */
+const CLAIM_MS = 5 * 60_000;
+
 // ─── Storage class ──────────────────────────────────────────
 
 export interface CreateSubscriptionInput {
@@ -260,12 +263,22 @@ export class EventSubscriptionStore extends PgBaseStorage {
     return this.execute(`UPDATE events.deliveries SET ${setClause} WHERE id = $${nextIdx}`, values);
   }
 
-  async getPendingRetries(now: number): Promise<EventDelivery[]> {
+  /**
+   * The deliveries whose next attempt is due, and those whose first attempt was cut off by the
+   * end of the server. Each is taken for a while, so that no other server delivers it as well.
+   */
+  async claimPendingRetries(now: number): Promise<EventDelivery[]> {
     const rows = await this.queryMany<DeliveryRow>(
-      `SELECT * FROM events.deliveries
-       WHERE status = 'retrying' AND next_retry_at <= $1
-       ORDER BY next_retry_at ASC
-       LIMIT 100`,
+      `UPDATE events.deliveries SET status = 'retrying', next_retry_at = $1::bigint + ${CLAIM_MS}
+       WHERE id IN (
+         SELECT id FROM events.deliveries
+         WHERE (status = 'retrying' AND next_retry_at <= $1)
+            OR (status = 'pending' AND created_at <= $1::bigint - ${CLAIM_MS})
+         ORDER BY COALESCE(next_retry_at, created_at) ASC
+         LIMIT 100
+         FOR UPDATE SKIP LOCKED
+       )
+       RETURNING *`,
       [now]
     );
     return rows.map(rowToDelivery);

@@ -231,7 +231,8 @@ export class SecretsScanner implements ArtifactScanner {
   redact(content: string): string {
     let result = content;
     for (const pattern of SECRET_PATTERNS) {
-      result = result.replace(pattern.pattern, `[REDACTED:${pattern.redactLabel}]`);
+      const all = new RegExp(pattern.pattern.source, `${pattern.pattern.flags}g`);
+      result = result.replace(all, `[REDACTED:${pattern.redactLabel}]`);
     }
     return result;
   }

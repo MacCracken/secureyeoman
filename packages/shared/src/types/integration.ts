@@ -6,6 +6,7 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Platform ────────────────────────────────────────────────
 
@@ -85,7 +86,7 @@ export const IntegrationCreateSchema = IntegrationConfigSchema.omit({
 });
 export type IntegrationCreate = z.infer<typeof IntegrationCreateSchema>;
 
-export const IntegrationUpdateSchema = IntegrationCreateSchema.partial();
+export const IntegrationUpdateSchema = partialWithoutDefaults(IntegrationCreateSchema);
 export type IntegrationUpdate = z.infer<typeof IntegrationUpdateSchema>;
 
 // ─── Unified Message ─────────────────────────────────────────

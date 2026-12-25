@@ -95,6 +95,9 @@ export class A2AStorage extends PgBaseStorage {
          name = EXCLUDED.name,
          url = EXCLUDED.url,
          public_key = EXCLUDED.public_key,
+         -- Trust was given to the agent at the old address; anyone can claim an id.
+         trust_level = CASE WHEN a2a.peers.url = EXCLUDED.url
+           THEN a2a.peers.trust_level ELSE EXCLUDED.trust_level END,
          status = EXCLUDED.status,
          last_seen = now(),
          updated_at = now()

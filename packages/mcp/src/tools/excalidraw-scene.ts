@@ -103,6 +103,74 @@ export function specToElement(spec: ExcalidrawElementSpec, _index: number): Exca
   return element;
 }
 
+// ─── Connectors ─────────────────────────────────────────────────────────────
+
+/** Space between a connector and the shape it is bound to. */
+const BINDING_GAP = 8;
+
+type Point = [number, number];
+
+function centre(shape: ExcalidrawElement): Point {
+  return [shape.x + shape.width / 2, shape.y + shape.height / 2];
+}
+
+/** Where a straight line from the centre of `shape` to `target` leaves the shape and its gap. */
+function exitPoint(shape: ExcalidrawElement, target: Point): Point {
+  const [cx, cy] = centre(shape);
+  const [dx, dy] = [target[0] - cx, target[1] - cy];
+  // The offset in units of half the shape's size.
+  const [u, v] = [Math.abs(dx) / (shape.width / 2), Math.abs(dy) / (shape.height / 2)];
+  const timesOutside =
+    shape.type === 'ellipse' ? Math.hypot(u, v) : shape.type === 'diamond' ? u + v : Math.max(u, v);
+  // The target is on the shape: there is no way out towards it.
+  if (!(timesOutside > 1)) return [cx, cy];
+  const part = Math.min(1 / timesOutside + BINDING_GAP / Math.hypot(dx, dy), 1);
+  return [cx + dx * part, cy + dy * part];
+}
+
+/**
+ * Bind an arrow or line to the shapes its spec names, and draw it from edge to
+ * edge, its label halfway, unless the spec has points of its own.
+ */
+function connect(
+  connector: ExcalidrawElement,
+  spec: ExcalidrawElementSpec,
+  elements: ExcalidrawElement[]
+): void {
+  if (connector.type !== 'arrow' && connector.type !== 'line') return;
+  const bind = (id: string | undefined) => {
+    const shape = id === undefined ? undefined : elements.find((e) => e.id === id);
+    if (shape && connector.type === 'arrow') {
+      shape.boundElements = [...(shape.boundElements ?? []), { type: 'arrow', id: connector.id }];
+    }
+    return shape;
+  };
+  const start = bind(spec.startId);
+  const end = bind(spec.endId);
+  if (start) connector.startBinding = { elementId: start.id, focus: 0, gap: BINDING_GAP };
+  if (end) connector.endBinding = { elementId: end.id, focus: 0, gap: BINDING_GAP };
+  if (spec.points || (!start && !end)) return;
+
+  const [dx, dy] = connector.points!.at(-1)!;
+  const from: Point = start ? centre(start) : [connector.x, connector.y];
+  const to: Point = end ? centre(end) : [connector.x + dx, connector.y + dy];
+  const [x1, y1] = start ? exitPoint(start, to) : from;
+  const [x2, y2] = end ? exitPoint(end, from) : to;
+  connector.x = x1;
+  connector.y = y1;
+  connector.width = Math.abs(x2 - x1);
+  connector.height = Math.abs(y2 - y1);
+  connector.points = [
+    [0, 0],
+    [x2 - x1, y2 - y1],
+  ];
+  const label = elements.find((e) => e.containerId === connector.id);
+  if (label) {
+    label.x = (x1 + x2 - label.width) / 2;
+    label.y = (y1 + y2 - label.height) / 2;
+  }
+}
+
 // ─── buildScene ─────────────────────────────────────────────────────────────
 
 export interface BuildSceneOptions {
@@ -120,25 +188,12 @@ export function buildScene(
   options?: BuildSceneOptions
 ): ExcalidrawScene {
   const elements: ExcalidrawElement[] = [];
-  // Map spec IDs to generated IDs for arrow binding resolution
-  const idMap = new Map<string, string>();
+  const connectors: [ExcalidrawElement, ExcalidrawElementSpec][] = [];
 
-  // First pass: assign IDs
-  for (let idx = 0; idx < specs.length; idx++) {
-    const spec = specs[idx]!;
-    const specId = spec.id ?? generateId();
-    if (spec.id) {
-      idMap.set(spec.id, specId);
-    }
-    idMap.set(`__idx_${idx}`, specId);
-  }
-
-  // Second pass: convert specs
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i]!;
-    const assignedId = idMap.get(spec.id ?? `__idx_${i}`) ?? generateId();
-    const el = specToElement({ ...spec, id: assignedId }, i);
+  for (const [i, spec] of specs.entries()) {
+    const el = specToElement(spec, i);
     elements.push(el);
+    connectors.push([el, spec]);
 
     // Auto-create bound text for shapes with labels (except text type)
     if (spec.label && spec.type !== 'text') {
@@ -165,38 +220,8 @@ export function buildScene(
     }
   }
 
-  // Third pass: resolve arrow bindings
-  for (const el of elements) {
-    if (el.type !== 'arrow') continue;
-    const spec = specs.find((s) => (s.id && idMap.get(s.id) === el.id) || s.id === el.id);
-    if (!spec) continue;
-
-    if (spec.startId) {
-      const targetId = idMap.get(spec.startId) ?? spec.startId;
-      const target = elements.find((e) => e.id === targetId);
-      if (target) {
-        el.startBinding = {
-          elementId: targetId,
-          focus: 0,
-          gap: 8,
-        };
-        target.boundElements = [...(target.boundElements ?? []), { type: 'arrow', id: el.id }];
-      }
-    }
-
-    if (spec.endId) {
-      const targetId = idMap.get(spec.endId) ?? spec.endId;
-      const target = elements.find((e) => e.id === targetId);
-      if (target) {
-        el.endBinding = {
-          elementId: targetId,
-          focus: 0,
-          gap: 8,
-        };
-        target.boundElements = [...(target.boundElements ?? []), { type: 'arrow', id: el.id }];
-      }
-    }
-  }
+  // Connectors may name shapes that come after them.
+  for (const [el, spec] of connectors) connect(el, spec, elements);
 
   return {
     type: 'excalidraw',
@@ -568,6 +593,7 @@ export function patchScene(scene: ExcalidrawScene, operations: PatchOperation[])
           elements.push(textEl);
           newEl.boundElements = [...(newEl.boundElements ?? []), { type: 'text', id: textId }];
         }
+        connect(newEl, op.element, elements);
         break;
       }
 

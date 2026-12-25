@@ -1,122 +1,94 @@
-/**
- * Ollama Tools — unit tests
- */
-
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { connect, fakeCore, passThrough } from '../test-support/fake-core.js';
 import { registerOllamaTools } from './ollama-tools.js';
-import type { CoreApiClient } from '../core-client.js';
-import type { ToolMiddleware } from './index.js';
+import { globalToolRegistry } from './tool-utils.js';
 
-function mockClient(overrides: Partial<CoreApiClient> = {}): CoreApiClient {
-  return {
-    get: vi.fn().mockResolvedValue({}),
-    post: vi.fn().mockResolvedValue({ success: true }),
-    put: vi.fn().mockResolvedValue({}),
-    delete: vi.fn().mockResolvedValue({}),
-    ...overrides,
-  } as unknown as CoreApiClient;
+const PULL = 'POST /api/v1/model/ollama/pull';
+
+function stream(...events: object[]): Response {
+  const body = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('');
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
 }
 
-function noopMiddleware(): ToolMiddleware {
-  return {
-    rateLimiter: { check: () => ({ allowed: true }), reset: vi.fn(), wrap: vi.fn() },
-    inputValidator: {
-      validate: () => ({ valid: true, blocked: false, warnings: [], injectionScore: 0 }),
-    },
-    auditLogger: { log: vi.fn(), wrap: (_t: string, _a: unknown, fn: () => unknown) => fn() },
-    secretRedactor: { redact: (v: unknown) => v },
-  } as unknown as ToolMiddleware;
+function ollamaTools(routes: Parameters<typeof fakeCore>[0]) {
+  const { client, requests } = fakeCore(routes);
+  return connect((server) => registerOllamaTools(server, client, passThrough())).then((mcp) => ({
+    ...mcp,
+    requests,
+  }));
 }
 
 describe('ollama-tools', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
-  it('registers ollama_pull and ollama_rm without throwing', () => {
-    const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerOllamaTools(server, mockClient(), noopMiddleware())).not.toThrow();
+  it.each([
+    ['sy-core', [{ status: 'pulling manifest' }, { status: 'success' }]],
+    ['the TypeScript gateway', [{ status: 'success' }, { status: 'done' }]],
+  ])('ollama_pull reads the event stream of %s to its end', async (_core, events) => {
+    const { call, requests } = await ollamaTools({ [PULL]: () => stream(...events) });
+    const result = await call('ollama_pull', { model: 'llama3:8b' });
+    expect(result.isError).toBe(false);
+    expect(result.json()).toEqual({ success: true, model: 'llama3:8b' });
+    expect(requests).toMatchObject([{ body: { model: 'llama3:8b' } }]);
   });
 
-  describe('ollama_pull', () => {
-    it('calls POST /api/v1/model/ollama/pull with model name', async () => {
-      const client = mockClient();
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerOllamaTools(server, client, noopMiddleware());
-
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('ollama_pull')!;
-      const result = await handler({ model: 'llama3:8b' });
-
-      expect(client.post).toHaveBeenCalledWith('/api/v1/model/ollama/pull', {
-        model: 'llama3:8b',
-      });
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.success).toBe(true);
-      expect(parsed.model).toBe('llama3:8b');
-    });
-
-    it('returns error when pull fails with error message', async () => {
-      const client = mockClient({
-        post: vi.fn().mockResolvedValue({ error: 'model not found' }),
-      });
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerOllamaTools(server, client, noopMiddleware());
-
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('ollama_pull')!;
-      const result = await handler({ model: 'nonexistent:latest' });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Pull failed: model not found');
-    });
-
-    it('returns error when API throws', async () => {
-      const client = mockClient({
-        post: vi.fn().mockRejectedValue(new Error('Connection refused')),
-      });
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerOllamaTools(server, client, noopMiddleware());
-
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('ollama_pull')!;
-      const result = await handler({ model: 'llama3:8b' });
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Connection refused');
-    });
+  it.each([
+    [stream({ status: 'pulling manifest' }, { error: 'no space left' }), 'no space left'],
+    [stream({ status: 'downloading' }), 'ended early (last status: downloading)'],
+    [Response.json({ error: 'model:write is needed' }, { status: 403 }), 'model:write is needed'],
+  ])('ollama_pull reports a failed download (%#)', async (answer, reason) => {
+    const { call } = await ollamaTools({ [PULL]: () => answer });
+    const result = await call('ollama_pull', { model: 'nope' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain(reason);
   });
 
-  describe('ollama_rm', () => {
-    it('calls DELETE /api/v1/model/ollama/:model', async () => {
-      const client = mockClient();
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerOllamaTools(server, client, noopMiddleware());
-
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('ollama_rm')!;
-      const result = await handler({ model: 'llama3:8b' });
-
-      expect(client.delete).toHaveBeenCalledWith('/api/v1/model/ollama/llama3%3A8b');
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.success).toBe(true);
-      expect(parsed.model).toBe('llama3:8b');
+  it('answers before MCP clients give up, and tells the outcome on the next call', async () => {
+    vi.useFakeTimers();
+    let finish!: (answer: Response) => void;
+    const finished = new Promise<Response>((resolve) => {
+      finish = resolve;
     });
+    const { client } = fakeCore();
+    const fetchMock = vi.fn(() => finished);
+    vi.stubGlobal('fetch', fetchMock);
+    await connect((server) => registerOllamaTools(server, client, passThrough()));
+    const pull = () => globalToolRegistry.get('ollama_pull')!({ model: 'big' });
+    const text = (result: Awaited<ReturnType<typeof pull>>) =>
+      (result.content[0] as { text: string }).text;
 
-    it('returns error when delete fails', async () => {
-      const client = mockClient({
-        delete: vi.fn().mockRejectedValue(new Error('Not found')),
-      });
-      const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerOllamaTools(server, client, noopMiddleware());
+    const first = pull();
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(JSON.parse(text(await first))).toMatchObject({ success: false, status: 'downloading' });
 
-      const { globalToolRegistry } = await import('./tool-utils.js');
-      const handler = globalToolRegistry.get('ollama_rm')!;
-      const result = await handler({ model: 'missing:latest' });
+    const second = pull();
+    finish(stream({ status: 'success' }));
+    expect(JSON.parse(text(await second))).toEqual({ success: true, model: 'big' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain('Not found');
+  it('ollama_rm removes the model, tag and namespace included', async () => {
+    const { call, requests } = await ollamaTools({
+      'DELETE /api/v1/model/ollama/user%2Fllama3%3A8b': new Response(null, { status: 204 }),
     });
+    const result = await call('ollama_rm', { model: 'user/llama3:8b' });
+    expect(result.isError).toBe(false);
+    expect(result.json()).toEqual({ success: true, model: 'user/llama3:8b' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('ollama_rm reports a refusal', async () => {
+    const { call } = await ollamaTools({
+      'DELETE /api/v1/model/ollama/nope': Response.json(
+        { error: 'Ollama error: model not found' },
+        { status: 404 }
+      ),
+    });
+    const result = await call('ollama_rm', { model: 'nope' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('model not found');
   });
 });

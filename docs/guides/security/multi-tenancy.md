@@ -1,6 +1,8 @@
 # Multi-Tenancy
 
-SecureYeoman supports multi-tenancy at the database level (Phase 61). Each tenant is a named partition that isolates its data from other tenants via PostgreSQL Row-Level Security (RLS). A `default` tenant is always present and requires no configuration.
+SecureYeoman keeps a list of tenants that administrators manage over the API and the command line. A `default` tenant is always present and requires no configuration.
+
+> **Tenants do not separate data yet.** Neither server assigns users or requests to a tenant, and the database has no row-level security policies. Everything belongs to the `default` tenant, also after you create others. To keep the data of several organisations apart, run one SecureYeoman instance with its own database for each.
 
 ---
 
@@ -8,31 +10,31 @@ SecureYeoman supports multi-tenancy at the database level (Phase 61). Each tenan
 
 | Concept | Description |
 |---------|-------------|
-| **Tenant** | A named organisational partition with its own slug, plan label, and isolated data |
-| **Slug** | A URL-safe identifier used to route requests to the correct tenant partition (`acme-corp`, `internal-qa`) |
-| **Plan** | An arbitrary label (`free`, `pro`, `enterprise`) for your own billing or feature-gating logic |
+| **Tenant** | A record of an organisation with its own slug, plan label and metadata |
+| **Slug** | A URL-safe, unique identifier (`acme-corp`, `internal-qa`) |
+| **Plan** | An arbitrary label (`free`, `pro`, `enterprise`) for your own use; the default is `free` |
 | **`default` tenant** | The built-in tenant — cannot be deleted. All single-tenant deployments use this transparently |
-| **RLS** | PostgreSQL Row-Level Security enforces tenant isolation at the storage layer |
 
 ---
 
 ## Prerequisites
 
-- Admin JWT required for all tenant management operations
-- PostgreSQL (the data store must support RLS — SQLite mode does not support multi-tenancy)
-- Multi-tenancy schema applied (included in the baseline migration)
+- An administrator's token for all tenant management operations
+- On the TypeScript gateway with license enforcement switched on: a license with `multi_tenancy`
 
 ---
 
 ## Creating a Tenant
 
-### Dashboard
+The dashboard has no page for tenants.
 
-1. Go to **Settings → Administration → Tenants**
-2. Click **New Tenant**
-3. Enter **Name** (display name) and **Slug** (URL-safe, lowercase alphanumeric + hyphens)
-4. Optionally set a **Plan** label
-5. Click **Create**
+### Command line
+
+```bash
+secureyeoman tenant create "Acme Corp" --slug acme-corp --plan enterprise
+```
+
+Without `--slug` the command makes one from the name.
 
 ### API
 
@@ -55,7 +57,9 @@ Response (201):
     "name": "Acme Corp",
     "slug": "acme-corp",
     "plan": "enterprise",
-    "createdAt": 1709123456789
+    "metadata": {},
+    "createdAt": 1709123456789,
+    "updatedAt": 1709123456789
   }
 }
 ```
@@ -71,7 +75,7 @@ curl -H "Authorization: Bearer <admin-jwt>" \
   "https://your-instance/api/v1/admin/tenants?limit=50&offset=0"
 ```
 
-Returns `{ tenants: [...], total: N, limit: 50, offset: 0 }`.
+Returns `{ tenants: [...], total: N, limit: 50, offset: 0 }`. The command `secureyeoman tenant list` shows the same.
 
 ---
 
@@ -97,7 +101,7 @@ curl -X DELETE -H "Authorization: Bearer <admin-jwt>" \
 
 Returns 204 on success. Returns 400 if you attempt to delete the `default` tenant — it cannot be removed.
 
-> **Warning**: Deleting a tenant cascades to all of its data (personalities, conversations, memories, audit logs, etc.) via the RLS partition. This is irreversible.
+Only the record of the tenant is deleted. The command is `secureyeoman tenant delete <id>`.
 
 ---
 
@@ -115,23 +119,25 @@ Returns 204 on success. Returns 400 if you attempt to delete the `default` tenan
 
 ## Data Isolation
 
-The baseline schema includes `tenant_id TEXT NOT NULL DEFAULT 'default'` on 9 core tables with RLS policies:
+Many tables have a `tenant_id` column with the default `'default'`, among them:
 
 - `soul.personalities`
-- `chat.conversations` / `chat.messages`
+- `chat.conversations`
 - `brain.memories` / `brain.knowledge`
-- `logging.audit_entries`
-- `tasks.tasks`
-- `auth.users`
-- `auth.tokens`
+- `audit.entries`
+- `task.tasks`
+- `auth.users` / `auth.api_keys`
+- `workspace.workspaces`
 
-Storage operations call `SET LOCAL app.tenant_id = '<slug>'` before queries. The `withTenantContext()` helper in `PgBaseStorage` wraps any query in the correct session variable. Admin operations bypass RLS via `bypassRls()` (Postgres superuser connection).
+The schema has no `CREATE POLICY` statement, so PostgreSQL does not restrict who reads which rows. What a user may see is decided by their role alone.
+
+Request limits and token budgets for each tenant can be stored on the TypeScript gateway, but nothing enforces them; see [Enterprise Security](enterprise-security.md#per-tenant-rate-limiting--token-budgets).
 
 ---
 
 ## Single-Tenant Deployments
 
-In a standard single-instance deployment, the `default` tenant is used transparently — you do not need to manage tenants at all. Multi-tenancy only becomes relevant when you need to partition data between multiple organisations on a single SecureYeoman instance.
+In a standard single-instance deployment, the `default` tenant is used transparently — you do not need to manage tenants at all.
 
 ---
 
@@ -144,13 +150,12 @@ Tenant lifecycle events are written to the audit chain:
 | `tenant_created` | info | New tenant created |
 | `tenant_deleted` | warn | Tenant deleted |
 
-View these in **Security → Audit Log** filtered by `event=tenant_created` or `event=tenant_deleted`.
+View these in the dashboard under **Security → Reports & Logs**.
 
 ---
 
 ## Security Considerations
 
-- All tenant management routes require an admin-level JWT — RBAC rejects operator/viewer tokens
+- All tenant management routes require administrator rights — RBAC rejects operator/viewer tokens
 - Slugs are permanent — there is no rename operation. Choose slugs carefully
-- The `metadata` field is arbitrary JSON — do not store sensitive credentials here (use **Secrets**)
-- In a hosted environment, rotate admin JWTs per-tenant to prevent cross-tenant token misuse
+- The `metadata` field is arbitrary JSON — do not store sensitive credentials here (use [secrets](secrets-management.md))

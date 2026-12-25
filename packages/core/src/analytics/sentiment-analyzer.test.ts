@@ -54,14 +54,15 @@ describe('SentimentAnalyzer', () => {
       expect(result.score).toBe(0.15);
     });
 
-    it('defaults to neutral on parse failure', async () => {
-      mockAiClient.chat.mockResolvedValueOnce({
-        content: 'I cannot classify this.',
-      });
-      const result = await analyzer.classifyMessage('random text');
-      expect(result.sentiment).toBe('neutral');
-      expect(result.score).toBe(0.5);
-    });
+    it.each(['I cannot classify this.', '{sentiment: negative}'])(
+      'defaults to neutral on parse failure: %s',
+      async (content) => {
+        mockAiClient.chat.mockResolvedValueOnce({ content });
+        const result = await analyzer.classifyMessage('random text');
+        expect(result.sentiment).toBe('neutral');
+        expect(result.score).toBe(0.5);
+      }
+    );
 
     it('clamps score to [0, 1]', async () => {
       mockAiClient.chat.mockResolvedValueOnce({

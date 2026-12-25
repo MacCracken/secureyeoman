@@ -109,7 +109,7 @@ describe('TlsManager — autoGenerate', () => {
     expect(result).toEqual({
       certPath: '/certs/server-cert.pem',
       keyPath: '/certs/server-key.pem',
-      caPath: '/certs/ca-cert.pem',
+      caPath: undefined, // it would ask every client for a certificate
     });
   });
 

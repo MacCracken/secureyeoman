@@ -86,12 +86,13 @@ export class SentimentAnalyzer {
     });
 
     const text = typeof response.content === 'string' ? response.content : '';
-    const jsonMatch = /\{[^}]+\}/.exec(text);
-    if (!jsonMatch) {
-      return { sentiment: 'neutral', score: DEFAULT_SENTIMENT_SCORE };
+    let parsed: { sentiment?: string; score?: number };
+    try {
+      parsed = JSON.parse(/\{[^}]+\}/.exec(text)?.[0] ?? '{}') as typeof parsed;
+    } catch {
+      // Neutral as well: an error would have the message sent again on every run
+      parsed = {};
     }
-
-    const parsed = JSON.parse(jsonMatch[0]) as { sentiment?: string; score?: number };
     const sentiment = ['positive', 'neutral', 'negative'].includes(parsed.sentiment ?? '')
       ? (parsed.sentiment as 'positive' | 'neutral' | 'negative')
       : 'neutral';

@@ -3,12 +3,10 @@ export type IconComp = React.ComponentType<{ className?: string }>;
 export type DialogStep =
   | 'select'
   | 'personality'
-  | 'task'
   | 'skill'
   | 'experiment'
   | 'sub-agent'
   | 'custom-role'
-  | 'proactive'
   | 'extension'
   | 'user'
   | 'workspace'

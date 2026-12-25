@@ -24,7 +24,7 @@ const EXECUTION_RESULT = {
 
 const APPROVAL = {
   id: 'appr-1',
-  requestId: 'req-1',
+  requestId: 'runtime:node',
   status: 'pending' as const,
   requestedAt: 1000,
 };
@@ -34,6 +34,8 @@ function makeMockStorage() {
     listSessions: vi.fn().mockResolvedValue({ sessions: [], total: 0 }),
     getSession: vi.fn().mockResolvedValue(SESSION),
     createSession: vi.fn().mockResolvedValue(SESSION),
+    hasUsedRuntime: vi.fn().mockResolvedValue(false),
+    useApproval: vi.fn().mockResolvedValue(false),
     updateSession: vi.fn().mockResolvedValue(SESSION),
     recordExecution: vi.fn().mockResolvedValue(EXECUTION_RESULT),
     listExecutions: vi.fn().mockResolvedValue({ executions: [EXECUTION_RESULT], total: 1 }),
@@ -71,7 +73,11 @@ const BASE_CONFIG: ExecutionConfig = {
   secretPatterns: [],
 };
 
-function buildManager(configOverrides?: Partial<ExecutionConfig>, storageOverrides?: object) {
+function buildManager(
+  configOverrides?: Partial<ExecutionConfig>,
+  storageOverrides?: object,
+  allowed = true
+) {
   const storage = { ...makeMockStorage(), ...storageOverrides };
   const logger = makeMockLogger();
   const auditChain = makeMockAuditChain();
@@ -80,6 +86,7 @@ function buildManager(configOverrides?: Partial<ExecutionConfig>, storageOverrid
     storage: storage as any,
     logger: logger as any,
     auditChain: auditChain as any,
+    isAllowed: () => allowed,
   });
   return { manager, storage, logger, auditChain };
 }
@@ -87,6 +94,12 @@ function buildManager(configOverrides?: Partial<ExecutionConfig>, storageOverrid
 // ── Tests ────────────────────────────────────────────────────────────
 
 describe('CodeExecutionManager — initialization', () => {
+  it('runs nothing while the security policy forbids it', async () => {
+    const { manager, storage } = buildManager({}, {}, false);
+    await expect(manager.execute({ runtime: 'node', code: '1' })).rejects.toThrow('allowExecution');
+    expect(storage.createSession).not.toHaveBeenCalled();
+  });
+
   it('initializes and expires stale sessions', async () => {
     vi.useFakeTimers();
     const { manager, storage } = buildManager(undefined, {
@@ -148,22 +161,9 @@ describe('CodeExecutionManager.execute — approval policies', () => {
   });
 
   it('does NOT throw for already-used runtime when policy is "first-time"', async () => {
-    const existingSession = { ...SESSION, runtime: 'node' as const, status: 'active' as const };
-    const storage = makeMockStorage();
-    storage.listSessions
-      // First call checks sessions for approval (has node session already)
-      .mockResolvedValueOnce({ sessions: [existingSession], total: 1 })
-      // Second call for creating new session checks concurrent limit
-      .mockResolvedValueOnce({ sessions: [], total: 0 });
-    storage.createSession.mockResolvedValue(existingSession);
-
-    const manager = new CodeExecutionManager(
-      { ...BASE_CONFIG, approvalPolicy: 'first-time' },
-      {
-        storage: storage as any,
-        logger: makeMockLogger() as any,
-        auditChain: makeMockAuditChain() as any,
-      }
+    const { manager } = buildManager(
+      { approvalPolicy: 'first-time' },
+      { hasUsedRuntime: vi.fn().mockResolvedValue(true) }
     );
 
     // Mock the runtime to return output
@@ -277,7 +277,7 @@ describe('CodeExecutionManager — approval workflow', () => {
     const { manager, storage } = buildManager();
     const approval = await manager.approve('req-1');
     expect(approval?.status).toBe('approved');
-    expect(storage.updateApproval).toHaveBeenCalledWith('req-1', 'approved');
+    expect(storage.updateApproval).toHaveBeenCalledWith('req-1', 'approved', 24 * 60 * 60 * 1000);
   });
 
   it('reject updates approval status', async () => {

@@ -3,8 +3,8 @@
  * 2FA secrets, and other sensitive at-rest data.
  *
  * The encryption key is derived from the SECUREYEOMAN_TOKEN_ENCRYPTION_KEY
- * env var (or falls back to the JWT secret). A proper key rotation scheme
- * would use key IDs; for now a single key suffices.
+ * env var (or falls back to the JWT secret, see getDataSecret()). A proper key
+ * rotation scheme would use key IDs; for now a single key suffices.
  */
 
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
@@ -13,15 +13,30 @@ const ALGO = 'aes-256-gcm';
 const IV_LEN = 12;
 const TAG_LEN = 16;
 
-/** Returns the 32-byte encryption key, derived from env or fallback. */
-function getEncryptionKey(): Buffer {
-  const raw =
-    process.env.SECUREYEOMAN_TOKEN_ENCRYPTION_KEY ?? process.env.SECUREYEOMAN_TOKEN_SECRET ?? '';
-  if (!raw) {
+let dataSecret: string | undefined;
+
+/** Called at the start with the secret that getDataSecret() is to give. */
+export function setDataSecret(secret: string): void {
+  dataSecret = secret;
+}
+
+/**
+ * What the keys for stored data are derived from: the JWT secret, but always the first
+ * one. That one is rotated, and what was encrypted has to stay readable.
+ */
+export function getDataSecret(): string {
+  const secret = dataSecret ?? process.env.SECUREYEOMAN_TOKEN_SECRET;
+  if (!secret) {
     throw new Error(
       'Token encryption key not configured. Set SECUREYEOMAN_TOKEN_ENCRYPTION_KEY or SECUREYEOMAN_TOKEN_SECRET.'
     );
   }
+  return secret;
+}
+
+/** Returns the 32-byte encryption key, derived from env or fallback. */
+function getEncryptionKey(): Buffer {
+  const raw = process.env.SECUREYEOMAN_TOKEN_ENCRYPTION_KEY || getDataSecret();
   // Use SHA-256 of the secret to get a fixed 32-byte key
   return createHash('sha256').update(raw).digest();
 }

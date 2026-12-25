@@ -96,7 +96,7 @@ describe('diagnostic-tools', () => {
       );
     });
 
-    it('returns capability_disabled when diagnostics not enabled', async () => {
+    it('fails when the personality lacks the diagnostics capability', async () => {
       const client = mockClientWithDiagnostics(false);
       registerDiagnosticTools(server, client, noopMiddleware());
 
@@ -104,8 +104,9 @@ describe('diagnostic-tools', () => {
       const handler = globalToolRegistry.get('diag_report_status')!;
       const result = await handler({ agentId: 'agent-1', uptime: 60 });
 
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.error).toBe('capability_disabled');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("'diagnostics' capability");
+      expect(client.post).not.toHaveBeenCalled();
     });
   });
 
@@ -125,7 +126,7 @@ describe('diagnostic-tools', () => {
       expect(parsed.report.agentId).toBe('agent-1');
     });
 
-    it('returns capability_disabled when diagnostics not enabled', async () => {
+    it('fails when the personality lacks the diagnostics capability', async () => {
       const client = mockClientWithDiagnostics(false);
       registerDiagnosticTools(server, client, noopMiddleware());
 
@@ -133,8 +134,9 @@ describe('diagnostic-tools', () => {
       const handler = globalToolRegistry.get('diag_query_agent')!;
       const result = await handler({ agentId: 'agent-1' });
 
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.error).toBe('capability_disabled');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("'diagnostics' capability");
+      expect(client.post).not.toHaveBeenCalled();
     });
   });
 
@@ -155,7 +157,7 @@ describe('diagnostic-tools', () => {
       expect(parsed.integrations).toHaveLength(1);
     });
 
-    it('returns capability_disabled when diagnostics not enabled', async () => {
+    it('fails when the personality lacks the diagnostics capability', async () => {
       const client = mockClientWithDiagnostics(false);
       registerDiagnosticTools(server, client, noopMiddleware());
 
@@ -163,8 +165,8 @@ describe('diagnostic-tools', () => {
       const handler = globalToolRegistry.get('diag_ping_integrations')!;
       const result = await handler({});
 
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.error).toBe('capability_disabled');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("'diagnostics' capability");
     });
   });
 
@@ -179,9 +181,9 @@ describe('diagnostic-tools', () => {
       const handler = globalToolRegistry.get('diag_report_status')!;
       const result = await handler({ agentId: 'agent-1', uptime: 60 });
 
-      // hasDiagnosticsCapability catches errors and returns false
-      const parsed = JSON.parse(result.content[0].text);
-      expect(parsed.error).toBe('capability_disabled');
+      // Not reported as a missing capability.
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Timeout');
     });
   });
 });

@@ -1,6 +1,7 @@
 import { CheckCircle, Clock, Square, XCircle } from 'lucide-react';
 import { createElement } from 'react';
 import type { OnMount } from '@monaco-editor/react';
+import { executeTerminalCommand } from '../../api/client';
 
 // ── Monaco type alias ────────────────────────────────────────────
 export type MonacoEditor = Parameters<OnMount>[0];
@@ -76,6 +77,22 @@ export function formatDuration(ms: number): string {
   const minutes = Math.floor(seconds / 60);
   const remainingSeconds = seconds % 60;
   return `${minutes}m ${remainingSeconds}s`;
+}
+
+// ── Shell commands ───────────────────────────────────────────────
+
+/** A name or message as one shell word, whatever characters it has. */
+export function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, "'\\''")}'`;
+}
+
+/** The output of a command. One that fails is an error: an empty output would read as a result. */
+export async function runCommand(command: string, cwd: string): Promise<string> {
+  const result = await executeTerminalCommand(command, cwd);
+  if (result.exitCode !== 0) {
+    throw new Error(result.error || result.output || `Exit code ${result.exitCode}`);
+  }
+  return result.output;
 }
 
 // ── Run-command map ──────────────────────────────────────────────

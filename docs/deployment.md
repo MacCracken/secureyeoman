@@ -4,7 +4,7 @@
 
 - 512MB+ RAM
 - 1GB+ disk space
-- PostgreSQL 16+ (Tier 1 / source installs) or nothing (Tier 2 SQLite `lite` binary)
+- PostgreSQL 16+ with the pgvector extension
 
 ---
 
@@ -18,11 +18,19 @@ The fastest deployment path. No Node.js, npm, or build toolchain required on the
 # Automatic (detects OS/arch, downloads latest release)
 curl -fsSL https://secureyeoman.ai/install | bash
 
-# Or download manually from GitHub Releases and verify
-sha256sum -c SHA256SUMS
-chmod +x secureyeoman-linux-x64
-sudo mv secureyeoman-linux-x64 /usr/local/bin/secureyeoman
+# Or download from GitHub Releases and verify
+VERSION=<release tag>
+URL="https://github.com/MacCracken/secureyeoman/releases/download/$VERSION"
+curl -fLO "$URL/secureyeoman-$VERSION-linux-x64" -fLO "$URL/secureyeoman-$VERSION-migrations.tar.gz" -fLO "$URL/secureyeoman-$VERSION-dashboard.tar.gz" -fLO "$URL/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 755 "secureyeoman-$VERSION-linux-x64" /usr/local/bin/secureyeoman
+sudo tar -xzof "secureyeoman-$VERSION-migrations.tar.gz" -C /usr/local/bin
+sudo tar -xzof "secureyeoman-$VERSION-dashboard.tar.gz" -C /usr/local/bin
 ```
+
+The server reads its SQL migrations from `migrations/` in the directory of the binary and does not start without them. The dashboard is in `secureyeoman-dashboard/` next to it; without that directory only the API is served. Releases up to 0.5.5 have neither archive: the installer fetches the migrations from the tagged source instead, and there is no dashboard.
+
+The checksums only show that the download is intact. To check who built it, see [Release Verification](guides/enterprise/supply-chain-security.md#release-verification).
 
 ### Configure
 
@@ -35,18 +43,21 @@ export SECUREYEOMAN_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 # AI provider (at least one)
 export ANTHROPIC_API_KEY="sk-ant-..."
 
-# PostgreSQL (Tier 1 binaries; omit for Tier 2 lite to use auto SQLite)
-export DATABASE_URL="postgresql://secureyeoman:password@localhost:5432/secureyeoman"
+# PostgreSQL.
+# DATABASE_URL works as well, but releases up to 0.5.5 ignore it, DATABASE_PORT and PGSSLMODE.
+export DATABASE_HOST=localhost
+export DATABASE_USER=secureyeoman
+export DATABASE_NAME=secureyeoman
+export POSTGRES_PASSWORD="your-db-password"
 ```
 
 ### Run
 
 ```bash
 secureyeoman start
-
-# MCP server (optional, separate process)
-secureyeoman mcp-server --transport streamable-http
 ```
+
+The MCP server is a separate, optional process that the release binary does not contain. Run it from a [source build](#from-source) (`node packages/mcp/dist/cli.js`) or as a container built from `docker/Dockerfile.mcp`, and give it and the server the same [`MCP_CORE_API_KEY`](#production-image).
 
 ### systemd Service
 
@@ -77,7 +88,7 @@ WantedBy=multi-user.target
 ```
 
 ```ini
-# /etc/systemd/system/secureyeoman-mcp.service (optional)
+# /etc/systemd/system/secureyeoman-mcp.service (optional, needs a source build in /opt/secureyeoman)
 [Unit]
 Description=SecureYeoman MCP Service
 After=secureyeoman.service
@@ -87,7 +98,7 @@ Requires=secureyeoman.service
 Type=simple
 User=secureyeoman
 Group=secureyeoman
-ExecStart=/usr/local/bin/secureyeoman mcp-server
+ExecStart=/usr/bin/node /opt/secureyeoman/packages/mcp/dist/cli.js
 Restart=on-failure
 RestartSec=5
 EnvironmentFile=/etc/secureyeoman/env
@@ -137,12 +148,12 @@ sudo systemctl start secureyeoman
 
 ## PostgreSQL: Embedded vs External
 
-The Docker image ships with an **embedded PostgreSQL 16** instance that starts automatically for single-node deployments. No separate database container or external PostgreSQL is required.
+The Docker image ships with an **embedded PostgreSQL 17** instance that starts automatically for single-node deployments. No separate database container or external PostgreSQL is required.
 
 | Mode | When | How |
 |------|------|-----|
-| **Embedded** (default) | `DATABASE_HOST` is unset, `localhost`, or `127.0.0.1` | PostgreSQL runs inside the container via supervisord. Data stored at `/var/lib/postgresql/data`. |
-| **External** | `DATABASE_HOST` set to any other hostname/IP | Embedded PG is skipped. The container connects to your external PostgreSQL. |
+| **Embedded** (default) | `DATABASE_URL` is unset, and `DATABASE_HOST` is unset, `localhost`, or `127.0.0.1` | PostgreSQL runs inside the container via supervisord. Data stored at `/var/lib/postgresql/data`. |
+| **External** | `DATABASE_URL` is set, or `DATABASE_HOST` is any other hostname/IP | Embedded PG is skipped. The container connects to your external PostgreSQL. |
 
 **Embedded mode** — zero-config, ideal for development and single-node production:
 
@@ -151,22 +162,31 @@ docker run -d --name secureyeoman \
   -p 18789:18789 \
   -v pgdata:/var/lib/postgresql/data \
   -v sydata:/home/secureyeoman/.secureyeoman \
-  -e SECUREYEOMAN_TOKEN_SECRET="$(openssl rand -base64 32)" \
   -e SECUREYEOMAN_ADMIN_PASSWORD="your-password" \
   secureyeoman:latest
 ```
+
+Keep both volumes. When you do not supply `SECUREYEOMAN_JWT_SECRET` and `POSTGRES_PASSWORD`, the container generates them on first boot and stores them in the second volume, as `jwt_secret` and `postgres_password` (mode 0600, never printed). The database password is applied on every start, so you can change it later.
+
+`DATABASE_URL` wins over the separate variables below. Images up to 0.5.5 ignored it: they started the embedded database and wrote your data there. If you ran it that way, dump that database (`docker exec -u postgres secureyeoman pg_dump secureyeoman`) before you replace the container.
 
 **External mode** — for HA, replicated, or managed PostgreSQL (RDS, Cloud SQL, etc.):
 
 ```bash
 docker run -d --name secureyeoman \
   -p 18789:18789 \
+  -v sydata:/home/secureyeoman/.secureyeoman \
+  -e SECUREYEOMAN_ADMIN_PASSWORD="your-password" \
   -e DATABASE_HOST=db.example.com \
   -e DATABASE_USER=secureyeoman \
   -e DATABASE_NAME=secureyeoman \
   -e POSTGRES_PASSWORD=your-db-password \
   secureyeoman:latest
 ```
+
+For a database that requires TLS add `PGSSLMODE=require` (or `?sslmode=require` to `DATABASE_URL`). The TypeScript gateway in the published image then checks the server's certificate; when it comes from a private CA, as with DigitalOcean, put the CA's PEM text into `DATABASE_CA`.
+
+The volume is needed here too: without it every new container generates another `jwt_secret`, which ends all sessions and makes the existing audit chain fail its check.
 
 With `docker compose`, the `sy-pg` service is gated behind the `external-db` profile. To use it instead of embedded PG:
 
@@ -185,59 +205,66 @@ docker pull ghcr.io/maccracken/secureyeoman:latest
 docker pull ghcr.io/maccracken/secureyeoman:0.5.0  # pinned version
 ```
 
-Three Dockerfiles are provided:
+The image serves the API and the dashboard. Images up to 0.5.5 do not contain the dashboard, so `/` answers 404 there, and they listen on loopback inside the container unless you add `-e SECUREYEOMAN_HOST=0.0.0.0`.
 
-| File | Use | Build process |
-|------|-----|---------------|
-| `Dockerfile.dev` | Local development (`docker compose up`) | Self-contained Node.js multi-stage build |
-| `Dockerfile` | Production image (local build) | Requires pre-built binary (`npm run build:binary`) |
-| `docker/Dockerfile.release` | CI release (multi-arch) | Accepts pre-built binaries from CI artifacts |
+These Dockerfiles are provided. All but the release one build from source and need only a git checkout:
 
-### Development (docker compose up)
+| File | Contents |
+|------|----------|
+| `Dockerfile` | Production image: `sy-core` (Rust) and the dashboard, on the AGNOS base |
+| `Dockerfile.dev` | The same for local development (compose profile `dev`) |
+| `docker/Dockerfile.mcp` | MCP service (`packages/mcp` on Node.js) |
+| `Dockerfile.agent` | Agent runtime (Tier 2.5) |
+| `Dockerfile.security-toolkit` | MCP service on Kali with the security tools |
+| `docker/Dockerfile.release` | CI release (multi-arch): the TypeScript gateway, from binaries built in CI |
 
-`docker-compose.yml` uses `Dockerfile.dev` by default — no binary pre-build required:
+### Docker Compose
+
+Every service belongs to a profile, so `docker compose up` without `--profile` starts nothing. The services read `.env.dev`, which has to exist:
 
 ```bash
-# Core + PostgreSQL (dashboard served by core on port 18789)
-docker compose --env-file .env up -d
+cp .env.dev.example .env.dev   # set SECUREYEOMAN_ADMIN_PASSWORD
 
-# Include MCP service
-docker compose --env-file .env --profile mcp up -d
-
-# Dashboard hot-reload dev server (frontend development)
+# Development: core, MCP service, dashboard with hot reload
 docker compose --env-file .env.dev --profile dev up -d
+
+# Production: core, MCP service, OPA policy sidecar
+docker compose --env-file .env.dev --profile prod up -d --build
 ```
 
 Services:
 
 | Service | Port | Profile | Description |
 |---------|------|---------|-------------|
-| `postgres` | 5432 | *(default)* | PostgreSQL with pgvector |
-| `core` | 18789 | *(default)* | Agent engine + REST API + embedded dashboard |
-| `mcp` | 3001 | `mcp` / `full` | MCP protocol server |
-| `dashboard-dev` | 3000 | `dev` | Vite dev server for frontend development |
+| `sy-core` | 18789 | `dev`, `full-dev` | Agent engine + REST API + dashboard, with embedded PostgreSQL |
+| `secureyeoman` | 18789 | `prod` | The same from the production `Dockerfile` |
+| `sy-mcp` | 3001 | `dev`, `prod`, `mcp`, `full`, `full-dev` | MCP protocol server; needs a running core |
+| `sy-dashboard-dev` | 3000 | `dev`, `full-dev` | Vite dev server for frontend development |
+| `sy-pg` | 127.0.0.1:5432 | `external-db` | PostgreSQL with pgvector, instead of the embedded one |
+| `sy-opa` | none | `opa`, `prod`, `full`, `full-dev` | Open Policy Agent on a network of its own, reachable only from the core |
+| `sy-agent`, `sy-agent-pg` | 8099 | `agent`, `full`, `full-dev` | Agent runtime and its database |
 
-### Production image (binary-based)
+### Production image
 
 ```bash
-# Requires Bun (https://bun.sh)
-npm run build:binary
-
 docker build -t secureyeoman:latest .
 
 docker run -d \
   --name secureyeoman \
   -p 18789:18789 \
   -v secureyeoman-data:/home/secureyeoman/.secureyeoman \
-  -e SECUREYEOMAN_TOKEN_SECRET="$(openssl rand -base64 32)" \
   -e SECUREYEOMAN_ADMIN_PASSWORD="your-password" \
-  -e SECUREYEOMAN_SIGNING_KEY="$(openssl rand -base64 32)" \
-  -e SECUREYEOMAN_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
   -e DATABASE_URL="postgresql://..." \
   secureyeoman:latest
 ```
 
-The MCP service is opt-in via Docker Compose profiles. Set `MCP_ENABLED=true` in `.env` before starting it. The MCP service authenticates to core via an auto-provisioned API key — core generates it on first boot and MCP retrieves it via a private-network-only bootstrap endpoint. No shared secrets or manual token configuration needed.
+`SECUREYEOMAN_JWT_SECRET` signs login tokens. Without it the container generates one and keeps it in the data volume, as described above. Outside the container `sy-core` refuses to listen on anything but loopback without one of at least 32 bytes. To rotate it, put the old value in `SECUREYEOMAN_JWT_SECRET_PREVIOUS` until its tokens have expired. Set `SECUREYEOMAN_SIGNING_KEY` before the first rotation: when it is unset, the key of the audit chain is derived from the JWT secret.
+
+The MCP service signs in to `sy-core` with `MCP_CORE_API_KEY`, which both have to know. Compose generates one on first boot and shares it through the volume `mcp-key`. Elsewhere set the same value of at least 32 characters (`openssl rand -hex 32`) for the core and the MCP service, which does not start without one. The TypeScript gateway takes the key too, but not in releases up to 0.5.5: those made up a key of their own.
+
+### HTTPS in the container
+
+With `TLS_ENABLED=true` the image runs Caddy in front of the core on `TLS_PORT` (443). Give it `TLS_CERT_PATH` and `TLS_KEY_PATH`, two files that the user `secureyeoman` in the container can read (`docker run --rm --entrypoint id <image> secureyeoman` prints its uid), or only `TLS_DOMAIN` for a certificate from Let's Encrypt. The latter needs a public domain that resolves to the host and port 443 reachable from the internet, so it does not work with another `TLS_PORT`. Certificates are kept in `/data/caddy`; mount a volume there (compose does). See the [TLS guide](guides/security/tls-certificates.md).
 
 ## Reverse Proxy
 
@@ -272,10 +299,14 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        # Chat answers are streamed, and a model can be silent for minutes
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        client_max_body_size 10m;
     }
 
-    # WebSocket support
-    location /api/v1/ws {
+    # WebSocket support (/ws/ on sy-core, /api/v1/ws on the TypeScript gateway)
+    location ~ ^/(ws/|api/v1/ws) {
         proxy_pass http://127.0.0.1:18789;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -303,22 +334,30 @@ server {
         proxy_read_timeout 86400;
     }
 
-    # Prometheus metrics
-    location /metrics {
-        proxy_pass http://127.0.0.1:18789;
-        # Optionally restrict to internal networks
-        allow 10.0.0.0/8;
-        allow 172.16.0.0/12;
-        allow 192.168.0.0/16;
-        deny all;
+    # The home page of the dashboard has the same address as the core's metrics, which need
+    # no login. Always answer with the page.
+    location = /metrics {
+        proxy_pass http://127.0.0.1:18789/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
+
+    # For private addresses only, and behind this proxy every client can seem to have one
+    location = /prom/metrics { return 403; }
+    location /api/v1/internal/ { return 403; }
 }
 ```
+
+Let Prometheus scrape the core directly, not through the proxy.
 
 ### Caddy
 
 ```
 secureyeoman.example.com {
+    # For the same reasons as in the nginx example
+    rewrite /metrics /
+    @internal path /prom/metrics /api/v1/internal/*
+    respond @internal 403
     reverse_proxy localhost:18789
 }
 ```
@@ -328,17 +367,16 @@ secureyeoman.example.com {
 Deploy the full observability stack:
 
 ```bash
-cd deploy/logging
-docker compose -f docker-compose-loki.yml up -d
+docker compose --env-file .env.dev -f deploy/logging/docker-compose-loki.yml up -d
 ```
 
-This starts:
+This starts, on loopback only:
 - **Loki** (port 3100) — Log aggregation
-- **Promtail** — Log collection
-- **Grafana** (port 3001) — Dashboards
-- **Prometheus** (port 9090) — Metrics
+- **Alloy** — Log collection: the containers of the `secureyeoman` compose project, and `/var/log/secureyeoman` for host installs. It reads the Docker socket, which is root access to the host
+- **Grafana** (port 3002) — Dashboards; log in as `admin` with `GF_ADMIN_PASSWORD` (default `admin`)
+- **Prometheus** (port 9090) — Metrics, scraped from `/metrics` of the core on port 18789 of the host. The endpoint answers private addresses only
 
-Import the Grafana dashboard from `deploy/grafana/secureyeoman-dashboard.json`.
+In Grafana, add the data sources `http://loki:3100` and `http://prometheus:9090`, then import the dashboard from `deploy/grafana/secureyeoman-dashboard.json`.
 
 ## Kubernetes
 
@@ -356,22 +394,20 @@ The Helm chart supports:
 helm install secureyeoman deploy/helm/secureyeoman \
   --namespace secureyeoman --create-namespace \
   --set secrets.postgresPassword=your-password \
+  --set secrets.adminPassword=your-admin-password \
   --set database.host=your-db.example.com
 ```
 
 ## Backup
 
-### PostgreSQL Backup (Tier 1)
+### PostgreSQL Backup
 
-SecureYeoman provides built-in backup/restore via the REST API and CLI. See the [Backup & Disaster Recovery Guide](guides/enterprise/backup-disaster-recovery.md) for full details.
+The gateway takes and restores backups over the REST API; `sy-core` answers `501`. See the [Backup & Disaster Recovery Guide](guides/enterprise/backup-disaster-recovery.md) for full details.
 
 ```bash
 # Via API
 curl -X POST http://localhost:18789/api/v1/admin/backups \
   -H "Authorization: Bearer $TOKEN"
-
-# Via CLI
-secureyeoman backup create
 
 # Manual pg_dump
 pg_dump -Fc secureyeoman > /backup/secureyeoman-$(date +%Y%m%d).dump

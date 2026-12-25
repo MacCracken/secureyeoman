@@ -33,6 +33,7 @@ function makeSecureYeoman(overrides: Record<string, unknown> = {}) {
     getComputerUseManager: vi.fn(() => null),
     getPool: vi.fn(() => null),
     getLicenseManager: vi.fn(() => new LicenseManager()),
+    getConfig: vi.fn(() => ({ security: { allowTrainingExport: true } })),
     ...overrides,
   } as any;
 }
@@ -313,5 +314,40 @@ describe('POST /api/v1/training/export — computer_use format', () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers['content-type']).toContain('application/x-ndjson');
     expect(res.body).toContain('"computer_use"');
+  });
+});
+
+// ── Live events ───────────────────────────────────────────────────────────────
+
+describe('GET /api/v1/training/stream', () => {
+  it('sends events until the gateway stops, and does not keep it from stopping', async () => {
+    const app = Fastify();
+    registerTrainingRoutes(app, { secureYeoman: makeSecureYeoman() });
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    mockStream.on.mockClear();
+    mockStream.off.mockClear();
+
+    const response = await fetch(`${address}/api/v1/training/stream`);
+    const onEvent = mockStream.on.mock.calls[0]![1] as (event: unknown) => void;
+    onEvent({ type: 'loss', value: 0.5 });
+    const body = response.text();
+    await app.close();
+
+    expect(await body).toBe('data: {"type":"loss","value":0.5}\n\n');
+    expect(mockStream.off).toHaveBeenCalledWith('event', onEvent);
+  });
+
+  it('forgets a client that leaves', async () => {
+    const app = Fastify();
+    registerTrainingRoutes(app, { secureYeoman: makeSecureYeoman() });
+    const address = await app.listen({ port: 0, host: '127.0.0.1' });
+    mockStream.off.mockClear();
+    const leaving = new AbortController();
+    await fetch(`${address}/api/v1/training/stream`, { signal: leaving.signal });
+    leaving.abort();
+    await vi.waitFor(() => {
+      expect(mockStream.off).toHaveBeenCalledTimes(1);
+    });
+    await app.close();
   });
 });

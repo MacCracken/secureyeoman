@@ -5,12 +5,11 @@
  *   Datasets      — list / create / delete eval datasets
  *   Pointwise     — trigger evals, radar chart for 5 dimensions
  *   Pairwise      — trigger comparisons, win-rate bar chart
- *   Auto-Eval     — configure thresholds for finetune auto-eval
  */
 
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Database, Plus, Trash2, Play, Loader2, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { Database, Plus, Trash2, Play, Loader2 } from 'lucide-react';
 import {
   RadarChart,
   Radar,
@@ -37,6 +36,8 @@ import {
   type EvalRunSummary,
   type PairwiseComparisonSummary,
 } from '../../api/client';
+import { seriesOrder } from '../../utils/chart-order';
+import { ErrorNote } from '../common/ErrorNote';
 
 /** One-decimal score, or a dash when the run carries none (Rust gateway rows). */
 function formatScore(value: number | null | undefined): string {
@@ -50,8 +51,13 @@ function DatasetSection() {
   const [showCreate, setShowCreate] = useState(false);
   const [newName, setNewName] = useState('');
   const [newSamples, setNewSamples] = useState('');
+  const [samplesError, setSamplesError] = useState('');
 
-  const { data: datasets, isLoading } = useQuery({
+  const {
+    data: datasets,
+    isLoading,
+    error,
+  } = useQuery({
     queryKey: ['eval-datasets'],
     queryFn: fetchEvalDatasets,
   });
@@ -72,13 +78,18 @@ function DatasetSection() {
   });
 
   function handleCreate() {
+    let samples: unknown;
     try {
-      const samples = JSON.parse(newSamples);
-      if (!Array.isArray(samples) || samples.length === 0) return;
-      createMutation.mutate({ name: newName, samples });
+      samples = JSON.parse(newSamples);
     } catch {
-      // invalid JSON
+      // Reported below, like everything that is no list
     }
+    if (!Array.isArray(samples) || samples.length === 0) {
+      setSamplesError('The samples must be a JSON list with at least one entry');
+      return;
+    }
+    setSamplesError('');
+    createMutation.mutate({ name: newName, samples });
   }
 
   return (
@@ -114,6 +125,10 @@ function DatasetSection() {
             }}
             className="w-full px-2 py-1 text-sm border rounded-sm bg-background h-24 font-mono"
           />
+          <ErrorNote
+            error={samplesError || createMutation.error}
+            prefix="Could not create the dataset"
+          />
           <div className="flex gap-2">
             <button
               onClick={handleCreate}
@@ -139,6 +154,9 @@ function DatasetSection() {
           <Loader2 className="w-4 h-4 animate-spin" /> Loading datasets...
         </div>
       )}
+
+      <ErrorNote error={error} prefix="Could not load the datasets" />
+      <ErrorNote error={deleteMutation.error} prefix="Could not delete the dataset" />
 
       {datasets?.length === 0 && (
         <p className="text-sm text-muted-foreground">No eval datasets yet.</p>
@@ -179,7 +197,11 @@ function PointwiseEvalSection() {
     queryFn: fetchEvalDatasets,
   });
 
-  const { data: runs, isLoading: runsLoading } = useQuery({
+  const {
+    data: runs,
+    isLoading: runsLoading,
+    error: runsError,
+  } = useQuery({
     queryKey: ['eval-runs'],
     queryFn: fetchEvalRuns,
     refetchInterval: 10_000,
@@ -214,6 +236,7 @@ function PointwiseEvalSection() {
         <div className="flex-1">
           <label className="text-xs text-muted-foreground">Dataset</label>
           <select
+            aria-label="Dataset"
             value={selectedDataset}
             onChange={(e) => {
               setSelectedDataset(e.target.value);
@@ -231,6 +254,7 @@ function PointwiseEvalSection() {
         <div className="flex-1">
           <label className="text-xs text-muted-foreground">Model</label>
           <input
+            aria-label="Model"
             type="text"
             placeholder="e.g. llama3:8b"
             value={modelName}
@@ -254,11 +278,8 @@ function PointwiseEvalSection() {
         </button>
       </div>
 
-      {evalMutation.isError && (
-        <div className="flex items-center gap-1 text-xs text-destructive">
-          <AlertCircle className="w-3 h-3" /> {evalMutation.error.message}
-        </div>
-      )}
+      <ErrorNote error={evalMutation.error} prefix="Could not run the evaluation" />
+      <ErrorNote error={runsError} prefix="Could not load the evaluation runs" />
 
       {runsLoading && (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -328,7 +349,11 @@ function PairwiseSection() {
     queryFn: fetchEvalDatasets,
   });
 
-  const { data: comparisons, isLoading } = useQuery({
+  const {
+    data: comparisons,
+    isLoading,
+    error,
+  } = useQuery({
     queryKey: ['pairwise-comparisons'],
     queryFn: fetchPairwiseComparisons,
     refetchInterval: 10_000,
@@ -360,6 +385,7 @@ function PairwiseSection() {
         <div className="flex-1 min-w-[120px]">
           <label className="text-xs text-muted-foreground">Dataset</label>
           <select
+            aria-label="Dataset"
             value={selectedDataset}
             onChange={(e) => {
               setSelectedDataset(e.target.value);
@@ -377,6 +403,7 @@ function PairwiseSection() {
         <div className="flex-1 min-w-[100px]">
           <label className="text-xs text-muted-foreground">Model A</label>
           <input
+            aria-label="Model A"
             type="text"
             placeholder="e.g. llama3:8b"
             value={modelA}
@@ -389,6 +416,7 @@ function PairwiseSection() {
         <div className="flex-1 min-w-[100px]">
           <label className="text-xs text-muted-foreground">Model B</label>
           <input
+            aria-label="Model B"
             type="text"
             placeholder="e.g. mistral:7b"
             value={modelB}
@@ -414,6 +442,9 @@ function PairwiseSection() {
         </button>
       </div>
 
+      <ErrorNote error={compareMutation.error} prefix="Could not run the comparison" />
+      <ErrorNote error={error} prefix="Could not load the comparisons" />
+
       {isLoading && (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading comparisons...
@@ -429,7 +460,7 @@ function PairwiseSection() {
                 <CartesianGrid strokeDasharray="3 3" />
                 <XAxis type="number" domain={[0, 100]} />
                 <YAxis type="category" dataKey="name" width={120} tick={{ fontSize: 11 }} />
-                <Tooltip />
+                <Tooltip itemSorter={seriesOrder(['Model A', 'Tie', 'Model B'])} />
                 <Bar dataKey="Model A" fill="hsl(var(--primary))" stackId="stack" />
                 <Bar dataKey="Tie" fill="hsl(var(--muted-foreground))" stackId="stack" />
                 <Bar dataKey="Model B" fill="hsl(217, 91%, 60%)" stackId="stack" />
@@ -456,63 +487,6 @@ function PairwiseSection() {
   );
 }
 
-// ── Auto-Eval Section ────────────────────────────────────────────────────────
-
-function AutoEvalSection() {
-  const [groundednessThreshold, setGroundednessThreshold] = useState('3.0');
-  const [coherenceThreshold, setCoherenceThreshold] = useState('3.0');
-
-  return (
-    <div className="space-y-3">
-      <h3 className="text-sm font-semibold">Auto-Eval Configuration</h3>
-      <p className="text-xs text-muted-foreground">
-        When a finetune job completes, auto-eval runs a pointwise evaluation and gates deployment
-        based on these thresholds.
-      </p>
-
-      <div className="grid grid-cols-2 gap-3">
-        <div>
-          <label className="text-xs text-muted-foreground">Groundedness threshold (1-5)</label>
-          <input
-            type="number"
-            min="1"
-            max="5"
-            step="0.1"
-            value={groundednessThreshold}
-            onChange={(e) => {
-              setGroundednessThreshold(e.target.value);
-            }}
-            className="w-full px-2 py-1 text-sm border rounded-sm bg-background"
-          />
-        </div>
-        <div>
-          <label className="text-xs text-muted-foreground">Coherence threshold (1-5)</label>
-          <input
-            type="number"
-            min="1"
-            max="5"
-            step="0.1"
-            value={coherenceThreshold}
-            onChange={(e) => {
-              setCoherenceThreshold(e.target.value);
-            }}
-            className="w-full px-2 py-1 text-sm border rounded-sm bg-background"
-          />
-        </div>
-      </div>
-
-      <div className="flex items-start gap-2 p-3 bg-muted/30 rounded-lg text-xs text-muted-foreground">
-        <CheckCircle2 className="w-4 h-4 text-green-500 mt-0.5 shrink-0" />
-        <span>
-          A model must score &ge; {groundednessThreshold} on groundedness and &ge;{' '}
-          {coherenceThreshold} on coherence to pass the auto-eval gate. Failed models will trigger a
-          notification and block deployment.
-        </span>
-      </div>
-    </div>
-  );
-}
-
 // ── Root Export ───────────────────────────────────────────────────────────────
 
 export function EvaluationTab() {
@@ -532,10 +506,6 @@ export function EvaluationTab() {
       <hr className="border-border" />
 
       <PairwiseSection />
-
-      <hr className="border-border" />
-
-      <AutoEvalSection />
     </div>
   );
 }

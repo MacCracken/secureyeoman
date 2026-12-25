@@ -17,30 +17,31 @@ import {
   stopRecording,
 } from '../../api/client';
 import type { CaptureConsentItem, CaptureRecordingItem } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 const ConsentDialog = lazy(() => import('./ConsentDialog'));
 
 export default function CaptureTab() {
-  const [consents, setConsents] = useState<CaptureConsentItem[]>([]);
-  const [recordings, setRecordings] = useState<CaptureRecordingItem[]>([]);
+  // Undefined while not known, which is not the same as none
+  const [consents, setConsents] = useState<CaptureConsentItem[]>();
+  const [recordings, setRecordings] = useState<CaptureRecordingItem[]>();
+  const [consentsError, setConsentsError] = useState<Error | null>(null);
+  const [recordingsError, setRecordingsError] = useState<Error | null>(null);
   const [selectedConsent, setSelectedConsent] = useState<CaptureConsentItem | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  /** Why the last action failed. It stays until the next one: the lists reload every 5 s. */
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    try {
-      const [consentRes, recordingRes] = await Promise.all([
-        fetchPendingConsents().catch(() => ({ consents: [] })),
-        fetchActiveRecordings().catch(() => ({ recordings: [] })),
-      ]);
-      setConsents(consentRes.consents);
-      setRecordings(recordingRes.recordings);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load capture data');
-    } finally {
-      setLoading(false);
-    }
+    const [consentRes, recordingRes] = await Promise.allSettled([
+      fetchPendingConsents(),
+      fetchActiveRecordings(),
+    ]);
+    if (consentRes.status === 'fulfilled') setConsents(consentRes.value.consents);
+    setConsentsError(consentRes.status === 'rejected' ? (consentRes.reason as Error) : null);
+    if (recordingRes.status === 'fulfilled') setRecordings(recordingRes.value.recordings);
+    setRecordingsError(recordingRes.status === 'rejected' ? (recordingRes.reason as Error) : null);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -51,43 +52,26 @@ export default function CaptureTab() {
     };
   }, [refresh]);
 
-  const handleGrant = async (id: string) => {
+  const act = async (failure: string, action: () => Promise<unknown>) => {
+    setActionError(null);
     try {
-      await grantConsent(id);
+      await action();
       setSelectedConsent(null);
-      await refresh();
-    } catch {
-      setError('Failed to grant consent');
+    } catch (err) {
+      setActionError(`${failure}: ${(err as Error).message}`);
     }
+    // After a refusal too: the request may have expired or been answered elsewhere
+    await refresh();
   };
 
-  const handleDeny = async (id: string) => {
-    try {
-      await denyConsent(id);
-      setSelectedConsent(null);
-      await refresh();
-    } catch {
-      setError('Failed to deny consent');
-    }
-  };
+  const handleGrant = (id: string) => act('The consent was not granted', () => grantConsent(id));
 
-  const _handleRevoke = async (id: string) => {
-    try {
-      await revokeConsent(id);
-      await refresh();
-    } catch {
-      setError('Failed to revoke consent');
-    }
-  };
+  const handleDeny = (id: string) => act('The consent was not denied', () => denyConsent(id));
 
-  const handleStopRecording = async (sessionId: string) => {
-    try {
-      await stopRecording(sessionId);
-      await refresh();
-    } catch {
-      setError('Failed to stop recording');
-    }
-  };
+  const _handleRevoke = (id: string) => act('The consent was not revoked', () => revokeConsent(id));
+
+  const handleStopRecording = (sessionId: string) =>
+    act('The recording was not stopped', () => stopRecording(sessionId));
 
   if (loading) {
     return <div className="p-4 text-zinc-500">Loading capture data...</div>;
@@ -95,20 +79,21 @@ export default function CaptureTab() {
 
   return (
     <div className="space-y-6 p-4">
-      {error && (
-        <div className="bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400 p-3 rounded-sm">
-          {error}
-        </div>
-      )}
+      <ErrorNote error={actionError} />
 
       {/* Active Captures */}
       <section>
         <h3 className="text-lg font-semibold mb-3">Active Captures</h3>
-        {recordings.length === 0 ? (
+        <ErrorNote
+          prefix="Could not load the recordings"
+          error={recordingsError}
+          className="mb-2"
+        />
+        {recordings?.length === 0 && !recordingsError ? (
           <p className="text-zinc-500 text-sm">No active recordings</p>
         ) : (
           <div className="space-y-2">
-            {recordings.map((r) => (
+            {recordings?.map((r) => (
               <div
                 key={r.id}
                 className="flex items-center justify-between p-3 bg-zinc-50 dark:bg-zinc-700 rounded-sm"
@@ -135,11 +120,16 @@ export default function CaptureTab() {
       {/* Pending Consents */}
       <section>
         <h3 className="text-lg font-semibold mb-3">Pending Consents</h3>
-        {consents.length === 0 ? (
+        <ErrorNote
+          prefix="Could not load the consent requests"
+          error={consentsError}
+          className="mb-2"
+        />
+        {consents?.length === 0 && !consentsError ? (
           <p className="text-zinc-500 text-sm">No pending consent requests</p>
         ) : (
           <div className="space-y-2">
-            {consents.map((c) => (
+            {consents?.map((c) => (
               <div
                 key={c.id}
                 className="flex items-center justify-between p-3 bg-yellow-50 dark:bg-yellow-900/20 rounded-sm"
@@ -169,29 +159,6 @@ export default function CaptureTab() {
             ))}
           </div>
         )}
-      </section>
-
-      {/* Capture Settings */}
-      <section>
-        <h3 className="text-lg font-semibold mb-3">Capture Settings</h3>
-        <div className="grid grid-cols-2 gap-4 text-sm">
-          <div className="p-3 bg-zinc-50 dark:bg-zinc-700 rounded-sm">
-            <span className="text-zinc-500">Default Timeout</span>
-            <p className="font-medium">30s</p>
-          </div>
-          <div className="p-3 bg-zinc-50 dark:bg-zinc-700 rounded-sm">
-            <span className="text-zinc-500">Max Duration</span>
-            <p className="font-medium">600s</p>
-          </div>
-          <div className="p-3 bg-zinc-50 dark:bg-zinc-700 rounded-sm">
-            <span className="text-zinc-500">Max Active Recordings</span>
-            <p className="font-medium">3</p>
-          </div>
-          <div className="p-3 bg-zinc-50 dark:bg-zinc-700 rounded-sm">
-            <span className="text-zinc-500">Consent Required</span>
-            <p className="font-medium">Yes</p>
-          </div>
-        </div>
       </section>
 
       {/* Consent Dialog */}

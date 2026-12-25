@@ -26,6 +26,14 @@ import type { AlertManager } from '../telemetry/alert-manager.js';
 import type { TrainingModule } from './training-module.js';
 import type { MarketplaceManager } from '../marketplace/manager.js';
 import type { SoulManager } from '../soul/manager.js';
+import type { AuthService } from '../security/auth.js';
+import type { CodeExecutionManager } from '../execution/manager.js';
+import type { ScheduleOwner } from '../workflow/workflow-schedules.js';
+import type { WorkflowRun } from '@secureyeoman/shared';
+import type { PublishEvent } from '../events/types.js';
+import type { ProviderAccountManager } from '../ai/provider-account-manager.js';
+import { actingPersonality, loadActingPersonality } from '../ai/mcp-tool-selection.js';
+import { getCreationTools } from '../soul/creation-tools.js';
 import { toErrorMessage } from '../utils/errors.js';
 
 export interface DelegationModuleDeps {
@@ -36,6 +44,12 @@ export interface DelegationModuleDeps {
   getTrainingMod: () => TrainingModule | null;
   getMarketplaceManager: () => MarketplaceManager | null;
   getSoulManager: () => SoulManager | null;
+  getAuthService: () => AuthService | null;
+  getExecutionManager: () => CodeExecutionManager | null;
+  getProviderAccountManager: () => ProviderAccountManager | null;
+  /** Called with each workflow run that was created, or whose status changed */
+  onWorkflowRun: (run: WorkflowRun) => void;
+  publishEvent: PublishEvent;
 }
 
 export class DelegationModule extends BaseModule {
@@ -89,6 +103,7 @@ export class DelegationModule extends BaseModule {
         aiClientDeps: {
           auditChain: this.deps.getAuditChain() ?? undefined,
           logger: this.logger.child({ component: 'SubAgentAI' }),
+          getProviderAccountManager: this.deps.getProviderAccountManager,
         },
         mcpClient: this.deps.getMcpClientManager() ?? undefined,
         auditChain: this.deps.getAuditChain()!,
@@ -140,6 +155,7 @@ export class DelegationModule extends BaseModule {
           aiClientDeps: {
             auditChain: this.deps.getAuditChain() ?? undefined,
             logger: this.logger.child({ component: 'TeamManagerAI' }),
+            getProviderAccountManager: this.deps.getProviderAccountManager,
           },
           auditChain: this.deps.getAuditChain(),
           logger: this.logger.child({ component: 'TeamManager' }),
@@ -170,6 +186,7 @@ export class DelegationModule extends BaseModule {
           aiClientDeps: {
             auditChain: this.deps.getAuditChain() ?? undefined,
             logger: this.logger.child({ component: 'CouncilManagerAI' }),
+            getProviderAccountManager: this.deps.getProviderAccountManager,
           },
           logger: this.logger.child({ component: 'CouncilManager' }),
         });
@@ -186,9 +203,7 @@ export class DelegationModule extends BaseModule {
 
       // Workflow manager
       try {
-        if (!this.workflowStorage) {
-          this.workflowStorage = new WorkflowStorage();
-        }
+        this.workflowStorage ??= this.openWorkflowStorage();
         const subMgr2 = this.subAgentManager;
 
         // Workflow version tracking (Phase 114)
@@ -198,24 +213,55 @@ export class DelegationModule extends BaseModule {
           workflowStorage: this.workflowStorage,
         });
 
-        const trainingMod = this.deps.getTrainingMod();
+        const { deps } = this;
+        this.workflowManager?.stop();
         this.workflowManager = new WorkflowManager({
           storage: this.workflowStorage,
           subAgentManager: subMgr2,
           swarmManager: this.swarmManager,
+          auditChain: deps.getAuditChain(),
           logger: this.logger.child({ component: 'WorkflowManager' }),
-          dataCurationManager: trainingMod?.getDataCurationManager() ?? null,
-          distillationManager: trainingMod?.getDistillationManager() ?? null,
-          finetuneManager: trainingMod?.getFinetuneManager() ?? null,
-          evaluationManager: trainingMod?.getEvaluationManager() ?? null,
-          approvalManager: trainingMod?.getPipelineApprovalManager() ?? null,
-          lineageStorage: trainingMod?.getPipelineLineageStorage() ?? null,
-          alertManager: this.deps.getAlertManager(),
+          // Getters, as most of these are made later than this module
+          get dataCurationManager() {
+            return deps.getTrainingMod()?.getDataCurationManager() ?? null;
+          },
+          get distillationManager() {
+            return deps.getTrainingMod()?.getDistillationManager() ?? null;
+          },
+          get finetuneManager() {
+            return deps.getTrainingMod()?.getFinetuneManager() ?? null;
+          },
+          get evaluationManager() {
+            return deps.getTrainingMod()?.getEvaluationManager() ?? null;
+          },
+          get approvalManager() {
+            return deps.getTrainingMod()?.getPipelineApprovalManager() ?? null;
+          },
+          get lineageStorage() {
+            return deps.getTrainingMod()?.getPipelineLineageStorage() ?? null;
+          },
+          get alertManager() {
+            return deps.getAlertManager();
+          },
+          get executionManager() {
+            return deps.getExecutionManager();
+          },
+          get mcpClient() {
+            return deps.getMcpClientManager();
+          },
+          get brainManager() {
+            return deps.getBrainManager();
+          },
+          securityConfig: this.config.security,
           workflowVersionManager: this.workflowVersionManager,
           councilManager: this.councilManager,
           cicdConfig: {
             githubToken: getSecret('GITHUB_TOKEN') ?? getSecret('GH_TOKEN'),
+            githubApiUrl: process.env.SY_GITHUB_API_URL,
+            gitlabUrl: process.env.GITLAB_URL,
+            gitlabToken: getSecret('GITLAB_TOKEN'),
           },
+          runAs: (owner, work) => this.runAs(owner, work),
         });
         await this.workflowManager.initialize();
         this.logger.debug('Workflow manager initialized');
@@ -246,13 +292,47 @@ export class DelegationModule extends BaseModule {
   }
 
   /**
+   * Start a scheduled workflow for whoever set it up, if they could start it now. A
+   * personality that did it alone needs its own switch for workflows.
+   */
+  private async runAs(
+    { userId, role, personalityId }: ScheduleOwner,
+    work: () => Promise<unknown>
+  ): Promise<void> {
+    if (userId) {
+      const auth = this.deps.getAuthService();
+      if (!auth) throw new Error('The rights of the user cannot be checked');
+      await auth.requirePermission(userId, role ?? '', { resource: 'workflows', action: 'write' });
+    }
+    if (!personalityId) {
+      await work();
+      return;
+    }
+    const soul = this.deps.getSoulManager();
+    const body = (await soul?.getPersonality(personalityId))?.body;
+    if (!soul || !body) throw new Error('The personality that set it up is gone');
+    if (body.resourcePolicy?.emergencyStop) {
+      throw new Error('Emergency stop is active for the personality that set it up');
+    }
+    const tools = getCreationTools(body.creationConfig, body.enabled);
+    if (!userId && !tools.some(({ name }) => name === 'trigger_workflow')) {
+      throw new Error('The personality that set it up may not start workflows any more');
+    }
+    await actingPersonality.run(await loadActingPersonality(soul, personalityId), work);
+  }
+
+  private openWorkflowStorage(): WorkflowStorage {
+    const storage = new WorkflowStorage(this.deps.onWorkflowRun);
+    storage.setEventPublisher(this.deps.publishEvent);
+    return storage;
+  }
+
+  /**
    * Ensure workflow and swarm storages exist and seed templates.
    * Called even when delegation is not booted, so marketplace shows templates.
    */
   async seedTemplates(): Promise<void> {
-    if (!this.workflowStorage) {
-      this.workflowStorage = new WorkflowStorage();
-    }
+    this.workflowStorage ??= this.openWorkflowStorage();
     const { BUILTIN_WORKFLOW_TEMPLATES } = await import('../workflow/workflow-templates.js');
     await this.workflowStorage.seedBuiltinWorkflows(BUILTIN_WORKFLOW_TEMPLATES);
 
@@ -283,6 +363,7 @@ export class DelegationModule extends BaseModule {
       this.councilStorage = null;
       this.councilManager = null;
     }
+    this.workflowManager?.stop();
     if (this.workflowStorage) {
       this.workflowStorage.close();
       this.workflowStorage = null;

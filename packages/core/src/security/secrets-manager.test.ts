@@ -89,6 +89,29 @@ describe('SecretsManager — keyring backend', () => {
     expect(km.getSecret).toHaveBeenCalledWith('MY_KEY');
   });
 
+  it('get() falls back to env when the keyring cannot be read, getStored() does not', async () => {
+    const km = makeKeyringManager({});
+    km.getSecret = vi.fn(() => {
+      throw new Error('locked');
+    });
+    const sm = new SecretsManager({ backend: 'keyring', keyringManager: km as never });
+    await sm.initialize();
+    process.env.LOCKED_KEY = 'from-env';
+    expect(await sm.get('LOCKED_KEY')).toBe('from-env');
+    await expect(sm.getStored('LOCKED_KEY')).rejects.toThrow('locked');
+    delete process.env.LOCKED_KEY;
+  });
+
+  it('create() stores a secret once, and never over one that is there by now', async () => {
+    const km = makeKeyringManager();
+    const sm = new SecretsManager({ backend: 'keyring', keyringManager: km as never });
+    await sm.initialize();
+    await sm.create('MY_KEY', 'first');
+    await expect(sm.create('MY_KEY', 'second')).rejects.toThrow('already');
+    expect(await sm.getStored('MY_KEY')).toBe('first');
+    delete process.env.MY_KEY;
+  });
+
   it('set() calls keyringManager.storeSecret()', async () => {
     const km = makeKeyringManager();
     const sm = new SecretsManager({ backend: 'keyring', keyringManager: km as never });

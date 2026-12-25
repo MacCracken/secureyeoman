@@ -1,7 +1,7 @@
 /**
  * ChromaDB Vector Store
  *
- * Connects to a running ChromaDB server via its HTTP REST API (v1).
+ * Connects to a running ChromaDB server via its HTTP REST API (v2; since 1.0 there is no v1).
  * Uses cosine similarity and auto-creates the collection on first use.
  * No extra npm dependencies — uses the Node.js global fetch.
  *
@@ -15,6 +15,16 @@ export interface ChromaStoreConfig {
   url: string;
   collection: string;
   dimensions: number;
+}
+
+const COLLECTIONS = '/api/v2/tenants/default_tenant/databases/default_database/collections';
+const REQUEST_TIMEOUT_MS = 30_000;
+
+interface ChromaCollection {
+  id: string;
+  /** Null as long as the collection is empty. */
+  dimension?: number | null;
+  configuration_json?: { hnsw?: { space?: string } | null };
 }
 
 interface ChromaQueryResponse {
@@ -43,7 +53,11 @@ export class ChromaVectorStore implements VectorStore {
     // so spreading it into an object literal is unsafe (lists indices).
     const headers = new Headers(init?.headers);
     if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
-    return fetch(`${this.baseUrl}${path}`, { ...init, headers });
+    return fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
   }
 
   // ── Collection lifecycle ───────────────────────────────────────
@@ -55,7 +69,7 @@ export class ChromaVectorStore implements VectorStore {
   private async ensureCollection(): Promise<string> {
     if (this.collectionId) return this.collectionId;
 
-    const res = await this.request('/api/v1/collections', {
+    const res = await this.request(COLLECTIONS, {
       method: 'POST',
       body: JSON.stringify({
         name: this.collectionName,
@@ -71,8 +85,17 @@ export class ChromaVectorStore implements VectorStore {
       );
     }
 
-    const data = (await res.json()) as { id: string };
-    this.collectionId = data.id;
+    const { id, dimension, configuration_json } = (await res.json()) as ChromaCollection;
+    const space = configuration_json?.hnsw?.space ?? 'cosine';
+    if ((dimension ?? this.dimensions) !== this.dimensions || space !== 'cosine') {
+      throw new Error(
+        `The Chroma collection "${this.collectionName}" holds vectors of ${dimension} dimensions ` +
+          `with the distance ${space}, but the embedding model makes ${this.dimensions}, to be ` +
+          'compared by cosine. Set another name in brain.vector.chroma.collection, or delete ' +
+          'the collection.'
+      );
+    }
+    this.collectionId = id;
     return this.collectionId;
   }
 
@@ -104,12 +127,15 @@ export class ChromaVectorStore implements VectorStore {
     if (items.length === 0) return;
 
     await this.withReconnect(async (collectionId) => {
-      const res = await this.request(`/api/v1/collections/${collectionId}/upsert`, {
+      const res = await this.request(`${COLLECTIONS}/${collectionId}/upsert`, {
         method: 'POST',
         body: JSON.stringify({
           ids: items.map((i) => i.id),
           embeddings: items.map((i) => i.vector),
-          metadatas: items.map((i) => i.metadata ?? {}),
+          // Not every Chroma takes null
+          metadatas: items.map((i) =>
+            Object.fromEntries(Object.entries(i.metadata ?? {}).filter(([, v]) => v !== null))
+          ),
         }),
       });
 
@@ -123,12 +149,11 @@ export class ChromaVectorStore implements VectorStore {
     return this.withReconnect(async (collectionId) => {
       // ChromaDB throws if n_results > number of items in the collection.
       // Fetch the count first and clamp to prevent the error.
-      const countRes = await this.request(`/api/v1/collections/${collectionId}/count`);
-      const total = countRes.ok ? ((await countRes.json()) as number) : 0;
+      const total = await this.countOf(collectionId);
       if (total === 0) return [];
 
       const nResults = Math.min(limit, total);
-      const res = await this.request(`/api/v1/collections/${collectionId}/query`, {
+      const res = await this.request(`${COLLECTIONS}/${collectionId}/query`, {
         method: 'POST',
         body: JSON.stringify({
           query_embeddings: [vector],
@@ -159,34 +184,29 @@ export class ChromaVectorStore implements VectorStore {
   }
 
   async delete(id: string): Promise<boolean> {
-    try {
-      return await this.withReconnect(async (collectionId) => {
-        const res = await this.request(`/api/v1/collections/${collectionId}/delete`, {
-          method: 'POST',
-          body: JSON.stringify({ ids: [id] }),
-        });
-        return res.ok;
+    await this.withReconnect(async (collectionId) => {
+      const res = await this.request(`${COLLECTIONS}/${collectionId}/delete`, {
+        method: 'POST',
+        body: JSON.stringify({ ids: [id] }),
       });
-    } catch {
-      return false;
-    }
+      if (!res.ok) throw new Error(`ChromaDB delete failed: ${res.status} ${res.statusText}`);
+    });
+    return true;
+  }
+
+  private async countOf(collectionId: string): Promise<number> {
+    const res = await this.request(`${COLLECTIONS}/${collectionId}/count`);
+    if (!res.ok) throw new Error(`ChromaDB count failed: ${res.status} ${res.statusText}`);
+    return (await res.json()) as number;
   }
 
   async count(): Promise<number> {
-    try {
-      return await this.withReconnect(async (collectionId) => {
-        const res = await this.request(`/api/v1/collections/${collectionId}/count`);
-        if (!res.ok) return 0;
-        return (await res.json()) as number;
-      });
-    } catch {
-      return 0;
-    }
+    return this.withReconnect((collectionId) => this.countOf(collectionId));
   }
 
   async healthCheck(): Promise<boolean> {
     try {
-      const res = await this.request('/api/v1/heartbeat');
+      const res = await this.request('/api/v2/heartbeat');
       return res.ok;
     } catch {
       return false;

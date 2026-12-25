@@ -134,4 +134,65 @@ describe('WebScraperConfigPage', () => {
       expect(mockUpdateMcpConfig.mock.calls[0][0]).toEqual({ allowedUrls: ['https://new.com'] });
     });
   });
+
+  it('offers no editing when the stored list could not be loaded', async () => {
+    mockFetchMcpConfig.mockRejectedValue(new Error('HTTP 503'));
+    renderPage();
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 503');
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByText(/not enabled/)).not.toBeInTheDocument();
+  });
+
+  it('says so when a URL was not saved, and keeps what was typed', async () => {
+    mockFetchMcpConfig.mockResolvedValue({ exposeWeb: true, allowedUrls: [] } as any);
+    mockUpdateMcpConfig.mockRejectedValue(new Error('HTTP 500'));
+    renderPage();
+    const input = await screen.findByPlaceholderText('https://example.com/*');
+    fireEvent.change(input, { target: { value: 'https://new.com' } });
+    fireEvent.click(screen.getByText('Add'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 500');
+    expect(input).toHaveValue('https://new.com');
+  });
+
+  it('keeps a URL that was just added when the next one is added', async () => {
+    let stored = { exposeWeb: true, allowedUrls: [] as string[] };
+    mockFetchMcpConfig
+      .mockResolvedValueOnce(stored as any)
+      // The reload after a change takes longer than the next change.
+      .mockReturnValue(new Promise(() => {}));
+    mockUpdateMcpConfig.mockImplementation((change) => {
+      stored = { ...stored, ...change } as typeof stored;
+      return Promise.resolve(stored as any);
+    });
+    renderPage();
+    const input = await screen.findByPlaceholderText('https://example.com/*');
+    for (const url of ['https://a.com', 'https://b.com']) {
+      fireEvent.change(input, { target: { value: url } });
+      fireEvent.click(screen.getByText('Add'));
+      expect(await screen.findByText(url)).toBeInTheDocument();
+    }
+    expect(stored.allowedUrls).toEqual(['https://a.com', 'https://b.com']);
+  });
+
+  it('still offers to save the other settings after a URL was added', async () => {
+    let stored = { exposeWeb: true, allowedUrls: [] as string[], webRateLimitPerMinute: 10 };
+    mockFetchMcpConfig.mockImplementation(() => Promise.resolve(stored as any));
+    mockUpdateMcpConfig.mockImplementation((change) => {
+      stored = { ...stored, ...change } as typeof stored;
+      return Promise.resolve(stored as any);
+    });
+    renderPage();
+    fireEvent.change(await screen.findByRole('spinbutton'), { target: { value: '25' } });
+    fireEvent.change(screen.getByPlaceholderText('https://example.com/*'), {
+      target: { value: 'https://a.com' },
+    });
+    fireEvent.click(screen.getByText('Add'));
+    expect(await screen.findByText('https://a.com')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Save Settings'));
+    await waitFor(() => {
+      expect(screen.queryByText('Save Settings')).not.toBeInTheDocument();
+    });
+    expect(stored).toMatchObject({ allowedUrls: ['https://a.com'], webRateLimitPerMinute: 25 });
+  });
 });

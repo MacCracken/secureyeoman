@@ -89,7 +89,7 @@ const BASE_POLICY = {
   allowTrainingExport: false,
 };
 
-function renderSidebar() {
+function renderSidebar(live = true) {
   // Stub the agents profiles fetch
   vi.stubGlobal(
     'fetch',
@@ -101,7 +101,7 @@ function renderSidebar() {
       <QueryClientProvider client={createQueryClient()}>
         <Sidebar
           isConnected
-          wsConnected
+          wsConnected={live}
           reconnecting={false}
           onRefresh={vi.fn()}
           onLogout={vi.fn()}
@@ -112,6 +112,17 @@ function renderSidebar() {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────
+
+describe('Sidebar connection', () => {
+  it('claims live values only while the WebSocket is open', () => {
+    const { unmount } = renderSidebar();
+    expect(screen.getByText('Live')).toBeInTheDocument();
+    unmount();
+    renderSidebar(false);
+    expect(screen.getByText('Polling')).toBeInTheDocument();
+    expect(screen.queryByText('Live')).not.toBeInTheDocument();
+  });
+});
 
 describe('Sidebar nav order', () => {
   beforeEach(() => {
@@ -127,12 +138,12 @@ describe('Sidebar nav order', () => {
     } as any);
   });
 
-  it('shows a Mission Control nav link pointing to /metrics', async () => {
+  it('shows a Mission Control nav link pointing to /mission-control', async () => {
     renderSidebar();
 
     const mcLink = await screen.findByRole('link', { name: /mission control/i });
     expect(mcLink).toBeInTheDocument();
-    expect(mcLink).toHaveAttribute('href', '/metrics');
+    expect(mcLink).toHaveAttribute('href', '/mission-control');
   });
 
   it('Mission Control link appears before Security in nav order', async () => {

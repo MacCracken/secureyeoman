@@ -1,0 +1,151 @@
+crate: regex 1.13.1
+crate: regex-syntax 0.8.11
+texts: 2000
+topic api_key: 154 955 9a2860ae7b9945af411234b05f52a43066a07494efc53ca2a6680f00c24bb17e
+topic api_secret_key: 1094 1317 1c0cb69f4d7ac7767b07d8aaf947f5eb16b045d7f1dac6c3cd6ecfe19fbe83dd
+topic aws_access_key: 671 0 a0e03bf8631e4cc6ef5b61757a91476efc902f0b05b3246f2c857ad059c44a7f
+topic bearer: 1 1337 9ce5e7be6ad4e522add8c3c90ab42e9b839880b6f97d99c97a14fd11ccb8eab1
+topic credit_card: 524 0 b4814554f41183206a2dbd881fd51c2e49264c2dd54d8ffe82c2d831bf165e91
+topic database_url: 0 922 f8ec95340154e38d044627d8102be959c457ca0e3db802ba84afacdf37fd99ec
+topic email: 967 0 987a3270e09369c4569b8b8ec0299fc9e08fd83907ae62bfc07a57dd4df9af5c
+topic github_token: 238 354 ed489c01f1e0a7bf334dfc74bb615490c8c74a5cbfa6c9930613a5d7a468df9c
+topic ip_address: 420 0 2742156fa6141e521e1b51ae87766812267e5eaf6abb89b58efda65d05bc9e14
+topic jwt: 536 375 0f8b743ed4b3c618faa82d5d4202f4465e782552de19a3c95ac7883fefeeda6a
+topic key_name: 0 7 5f2ea36cb3252205e327cb0472f9dd0b34e01f05aeb8a1d0e96f48d958517c24
+topic keyword: 1289 0 8fcd2386e7665c3e7b4c5ca953b05ca146789d34776e06a5604446acfb538ea1
+topic mixed: 952 791 27db7018cc0296d533e408f1b92dc40bfd14ccc43b5f52afa2edce111de49f10
+topic password: 0 1626 3a2e2f012322fab4d144908378bd516e78eea97fdadca6f79e49008b645407c0
+topic phone: 603 0 c33d8557d84455e70d3bb268748235cbaa9b51ea5c93ed5e77ca6fc78a810096
+topic private_key: 956 1045 70da9ecd2f23973da8f8d9f74c07c477fde65f56b67d11a118696cdb5ac0b667
+topic slack_token: 832 0 41a61c3542cdf2bb1a2d270aeac8af3242a98496a9057d03a50f9c3c9cc6ded9
+topic ssn: 559 0 e74508b77a4d26f1567014ae097ac1e82b058a31be70e38525e4d702b2533816
+topic token: 352 1134 d26b639ea9fcc10d632c085ebb9fad8852dd8235fb834e12802990c18795b8e1
+case a key one letter short of a credential: 0|1||passwor assword secre ecret toke oken ke ey aut uth
+case a key's shape in capitals only: 0|1||SK-ABCDEFGHIJKLMNOPQRSTUVWX
+case a private key without its end: 1|1||-----BEGIN A PRIVATE KEY-----1-----END A PUBLIC KEY-----
+case a word split by two spaces: 1|1||top  secret
+case api key assigned: 1|1||[REDACTED_API_KEY]
+case api key too short: 1|1||api_key=0123456789abcde
+case aws key in lower case: 0|1||akiaABCDEFGH01234567
+case aws key of 21: 0|1||ASIAABCDEFGH012345678
+case bearer alone: 0|1||Bearer 
+case bearer over a no-break space: 0|1||Bearer [REDACTED_TOKEN]
+case both words: 1|3|keyword:restricted:top secret,keyword:confidential:confidential|This is confidential and top secret
+case card of 17 digits: 0|1||41111111111111111
+case card with dashes: 0|2|pii:credit_card|Card number: 4111-1111-1111-1111
+case card with no-break spaces: 0|2|pii:credit_card|4111 1111 1111 1111
+case card with spaces: 0|2|pii:credit_card|Card: 4111 1111 1111 1111
+case card with two spaces: 0|1||4111  1111 1111 1111
+case confidential word: 0|2|keyword:confidential:proprietary|This is proprietary information
+case email after a letter that is not ASCII: 0|1||éa@b.com
+case email after punctuation: 0|2|pii:email|é.a@b.com
+case email before a letter that is not ASCII: 0|1||a@b.comé
+case email in a sentence: 0|2|pii:email|Contact john@example.com for details
+case email of long s and Kelvin: 0|2|pii:email|ſ@K.Kſ
+case email of one letter: 0|2|pii:email|a@b.co
+case email with a digit after the domain: 0|1||a@b.com1
+case email with a one-letter top level domain: 0|1||a@b.c
+case email with a plus tag: 0|2|pii:email|Send to user+tag@example.com
+case email without a top level domain: 0|1||a@localhost
+case ip address: 0|2|pii:ip_address|Server at 192.168.1.100
+case ip address in five parts: 0|2|pii:ip_address|1.2.3.4.5
+case ip address past 255: 0|1||256.1.1.1 1.1.1.256 300.1.1.1
+case ip address with other digits: 0|2|pii:ip_address|25٥.1.1.1 24٥.1.1.1
+case ip address, highest: 0|2|pii:ip_address|IP: 255.255.255.255
+case ip address, lowest: 0|2|pii:ip_address|IP: 0.0.0.0
+case jwt: 1|3|secret:jwt|auth: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U
+case jwt with a payload that is not JSON: 0|1||eyJhbGciOiJIUzI1NiJ9.abcdefghij.abcdefghij
+case nothing: 0|1||
+case one mask makes the next: 1|3|secret:api_secret_key|[REDACTED_PASSWORD]
+case password: 1|1||[REDACTED_PASSWORD] and more
+case password quoted with a space: 1|1||[REDACTED_PASSWORD] words"
+case password that is a colon: 1|1||[REDACTED_PASSWORD]
+case password that is an equals sign: 1|1||[REDACTED_PASSWORD]
+case password that is missing: 1|1||password= '
+case password under a long s: 0|1||[REDACTED_PASSWORD]
+case password up to a wide space: 1|1||[REDACTED_PASSWORD]　x
+case phone: 0|2|pii:phone|Call me at (555) 123-4567
+case phone after a combining mark: 0|1||́555-123-4567
+case phone glued to a word: 0|2|pii:phone|tel+1 555 123 4567 and x(555)123-4567
+case phone in digits of other scripts: 0|2|pii:phone|٣٣٣ ५५५ 0000
+case phone of eleven digits, not from 1: 0|1||25551234567
+case phone of ten digits: 0|2|pii:phone|5551234567
+case phone with a country code: 0|2|pii:phone|Call +1 (555) 123-4567
+case plain: 0|1||The quick brown fox jumps over the lazy dog
+case private key: 1|3|secret:private_key|-----BEGIN OPENSSH PRIVATE KEY----- MIIE...
+case private key, encrypted: 1|1||-----BEGIN ENCRYPTED PRIVATE KEY----- MIIF...
+case public key: 1|1||-----BEGIN PUBLIC KEY-----
+case restricted word: 1|3|keyword:restricted:top secret|This document is TOP SECRET
+case restricted word in mixed case: 1|3|keyword:restricted:top secret|tOp SeCrEt data
+case restricted word inside another: 0|3|keyword:restricted:classified|It was declassified
+case restricted word with a dotted I: 0|1||CLASSİFIED
+case ssn: 0|2|pii:ssn|SSN: 123-45-6789
+case ssn after a letter Unicode 16 has: 0|1||Ɤ123-45-6789
+case ssn after a letter Unicode 17 added: 0|2|pii:ssn|꟎123-45-6789
+case ssn before an underscore: 0|1||123-45-6789_
+case ssn beside a zero width joiner: 0|1||‍123-45-6789
+case ssn beside an emoji: 0|2|pii:ssn|😀123-45-6789😀
+case token of 19: 1|1||token=0123456789012345678
+case token of 20: 1|1||[REDACTED_TOKEN]
+case token spelled with a Kelvin sign: 0|1||[REDACTED_TOKEN]
+case two kinds at once: 0|2|pii:email,pii:phone,pii:ssn,pii:credit_card|Contact john@test.com at (555) 123-4567, SSN 123-45-6789, card 4111 1111 1111 1111
+case two private keys: 1|1||[REDACTED_PRIVATE_KEY]x[REDACTED_PRIVATE_KEY]
+case url: 0|1||postgres://[REDACTED]@db:5432/sy
+case url in capitals: 0|1||MySQL://[REDACTED]@c
+case url with an at sign in the password: 0|1||mysql://[REDACTED]@c@d
+case url without a password: 0|1||mysql://a:@c
+case url without a user: 0|1||mysql://:b@c
+case url, every scheme: 0|1||postgresql://[REDACTED]@c mysql://[REDACTED]@c mongodb://[REDACTED]@c mongodb+srv://[REDACTED]@c redis://a:b@c
+hostile a long gap after a bearer: 8526601c6ac96de58d3624d080e21d05ecb996f0fd7eb9419751b717f013cebd
+hostile a long gap after a password: 20b571985a8b148fbea2347cdb640e7a8b8e4b50e8ea6ceeba388979007dab79
+hostile a run of at signs: b56f9a5875289f3f80f421f14c4a6ac0c062f3850e80d3ba0dc9e13391bcb805
+hostile api key starts in short runs: a252ff90671792e25e694e1ee51c6b7448506241b3c1f58d67c57279ab1ed0dd
+hostile dashes: dfe8cf72efb451fb157ec66ef804a2127bd1bf8b827f516d88a4435b806e3b8b
+hostile database urls without a password: 907966f1d58775c56a02a3f7a61d7d01e535591321574bc2375dc9f18cab6e94
+hostile database urls without an at sign: af388daeb0d63c39f36ae406adaf64a7668f2c885648dc4aea79d3926553512a
+hostile digits: 95efbb0253c19dbcad624b113c8c57492ace2c8a25ae7e7f88d8cab3d1e01bf3
+hostile dotted capital i: 9f437efa909d513a6eac5e2de50a376f70bbb20b0d9516156d27b96441ac8b70
+hostile ends without a key: 4b702f9cda01641bc05079ad61b7884be01df211972577e865dddb9205e9f22c
+hostile github starts in one run: ab33ba4413b66623614a05e17f977a53ab8a69ef0ae3f179ea8bd6c4a94f60d4
+hostile jwt starts and dots: d145bebbdd4c4b3e6adbeb40dabc2ba39b1d00fb0e86fa4fcf97667192512047
+hostile jwt starts in one run: bd4001f5cd766f120835b755e385e6eaaa3af424365f094b7c0dff4cf01176cf
+hostile keyword starts: 01726e5e5756b6d7106d4caf21d20defe524a048ae325eae098045036b1bb227
+hostile letters that are not ASCII: 95a0cfdfa603b55e3750330775ad6afb761e16656902c78f194aabb6d13a67cf
+hostile many signs after a password: 63ce12ba29b74a154f23e8bec75dd0dc86253e2d6c969406484c264af1b6ed91
+hostile names without a value: 32f1635bc20ba1c8240d92251ee5bd2c905a92b2b5159565a53376523fca4717
+hostile one-letter addresses: b45ad7b24c00c971e6027501b3af18191a4555bd60481298beac5266483c7c00
+hostile one-letter domains: b6961418fb32eb5805f3dcd9f9b29cdce8ab3014f6e49fbbba3e9ff101d56d86
+hostile private keys that never end: 67f68eb9a2cb6512101dcbd0b2402366a433ece2e7136b7627e9bac6ec3f1bad
+hostile short numbers: 334d9f570cb690a493179db646e80552a4a38c46509391a16adbf52404c17bf5
+hostile slack starts in one run: 870cd1eff63d869eb5fd91f2830636f938a5d5640428225196766301e13c098b
+hostile word starts in one address: 4b8380e276d4be538ec4735e23eb663d62c0324ee166e51ec339f99e2ec0be5a
+word: 144667 48944676197bf15b47158486b44ee967401af8f5defb662e8db9d2e344a74208
+digit: 760 81ee3bcaf39e1b649bcd15235110d1ad2fe8c8a0e0a9a16806347d2ddb779ae7
+space: 25 5586023171dc5c3913d5cd5b1e64f5faf32b54f16bd63c4b2d0f192e4641f465
+letter: 54 4dbf0d2fa75739e3b63c59a66140854333c0aa7e20f4dc41857022d90e03beaf
+lowercase to ascii: U+0130 U+212A
+document: {"apiKey":"[REDACTED]","baseUrl":"https://example.com","botToken":"[REDACTED]","count":3,"list":[{"accessToken":"[REDACTED]"}],"nested":{"Authorization":"[REDACTED]","clientSecret":"[REDACTED]","password":"[REDACTED]"}}
+document: {"apiKey":"[REDACTED]","secret":"","token":null,"useAuth":true}
+document: {"auth":"[REDACTED]","authors":"[REDACTED]","keys":"[REDACTED]","monkey":"[REDACTED]","tokens":"[REDACTED]"}
+document: {"dsn":"postgres://[REDACTED]@db:5432/sy","header":"Bearer [REDACTED_TOKEN]","note":"use [REDACTED_API_KEY] please","pem":"[REDACTED_PRIVATE_KEY]","plain":"nothing secret here"}
+document: {"a":[[["[REDACTED_PASSWORD]",1,false,null,{"b":"[REDACTED_TOKEN]"}]]]}
+document: "[REDACTED_PASSWORD]"
+document: ["Bearer [REDACTED_TOKEN]","é",""]
+document: ""
+document: 7
+document: true
+document: null
+document: []
+document: {}
+row: {"env":{"DB_PASS":"[REDACTED]","PATH":"[REDACTED]"},"set":true}
+row: {"env":{"A":"[REDACTED]","B":"[REDACTED]","C":"[REDACTED]"},"set":false}
+row: {"env":{},"set":false}
+row: {"env":null,"set":true}
+row: {"env":"[REDACTED]","set":false}
+row: {"env":"[REDACTED]","set":false}
+row: {"env":"[REDACTED]","set":true}
+row: {"env":"[REDACTED]","set":false}
+row: {"env":"[REDACTED]","set":false}
+row: {"env":"[REDACTED]","set":true}
+row: {"env":null,"set":false}
+classified: {"level":"restricted","autoLevel":"restricted","rulesTriggered":["pii:ssn","keyword:restricted:top secret"],"piiFound":["ssn"],"keywordsFound":["top secret"]}

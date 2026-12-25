@@ -14,8 +14,11 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { SecureYeoman } from '../secureyeoman.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
+import { getLogger } from '../logging/logger.js';
 import type { DistillationJobConfig, TeacherClient } from './distillation-manager.js';
 import type { FinetuneJobConfig } from './finetune-manager.js';
+import { CurationRuleError } from './dataset-curator.js';
+import { OutputPathError } from './output-path.js';
 import type { AIMessage } from '@secureyeoman/shared';
 import { trainingStream } from './training-stream.js';
 import type { ListEpisodesOptions } from './computer-use-manager.js';
@@ -105,6 +108,17 @@ function toRawText(conversationId: string, messages: { role: string; content: st
 export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoutesOptions): void {
   const { secureYeoman } = opts;
   const adaptiveLearningGuardOpts = licenseGuard('adaptive_learning', secureYeoman);
+  /** Conversations and preference pairs leave the server only when the policy allows it. */
+  const exportGuardOpts: Record<string, unknown> = {
+    preHandler: async (_request: FastifyRequest, reply: FastifyReply) => {
+      if (secureYeoman.getConfig().security.allowTrainingExport) return;
+      return sendError(
+        reply,
+        403,
+        'Exporting training data is switched off in the security policy (allowTrainingExport)'
+      );
+    },
+  };
 
   /**
    * POST /api/v1/training/export
@@ -112,6 +126,7 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
    */
   app.post(
     '/api/v1/training/export',
+    exportGuardOpts,
     async (request: FastifyRequest<{ Body: ExportBody }>, reply: FastifyReply) => {
       const body = request.body ?? {};
 
@@ -161,24 +176,18 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
       reply.raw.writeHead(200);
 
       let exported = 0;
-      let offset = 0;
       const BATCH = 50;
 
       try {
-        while (exported < cap) {
-          // Fetch a batch of conversations
-          const targets = personalityIds?.length ? personalityIds : [undefined];
+        const targets = personalityIds?.length ? new Set(personalityIds) : [undefined];
 
-          for (const pid of targets) {
-            if (exported >= cap) break;
-
+        for (const pid of targets) {
+          for (let offset = 0; exported < cap; offset += BATCH) {
             const { conversations } = await conversationStorage.listConversations({
               limit: BATCH,
               offset,
               ...(pid !== undefined ? { personalityId: pid } : {}),
             });
-
-            if (conversations.length === 0) break;
 
             for (const conv of conversations) {
               if (exported >= cap) break;
@@ -212,18 +221,7 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
               exported++;
             }
 
-            offset += BATCH;
-          }
-
-          // If single personality or no pid, check if we got fewer than BATCH (end of results)
-          if (!personalityIds?.length) {
-            const { conversations: check } = await conversationStorage.listConversations({
-              limit: 1,
-              offset,
-            });
-            if (check.length === 0) break;
-          } else {
-            break; // personalityIds loop already exhausted
+            if (conversations.length < BATCH) break;
           }
         }
       } catch (err) {
@@ -283,8 +281,13 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
       if (!body.teacherModel?.trim()) return sendError(reply, 400, 'teacherModel is required');
       if (!body.outputPath?.trim()) return sendError(reply, 400, 'outputPath is required');
 
-      const job = await manager.createJob(body);
-      return reply.code(201).send(job);
+      try {
+        const job = await manager.createJob(body);
+        return reply.code(201).send(job);
+      } catch (err) {
+        if (err instanceof OutputPathError) return sendError(reply, 400, err.message);
+        throw err;
+      }
     }
   );
 
@@ -376,7 +379,12 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
       };
 
       // Fire and forget — client polls GET .../jobs/:id for status updates
-      void manager.runJob(job.id, conversationStorage, teacherClient);
+      manager.runJob(job.id, conversationStorage, teacherClient).catch((err: unknown) => {
+        getLogger().error(
+          { jobId: job.id, error: toErrorMessage(err) },
+          'Distillation job did not run'
+        );
+      });
 
       return reply.code(202).send({ id: job.id, status: 'running' });
     }
@@ -400,6 +408,9 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
       if (!body.baseModel?.trim()) return sendError(reply, 400, 'baseModel is required');
       if (!body.adapterName?.trim()) return sendError(reply, 400, 'adapterName is required');
       if (!body.datasetPath?.trim()) return sendError(reply, 400, 'datasetPath is required');
+      if (body.backend && body.backend !== 'local' && body.backend !== 'ifran') {
+        return sendError(reply, 400, 'backend must be local or ifran');
+      }
 
       const job = await manager.createJob(body);
 
@@ -408,8 +419,8 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
         await manager.startJob(job.id);
       } catch (err) {
         // Non-fatal: job is created, Docker may not be available in dev
-        const msg = toErrorMessage(err);
-        return reply.code(201).send({ ...job, startError: msg });
+        const failed = await manager.getJob(job.id);
+        return reply.code(201).send({ ...(failed ?? job), startError: toErrorMessage(err) });
       }
 
       const started = await manager.getJob(job.id);
@@ -632,12 +643,19 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
    * GET /api/v1/training/stream
    * SSE endpoint streaming live training telemetry events.
    */
+  // The gateway waits for open answers when it stops
+  const stopping = new AbortController();
+  app.addHook('preClose', async () => {
+    stopping.abort();
+  });
   app.get('/api/v1/training/stream', async (request: FastifyRequest, reply: FastifyReply) => {
     reply.raw.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
+    // Otherwise they wait for the first event, and the client for them
+    reply.raw.flushHeaders();
 
     function onEvent(event: unknown) {
       reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -645,15 +663,17 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
 
     trainingStream.on('event', onEvent);
 
-    request.socket.on('close', () => {
-      trainingStream.off('event', onEvent);
-    });
-
-    // Keep connection open — the client will close it
+    // Until the client leaves, or the gateway stops
     await new Promise<void>((resolve) => {
-      request.socket.on('close', resolve);
-      request.socket.on('error', resolve);
+      const end = () => {
+        stopping.signal.removeEventListener('abort', end);
+        resolve();
+      };
+      reply.raw.on('close', end);
+      stopping.signal.addEventListener('abort', end);
     });
+    trainingStream.off('event', onEvent);
+    reply.raw.end();
 
     return reply;
   });
@@ -1172,6 +1192,7 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
 
   app.post(
     '/api/v1/training/preferences/export',
+    exportGuardOpts,
     async (
       request: FastifyRequest<{ Body: { personalityId?: string; source?: string } }>,
       reply: FastifyReply
@@ -1204,14 +1225,23 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
 
   // ── Phase 98: Dataset Curation endpoints ────────────────────────────────
 
+  function sendRuleError(reply: FastifyReply, err: unknown): FastifyReply {
+    if (err instanceof CurationRuleError) return sendError(reply, err.statusCode, err.message);
+    if (err instanceof OutputPathError) return sendError(reply, 400, err.message);
+    throw err;
+  }
+
   app.post(
     '/api/v1/training/curated-datasets/preview',
     async (request: FastifyRequest<{ Body: CurationRules }>, reply: FastifyReply) => {
       const manager = secureYeoman.getDatasetCuratorManager();
       if (!manager) return sendError(reply, 503, 'Dataset curator not available');
 
-      const preview = await manager.previewDataset(request.body ?? {});
-      return preview;
+      try {
+        return await manager.previewDataset(request.body ?? {});
+      } catch (err) {
+        return sendRuleError(reply, err);
+      }
     }
   );
 
@@ -1230,13 +1260,17 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
       if (!body?.name?.trim()) return sendError(reply, 400, 'name is required');
       if (!body?.outputDir?.trim()) return sendError(reply, 400, 'outputDir is required');
 
-      const dataset = await manager.commitDataset(
-        body.name,
-        body.personalityId,
-        body.rules ?? {},
-        body.outputDir
-      );
-      return reply.code(201).send(dataset);
+      try {
+        const dataset = await manager.commitDataset(
+          body.name,
+          body.personalityId,
+          body.rules ?? {},
+          body.outputDir
+        );
+        return reply.code(201).send(dataset);
+      } catch (err) {
+        return sendRuleError(reply, err);
+      }
     }
   );
 
@@ -1632,13 +1666,16 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
         warmupSteps: originalJob.warmupSteps ?? undefined,
         checkpointSteps: originalJob.checkpointSteps ?? undefined,
         resumeFromCheckpoint: request.body?.checkpointPath,
+        rewardModelPath: originalJob.rewardModelPath ?? undefined,
+        backend: originalJob.backend,
         parentJobId: originalJob.id,
       });
 
       try {
         await manager.startJob(newJob.id);
       } catch (err) {
-        return reply.code(201).send({ ...newJob, startError: toErrorMessage(err) });
+        const failed = await manager.getJob(newJob.id);
+        return reply.code(201).send({ ...(failed ?? newJob), startError: toErrorMessage(err) });
       }
 
       const started = await manager.getJob(newJob.id);
@@ -1661,12 +1698,16 @@ export function registerTrainingRoutes(app: FastifyInstance, opts: TrainingRoute
       const body = request.body;
       if (!body?.path?.trim()) return sendError(reply, 400, 'path is required');
 
-      const count = await prefManager.exportAsJsonlFile(body.path, {
-        personalityId: body.personalityId,
-        source: body.source as
-          'annotation' | 'comparison' | 'multi_turn' | 'constitutional' | undefined,
-      });
-      return { path: body.path, count };
+      try {
+        return await prefManager.exportAsJsonlFile(body.path, {
+          personalityId: body.personalityId,
+          source: body.source as
+            'annotation' | 'comparison' | 'multi_turn' | 'constitutional' | undefined,
+        });
+      } catch (err) {
+        if (err instanceof OutputPathError) return sendError(reply, 400, err.message);
+        throw err;
+      }
     }
   );
 

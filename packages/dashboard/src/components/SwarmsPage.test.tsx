@@ -120,7 +120,7 @@ describe('SwarmsPage', () => {
     mockFetchSwarmRuns.mockResolvedValue(MOCK_RUNS);
     mockCreateSwarmTemplate.mockResolvedValue({ template: BUILTIN_TEMPLATE });
     mockUpdateSwarmTemplate.mockResolvedValue({ template: CUSTOM_TEMPLATE });
-    mockDeleteSwarmTemplate.mockResolvedValue({ success: true });
+    mockDeleteSwarmTemplate.mockResolvedValue(undefined);
   });
 
   // ── Disabled state ──────────────────────────────────────────

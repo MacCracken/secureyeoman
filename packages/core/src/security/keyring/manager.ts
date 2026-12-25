@@ -46,7 +46,7 @@ export class KeyringManager {
   }
 
   /**
-   * Retrieve a secret via the active provider.
+   * Retrieve a secret via the active provider. Throws when it cannot be read.
    */
   getSecret(key: string): string | undefined {
     return this.provider.get(SERVICE_NAME, key);
@@ -97,9 +97,13 @@ export class KeyringManager {
     for (const key of knownKeys) {
       // Only load from keyring if not already set in environment
       if (!process.env[key]) {
-        const value = this.provider.get(SERVICE_NAME, key);
-        if (value) {
-          process.env[key] = value;
+        try {
+          const value = this.provider.get(SERVICE_NAME, key);
+          if (value) {
+            process.env[key] = value;
+          }
+        } catch {
+          // Whoever needs the secret reads it again, and hears of the reason
         }
       }
     }

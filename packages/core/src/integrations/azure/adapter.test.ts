@@ -285,9 +285,10 @@ describe('AzureDevOpsIntegration – adapter.ts', () => {
       expect(adapter.verifyWebhook('payload', 'wrong-secret')).toBe(false);
     });
 
-    it('returns true when no webhookSecret is configured', async () => {
+    it('returns false when no webhookSecret is configured', async () => {
       await adapter.init(makeConfig({ webhookSecret: '' }), makeDeps());
-      expect(adapter.verifyWebhook('payload', 'anything')).toBe(true);
+      expect(adapter.verifyWebhook('payload', 'anything')).toBe(false);
+      expect(adapter.verifyWebhook('payload', '')).toBe(false);
     });
   });
 

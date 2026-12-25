@@ -1,14 +1,13 @@
 import { useCallback, useRef, useState, useEffect, useMemo } from 'react';
-import ReactFlow, {
+import {
   Background,
   Controls,
+  ReactFlow,
   ReactFlowProvider,
   useNodesState,
   useReactFlow,
-  type Node,
-  type OnNodesChange,
-} from 'reactflow';
-import 'reactflow/dist/style.css';
+} from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
 import {
   Plus,
   Save,
@@ -20,7 +19,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { CanvasWidget, type CanvasWidgetData, type CanvasWidgetConfig } from './CanvasWidget';
+import { CanvasActionsContext } from './canvas-actions';
+import { CanvasWidget, type CanvasNode, type CanvasWidgetConfig } from './CanvasWidget';
 import { WidgetCatalog } from './WidgetCatalog';
 import { CANVAS_WIDGET_REGISTRY, type CanvasWidgetType } from './canvas-registry';
 import {
@@ -48,31 +48,18 @@ function generateNodeId() {
 
 function AdvancedEditorInner() {
   const { getViewport, setViewport } = useReactFlow();
-  const [nodes, setNodes, onNodesChange] = useNodesState<CanvasWidgetData>([]);
+  const [initialLayout] = useState(loadCanvasLayout);
+  const [nodes, setNodes, onNodesChange] = useNodesState<CanvasNode>(initialLayout.nodes);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [layoutMenuOpen, setLayoutMenuOpen] = useState(false);
   const [activeLayout, setActiveLayout] = useState<string | null>(() => getActiveLayoutName());
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const initialized = useRef(false);
+  const pendingSave = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Track selected node
   const selectedNodeId = useMemo(() => {
     return nodes.find((n) => n.selected)?.id ?? null;
   }, [nodes]);
-
-  // Load layout on mount
-  useEffect(() => {
-    if (initialized.current) return;
-    initialized.current = true;
-    const layout = loadCanvasLayout();
-    if (layout.nodes.length > 0) {
-      setNodes(layout.nodes);
-    }
-    setTimeout(() => {
-      setViewport(layout.viewport);
-    }, 50);
-  }, [setNodes, setViewport]);
 
   // Listen for CREATE_WIDGET events from the event bus
   useEffect(() => {
@@ -90,15 +77,25 @@ function AdvancedEditorInner() {
     saveCanvasLayout({ version: 1, nodes, viewport });
   }, [nodes, getViewport]);
 
-  // Auto-save on node change (debounced)
-  const handleNodesChange: OnNodesChange = useCallback(
-    (changes) => {
-      onNodesChange(changes);
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(doSave, 1000);
-    },
-    [onNodesChange, doSave]
-  );
+  // Auto-save (debounced) every change of the nodes, whoever made it.
+  useEffect(() => {
+    if (nodes === initialLayout.nodes) return;
+    pendingSave.current = doSave;
+    const timer = setTimeout(() => {
+      pendingSave.current = null;
+      doSave();
+    }, 1000);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [nodes, initialLayout, doSave]);
+
+  // Leaving the page must not lose the last second of changes.
+  useEffect(() => {
+    return () => {
+      pendingSave.current?.();
+    };
+  }, []);
 
   const handleClose = useCallback(
     (nodeId: string) => {
@@ -124,33 +121,26 @@ function AdvancedEditorInner() {
         });
       }
 
-      const sourceNode = nodes.find((n) => n.id === sourceId);
       const id = generateNodeId();
-      const x = (sourceNode?.position.x ?? 200) + 40;
-      const y = (sourceNode?.position.y ?? 200) + 40;
-      const newNode: Node<CanvasWidgetData> = {
-        id,
-        type: 'canvasWidget',
-        position: { x, y },
-        style: { width: 480, height: 300 },
-        data: {
-          widgetType: 'frozen-output',
-          title: `Output: ${command.slice(0, 24)}`,
-          minimized: false,
-          config: {
-            frozenContent: {
-              command,
-              output,
-              exitCode,
-              timestamp: new Date().toISOString(),
-            },
+      const timestamp = new Date().toISOString();
+      setNodes((nds) => {
+        const source = nds.find((n) => n.id === sourceId)?.position ?? { x: 200, y: 200 };
+        const newNode: CanvasNode = {
+          id,
+          type: 'canvasWidget',
+          position: { x: source.x + 40, y: source.y + 40 },
+          style: { width: 480, height: 300 },
+          data: {
+            widgetType: 'frozen-output',
+            title: `Output: ${command.slice(0, 24)}`,
+            minimized: false,
+            config: { frozenContent: { command, output, exitCode, timestamp } },
           },
-          onClose: handleClose,
-        },
-      };
-      setNodes((nds) => [...nds, newNode]);
+        };
+        return [...nds, newNode];
+      });
     },
-    [nodes, setNodes, handleClose]
+    [setNodes]
   );
 
   const handleConfigChange = useCallback(
@@ -162,6 +152,15 @@ function AdvancedEditorInner() {
     [setNodes]
   );
 
+  const actions = useMemo(
+    () => ({
+      onClose: handleClose,
+      onFreezeOutput: handleFreezeOutput,
+      onConfigChange: handleConfigChange,
+    }),
+    [handleClose, handleFreezeOutput, handleConfigChange]
+  );
+
   const addWidget = useCallback(
     (type: CanvasWidgetType, initialConfig?: CanvasWidgetConfig) => {
       const def = CANVAS_WIDGET_REGISTRY.find((d) => d.type === type);
@@ -171,7 +170,7 @@ function AdvancedEditorInner() {
       const centerY = (-viewport.y + window.innerHeight / 2) / viewport.zoom;
       const offset = (Math.random() - 0.5) * 80;
       const id = generateNodeId();
-      const newNode: Node<CanvasWidgetData> = {
+      const newNode: CanvasNode = {
         id,
         type: 'canvasWidget',
         position: {
@@ -184,23 +183,22 @@ function AdvancedEditorInner() {
           title: def.label,
           minimized: false,
           config: initialConfig ?? {},
-          onClose: handleClose,
-          onFreezeOutput: handleFreezeOutput,
-          onConfigChange: handleConfigChange,
         },
       };
       setNodes((nds) => [...nds, newNode]);
     },
-    [getViewport, setNodes, handleClose, handleFreezeOutput, handleConfigChange]
+    [getViewport, setNodes]
   );
 
   // ── Layout management ───────────────────────────────────────────────
 
   const applyLayout = useCallback(
     (layout: CanvasLayout) => {
-      setNodes(layout.nodes);
+      // New ids, so that every widget starts from the content of the layout. A widget that stays
+      // keeps what it shows, and would store that over what was just loaded.
+      setNodes(layout.nodes.map((n, i) => ({ ...n, id: `${generateNodeId()}-${i}` })));
       setTimeout(() => {
-        setViewport(layout.viewport);
+        void setViewport(layout.viewport);
       }, 50);
     },
     [setNodes, setViewport]
@@ -435,7 +433,7 @@ function AdvancedEditorInner() {
           Save
         </button>
         <Link
-          to="/editor"
+          to="/editor?basic"
           className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-sm border hover:bg-muted"
         >
           <ArrowLeft className="w-3.5 h-3.5" />
@@ -454,20 +452,23 @@ function AdvancedEditorInner() {
 
       {/* Canvas */}
       <div className="flex-1 relative">
-        <ReactFlow
-          nodes={nodes}
-          edges={[]}
-          onNodesChange={handleNodesChange}
-          nodeTypes={nodeTypes}
-          fitView={false}
-          minZoom={0.1}
-          maxZoom={2}
-          deleteKeyCode="Delete"
-          proOptions={{ hideAttribution: true }}
-        >
-          <Background gap={20} size={1} color="hsl(var(--border))" />
-          <Controls position="bottom-left" />
-        </ReactFlow>
+        <CanvasActionsContext value={actions}>
+          <ReactFlow
+            nodes={nodes}
+            edges={[]}
+            onNodesChange={onNodesChange}
+            nodeTypes={nodeTypes}
+            defaultViewport={initialLayout.viewport}
+            minZoom={0.1}
+            maxZoom={2}
+            deleteKeyCode="Delete"
+            nodeDragThreshold={0}
+            proOptions={{ hideAttribution: true }}
+          >
+            <Background gap={20} size={1} color="hsl(var(--border))" />
+            <Controls position="bottom-left" />
+          </ReactFlow>
+        </CanvasActionsContext>
 
         {catalogOpen && (
           <WidgetCatalog

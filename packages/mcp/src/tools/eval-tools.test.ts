@@ -6,6 +6,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerEvalTools } from './eval-tools.js';
 import type { CoreApiClient } from '../core-client.js';
+import type { McpServiceConfig } from '@secureyeoman/shared';
+import { fakeCore, passThrough, connect } from '../test-support/fake-core.js';
 import type { ToolMiddleware } from './index.js';
 
 function mockClient(overrides: Partial<CoreApiClient> = {}): CoreApiClient {
@@ -30,21 +32,38 @@ function noopMiddleware(): ToolMiddleware {
   } as unknown as ToolMiddleware;
 }
 
+const enabled = { exposeEval: true } as McpServiceConfig;
+
 describe('eval-tools', () => {
+  it('has only a stub that says how to enable the group while it is off', async () => {
+    const { client, requests } = fakeCore();
+    const mcp = await connect((server) =>
+      registerEvalTools(server, client, { exposeEval: false } as McpServiceConfig, passThrough())
+    );
+    expect((await mcp.client.listTools()).tools.map((tool) => tool.name)).toEqual([
+      'eval_list_scenarios',
+    ]);
+    const result = await mcp.call('eval_list_scenarios');
+    expect(result).toMatchObject({ isError: true });
+    expect(result.text).toContain('MCP_EXPOSE_EVAL');
+    expect(requests).toEqual([]);
+    vi.unstubAllGlobals();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   it('registers all 8 eval tools without throwing', () => {
     const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerEvalTools(server, mockClient(), noopMiddleware())).not.toThrow();
+    expect(() => registerEvalTools(server, mockClient(), enabled, noopMiddleware())).not.toThrow();
   });
 
   describe('eval_list_scenarios', () => {
     it('calls GET /api/v1/eval/scenarios with query params', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_list_scenarios')!;
@@ -59,7 +78,7 @@ describe('eval-tools', () => {
     it('calls with empty query when no args', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_list_scenarios')!;
@@ -73,7 +92,7 @@ describe('eval-tools', () => {
     it('calls POST /api/v1/eval/scenarios with scenario data', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_create_scenario')!;
@@ -93,7 +112,7 @@ describe('eval-tools', () => {
     it('calls POST /api/v1/eval/scenarios/:id/run', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_run_scenario')!;
@@ -107,7 +126,7 @@ describe('eval-tools', () => {
     it('calls GET /api/v1/eval/suites with query params', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_list_suites')!;
@@ -121,7 +140,7 @@ describe('eval-tools', () => {
     it('calls POST /api/v1/eval/suites with suite data', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_create_suite')!;
@@ -141,7 +160,7 @@ describe('eval-tools', () => {
     it('calls POST /api/v1/eval/suites/:id/run', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_run_suite')!;
@@ -155,7 +174,7 @@ describe('eval-tools', () => {
     it('calls GET /api/v1/eval/runs with query params', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_list_runs')!;
@@ -172,7 +191,7 @@ describe('eval-tools', () => {
     it('calls GET /api/v1/eval/runs/:id', async () => {
       const client = mockClient();
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_get_run')!;
@@ -188,7 +207,7 @@ describe('eval-tools', () => {
         get: vi.fn().mockRejectedValue(new Error('Connection refused')),
       });
       const server = new McpServer({ name: 'test', version: '1.0.0' });
-      registerEvalTools(server, client, noopMiddleware());
+      registerEvalTools(server, client, enabled, noopMiddleware());
 
       const { globalToolRegistry } = await import('./tool-utils.js');
       const handler = globalToolRegistry.get('eval_list_scenarios')!;

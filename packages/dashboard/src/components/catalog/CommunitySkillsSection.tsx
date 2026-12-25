@@ -16,6 +16,7 @@ import {
   CategoryGroupedGrid,
   COMMUNITY_PAGE_SIZE,
 } from './shared';
+import { FailureNote } from '../personality/shared';
 import type { useCatalogInstall, useCommunitySync } from './hooks';
 
 interface CommunitySkillsSectionProps {
@@ -26,6 +27,8 @@ interface CommunitySkillsSectionProps {
   selectedPersonalityId: string;
   setSelectedPersonalityId: (id: string) => void;
   onPreview: (skill: CatalogSkill) => void;
+  onInstall: (skill: CatalogSkill) => void;
+  onUninstall: (skill: CatalogSkill) => void;
 }
 
 export function CommunitySkillsSection({
@@ -36,6 +39,8 @@ export function CommunitySkillsSection({
   selectedPersonalityId,
   setSelectedPersonalityId,
   onPreview,
+  onInstall,
+  onUninstall,
 }: CommunitySkillsSectionProps) {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
@@ -53,7 +58,7 @@ export function CommunitySkillsSection({
     setPage(0);
   }, [query, selectedPersonalityId, selectedCategory]);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['marketplace-community', query, selectedPersonalityId, page, selectedCategory],
     queryFn: () =>
       fetchMarketplaceSkills(
@@ -82,13 +87,9 @@ export function CommunitySkillsSection({
       ),
   });
 
-  const skills: CatalogSkill[] = (data?.skills ?? []).filter(
-    (s) => s.category !== 'theme' && s.category !== 'personality'
-  );
-
-  const allSkills = (allSkillsData?.skills ?? []).filter(
-    (s) => s.category !== 'theme' && s.category !== 'personality'
-  );
+  // Without a category the server leaves out the community's themes and personalities.
+  const skills: CatalogSkill[] = data?.skills ?? [];
+  const allSkills = allSkillsData?.skills ?? [];
   const categoryCounts = allSkills.reduce<Record<string, number>>((acc, s) => {
     const cat = s.category || 'general';
     acc[cat] = (acc[cat] ?? 0) + 1;
@@ -163,6 +164,8 @@ export function CommunitySkillsSection({
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <FailureNote errors={[error]} />
       ) : skills.length === 0 ? (
         <div className="card p-12 text-center space-y-3">
           <Users className="w-12 h-12 mx-auto text-muted-foreground" />
@@ -190,16 +193,10 @@ export function CommunitySkillsSection({
                   onPreview(skill);
                 }}
                 onInstall={() => {
-                  if (!canInstall) return;
-                  catalog.setInstallingId(skill.id);
-                  catalog.installMut.mutate({ id: skill.id, personalityId: selectedPersonalityId });
+                  onInstall(skill);
                 }}
                 onUninstall={() => {
-                  catalog.setUninstallingId(skill.id);
-                  catalog.uninstallMut.mutate({
-                    id: skill.id,
-                    personalityId: selectedPersonalityId || undefined,
-                  });
+                  onUninstall(skill);
                 }}
               />
             )}

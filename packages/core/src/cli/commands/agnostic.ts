@@ -15,7 +15,9 @@
  * Path resolution (first match wins):
  *   1. --path <dir>  flag
  *   2. AGNOSTIC_PATH env var
- *   3. Auto-detect: ../agnostic relative to cwd, then ~/agnostic, then ~/Repos/agnostic
+ *   3. Auto-detect: ../agnostic relative to cwd, then ~/agnostic, ~/Repos/agnostic and
+ *      ~/Projects/agnostic
+ * A directory that is given is never replaced by another one that is found.
  *
  * Once the stack is up, configure YEOMAN to communicate with it:
  *   MCP_EXPOSE_AGNOSTIC_TOOLS=true
@@ -30,6 +32,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import type { Command, CommandContext } from '../router.js';
+import { extractBoolFlag, extractFlag } from '../utils.js';
 
 // ─── Known service names in the Agnostic docker-compose.yml ──────────────────
 
@@ -58,45 +61,30 @@ export function compose(
       (err, stdout, stderr) => {
         const raw = err as (Error & { code?: number }) | null;
         const code = typeof raw?.code === 'number' ? raw.code : err ? 1 : 0;
-        resolve({ stdout: stdout.trim(), stderr: stderr.trim(), code });
+        // Without docker, or after the timeout, only the error says what happened.
+        const reason = err && typeof raw?.code !== 'number' ? `\n${err.message}` : '';
+        resolve({ stdout: stdout.trim(), stderr: (stderr + reason).trim(), code });
       }
     );
   });
 }
 
 export function resolveAgnosticPath(flagPath?: string): string | null {
-  const candidates = [
-    flagPath,
-    process.env.AGNOSTIC_PATH,
-    path.resolve(process.cwd(), '..', 'agnostic'),
-    path.join(os.homedir(), 'agnostic'),
-    path.join(os.homedir(), 'Repos', 'agnostic'),
-    path.join(os.homedir(), 'Projects', 'agnostic'),
-  ].filter(Boolean) as string[];
+  const given = flagPath || process.env.AGNOSTIC_PATH;
+  const candidates = given
+    ? [given]
+    : [
+        path.resolve(process.cwd(), '..', 'agnostic'),
+        path.join(os.homedir(), 'agnostic'),
+        path.join(os.homedir(), 'Repos', 'agnostic'),
+        path.join(os.homedir(), 'Projects', 'agnostic'),
+      ];
 
   for (const candidate of candidates) {
     const composePath = path.join(candidate, 'docker-compose.yml');
     if (fs.existsSync(composePath)) return candidate;
   }
   return null;
-}
-
-function extractFlag(argv: string[], flag: string): { value: string | undefined; rest: string[] } {
-  const idx = argv.indexOf(flag);
-  if (idx === -1 || idx === argv.length - 1) return { value: undefined, rest: argv };
-  const value = argv[idx + 1];
-  const rest = [...argv.slice(0, idx), ...argv.slice(idx + 2)];
-  return { value, rest };
-}
-
-function extractBoolFlag(argv: string[], ...flags: string[]): { value: boolean; rest: string[] } {
-  for (const flag of flags) {
-    const idx = argv.indexOf(flag);
-    if (idx !== -1) {
-      return { value: true, rest: [...argv.slice(0, idx), ...argv.slice(idx + 1)] };
-    }
-  }
-  return { value: false, rest: argv };
 }
 
 // ─── Command ──────────────────────────────────────────────────────────────────
@@ -111,7 +99,7 @@ export const agnosticCommand: Command = {
     let argv = ctx.argv;
 
     // --help
-    const helpResult = extractBoolFlag(argv, '--help', '-h');
+    const helpResult = extractBoolFlag(argv, 'help', 'h');
     if (helpResult.value || argv.length === 0) {
       ctx.stdout.write(`
 Usage: ${this.usage}
@@ -146,21 +134,20 @@ Environment variables (set after start to wire MCP tools):
     argv = helpResult.rest;
 
     // --path flag
-    const pathResult = extractFlag(argv, '--path');
+    const pathResult = extractFlag(argv, 'path');
     argv = pathResult.rest;
     const flagPath = pathResult.value;
 
     const projectDir = resolveAgnosticPath(flagPath);
     if (!projectDir) {
       ctx.stderr.write(
-        'Cannot find the Agnostic project directory.\n\n' +
-          'Tried:\n' +
-          '  • --path <dir> flag\n' +
-          '  • AGNOSTIC_PATH env var\n' +
+        'Cannot find the Agnostic project directory: no docker-compose.yml in\n' +
+          '  • --path <dir> or AGNOSTIC_PATH, if given; otherwise in\n' +
           '  • ../agnostic (relative to cwd)\n' +
           '  • ~/agnostic\n' +
-          '  • ~/Repos/agnostic\n\n' +
-          'Set AGNOSTIC_PATH=/path/to/agnostic in your .env or pass --path.\n'
+          '  • ~/Repos/agnostic\n' +
+          '  • ~/Projects/agnostic\n\n' +
+          'Set AGNOSTIC_PATH=/path/to/agnostic or pass --path.\n'
       );
       return 1;
     }
@@ -214,7 +201,7 @@ Environment variables (set after start to wire MCP tools):
     // ── status ───────────────────────────────────────────────────────────────
 
     if (subcommand === 'status') {
-      const jsonResult = extractBoolFlag(argv, '--json');
+      const jsonResult = extractBoolFlag(argv, 'json');
       const jsonOutput = jsonResult.value;
 
       // docker compose ps --format json gives structured output
@@ -301,11 +288,11 @@ Environment variables (set after start to wire MCP tools):
     // ── logs ─────────────────────────────────────────────────────────────────
 
     if (subcommand === 'logs') {
-      const followResult = extractBoolFlag(argv, '--follow', '-f');
+      const followResult = extractBoolFlag(argv, 'follow', 'f');
       argv = followResult.rest;
       const follow = followResult.value;
 
-      const tailResult = extractFlag(argv, '--tail');
+      const tailResult = extractFlag(argv, 'tail');
       argv = tailResult.rest;
       const tailLines = tailResult.value ?? '50';
 

@@ -1,43 +1,42 @@
-/**
- * E2E: Login Flow
- *
- * Tests the dashboard login page, authentication, and redirect behavior.
- */
+/** Signing in, a session that ends, and signing out. One test: the core allows five tries a minute. */
 
-import { test, expect } from '@playwright/test';
-import { loginViaUI, expectLoginRedirect } from './helpers';
+import { ADMIN_PASSWORD, expect, test, title } from './helpers';
 
-test.describe('Login page', () => {
-  test('shows login form when unauthenticated', async ({ page }) => {
-    await page.goto('/');
-    await expectLoginRedirect(page);
-    await expect(page.getByRole('textbox')).toBeVisible();
-    await expect(page.getByRole('button', { name: /sign in|log in|continue/i })).toBeVisible();
+test('sign in, sign in again when the session has ended, and sign out', async ({ page }) => {
+  const password = page.getByLabel('Password');
+  const submit = page.getByRole('button', { name: 'Sign in' });
+
+  await page.goto('/settings?tab=appearance');
+  await expect(page.getByRole('heading', { name: 'SecureYeoman' })).toBeVisible();
+  await expect(submit).toBeDisabled();
+
+  await password.fill('not the password');
+  await submit.click();
+  await expect(page.getByText('Invalid credentials')).toBeVisible();
+  await expect(page).toHaveURL(/\/login$/);
+
+  // To the page that was asked for
+  await password.fill(ADMIN_PASSWORD);
+  await submit.click();
+  await expect(title(page)).toHaveText('Administration');
+  await expect(page).toHaveURL(/\/settings\?tab=appearance$/);
+
+  // Both tokens are of no use any more, as after a long absence
+  await page.evaluate(() => {
+    localStorage.setItem('accessToken', 'ended');
+    localStorage.setItem('refreshToken', 'ended');
   });
+  await page.reload();
+  await expect(password).toBeVisible();
+  await password.fill(ADMIN_PASSWORD);
+  await submit.click();
+  await expect(title(page)).toHaveText('Administration');
+  await expect(page).toHaveURL(/\/settings\?tab=appearance$/);
 
-  test('displays SecureYeoman branding', async ({ page }) => {
-    await page.goto('/login');
-    await expect(page.getByText('SecureYeoman')).toBeVisible();
-  });
-
-  test('shows error on wrong password', async ({ page }) => {
-    await page.goto('/login');
-    await page.getByRole('textbox').fill('wrong-password');
-    await page.getByRole('button', { name: /sign in|log in|continue/i }).click();
-    await expect(page.getByText(/invalid password/i)).toBeVisible();
-  });
-
-  test('login with correct password redirects to dashboard', async ({ page }) => {
-    await loginViaUI(page);
-    // Should no longer be on /login
-    await expect(page).not.toHaveURL(/\/login/);
-  });
-
-  test('prevents empty password submission', async ({ page }) => {
-    await page.goto('/login');
-    const submitBtn = page.getByRole('button', { name: /sign in|log in|continue/i });
-    await submitBtn.click();
-    // Should remain on login (no redirect)
-    await expect(page).toHaveURL(/\/login/);
-  });
+  await page.getByRole('button', { name: 'User menu' }).click();
+  await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  await expect(password).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem('accessToken'))).toBeNull();
+  await page.goto('/security');
+  await expect(password).toBeVisible();
 });

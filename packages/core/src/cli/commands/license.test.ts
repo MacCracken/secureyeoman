@@ -4,7 +4,9 @@
  * Covers: --help, status (human + JSON), set (success + error + missing key),
  * unknown subcommand, API failure paths.
  */
+import { Readable } from 'node:stream';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { gatewayError, runCommand } from '../__tests__/run-command.js';
 import { licenseCommand } from './license.js';
 
 function createStreams() {
@@ -176,7 +178,38 @@ describe('license command', () => {
     expect(parsed.tier).toBe('enterprise');
   });
 
-  it('set returns 1 when no key argument provided', async () => {
+  it('set takes the key from stdin, where other users cannot read it', async () => {
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(
+      Readable.from(['abc123.payload.sig\n']) as unknown as typeof process.stdin
+    );
+    const { code, requests } = await runCommand(licenseCommand, ['set'], () => LICENSE_STATUS);
+    expect(code).toBe(0);
+    expect(requests).toMatchObject([
+      { method: 'POST', path: '/api/v1/license/key', body: { key: 'abc123.payload.sig' } },
+    ]);
+  });
+
+  it.each([[['status']], [['set', 'bad-key']]])('prints the reason when %j fails', async (argv) => {
+    const { code, err } = await runCommand(licenseCommand, argv, () =>
+      gatewayError(422, 'Unprocessable Entity', 'Invalid license key: signature mismatch')
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('Invalid license key: signature mismatch (HTTP 422)');
+  });
+
+  it('status names the pro tier', async () => {
+    const { out } = await runCommand(licenseCommand, ['status'], () => ({
+      ...LICENSE_STATUS,
+      tier: 'pro',
+    }));
+    expect(out).toMatch(/Tier +: Pro\n/);
+    expect(out).not.toContain('Community');
+  });
+
+  it('set returns 1 when no key is given', async () => {
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(
+      Readable.from([]) as unknown as typeof process.stdin
+    );
     const { stdout, stderr, getStderr } = createStreams();
     const code = await licenseCommand.run({ argv: ['set'], stdout, stderr });
     expect(code).toBe(1);

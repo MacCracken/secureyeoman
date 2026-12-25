@@ -29,6 +29,7 @@ const { mockRedisInstance, execResults, state, RedisMock } = vi.hoisted(() => {
 
   const mockRedisInstance = {
     connect: vi.fn().mockResolvedValue(undefined),
+    on: vi.fn(),
     multi: vi.fn(() => pipelineMethods),
     zrem: vi.fn(async (...args: string[]) => {
       state.zremCalls.push(args);
@@ -59,6 +60,7 @@ vi.mock('ioredis', () => ({
 }));
 
 import { RedisRateLimiter } from './rate-limiter-redis.js';
+import { RateLimiter } from './rate-limiter.js';
 
 const baseConfig = {
   enabled: true as const,
@@ -76,7 +78,12 @@ describe('RedisRateLimiter', () => {
     state.delCalls = [];
     state.zcardResult = 0;
     state.quitCalled = false;
-    limiter = new RedisRateLimiter(baseConfig, 'redis://localhost:6379', 'test:rl');
+    limiter = new RedisRateLimiter(
+      baseConfig,
+      'redis://localhost:6379',
+      'test:rl',
+      new RateLimiter(baseConfig)
+    );
   });
 
   afterEach(async () => {
@@ -249,9 +256,28 @@ describe('RedisRateLimiter', () => {
     expect(state.quitCalled).toBe(true);
   });
 
-  it('fails open when pipeline returns null', async () => {
-    mockRedisInstance.pipelineMethods.exec.mockResolvedValueOnce(null);
-    const result = await limiter.check('default', 'user1');
-    expect(result.allowed).toBe(true);
+  it.each([
+    ['is not reachable', () => Promise.reject(new Error('ECONNREFUSED'))],
+    ['drops the transaction', () => Promise.resolve(null)],
+    [
+      'takes no writes',
+      () =>
+        Promise.resolve([
+          [null, 0],
+          [new Error('READONLY'), null],
+          [null, 0],
+          [null, 0],
+        ]),
+    ],
+  ])('counts in memory when Redis %s', async (_name, exec) => {
+    mockRedisInstance.pipelineMethods.exec.mockImplementation(exec as any);
+    try {
+      const allowed = [];
+      for (let i = 0; i < 11; i++) allowed.push((await limiter.check('default', 'u')).allowed);
+      expect(allowed).toEqual([...Array<boolean>(10).fill(true), false]);
+      expect(limiter.getStats()).toMatchObject({ totalChecks: 11, totalHits: 1 });
+    } finally {
+      mockRedisInstance.pipelineMethods.exec.mockReset();
+    }
   });
 });

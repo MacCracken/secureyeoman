@@ -6,7 +6,7 @@
  */
 
 import { useQuery } from '@tanstack/react-query';
-import { getAccessToken } from '../api/client';
+import { authorizedFetch } from '../api/client';
 
 interface ClassificationCounts {
   records: { classificationLevel: string }[];
@@ -33,11 +33,9 @@ interface PolicyQueryResult {
 }
 
 async function fetchApi<T>(path: string): Promise<T> {
-  const token = getAccessToken();
-  const res = await fetch(path, {
+  const res = await authorizedFetch(path, {
     headers: {
       'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

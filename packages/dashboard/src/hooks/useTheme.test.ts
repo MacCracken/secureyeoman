@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { act, renderHook } from '@testing-library/react';
 import {
   THEMES,
   DARK_THEMES,
@@ -14,6 +15,7 @@ import {
   saveSchedule,
   getScheduledTheme,
   DEFAULT_SCHEDULE,
+  useTheme,
   type ThemeId,
   type _CustomTheme,
   type CustomThemeExport,
@@ -314,6 +316,47 @@ describe('custom theme storage', () => {
   it('loadCustomThemes handles non-array JSON gracefully', () => {
     store['custom_themes'] = '{"foo": 1}';
     expect(loadCustomThemes()).toEqual([]);
+  });
+
+  it('keeps themes apart whose names have no Latin letters', () => {
+    const first = addCustomTheme(makeTheme('Ночь'));
+    const second = addCustomTheme(makeTheme('夜'));
+    expect(second.id).not.toBe(first.id);
+    expect(loadCustomThemes().map((t) => t.name)).toEqual(['Ночь', '夜']);
+  });
+
+  it('keeps themes apart whose names differ only in signs', () => {
+    addCustomTheme(makeTheme('Sea+'));
+    addCustomTheme(makeTheme('Sea-'));
+    expect(loadCustomThemes().map((t) => t.name)).toEqual(['Sea+', 'Sea-']);
+  });
+
+  it('keeps the id of a theme that is renamed, and leaves no copy behind', () => {
+    const { id } = addCustomTheme(makeTheme('Dusk'));
+    const renamed = addCustomTheme(makeTheme('Dawn', false), id);
+    expect(renamed.id).toBe(id);
+    expect(loadCustomThemes()).toEqual([renamed]);
+  });
+
+  it('shows an edit of the theme in use at once', () => {
+    const { id } = addCustomTheme(makeTheme('In use'));
+    const { result, unmount } = renderHook(() => useTheme());
+    act(() => {
+      result.current.setTheme(`custom:${id}`);
+    });
+    expect(document.documentElement).toHaveClass('dark');
+
+    const edited = makeTheme('In use', false);
+    edited.colors.primary = '120 50% 40%';
+    addCustomTheme(edited, id);
+    expect(getComputedStyle(document.documentElement).getPropertyValue('--primary')).toBe(
+      '120 50% 40%'
+    );
+    expect(document.documentElement).not.toHaveClass('dark');
+    act(() => {
+      result.current.setTheme('dark');
+    });
+    unmount();
   });
 
   it('id sanitizes special characters', () => {

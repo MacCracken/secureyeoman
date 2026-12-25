@@ -18,6 +18,7 @@ import {
 } from 'recharts';
 import { TrendingUp, Loader2 } from 'lucide-react';
 import { fetchRiskTrend } from '../../api/client';
+import { seriesOrder } from '../../utils/chart-order';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -109,6 +110,7 @@ export function RiskTrendChart({ departmentId, compareDepartments = [] }: RiskTr
   );
 
   const isLoading = primaryQuery.isLoading || compQueries.some((q) => q.isLoading);
+  const failed = [primaryQuery, ...compQueries].find((q) => q.isError);
 
   // Build merged chart data
   const { chartData, lineKeys } = useMemo(() => {
@@ -168,7 +170,7 @@ export function RiskTrendChart({ departmentId, compareDepartments = [] }: RiskTr
         </div>
       )}
 
-      {!isLoading && chartData.length === 0 && (
+      {!isLoading && !failed && chartData.length === 0 && (
         <div className="flex items-center justify-center h-64 text-muted-foreground text-sm">
           No trend data available for this time range.
         </div>
@@ -192,15 +194,18 @@ export function RiskTrendChart({ departmentId, compareDepartments = [] }: RiskTr
                 borderRadius: '6px',
                 fontSize: '12px',
               }}
-              labelFormatter={(label: string) => {
+              itemSorter={seriesOrder(lineKeys)}
+              labelFormatter={(label) => {
                 try {
-                  return new Date(label).toLocaleDateString();
+                  return new Date(String(label)).toLocaleDateString();
                 } catch {
                   return label;
                 }
               }}
             />
-            {lineKeys.length > 1 && <Legend wrapperStyle={{ fontSize: '12px' }} />}
+            {lineKeys.length > 1 && (
+              <Legend wrapperStyle={{ fontSize: '12px' }} itemSorter={seriesOrder(lineKeys)} />
+            )}
             {lineKeys.map((key, i) => (
               <Line
                 key={key}
@@ -217,9 +222,9 @@ export function RiskTrendChart({ departmentId, compareDepartments = [] }: RiskTr
       )}
 
       {/* Error */}
-      {primaryQuery.isError && (
-        <div className="text-sm text-red-600">
-          Failed to load trend data. {primaryQuery.error?.message}
+      {failed && (
+        <div role="alert" className="text-sm text-red-600">
+          Failed to load trend data. {failed.error?.message}
         </div>
       )}
     </div>

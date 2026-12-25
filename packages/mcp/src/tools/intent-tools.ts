@@ -22,7 +22,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, errorResponse } from './tool-utils.js';
+import { wrapToolHandler, errorResponse, pathSegment } from './tool-utils.js';
 
 const DISABLED_MSG =
   'Organizational intent tools are disabled. Enable Organizational Intent Access in MCP config to use intent_* tools.';
@@ -54,16 +54,8 @@ export function registerIntentTools(
     wrapToolHandler('intent_signal_read', middleware, async ({ signalId }) => {
       if (!config.exposeOrgIntentTools) return disabled();
 
-      try {
-        const result = await client.get(
-          `/api/v1/intent/signals/${encodeURIComponent(signalId)}/value`
-        );
-        return textResponse(result);
-      } catch (err) {
-        return textResponse({
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      const result = await client.get(`/api/v1/intent/signals/${pathSegment(signalId)}/value`);
+      return textResponse(result);
     })
   );
 
@@ -88,7 +80,7 @@ export function registerIntentTools(
     },
     wrapToolHandler('intent_get', middleware, async ({ id }) => {
       if (!config.exposeOrgIntentTools) return disabled();
-      const result = await client.get(`/api/v1/intent/${encodeURIComponent(id)}`);
+      const result = await client.get(`/api/v1/intent/${pathSegment(id)}`);
       return textResponse(result);
     })
   );
@@ -136,7 +128,7 @@ export function registerIntentTools(
     },
     wrapToolHandler('intent_update', middleware, async ({ id, patch }) => {
       if (!config.exposeOrgIntentTools) return disabled();
-      const result = await client.put(`/api/v1/intent/${encodeURIComponent(id)}`, patch);
+      const result = await client.put(`/api/v1/intent/${pathSegment(id)}`, patch);
       return textResponse(result);
     })
   );
@@ -150,7 +142,7 @@ export function registerIntentTools(
     },
     wrapToolHandler('intent_activate', middleware, async ({ id }) => {
       if (!config.exposeOrgIntentTools) return disabled();
-      const result = await client.post(`/api/v1/intent/${encodeURIComponent(id)}/activate`, {});
+      const result = await client.post(`/api/v1/intent/${pathSegment(id)}/activate`, {});
       return textResponse(result);
     })
   );
@@ -164,7 +156,7 @@ export function registerIntentTools(
     },
     wrapToolHandler('intent_delete', middleware, async ({ id }) => {
       if (!config.exposeOrgIntentTools) return disabled();
-      await client.delete(`/api/v1/intent/${encodeURIComponent(id)}`);
+      await client.delete(`/api/v1/intent/${pathSegment(id)}`);
       return textResponse({ success: true, deleted: id });
     })
   );

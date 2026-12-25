@@ -1,180 +1,100 @@
-//! AI batch inference and cache routes.
+//! AI batch inference and cache routes (TS `batch-inference-routes`), and
+//! inline completion. This server neither runs batches nor caches replies.
 //!
-//! POST /api/v1/ai/batch         — submit a batch inference job
-//! GET  /api/v1/ai/batch/{id}    — get batch job status
-//! GET  /api/v1/ai/batch         — list batch jobs
-//! DELETE /api/v1/ai/batch/{id}  — cancel a batch job
-//! GET  /api/v1/ai/cache/stats   — cache statistics
-//! POST /api/v1/ai/cache/clear   — clear the AI response cache
-//! POST /api/v1/ai/cache/warmup  — warmup the cache
-//! POST /api/v1/ai/inline-complete — inline text completion
+//! GET    /api/v1/ai/batch           — list batch jobs
+//! POST   /api/v1/ai/batch           — 501
+//! GET    /api/v1/ai/batch/{id}      — get a batch job
+//! DELETE /api/v1/ai/batch/{id}      — cancel a batch job
+//! GET    /api/v1/ai/cache/stats     — cache statistics
+//! POST   /api/v1/ai/cache/clear     — 501
+//! POST   /api/v1/ai/warmup          — 501
+//! POST   /api/v1/ai/inline-complete — inline text completion
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::db::batch;
+use crate::routes::respond::{db_unavailable, error, internal_error, not_implemented};
 use crate::state::AppState;
+use crate::types::config::env_value;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/ai/batch", post(submit_batch))
-        .route("/api/v1/ai/batch", get(list_batch_jobs))
-        .route("/api/v1/ai/batch/{id}", get(get_batch_job))
-        .route("/api/v1/ai/batch/{id}", delete(cancel_batch_job))
+        .route(
+            "/api/v1/ai/batch",
+            get(list_batch_jobs).post(no_batch_runner),
+        )
+        .route(
+            "/api/v1/ai/batch/{id}",
+            get(get_batch_job).delete(cancel_batch_job),
+        )
         .route("/api/v1/ai/cache/stats", get(cache_stats))
-        .route("/api/v1/ai/cache/clear", post(cache_clear))
-        .route("/api/v1/ai/cache/warmup", post(cache_warmup))
+        .route("/api/v1/ai/cache/clear", post(no_cache))
+        .route("/api/v1/ai/warmup", post(no_cache))
         .route("/api/v1/ai/inline-complete", post(inline_complete))
-}
-
-#[derive(Deserialize)]
-struct PaginationQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
-}
-
-fn default_limit() -> i64 {
-    20
 }
 
 // ── Batch Inference ─────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubmitBatchRequest {
-    /// Batch config — list of prompts/messages and shared inference settings.
-    config: serde_json::Value,
+async fn no_batch_runner() -> Response {
+    not_implemented("This server has no batch runner: a submitted batch would never be processed")
 }
 
-/// POST /api/v1/ai/batch — submit a batch inference job.
-async fn submit_batch(
-    State(state): State<AppState>,
-    Json(body): Json<SubmitBatchRequest>,
-) -> impl IntoResponse {
+/// GET /api/v1/ai/batch — a bare array, newest first.
+async fn list_batch_jobs(State(state): State<AppState>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match batch::create_job(pool, &id, "default", &body.config).await {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match batch::list_jobs(pool).await {
+        Ok(jobs) => Json(jobs).into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
-/// GET /api/v1/ai/batch/{id} — get batch job status.
-async fn get_batch_job(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+/// GET /api/v1/ai/batch/{id}
+async fn get_batch_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match batch::get_job(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
+    match batch::get_job(pool, id).await {
+        Ok(Some(job)) => Json(job).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "Batch job not found"),
+        Err(e) => internal_error(e),
+    }
+}
+
+/// DELETE /api/v1/ai/batch/{id} — cancels it; the record stays.
+async fn cancel_batch_job(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match batch::cancel_job(pool, id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => error(
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Batch job not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-/// GET /api/v1/ai/batch — list batch jobs.
-async fn list_batch_jobs(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match batch::list_jobs(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-/// DELETE /api/v1/ai/batch/{id} — cancel a batch job.
-async fn cancel_batch_job(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match batch::cancel_job(pool, &id, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Batch job not found or already terminal"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+            "Batch job not found or already completed",
+        ),
+        Err(e) => internal_error(e),
     }
 }
 
 // ── AI Cache ────────────────────────────────────────────────────────────
 
-/// GET /api/v1/ai/cache/stats — AI response cache statistics.
-async fn cache_stats(State(_state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "hits": 0,
-        "misses": 0,
-        "hitRate": 0.0,
-        "sizeBytes": 0,
-        "entryCount": 0,
-    }))
+/// GET /api/v1/ai/cache/stats — `null` for a cache that does not exist, as
+/// the TS gateway answered; this server has neither.
+async fn cache_stats() -> Response {
+    Json(serde_json::json!({ "lru": null, "semantic": null })).into_response()
 }
 
-/// POST /api/v1/ai/cache/clear — clear the AI response cache.
-async fn cache_clear(State(_state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "cleared": true,
-        "entriesRemoved": 0,
-    }))
-}
-
-/// POST /api/v1/ai/cache/warmup — warmup the AI response cache.
-async fn cache_warmup(State(_state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "warmedUp": true,
-        "entriesLoaded": 0,
-    }))
+async fn no_cache() -> Response {
+    not_implemented(
+        "This server does not cache model replies, so there is nothing to clear or warm",
+    )
 }
 
 // ── Inline Completion ───────────────────────────────────────────────────
@@ -207,8 +127,7 @@ async fn inline_complete(
             .into_response();
     }
 
-    let base_url =
-        std::env::var("HOOSH_URL").unwrap_or_else(|_| "http://127.0.0.1:8088".to_string());
+    let base_url = env_value("HOOSH_URL").unwrap_or_else(|| "http://127.0.0.1:8088".to_string());
     let url = format!("{base_url}/v1/completions");
     let model = body.model.as_deref().unwrap_or("default");
 

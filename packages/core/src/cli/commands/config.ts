@@ -15,6 +15,7 @@ import {
   extractCommonFlags,
   colorContext,
   apiCall,
+  apiErrorMessage,
 } from '../utils.js';
 import { loadConfig, validateSecrets } from '../../config/loader.js';
 import { errorToString } from '../../utils/errors.js';
@@ -35,7 +36,7 @@ Options:
   -c, --config <path>    Config file path (YAML)
       --check-secrets    Validate required environment variables (default command only)
       --json             Output result as JSON
-      --url <url>        Server URL for get/set (default: http://127.0.0.1:3000)
+      --url <url>        Server URL for get/set (default: http://127.0.0.1:18789)
       --token <token>    Auth token for get/set
   -h, --help             Show this help
 `;
@@ -56,90 +57,91 @@ export const configCommand: Command = {
     }
     argv = helpResult.rest;
 
-    // Route to subcommand if first positional arg matches
-    if (argv[0] === 'validate') {
-      return runValidate(ctx, argv.slice(1));
-    }
-    if (argv[0] === 'get') {
-      return runSettingsGet(ctx, argv.slice(1));
-    }
-    if (argv[0] === 'set') {
-      return runSettingsSet(ctx, argv.slice(1));
-    }
+    const { json, rest, ...server } = extractCommonFlags(argv);
+    const configPathResult = extractFlag(rest, 'config', 'c');
+    const configPath = configPathResult.value;
+    const checkSecretsResult = extractBoolFlag(configPathResult.rest, 'check-secrets');
+    const [sub, ...args] = checkSecretsResult.rest;
 
-    // Default: show config info (existing behaviour)
-    const configPathResult = extractFlag(argv, 'config', 'c');
-    argv = configPathResult.rest;
-    const checkSecretsResult = extractBoolFlag(argv, 'check-secrets');
-
-    try {
-      const config = loadConfig({
-        configPath: configPathResult.value,
-      });
-
-      ctx.stdout.write(`Configuration valid.\n\n`);
-      ctx.stdout.write(`  Environment:  ${config.core.environment}\n`);
-      ctx.stdout.write(`  Gateway:      ${config.gateway.host}:${String(config.gateway.port)}\n`);
-      ctx.stdout.write(`  Provider:     ${config.model.provider}\n`);
-      ctx.stdout.write(`  Model:        ${config.model.model}\n`);
-      ctx.stdout.write(`  Data dir:     ${config.core.dataDir}\n`);
-      ctx.stdout.write(`  Workspace:    ${config.core.workspace}\n`);
-      ctx.stdout.write(`  Log level:    ${config.logging.level}\n`);
-      ctx.stdout.write(
-        `  Sandbox:      ${config.security.sandbox.enabled ? 'enabled' : 'disabled'}\n`
-      );
-      ctx.stdout.write(
-        `  Encryption:   ${config.security.encryption.enabled ? 'enabled' : 'disabled'}\n`
-      );
-      ctx.stdout.write('\n');
-
-      if (checkSecretsResult.value) {
-        try {
-          validateSecrets(config);
-          ctx.stdout.write('All required secrets are set.\n');
-        } catch (err) {
-          ctx.stderr.write(`${errorToString(err)}\n`);
-          return 1;
-        }
-      }
-
-      return 0;
-    } catch (err) {
-      ctx.stderr.write(`Configuration error:\n${errorToString(err)}\n`);
-      return 1;
+    switch (sub) {
+      case undefined:
+        return showConfig(ctx, configPath, checkSecretsResult.value, json);
+      case 'validate':
+        return runValidate(ctx, configPath, json);
+      case 'get':
+        return runSettingsGet(ctx, server, json);
+      case 'set':
+        return runSettingsSet(ctx, server, json, args);
+      default:
+        ctx.stderr.write(`Unknown subcommand: ${sub}\n${USAGE}\n`);
+        return 1;
     }
   },
 };
 
-async function runValidate(ctx: CommandContext, argv: string[]): Promise<number> {
-  const helpResult = extractBoolFlag(argv, 'help', 'h');
-  if (helpResult.value) {
-    ctx.stdout.write(`
-Usage: secureyeoman config validate [options]
-
-Run a full pre-startup validation check: config structure + all required secrets.
-Exits 0 if everything is valid, 1 if any check fails. Suitable for CI/CD pipelines.
-
-Options:
-  -c, --config <path>    Config file path (YAML)
-      --json             Output result as JSON
-  -h, --help             Show this help
-\n`);
-    return 0;
+function showConfig(
+  ctx: CommandContext,
+  configPath: string | undefined,
+  checkSecrets: boolean,
+  json: boolean
+): number {
+  let config: ReturnType<typeof loadConfig>;
+  try {
+    config = loadConfig({ configPath });
+  } catch (err) {
+    ctx.stderr.write(`Configuration error:\n${errorToString(err)}\n`);
+    return 1;
   }
-  argv = helpResult.rest;
 
-  const configPathResult = extractFlag(argv, 'config', 'c');
-  argv = configPathResult.rest;
-  const jsonResult = extractBoolFlag(argv, 'json');
+  const { core, gateway, model, logging, security } = config;
+  if (json) {
+    const shown = {
+      environment: core.environment,
+      gateway: { host: gateway.host, port: gateway.port },
+      provider: model.provider,
+      model: model.model,
+      dataDir: core.dataDir,
+      workspace: core.workspace,
+      logLevel: logging.level,
+      sandbox: security.sandbox.enabled,
+      encryption: security.encryption.enabled,
+    };
+    ctx.stdout.write(JSON.stringify(shown, null, 2) + '\n');
+  } else {
+    ctx.stdout.write(`Configuration valid.\n\n`);
+    ctx.stdout.write(`  Environment:  ${core.environment}\n`);
+    ctx.stdout.write(`  Gateway:      ${gateway.host}:${String(gateway.port)}\n`);
+    ctx.stdout.write(`  Provider:     ${model.provider}\n`);
+    ctx.stdout.write(`  Model:        ${model.model}\n`);
+    ctx.stdout.write(`  Data dir:     ${core.dataDir}\n`);
+    ctx.stdout.write(`  Workspace:    ${core.workspace}\n`);
+    ctx.stdout.write(`  Log level:    ${logging.level}\n`);
+    ctx.stdout.write(`  Sandbox:      ${security.sandbox.enabled ? 'enabled' : 'disabled'}\n`);
+    ctx.stdout.write(`  Encryption:   ${security.encryption.enabled ? 'enabled' : 'disabled'}\n`);
+    ctx.stdout.write('\n');
+  }
 
+  if (checkSecrets) {
+    try {
+      validateSecrets(config);
+      if (!json) ctx.stdout.write('All required secrets are set.\n');
+    } catch (err) {
+      ctx.stderr.write(`${errorToString(err)}\n`);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/** Check what a start needs: the structure of the config and all required secrets. */
+function runValidate(ctx: CommandContext, configPath: string | undefined, json: boolean): number {
   const c = colorContext(ctx.stdout);
   const checks: { name: string; passed: boolean; error?: string }[] = [];
   let config: ReturnType<typeof loadConfig> | undefined;
 
   // Check 1: Config structure
   try {
-    config = loadConfig({ configPath: configPathResult.value });
+    config = loadConfig({ configPath });
     checks.push({ name: 'config_structure', passed: true });
   } catch (err) {
     checks.push({
@@ -171,7 +173,7 @@ Options:
 
   const allPassed = checks.every((c) => c.passed);
 
-  if (jsonResult.value) {
+  if (json) {
     ctx.stdout.write(JSON.stringify({ valid: allPassed, checks }, null, 2) + '\n');
     return allPassed ? 0 : 1;
   }
@@ -202,13 +204,20 @@ Options:
 // Runtime settings subcommands (get / set) — require a running server
 // ---------------------------------------------------------------------------
 
-async function runSettingsGet(ctx: CommandContext, argv: string[]): Promise<number> {
-  const { baseUrl, token, json: jsonOutput } = extractCommonFlags(argv);
+interface Server {
+  baseUrl: string;
+  token: string | undefined;
+}
 
+async function runSettingsGet(
+  ctx: CommandContext,
+  { baseUrl, token }: Server,
+  jsonOutput: boolean
+): Promise<number> {
   try {
     const result = await apiCall(baseUrl, '/api/v1/admin/settings', { token });
     if (!result.ok) {
-      ctx.stderr.write(`Failed to get settings (HTTP ${String(result.status)})\n`);
+      ctx.stderr.write(`Failed to get settings: ${apiErrorMessage(result)}\n`);
       return 1;
     }
 
@@ -230,10 +239,12 @@ async function runSettingsGet(ctx: CommandContext, argv: string[]): Promise<numb
   }
 }
 
-async function runSettingsSet(ctx: CommandContext, argv: string[]): Promise<number> {
-  const { baseUrl, token, json: jsonOutput, rest: argvRest } = extractCommonFlags(argv);
-
-  const [key, ...valueParts] = argvRest;
+async function runSettingsSet(
+  ctx: CommandContext,
+  { baseUrl, token }: Server,
+  jsonOutput: boolean,
+  [key, ...valueParts]: string[]
+): Promise<number> {
   if (!key || valueParts.length === 0) {
     ctx.stderr.write('Usage: secureyeoman config set <key> <value>\n');
     ctx.stderr.write(`Valid keys: ${KNOWN_SETTINGS.join(', ')}\n`);
@@ -257,8 +268,7 @@ async function runSettingsSet(ctx: CommandContext, argv: string[]): Promise<numb
     });
 
     if (!result.ok) {
-      const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-      ctx.stderr.write(`Failed to update setting: ${err}\n`);
+      ctx.stderr.write(`Failed to update setting: ${apiErrorMessage(result)}\n`);
       return 1;
     }
 

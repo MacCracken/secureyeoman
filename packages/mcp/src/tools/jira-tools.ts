@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { buildQueryFromArgs, registerApiProxyTool } from './tool-utils.js';
+import { buildQueryFromArgs, registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerJiraTools(
   server: McpServer,
@@ -42,7 +42,7 @@ export function registerJiraTools(
     inputSchema: {
       issueKey: z.string().describe('Jira issue key (e.g. "PROJ-123")'),
     },
-    buildPath: (args) => `/api/v1/integrations/jira/issues/${args.issueKey}`,
+    buildPath: (args) => `/api/v1/integrations/jira/issues/${pathSegment(args.issueKey)}`,
   });
 
   // ── jira_create_issue ──────────────────────────────────────
@@ -56,11 +56,11 @@ export function registerJiraTools(
         .string()
         .optional()
         .describe('Issue type name (default "Task"). Common values: Task, Bug, Story, Epic'),
-      description: z
+      description: z.string().optional().describe('Issue description (plain text)'),
+      assignee: z
         .string()
         .optional()
-        .describe('Issue description (plain text or Atlassian Document Format)'),
-      assignee: z.string().optional().describe('Assignee account ID or email'),
+        .describe('Account ID of the assignee (Jira does not take an email address)'),
       priority: z.string().optional().describe('Priority name (e.g. "High", "Medium", "Low")'),
     },
     method: 'post',
@@ -79,16 +79,19 @@ export function registerJiraTools(
   registerApiProxyTool(server, client, middleware, {
     name: 'jira_update_issue',
     description:
-      'Update an existing Jira issue. Only provided fields are changed. Returns the updated issue.',
+      'Update an existing Jira issue. Only provided fields are changed. Returns a confirmation; read the result with jira_get_issue.',
     inputSchema: {
       issueKey: z.string().describe('Jira issue key (e.g. "PROJ-123")'),
       summary: z.string().optional().describe('New issue summary'),
       description: z.string().optional().describe('New issue description'),
-      assignee: z.string().optional().describe('New assignee account ID or email'),
+      assignee: z
+        .string()
+        .optional()
+        .describe('Account ID of the new assignee (Jira does not take an email address)'),
       priority: z.string().optional().describe('New priority name (e.g. "High", "Medium", "Low")'),
     },
     method: 'put',
-    buildPath: (args) => `/api/v1/integrations/jira/issues/${args.issueKey}`,
+    buildPath: (args) => `/api/v1/integrations/jira/issues/${pathSegment(args.issueKey)}`,
     buildBody: (args) => ({
       issueKey: args.issueKey,
       summary: args.summary,
@@ -107,7 +110,7 @@ export function registerJiraTools(
       body: z.string().describe('Comment text'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/integrations/jira/issues/${args.issueKey}/comments`,
+    buildPath: (args) => `/api/v1/integrations/jira/issues/${pathSegment(args.issueKey)}/comments`,
     buildBody: (args) => ({
       issueKey: args.issueKey,
       body: args.body,
@@ -131,7 +134,8 @@ export function registerJiraTools(
     inputSchema: {
       issueKey: z.string().describe('Jira issue key (e.g. "PROJ-123")'),
     },
-    buildPath: (args) => `/api/v1/integrations/jira/issues/${args.issueKey}/transitions`,
+    buildPath: (args) =>
+      `/api/v1/integrations/jira/issues/${pathSegment(args.issueKey)}/transitions`,
   });
 
   // ── jira_transition_issue ──────────────────────────────────
@@ -144,7 +148,8 @@ export function registerJiraTools(
       transitionId: z.string().describe('Transition ID (from jira_get_transitions)'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/integrations/jira/issues/${args.issueKey}/transitions`,
+    buildPath: (args) =>
+      `/api/v1/integrations/jira/issues/${pathSegment(args.issueKey)}/transitions`,
     buildBody: (args) => ({
       issueKey: args.issueKey,
       transitionId: args.transitionId,

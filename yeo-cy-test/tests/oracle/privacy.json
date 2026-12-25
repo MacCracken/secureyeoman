@@ -1,0 +1,268 @@
+{
+  "noise": [
+    "a", "Z", "k", "s", "0", "9", "1", "_", "-", ".", "@", ":", "/", "\"", "'", "=", "+", "%", "(", ")", ",",
+    " ", "\n", "\t", "\u0000", "\u0085", "\u00a0", "\u2028", "\u3000", "\u200b", "\u200d", "\u0301",
+    "é", "ß", "ſ", "\u212a", "İ", "Ω", "中", "😀", "٣", "५", "𝟙", "\u0558", "\ud807\udde0"
+  ],
+  "topics": {
+    "email": [
+      ["john", "@", "example", ".", "com"],
+      ["a", ".", "b", "+", "tag", "%", "x", "@", "mail", ".", "ex-ample", ".", "co", ".", "uk"],
+      ["Contact ", "J_D", "@", "x", ".", "io", " now"],
+      ["\u212a", "ſ", "@", "ſ", ".", "\u212a", "ſ"],
+      ["..", "@", "..", ".", "ab"],
+      ["u", "@", "h", "@", "k", ".", "org", "@"],
+      [[["a", "b.", ".", "@", "c", "_", "%", "é", "co", "-"], 5, 12]]
+    ],
+    "phone": [
+      ["+", "1", " ", "(", "555", ")", " ", "123", "-", "4567"],
+      ["1", "-", "800", ".", "555", ".", "0199"],
+      ["555", "123", "4567"],
+      ["(", "555", ")", "123", "4567", "8"],
+      ["1", "1", "555", " ", "123", "\u00a0", "4567"],
+      ["x", "+", "1", "(", "٣٣٣", ")", "123", "५५५५"],
+      [[["1", "5", "55", "555", "1234", "(", ")", "-", ".", " ", "+", "a"], 5, 11]]
+    ],
+    "ssn": [
+      ["123", "-", "45", "-", "6789"],
+      ["SSN: ", "9", "87", "-", "65", "-", "4321", "."],
+      ["٣٣٣", "-", "५५", "-", "𝟙𝟙", "00"],
+      [[["1", "22", "333", "4444", "-", "-", " ", "٣"], 5, 10]]
+    ],
+    "credit_card": [
+      ["4111", " ", "1111", " ", "1111", " ", "1111"],
+      ["4111", "-", "1111", "-", "1111", "-", "1111"],
+      ["4111", "1111", "1111", "11", "11"],
+      ["5500", "\u3000", "0000", "\u0085", "0000", "\n", "0004", "٣"],
+      [[["1", "22", "4444", "4444", "4444", "-", " ", "."], 6, 12]]
+    ],
+    "ip_address": [
+      ["192", ".", "168", ".", "1", ".", "100"],
+      ["2", "55", ".", "25", "5", ".", "24", "9", ".", "0"],
+      ["1", ".", "2", ".", "3", ".", "4", ".", "5"],
+      ["25", "6", ".", "01", "0", ".", "19", "9", ".", "20", "0"],
+      ["1", "٣", ".", "2", "4", "५", ".", "٣", ".", "0", "9", "𝟙"],
+      [[["1", "2", "25", "249", "255", "256", "0", ".", ".", ".", "a", "٣"], 6, 12]]
+    ],
+    "aws_access_key": [
+      ["AKIA", [["A", "Z", "0", "9"], 15, 17]],
+      ["key=", "ASIA", "IOSFODNN", "7EXAMPLE"],
+      ["AGPA", "ABCDEFGH", "01234567", " ", "AIPA", "ABCDEFGH", "0123456", "7"],
+      ["AROA", "ANVA", "AIDA", "ANPA", "0000"],
+      [[["AKIA", "ANVA", "ABCDEFGH", "01234567", "-", "a"], 2, 7]]
+    ],
+    "jwt": [
+      ["eyJ", [["a", "Z", "0", "_", "-"], 4, 8], ".", "eyJ", [["b", "9", "_", "-"], 4, 8], ".", [["c", "_", "-"], 4, 9]],
+      ["eyJ", [["a", "-", "eyJ"], 18, 22], ".", [["b", "eyJ"], 19, 21], ".", [["c", "-"], 18, 24]],
+      ["eyJ", "-", "eyJ", "abcdef", ".", "eyJ", "abcdef", ".", "abcdef"],
+      ["eyJ", [["x", "9"], 20, 24], ".", "eyJ", [["y"], 17, 20], ".", [["z", "_"], 19, 21], ".", [["z", "_"], 19, 21]],
+      [[["eyJ", ".eyJ", ".", "abcdef", "-", "a", "bcdefghijklmnopqrstu"], 4, 14]]
+    ],
+    "private_key": [
+      ["-----", "BEGIN", " ", "RSA ", "PRIVATE KEY", "-----", "\nMIIB\n", "-----", "END", " ", "RSA ", "PRIVATE KEY", "-----"],
+      ["-----", "BEGIN ", "PRIVATE KEY", "-----", "-----", "END ", "PRIVATE KEY", "-----"],
+      ["-----BEGIN ", "OPENSSH ", "PRIVATE KEY", "-----", "x", "-----END ", "é ", "PRIVATE KEY", "-----"],
+      ["-----BEGIN ", "EC ", "PRIVATE KEY-----", "-----BEGIN ", "DSA ", "PRIVATE KEY-----", "-----END ", "PGP ", "PRIVATE KEY-----"],
+      ["-----BEGIN", "PRIVATE KEY", "PRIVATE KEY-----", "-", "-----END", "PRIVATE KEY-----"],
+      ["-----BEGIN ", "ENCRYPTED ", "PRIVATE KEY-----", "a-b", "-----END ", "PUBLIC KEY-----", "-----END ", "X PRIVATE KEY-----"],
+      [[["-----BEGIN ", "-----BEGIN", "RSA ", "PRIVATE KEY-----", "PRIVATE KEY-----", "-----END ", "-", "x", "\n"], 4, 12]]
+    ],
+    "github_token": [
+      ["gh", "p", "_", [["a", "Z", "0"], 34, 38]],
+      ["token ", "gh", "s", "_", [["b", "9"], 36, 36], "_"],
+      ["gh", "a", "_", [["c"], 17, 19], [["d"], 17, 19], "-"],
+      ["gh", "x", "_", [["c"], 36, 40]],
+      ["g", "h", "o", "_", [["abcdefghijkl", "0123456789AB", "_", "é", "ghu_"], 3, 6]]
+    ],
+    "slack_token": [
+      ["xox", "b", "-", [["1", "a", "-"], 8, 12]],
+      ["xox", "p", "-", "xox", "s", "-", [["2", "B", "-"], 3, 12]],
+      ["xox", "r", "-", "1234567890", "-", "-", "-"],
+      ["xox", "z", "-", [["1", "a"], 10, 12]],
+      [[["xoxb-", "xoxa-", "-", "1234567890", "a", "_", " "], 2, 8]]
+    ],
+    "api_secret_key": [
+      ["sk-", [["a", "Z", "0", "_", "-"], 18, 22]],
+      ["sk-", "ant-", [["a", "0", "_", "-"], 15, 22]],
+      ["use ", "sk-", "sk-", [["x"], 16, 21], " please"],
+      ["_", "sk-", [["q", "-", "sk-"], 17, 21], "-", "-"],
+      [[["sk-", "sk-ant-", "abcdefghij", "0123456789", "-", "_", " ", "é"], 2, 8]]
+    ],
+    "keyword": [
+      ["TOP ", "SECRET"], ["top", " ", "secret", " ", "clearance"], ["de", "Classified"], ["Class", "İ", "fied"],
+      ["REST", "RICTED"], ["confidential", " and ", "proprietary"], ["Trade ", "Secret", "s"], ["internal", " ", "only"],
+      ["İ", "nternal only"], ["\u212a", " secret", " clearance"], ["top", "\n", "ſecret"], ["The weather ", "is nice"]
+    ],
+    "api_key": [
+      ["api", "_", "key", "=", "\"", [["a", "0", "_", "-"], 14, 18], "\""],
+      ["\"", "API", "Key", "\"", ": ", "\"", [["a", "ſ", "\u212a"], 14, 18], "\"", ","],
+      ["api", "-", "\u212aey", "\u3000", "=", "'", [["Z", "9"], 15, 17], "'", "'"],
+      ["api_", "api", "key", ":", "api", "key", ":=", [["b", "-"], 15, 20]],
+      ["apikey", "=", "sk-", [["b", "-"], 18, 21]],
+      [[["api", "_", "key", "apikey", ":", "=", "\"", "'", " ", "abcdefgh", "01234567", "-"], 4, 14]]
+    ],
+    "bearer": [
+      ["Authorization: ", "Bearer", " ", "abc.def-ghi"],
+      ["BEARER", "\t\u00a0", "ſ\u212a_", "."],
+      ["bearer", " ", "bearer", " ", "x"],
+      ["Bearer", " ", "eyJ", [["a"], 19, 21], ".", [["b"], 19, 21], ".", [["c"], 19, 21]],
+      ["bearer", "\n", "é"],
+      [[["bearer", "Bearer ", " ", "\t", "a", ".", "-", "é", "\""], 2, 9]]
+    ],
+    "token": [
+      ["token", "=", "\"", [["a", "0", "_", "-", "."], 18, 22], "\""],
+      ["{\"access_", "to\u212aen", "\"", ":", "\"", [["a", "ſ"], 18, 22], "\"", "}"],
+      ["TOKEN", " ", "=", " ", "'", [["\u212a"], 19, 21], "'"],
+      ["token", "token", ":", [["t", "."], 19, 25], "\"", "'"],
+      ["token", "=", "sk-", [["a"], 19, 21], "."],
+      [[["token", "token=", ":", "=", "\"", "'", " ", "abcdefghij", "0123456789", ".", "ſ"], 4, 12]]
+    ],
+    "password": [
+      ["password", "=", "hunter2"],
+      ["\"", "Password", "\"", ": ", "\"", "p@ss:w=rd", "\"", ","],
+      ["PA", "ſſ", "WORD", "\u3000", ":", "=", "'"],
+      ["password", ":", "=", ":", "\"", "'"],
+      ["password", " ", ":", " ", "\u2028", "\"", "\"", "'", "x", "'"],
+      ["password", "password", "=", "'", "é中", "'", "'"],
+      ["password", "=", "=", "\u00a0", " "],
+      [[["password", ":", "=", "\"", "'", " ", "\u3000", "x", "é"], 3, 12]]
+    ],
+    "database_url": [
+      ["postgres", "://", "admin", ":", "hunter2", "@", "db:5432/sy"],
+      ["Po", "ſ", "tgre", "S", "QL", "://", "u", ":", "p:/w", "@", "h"],
+      ["mongodb", "+srv", "://", "u", ":", "p", "@", "h", " ", "mysql", "://", "u", ":", "p", "@"],
+      ["my", "postgres", "://", "mysql", "://", "u", ":", "p", "@", "@"],
+      ["mongodb", "://", "postgresql", "://", "\u00a0", "u", ":", "é", "@"],
+      ["mysql", "://", "u", ":", "mysql", "://", "u", ":", "p", " ", "@"],
+      [[["postgres", "ql", "mysql", "mongodb", "+srv", "://", "://", ":", "@", "/", "u", " "], 4, 14]]
+    ],
+    "mixed": [
+      [[["password", "token", "apikey", "bearer ", "secret", "sk-", "eyJ", "ghp_", "xoxb-", "postgres://", "-----BEGIN X PRIVATE KEY-----",
+        "-----END X PRIVATE KEY-----", ":", "=", "\"", "'", " ", ".", "@", "-", "a@b.co", "123-45-6789", "10.0.0.1",
+        "abcdefghijklmnopqrstuvwxyz", "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"], 3, 14]]
+    ],
+    "key_name": [
+      ["bot", "To", "ken"], ["api", "K", "ey"], ["AUTH", "or", "ization"], ["pass", "word", "_hash"], ["client", "Sec", "ret"],
+      ["to", "\u212a", "en"], ["pa", "ſ", "sword"], ["base", "Url"], ["count"], ["mon", "key"]
+    ]
+  },
+  "cases": {
+    "nothing": "",
+    "plain": "The quick brown fox jumps over the lazy dog",
+    "email in a sentence": "Contact john@example.com for details",
+    "email with a plus tag": "Send to user+tag@example.com",
+    "email of one letter": "a@b.co",
+    "email without a top level domain": "a@localhost",
+    "email with a one-letter top level domain": "a@b.c",
+    "email with a digit after the domain": "a@b.com1",
+    "email after a letter that is not ASCII": "éa@b.com",
+    "email after punctuation": "é.a@b.com",
+    "email before a letter that is not ASCII": "a@b.comé",
+    "email of long s and Kelvin": "ſ@K.Kſ",
+    "phone": "Call me at (555) 123-4567",
+    "phone with a country code": "Call +1 (555) 123-4567",
+    "phone glued to a word": "tel+1 555 123 4567 and x(555)123-4567",
+    "phone of ten digits": "5551234567",
+    "phone of eleven digits, not from 1": "25551234567",
+    "phone in digits of other scripts": "٣٣٣ ५५५ 0000",
+    "phone after a combining mark": "́555-123-4567",
+    "ssn": "SSN: 123-45-6789",
+    "ssn before an underscore": "123-45-6789_",
+    "ssn after a letter Unicode 17 added": "꟎123-45-6789",
+    "ssn after a letter Unicode 16 has": "Ɤ123-45-6789",
+    "ssn beside an emoji": "😀123-45-6789😀",
+    "ssn beside a zero width joiner": "‍123-45-6789",
+    "card with spaces": "Card: 4111 1111 1111 1111",
+    "card with dashes": "Card number: 4111-1111-1111-1111",
+    "card with no-break spaces": "4111 1111 1111 1111",
+    "card with two spaces": "4111  1111 1111 1111",
+    "card of 17 digits": "41111111111111111",
+    "ip address": "Server at 192.168.1.100",
+    "ip address, lowest": "IP: 0.0.0.0",
+    "ip address, highest": "IP: 255.255.255.255",
+    "ip address past 255": "256.1.1.1 1.1.1.256 300.1.1.1",
+    "ip address in five parts": "1.2.3.4.5",
+    "ip address with other digits": "25٥.1.1.1 24٥.1.1.1",
+    "two kinds at once": "Contact john@test.com at (555) 123-4567, SSN 123-45-6789, card 4111 1111 1111 1111",
+    "aws key in lower case": "akiaABCDEFGH01234567",
+    "aws key of 21": "ASIAABCDEFGH012345678",
+    "jwt": "auth: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "jwt with a payload that is not JSON": "eyJhbGciOiJIUzI1NiJ9.abcdefghij.abcdefghij",
+    "private key": "-----BEGIN OPENSSH PRIVATE KEY----- MIIE...",
+    "private key, encrypted": "-----BEGIN ENCRYPTED PRIVATE KEY----- MIIF...",
+    "public key": "-----BEGIN PUBLIC KEY-----",
+    "a key's shape in capitals only": "SK-ABCDEFGHIJKLMNOPQRSTUVWX",
+    "restricted word": "This document is TOP SECRET",
+    "restricted word in mixed case": "tOp SeCrEt data",
+    "restricted word inside another": "It was declassified",
+    "restricted word with a dotted I": "CLASSİFIED",
+    "confidential word": "This is proprietary information",
+    "both words": "This is confidential and top secret",
+    "a word split by two spaces": "top  secret",
+    "api key assigned": "API-KEY: \"0123456789abcdef\"",
+    "api key too short": "api_key=0123456789abcde",
+    "bearer over a no-break space": "bEaReR x.y",
+    "bearer alone": "Bearer ",
+    "token of 19": "token=0123456789012345678",
+    "token of 20": "token='01234567890123456789'",
+    "token spelled with a Kelvin sign": "toKen=01234567890123456789",
+    "password": "password=hunter2 and more",
+    "password quoted with a space": "password: \"two words\"",
+    "password that is an equals sign": "password==",
+    "password that is a colon": "password=:'",
+    "password that is missing": "password= '",
+    "password up to a wide space": "password=é中　x",
+    "password under a long s": "PAſſWORD:x",
+    "one mask makes the next": "password=sk-0123456789_0123456789",
+    "url": "postgres://admin:hunter2@db:5432/sy",
+    "url, every scheme": "postgresql://a:b@c mysql://a:b@c mongodb://a:b@c mongodb+srv://a:b@c redis://a:b@c",
+    "url in capitals": "MySQL://a:b@c",
+    "url without a user": "mysql://:b@c",
+    "url with an at sign in the password": "mysql://a:b@c@d",
+    "url without a password": "mysql://a:@c",
+    "two private keys": "-----BEGIN A PRIVATE KEY-----1-----END A PRIVATE KEY-----x-----BEGIN B PRIVATE KEY-----2-----END C PRIVATE KEY-----",
+    "a private key without its end": "-----BEGIN A PRIVATE KEY-----1-----END A PUBLIC KEY-----",
+    "a key one letter short of a credential": "passwor assword secre ecret toke oken ke ey aut uth"
+  },
+  "hostile": {
+    "a run of at signs": ["", "@", 200000, ""],
+    "one-letter domains": ["a@", "a.", 100000, ""],
+    "one-letter addresses": ["", "a@", 100000, ""],
+    "word starts in one address": ["", "a-", 100000, "@"],
+    "digits": ["", "1", 200000, ""],
+    "short numbers": ["", "1.1.1-", 40000, ""],
+    "letters that are not ASCII": ["", "中", 70000, ""],
+    "jwt starts in one run": ["", "eyJ-", 60000, ""],
+    "jwt starts and dots": ["", "eyJabcdefg.", 20000, ""],
+    "slack starts in one run": ["", "xoxb-", 40000, "é"],
+    "api key starts in short runs": ["", "sk-sk-sk-a ", 20000, ""],
+    "github starts in one run": ["", "ghp_", 50000, ""],
+    "dashes": ["", "-", 200000, ""],
+    "private keys that never end": ["", "-----BEGIN A PRIVATE KEY-----", 8000, ""],
+    "ends without a key": ["-----BEGIN A PRIVATE KEY-----", "-----END ", 20000, ""],
+    "keyword starts": ["", "classifie", 20000, ""],
+    "names without a value": ["", "api_key=", 25000, ""],
+    "a long gap after a password": ["password", " ", 200000, "'"],
+    "many signs after a password": ["password", "= ", 100000, "'"],
+    "a long gap after a bearer": ["", "bearer  ", 25000, ""],
+    "database urls without an at sign": ["", "mysql://u:", 20000, ""],
+    "database urls without a password": ["", "mysql://", 25000, ""],
+    "dotted capital i": ["", "İ", 100000, ""]
+  },
+  "documents": [
+    {"apiKey": "k", "baseUrl": "https://example.com", "botToken": "123:abc", "count": 3,
+      "list": [{"accessToken": "t"}],
+      "nested": {"Authorization": "Bearer x", "clientSecret": "s", "password": "p"}},
+    {"apiKey": 42, "secret": "", "token": null, "useAuth": true},
+    {"auth": {"pass": "p", "user": "u"}, "authors": ["x"], "keys": [], "monkey": {}, "tokens": -1},
+    {"dsn": "postgres://admin:hunter2@db:5432/sy", "header": "Bearer abc.def-ghi",
+      "note": "use sk-xxxxxxxxxxxx-xxxxxxxxxxxx please",
+      "pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nMIIB\n-----END OPENSSH PRIVATE KEY-----",
+      "plain": "nothing secret here"},
+    {"a": [[["password=x", 1, false, null, {"b": "token: aaaaaaaaaaaaaaaaaaaaaaaa"}]]]},
+    "password: hunter2", ["Bearer x", "é", ""], "", 7, true, null, [], {}
+  ],
+  "environments": [
+    {"DB_PASS": "hunter2", "PATH": "/usr/bin"}, {"A": "", "B": null, "C": {"D": 1}}, {}, null, [], [1], "", "x", 0, false
+  ]
+}

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { PersonalTab } from './PersonalTab';
+import { useCollabEditor } from '../../hooks/useCollabEditor';
+import { stubCollabRelay } from '../../test/collab-relay';
 
 vi.mock('../../api/client', () => ({
   fetchSkills: vi.fn(),
@@ -695,5 +697,40 @@ describe('PersonalTab', () => {
     });
     expect(screen.getByText('Workflow:')).toBeInTheDocument();
     expect(screen.getByText('wf-abc-123')).toBeInTheDocument();
+  });
+
+  it('saves the instructions as they are on screen, with the edits of others', async () => {
+    stubCollabRelay();
+    vi.mocked(api.updateSkill).mockResolvedValue({} as never);
+    mockFetchSkills.mockResolvedValue({
+      skills: [
+        {
+          id: 'sk1',
+          name: 'Code Review',
+          description: 'Reviews code',
+          instructions: 'Review the code',
+          status: 'active',
+          source: 'user',
+          enabled: true,
+          personalityId: 'p1',
+          triggerPatterns: [],
+        },
+      ],
+    } as never);
+    const other = renderHook(() => useCollabEditor('skill:sk1', 'instructions', 'Review the code'));
+    renderComponent();
+    await userEvent.click(await screen.findByTitle('Edit'));
+    const field = screen.getByPlaceholderText('Instructions (what the skill does)');
+    expect(field).toHaveValue('Review the code');
+
+    await act(() => new Promise((r) => setTimeout(r, 1100)));
+    act(() => {
+      other.result.current.onTextChange('Review the code twice');
+    });
+    await waitFor(() => {
+      expect(field).toHaveValue('Review the code twice');
+    });
+    await userEvent.click(screen.getByText('Save'));
+    expect(vi.mocked(api.updateSkill).mock.lastCall![1].instructions).toBe('Review the code twice');
   });
 });

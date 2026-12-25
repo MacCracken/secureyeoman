@@ -12,8 +12,11 @@
  * registry before returning an error.
  */
 
-import type { ToolCall } from '@secureyeoman/shared';
+import type { TaskType, ToolCall } from '@secureyeoman/shared';
 import type { SecureYeoman } from '../secureyeoman.js';
+import { actingPersonality, loadActingPersonality } from '../ai/mcp-tool-selection.js';
+import type { ScheduleOwner } from '../workflow/workflow-schedules.js';
+import { toErrorMessage } from '../utils/errors.js';
 
 /** Tool names classified as destructive for semi_auto gating. */
 const DESTRUCTIVE_TOOLS = new Set([
@@ -60,6 +63,24 @@ function normalizeSkillName(raw: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/** Start agents on behalf of the personality, with no more MCP tools than it has itself. */
+async function workFor<T>(
+  sy: SecureYeoman,
+  ctx: ExecutionContext | undefined,
+  work: () => Promise<T>
+): Promise<T> {
+  if (!ctx?.personalityId) return work();
+  return actingPersonality.run(
+    await loadActingPersonality(sy.getSoulManager(), ctx.personalityId),
+    work
+  );
+}
+
+/** What the personality puts on a schedule runs with its rights. */
+function scheduleOwner(ctx?: ExecutionContext): ScheduleOwner | undefined {
+  return ctx?.personalityId ? { personalityId: ctx.personalityId } : undefined;
 }
 
 // ── Handler map ───────────────────────────────────────────────────────────────
@@ -117,43 +138,27 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   // ── Tasks ─────────────────────────────────────────────────────────────────
   create_task: async (args, sy, ctx) => {
     const taskExecutor = sy.getTaskExecutor?.();
-    const { uuidv7, sha256 } = await import('../utils/crypto.js');
-    const { TaskStatus } = await import('@secureyeoman/shared');
-    const now = Date.now();
-    const task = {
-      id: uuidv7(),
-      type: (args.type ?? 'execute') as any,
-      name: str(args.name),
-      description: typeof args.description === 'string' ? args.description : undefined,
-      status: TaskStatus.PENDING,
-      createdAt: now,
-      inputHash: sha256(JSON.stringify(args.input ?? {})),
-      securityContext: { userId: 'ai', role: 'operator', permissionsUsed: [] },
-      timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 300000,
-    };
-    if (taskExecutor) {
-      try {
-        const executorTask = await taskExecutor.submit(
-          {
-            type: task.type,
-            name: task.name,
-            description: task.description,
-            input: args.input,
-            timeoutMs: task.timeoutMs,
-          },
-          {
-            userId: 'ai',
-            role: 'operator',
-            personalityId: ctx?.personalityId ?? undefined,
-            personalityName: ctx?.personalityName ?? undefined,
-          }
-        );
-        return { output: { task: executorTask }, isError: false };
-      } catch {
-        // Fall through to return pending stub below
-      }
+    if (!taskExecutor) return { output: { error: 'Task executor not available' }, isError: true };
+    try {
+      const task = await taskExecutor.submit(
+        {
+          type: (args.type ?? 'query') as TaskType,
+          name: str(args.name),
+          description: typeof args.description === 'string' ? args.description : undefined,
+          input: args.input,
+          timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 300000,
+        },
+        {
+          userId: 'ai',
+          role: 'operator',
+          personalityId: ctx?.personalityId ?? undefined,
+          personalityName: ctx?.personalityName ?? undefined,
+        }
+      );
+      return { output: { task }, isError: false };
+    } catch (err) {
+      return { output: { error: toErrorMessage(err) }, isError: true };
     }
-    return { output: { task }, isError: false };
   },
 
   update_task: async (args, sy) => {
@@ -161,8 +166,10 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!taskStorage) {
       return { output: { error: 'Task storage not available' }, isError: true };
     }
-    const { id, ...updates } = args;
-    void taskStorage.updateTask(str(id), updates);
+    const { id, name, description } = args as Record<string, string | undefined>;
+    if (!(await taskStorage.updateTaskMetadata(str(id), { name, description }))) {
+      return { output: { error: `Task '${id}' not found, or nothing to change` }, isError: true };
+    }
     return { output: { updated: true, id }, isError: false };
   },
 
@@ -242,14 +249,16 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!agentManager) {
       return { output: { error: 'Sub-agent manager not available' }, isError: true };
     }
-    const delegation = await (agentManager as any).delegate?.({
-      profile: args.profile,
-      task: args.task,
-      context: args.context,
-      maxTokenBudget: args.maxTokenBudget,
-      initiatedByPersonalityId: ctx?.personalityId ?? undefined,
-    });
-    return { output: { delegation }, isError: false };
+    const delegation = await workFor(sy, ctx, () =>
+      agentManager.delegate({
+        profile: str(args.profile),
+        task: str(args.task),
+        context: args.context === undefined ? undefined : str(args.context),
+        maxTokenBudget: args.maxTokenBudget as number | undefined,
+        initiatedByPersonalityId: ctx?.personalityId ?? undefined,
+      })
+    );
+    return { output: { delegation }, isError: delegation.status !== 'completed' };
   },
 
   list_sub_agents: async (_args, sy) => {
@@ -257,8 +266,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!agentManager) {
       return { output: { agents: [] }, isError: false };
     }
-    const agents = await (agentManager as any).list?.();
-    return { output: { agents: agents ?? [] }, isError: false };
+    return { output: { agents: await agentManager.listActive() }, isError: false };
   },
 
   get_delegation_result: async (args, sy) => {
@@ -266,23 +274,37 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!agentManager) {
       return { output: { error: 'Sub-agent manager not available' }, isError: true };
     }
-    const result = await (agentManager as any).getResult?.(str(args.delegationId));
+    const result = await agentManager.getResult(str(args.delegationId));
+    if (!result) return { output: { error: 'Delegation not found' }, isError: true };
     return { output: { result }, isError: false };
   },
 
   // ── Swarms ────────────────────────────────────────────────────────────────
-  create_swarm: async (args, sy) => {
+  create_swarm: async (args, sy, ctx) => {
     const swarmManager = sy.getSwarmManager?.();
     if (!swarmManager) {
       return { output: { error: 'Swarm manager not available' }, isError: true };
     }
-    const swarm = await (swarmManager as any).createSwarm?.({
-      template: args.template,
-      task: args.task,
-      context: args.context,
-      tokenBudget: args.tokenBudget,
-    });
-    return { output: { swarm }, isError: false };
+    const { templates } = await swarmManager.listTemplates({ limit: 1000 });
+    const template = templates.find((t) => t.id === args.template || t.name === args.template);
+    if (!template) {
+      return {
+        output: {
+          error: `Swarm template '${args.template}' not found. There are: ${templates.map(({ name }) => name).join(', ')}`,
+        },
+        isError: true,
+      };
+    }
+    const swarm = await workFor(sy, ctx, () =>
+      swarmManager.executeSwarm({
+        templateId: template.id,
+        task: str(args.task),
+        context: args.context === undefined ? undefined : str(args.context),
+        tokenBudget: args.tokenBudget as number | undefined,
+        initiatedBy: ctx?.personalityId ?? undefined,
+      })
+    );
+    return { output: { swarm }, isError: swarm.status === 'failed' };
   },
 
   // ── Custom Roles ──────────────────────────────────────────────────────────
@@ -381,8 +403,11 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!a2aManager) {
       return { output: { error: 'A2A manager not available' }, isError: true };
     }
-    const result = await (a2aManager as any).connect?.(str(args.agentUrl), args.agentName);
-    return { output: { connected: true, result }, isError: false };
+    const peer = await a2aManager.addPeer(
+      str(args.agentUrl),
+      typeof args.agentName === 'string' ? args.agentName : undefined
+    );
+    return { output: { connected: true, peer }, isError: false };
   },
 
   a2a_send: async (args, sy) => {
@@ -390,8 +415,20 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!a2aManager) {
       return { output: { error: 'A2A manager not available' }, isError: true };
     }
-    const result = await (a2aManager as any).sendMessage?.(str(args.agentUrl), str(args.message));
-    return { output: { sent: true, result }, isError: false };
+    const address = (url: string) => url.replace(/\/+$/, '');
+    const { peers } = await a2aManager.listPeers({ limit: 1000 });
+    const peer = peers.find(({ url }) => address(url) === address(str(args.agentUrl)));
+    if (!peer) {
+      return {
+        output: { error: `Not connected to ${args.agentUrl}. Use a2a_connect first.` },
+        isError: true,
+      };
+    }
+    const sent = await a2aManager.delegate(peer.id, str(args.message));
+    if (!sent) {
+      return { output: { error: `${args.agentUrl} did not take the message` }, isError: true };
+    }
+    return { output: { sent: true, message: sent }, isError: false };
   },
 
   // ── Workflows ─────────────────────────────────────────────────────────────
@@ -400,25 +437,28 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     if (!workflowManager) {
       return { output: { error: 'Workflow manager not available' }, isError: true };
     }
-    const workflow = await workflowManager.createDefinition({
-      name: str(args.name),
-      description: typeof args.description === 'string' ? args.description : '',
-      steps: Array.isArray(args.steps) ? args.steps : [],
-      edges: Array.isArray(args.edges) ? args.edges : [],
-      triggers: Array.isArray(args.triggers) ? args.triggers : [],
-      isEnabled: typeof args.isEnabled === 'boolean' ? args.isEnabled : true,
-      createdBy: ctx?.personalityId ?? 'ai',
-    } as any);
+    const workflow = await workflowManager.createDefinition(
+      {
+        name: str(args.name),
+        description: typeof args.description === 'string' ? args.description : '',
+        steps: Array.isArray(args.steps) ? args.steps : [],
+        edges: Array.isArray(args.edges) ? args.edges : [],
+        triggers: Array.isArray(args.triggers) ? args.triggers : [],
+        isEnabled: typeof args.isEnabled === 'boolean' ? args.isEnabled : true,
+        createdBy: ctx?.personalityId ?? 'ai',
+      } as any,
+      scheduleOwner(ctx)
+    );
     return { output: { workflow }, isError: false };
   },
 
-  update_workflow: async (args, sy) => {
+  update_workflow: async (args, sy, ctx) => {
     const workflowManager = sy.getWorkflowManager?.();
     if (!workflowManager) {
       return { output: { error: 'Workflow manager not available' }, isError: true };
     }
     const { id, ...rest } = args;
-    const workflow = await workflowManager.updateDefinition(str(id), rest);
+    const workflow = await workflowManager.updateDefinition(str(id), rest, scheduleOwner(ctx));
     return { output: { workflow }, isError: false };
   },
 
@@ -435,15 +475,17 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
     };
   },
 
-  trigger_workflow: async (args, sy) => {
+  trigger_workflow: async (args, sy, ctx) => {
     const workflowManager = sy.getWorkflowManager?.();
     if (!workflowManager) {
       return { output: { error: 'Workflow manager not available' }, isError: true };
     }
-    const run = await workflowManager.triggerRun(str(args.id), {
-      triggeredBy: 'manual',
-      input: args.input ?? {},
-    });
+    const run = await workFor(sy, ctx, () =>
+      workflowManager.triggerRun(
+        str(args.id),
+        (args.input as Record<string, unknown> | undefined) ?? {}
+      )
+    );
     return { output: { run }, isError: false };
   },
 

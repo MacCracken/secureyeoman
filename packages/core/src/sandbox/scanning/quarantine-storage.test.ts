@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { QuarantineStorage } from './quarantine-storage.js';
@@ -218,6 +218,15 @@ describe('QuarantineStorage', () => {
       const deleted = await storage.delete('non-existent');
       // rm with force:true returns true even for non-existent
       expect(typeof deleted).toBe('boolean');
+    });
+
+    it('takes no id that leads out of the quarantine', async () => {
+      const other = join(tmpDir, 'models', 'metadata.json');
+      mkdirSync(join(tmpDir, 'models'));
+      writeFileSync(other, '{}');
+      expect(await storage.get('../models')).toBeNull();
+      expect(await storage.delete('../models')).toBe(false);
+      expect(existsSync(other)).toBe(true);
     });
   });
 

@@ -52,7 +52,32 @@ fn routes_resolve_like_the_ts_gateway() {
             Some(("multimodal", "write")),
         ),
         ("GET", "/api/v1/soul/personalities", Some(("soul", "read"))),
+        ("GET", "/api/v1/soul/strategies", Some(("soul", "read"))),
+        (
+            "PUT",
+            "/api/v1/soul/strategies/{id}",
+            Some(("soul", "write")),
+        ),
+        ("GET", "/api/v1/spirit/passions", Some(("spirit", "read"))),
+        (
+            "DELETE",
+            "/api/v1/spirit/pains/{id}",
+            Some(("spirit", "write")),
+        ),
+        ("POST", "/api/v1/agents/delegate", Some(("agents", "write"))),
+        ("PATCH", "/api/v1/agents/config", Some(("agents", "write"))),
+        (
+            "GET",
+            "/api/v1/agents/teams/{id}/runs",
+            Some(("agents", "read")),
+        ),
+        ("DELETE", "/api/v1/agent-replay/traces/{id}", None),
         ("GET", "/api/v1/brain/documents", Some(("brain", "read"))),
+        (
+            "GET",
+            "/api/v1/brain/search/similar",
+            Some(("brain", "read")),
+        ),
         (
             "GET",
             "/api/v1/security/events",
@@ -60,14 +85,79 @@ fn routes_resolve_like_the_ts_gateway() {
         ),
         ("GET", "/api/v1/security/policy", Some(("security", "read"))),
         ("GET", "/api/v1/browser/sessions", Some(("browser", "read"))),
+        (
+            "GET",
+            "/api/v1/integrations/linear/issues/search",
+            Some(("integrations", "read")),
+        ),
+        (
+            "PUT",
+            "/api/v1/integrations/{id}",
+            Some(("integrations", "write")),
+        ),
+        (
+            "POST",
+            "/api/v1/integrations/{id}/start",
+            Some(("integrations", "write")),
+        ),
+        (
+            "POST",
+            "/api/v1/integrations/{id}/messages",
+            Some(("integrations", "write")),
+        ),
+        (
+            "POST",
+            "/api/v1/github/repos",
+            Some(("integrations", "write")),
+        ),
+        (
+            "DELETE",
+            "/api/v1/twitter/tweets/{id}/retweet",
+            Some(("integrations", "write")),
+        ),
         // Overrides, matched on the route template
         ("POST", "/api/v1/chat", Some(("chat", "execute"))),
+        (
+            "POST",
+            "/api/v1/conversations/{id}/replay",
+            Some(("chat", "execute")),
+        ),
+        (
+            "POST",
+            "/api/v1/conversations/{id}/branch",
+            Some(("chat", "write")),
+        ),
+        ("GET", "/api/v1/replay-jobs/{id}", Some(("chat", "read"))),
         ("POST", "/api/v1/mcp/tools/call", Some(("mcp", "execute"))),
         ("POST", "/api/v1/auth/verify", Some(("auth", "verify"))),
+        ("POST", "/api/v1/audit", Some(("audit", "append"))),
+        ("GET", "/api/v1/audit", Some(("audit", "read"))),
+        ("GET", "/api/v1/admin/backups", Some(("admin", "read"))),
         (
             "POST",
             "/api/v1/auth/oauth/reload",
             Some(("secrets", "write")),
+        ),
+        // What is for the MCP service is nobody else's.
+        (
+            "GET",
+            "/api/v1/internal/ssh-keys",
+            Some(("internal", "read")),
+        ),
+        (
+            "POST",
+            "/api/v1/internal/secrets/resolve",
+            Some(("internal", "read")),
+        ),
+        (
+            "POST",
+            "/api/v1/edge/nodes/{id}/heartbeat",
+            Some(("agents", "write")),
+        ),
+        (
+            "PATCH",
+            "/api/v1/edge/nodes/{id}/status",
+            Some(("edge", "write")),
         ),
         (
             "GET",
@@ -85,8 +175,8 @@ fn routes_resolve_like_the_ts_gateway() {
             Some(("multimodal", "execute")),
         ),
         (
-            "POST",
-            "/api/v1/desktop/capture",
+            "GET",
+            "/api/v1/desktop/recording/active",
             Some(("capture.screen", "capture")),
         ),
         (
@@ -109,6 +199,18 @@ fn routes_resolve_like_the_ts_gateway() {
             "/api/v1/training/preferences/export",
             Some(("training", "read")),
         ),
+        // An audit report holds the audit log
+        ("GET", "/api/v1/reports", Some(("reports", "read"))),
+        (
+            "POST",
+            "/api/v1/reports/generate",
+            Some(("audit", "export")),
+        ),
+        (
+            "GET",
+            "/api/v1/reports/{id}/download",
+            Some(("audit", "export")),
+        ),
         // Prefixes match whole segments only
         ("GET", "/api/v1/ai", Some(("ai", "read"))),
         ("GET", "/api/v1/aim", None),
@@ -117,6 +219,7 @@ fn routes_resolve_like_the_ts_gateway() {
         // Unmapped: admin-only
         ("GET", "/api/v1/trading/history", None),
         ("GET", "/api/v1/personalities/{id}", None),
+        ("GET", "/api/v1/autonomy/audits", None),
     ] {
         assert_eq!(resolved(method, route), want, "{method} {route}");
     }
@@ -175,7 +278,7 @@ fn roles_hold_the_ts_grants_and_the_documented_differences() {
         ("auditor", "analytics", "read", false),
         ("auditor", "brain", "read", false),
         ("auditor", "capture.screen", "capture", false),
-        // viewer: as TS, without mcp:read (server env holds credentials)
+        // viewer: as TS, without mcp:read (server URLs can hold credentials)
         ("viewer", "chat", "read", true),
         ("viewer", "reports", "read", true),
         ("viewer", "marketplace", "read", true),
@@ -189,6 +292,19 @@ fn roles_hold_the_ts_grants_and_the_documented_differences() {
         ("service", "mcp", "execute", true),
         ("service", "integrations", "write", true),
         ("service", "chat", "write", false),
+        // … and of the audit log no more than adding to it (TS: nothing).
+        ("service", "audit", "append", true),
+        ("service", "audit", "read", false),
+        ("service", "audit", "write", false),
+        // … and nothing on secrets: only the MCP service's own key can store
+        // its SSH keys there (tests/db_internal.rs).
+        ("service", "secrets", "write", false),
+        ("service", "secrets", "read", false),
+        ("service", "internal", "read", true),
+        ("operator", "internal", "read", false),
+        ("viewer", "internal", "read", false),
+        ("operator", "audit", "append", false),
+        ("auditor", "audit", "append", false),
         // unknown roles hold nothing
         ("intruder", "brain", "read", false),
     ] {
@@ -228,7 +344,7 @@ fn websocket_channels_use_rest_resource_names() {
 #[test]
 fn role_grants_name_resources_in_use() {
     // TS grants kept for parity that no route in this build resolves to yet.
-    let reserved = ["logs", "voice", "internal", "capture.camera"];
+    let reserved = ["logs", "voice", "capture.camera"];
     let used = used_resources();
     for role in ROLES {
         for &(resource, _) in role_permissions(role) {
@@ -294,21 +410,67 @@ async fn the_middleware_enforces_the_matrix_on_real_routes() {
         // The service role verifies tokens but reads no identities.
         ("service", "POST", "/api/v1/auth/verify", false),
         ("service", "GET", "/api/v1/auth/users", true),
+        // It records its tool calls and reads nothing back.
+        ("service", "POST", "/api/v1/audit", false),
+        ("service", "GET", "/api/v1/audit", true),
+        ("auditor", "POST", "/api/v1/audit", true),
+        // The handlers admit only the service's configured key.
+        ("service", "GET", "/api/v1/internal/ssh-keys", false),
+        ("operator", "GET", "/api/v1/internal/ssh-keys", true),
+        ("viewer", "GET", "/api/v1/internal/ssh-keys", true),
+        ("operator", "POST", "/api/v1/internal/secrets/resolve", true),
+        ("service", "GET", "/api/v1/secrets", true),
+        ("service", "PUT", "/api/v1/secrets/GITHUB_SSH_X", true),
+        ("operator", "GET", "/api/v1/admin/backups", true),
+        ("admin", "GET", "/api/v1/admin/backups", false),
         // Capture is not an operator's.
-        ("operator", "POST", "/api/v1/desktop/capture", true),
+        ("operator", "POST", "/api/v1/desktop/screenshot", true),
         ("operator", "GET", "/api/v1/video/stream/sessions", true),
         // TS-named resources reach the roles that hold them.
         ("viewer", "GET", "/api/v1/conversations", false),
+        ("viewer", "GET", "/api/v1/conversations/c1/export", false),
+        ("viewer", "PUT", "/api/v1/conversations/c1", true),
+        ("viewer", "POST", "/api/v1/conversations/c1/replay", true),
+        ("operator", "POST", "/api/v1/conversations/c1/replay", false),
         ("viewer", "GET", "/api/v1/mcp/servers", true),
         ("operator", "GET", "/api/v1/mcp/servers", false),
         ("operator", "POST", "/api/v1/workflows", false),
         ("auditor", "GET", "/api/v1/risk/assessments", false),
         ("auditor", "GET", "/api/v1/security/policy", true),
         ("auditor", "GET", "/api/v1/security/events", false),
+        // The soul's strategies and the spirit lists follow their prefixes.
+        ("operator", "POST", "/api/v1/soul/strategies", false),
+        ("operator", "POST", "/api/v1/spirit/passions", false),
+        ("viewer", "GET", "/api/v1/spirit/passions", false),
+        ("viewer", "POST", "/api/v1/soul/strategies", true),
+        ("viewer", "POST", "/api/v1/spirit/passions", true),
+        ("viewer", "DELETE", "/api/v1/spirit/pains/p1", true),
+        ("viewer", "POST", "/api/v1/agents/delegate", true),
+        // Who may change accounts, peers, tasks and approvals.
+        ("operator", "POST", "/api/v1/auth/users", true),
+        ("operator", "DELETE", "/api/v1/auth/users/x", true),
+        ("operator", "PATCH", "/api/v1/scim/v2/Users/x", true),
+        ("operator", "POST", "/api/v1/federation/peers", true),
+        ("operator", "DELETE", "/api/v1/notifications/x", true),
+        ("operator", "PATCH", "/api/v1/alerts/rules/x", true),
+        ("operator", "PUT", "/api/v1/tasks/x", false),
+        ("viewer", "PUT", "/api/v1/tasks/x", true),
+        ("viewer", "POST", "/api/v1/workspaces", true),
+        ("viewer", "PUT", "/api/v1/a2a/peers/x/trust", true),
+        ("viewer", "DELETE", "/api/v1/execution/approve/x", true),
+        (
+            "viewer",
+            "POST",
+            "/api/v1/proactive/triggers/x/disable",
+            true,
+        ),
         // Unmapped routes are admin-only.
         ("operator", "GET", "/api/v1/trading/history", true),
+        ("operator", "POST", "/api/v1/autonomy/audits", true),
+        ("operator", "POST", "/api/v1/routing-rules", true),
+        ("operator", "GET", "/api/v1/group-chat/channels", true),
     ] {
-        let body = matches!(method, "POST" | "PUT").then_some("{}");
+        let body = matches!(method, "POST" | "PUT" | "PATCH").then_some("{}");
         assert_eq!(
             rbac_denied(method, path, &token(role), body).await,
             denied,

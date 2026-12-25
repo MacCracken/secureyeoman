@@ -2,7 +2,10 @@
  * Interactive Excalidraw Canvas Widget — Phase 117-B
  *
  * Three view modes: Draw (interactive editor) | JSON | SVG
- * Supports AI → Editor push via WebSocket and KB integration.
+ * Supports AI → Editor push via WebSocket.
+ *
+ * A drawing is kept with the canvas only: the server has no route that stores one in the knowledge
+ * base, and does not return the scene of one that is there.
  */
 
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
@@ -10,7 +13,6 @@ import type { ExcalidrawImperativeAPI } from '@excalidraw/excalidraw/types';
 import { ExcalidrawEditorLazy } from './ExcalidrawEditorLazy';
 import { useWebSocket } from '../../../hooks/useWebSocket';
 import { sanitizeSvg } from '../../../utils/sanitize';
-import { fetchDocument, ingestExcalidraw, listDocuments } from '../../../api/client';
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -39,12 +41,6 @@ interface ExcalidrawScene {
   version?: number;
   elements: ExcalidrawElement[];
   appState?: Record<string, unknown>;
-}
-
-interface KbDocument {
-  id: string;
-  title: string;
-  format: string | null;
 }
 
 export interface ExcalidrawWidgetProps {
@@ -173,6 +169,14 @@ function sanitizeSvgColor(value: string): string {
   return '#1e1e1e'; // safe fallback
 }
 
+function parseScene(text: string): ExcalidrawScene | null {
+  try {
+    return JSON.parse(text) as ExcalidrawScene | null;
+  } catch {
+    return null;
+  }
+}
+
 // ── Component ────────────────────────────────────────────────────────
 
 export function ExcalidrawWidget({
@@ -181,12 +185,12 @@ export function ExcalidrawWidget({
   nodeId: _nodeId,
   onConfigChange,
 }: ExcalidrawWidgetProps) {
-  const [viewMode, setViewMode] = useState<ViewMode>('draw');
+  // Text that is no scene can only be shown as text: the editor would replace it with an empty one.
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    sceneJson?.trim() && !parseScene(sceneJson) ? 'json' : 'draw'
+  );
   const [jsonText, setJsonText] = useState(sceneJson ?? '');
-  const [kbDocs, setKbDocs] = useState<KbDocument[]>([]);
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [autoSync, setAutoSync] = useState(false);
 
   const excalidrawAPIRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const sceneDataRef = useRef<{
@@ -194,7 +198,6 @@ export function ExcalidrawWidget({
     appState: Record<string, unknown>;
   } | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const autoSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // WebSocket for AI → Editor push
   const { lastMessage, subscribe } = useWebSocket('/ws/metrics');
@@ -227,15 +230,7 @@ export function ExcalidrawWidget({
   }, []);
 
   // Parse scene for SVG mode
-  const scene = useMemo<ExcalidrawScene | null>(() => {
-    try {
-      const text = jsonText.trim();
-      if (!text) return null;
-      return JSON.parse(text) as ExcalidrawScene;
-    } catch {
-      return null;
-    }
-  }, [jsonText]);
+  const scene = useMemo(() => parseScene(jsonText), [jsonText]);
 
   const svgString = useMemo(() => {
     if (!scene) return null;
@@ -246,111 +241,40 @@ export function ExcalidrawWidget({
     }
   }, [scene]);
 
-  // Initial data for Excalidraw editor
+  // Excalidraw reads its initial data once, when it mounts, and reports it back as a change. It
+  // mounts each time Draw mode is entered, so it needs the scene as it is at that moment.
   const initialData = useMemo(() => {
     if (!scene) return undefined;
     return { elements: scene.elements as unknown as readonly Record<string, unknown>[] };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps -- only on mount
-
-  // ── KB operations ──────────────────────────────────────────────────
-
-  const loadKbDocs = useCallback(async () => {
-    try {
-      const data = await listDocuments();
-      // The server does not filter by format: keep only Excalidraw scenes.
-      setKbDocs((data.documents ?? []).filter((d) => d.format === 'excalidraw'));
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadKbDocs();
-  }, [loadKbDocs]);
-
-  const handleLoadFromKb = useCallback(
-    async (docId: string) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const { document: doc } = await fetchDocument(docId);
-        onConfigChange?.({ excalidrawDocumentId: doc.id });
-
-        // Push scene into live editor if available
-        const sceneData = doc.metadata?.excalidrawScene as ExcalidrawScene | undefined;
-        if (sceneData) {
-          const elements = sceneData.elements ?? [];
-          excalidrawAPIRef.current?.updateScene({ elements: elements as never[] });
-          setJsonText(JSON.stringify(sceneData, null, 2));
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Load failed');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [onConfigChange]
-  );
-
-  const handleSaveToKb = useCallback(async () => {
-    const currentScene = sceneDataRef.current ? { elements: sceneDataRef.current.elements } : scene;
-    if (!currentScene) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await ingestExcalidraw(
-        currentScene,
-        `Excalidraw — ${new Date().toISOString().slice(0, 16)}`
-      );
-      const sceneStr = JSON.stringify(currentScene, null, 2);
-      setJsonText(sceneStr);
-      onConfigChange?.({
-        excalidrawSceneJson: sceneStr,
-        excalidrawDocumentId: data.document.id,
-      });
-      void loadKbDocs();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Save failed');
-    } finally {
-      setLoading(false);
-    }
-  }, [scene, onConfigChange, loadKbDocs]);
+  }, [viewMode]); // eslint-disable-line react-hooks/exhaustive-deps -- only when it mounts
 
   // ── Draw mode onChange (debounced) ─────────────────────────────────
+
+  const storeDrawing = useCallback(() => {
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = null;
+    const sceneStr = JSON.stringify({ elements: sceneDataRef.current?.elements ?? [] }, null, 2);
+    setJsonText(sceneStr);
+    // Excalidraw reports a change whenever it renders. Storing an unchanged scene renders it again,
+    // and so on without end, and a canvas that never rests is never saved.
+    if (sceneStr === sceneJson) return;
+    onConfigChange?.({ excalidrawSceneJson: sceneStr, excalidrawDocumentId: documentId });
+  }, [sceneJson, documentId, onConfigChange]);
 
   const handleEditorChange = useCallback(
     (elements: readonly Record<string, unknown>[], appState: Record<string, unknown>) => {
       sceneDataRef.current = { elements, appState };
 
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = setTimeout(() => {
-        const sceneStr = JSON.stringify({ elements }, null, 2);
-        setJsonText(sceneStr);
-        onConfigChange?.({ excalidrawSceneJson: sceneStr, excalidrawDocumentId: documentId });
-      }, 500);
+      debounceTimerRef.current = setTimeout(storeDrawing, 500);
     },
-    [documentId, onConfigChange]
+    [storeDrawing]
   );
 
-  // Auto-sync to KB (5s debounce)
-  useEffect(() => {
-    if (!autoSync || !sceneDataRef.current) return;
-
-    if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
-    autoSyncTimerRef.current = setTimeout(() => {
-      void handleSaveToKb();
-    }, 5000);
-
-    return () => {
-      if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
-    };
-  }, [autoSync, jsonText, handleSaveToKb]);
-
-  // Cleanup timers
+  // Cleanup timer
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-      if (autoSyncTimerRef.current) clearTimeout(autoSyncTimerRef.current);
     };
   }, []);
 
@@ -362,22 +286,19 @@ export function ExcalidrawWidget({
     [documentId, onConfigChange]
   );
 
-  // Sync JSON edits into Draw mode when switching
   const handleModeSwitch = useCallback(
     (mode: ViewMode) => {
-      if (viewMode === 'json' && mode === 'draw') {
-        // Push JSON textarea edits into the live editor
-        try {
-          const parsed = JSON.parse(jsonText) as ExcalidrawScene;
-          const elements = parsed.elements ?? [];
-          excalidrawAPIRef.current?.updateScene({ elements: elements as never[] });
-        } catch {
-          /* invalid JSON, keep editor as-is */
-        }
+      // The other modes show the text, so the last strokes have to be in it.
+      if (debounceTimerRef.current) storeDrawing();
+      if (mode === 'draw' && !scene && jsonText.trim()) {
+        // The editor would start empty and replace the text with its empty scene.
+        setError('The JSON is not a valid scene');
+        return;
       }
+      setError(null);
       setViewMode(mode);
     },
-    [viewMode, jsonText]
+    [storeDrawing, scene, jsonText]
   );
 
   const handleExcalidrawAPI = useCallback((api: ExcalidrawImperativeAPI) => {
@@ -407,44 +328,6 @@ export function ExcalidrawWidget({
             </button>
           ))}
         </div>
-        <button
-          onClick={() => void handleSaveToKb()}
-          disabled={loading || (!scene && !sceneDataRef.current)}
-          className="px-2 py-0.5 rounded-sm bg-primary/10 hover:bg-primary/20 text-primary disabled:opacity-50"
-        >
-          Save to KB
-        </button>
-        <label
-          className="flex items-center gap-1 cursor-pointer"
-          title="Auto-sync scene to KB every 5s"
-        >
-          <input
-            type="checkbox"
-            checked={autoSync}
-            onChange={(e) => {
-              setAutoSync(e.target.checked);
-            }}
-            className="w-3 h-3"
-          />
-          <span className="text-muted-foreground">Auto</span>
-        </label>
-        {kbDocs.length > 0 && (
-          <select
-            className="px-1 py-0.5 rounded-sm bg-muted text-foreground text-xs max-w-[140px]"
-            defaultValue=""
-            onChange={(e) => {
-              if (e.target.value) void handleLoadFromKb(e.target.value);
-            }}
-          >
-            <option value="">Load from KB...</option>
-            {kbDocs.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.title}
-              </option>
-            ))}
-          </select>
-        )}
-        {loading && <span className="text-muted-foreground">Loading...</span>}
         {error && <span className="text-destructive">{error}</span>}
       </div>
 

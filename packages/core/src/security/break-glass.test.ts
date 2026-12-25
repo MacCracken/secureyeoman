@@ -43,7 +43,7 @@ vi.mock('../utils/crypto.js', () => ({
 // ── Imports ──────────────────────────────────────────────────────────
 
 import { BreakGlassManager, BreakGlassError } from './break-glass.js';
-import type { BreakGlassConfig, BreakGlassManagerDeps } from './break-glass.js';
+import type { BreakGlassManagerDeps } from './break-glass.js';
 import type { SecureLogger } from '../logging/logger.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -62,22 +62,17 @@ function noopLogger(): SecureLogger {
   } as unknown as SecureLogger;
 }
 
-const CONFIG: BreakGlassConfig = {
-  tokenSecret: 'test-token-secret-at-least-32chars!!',
-  jwtIssuer: 'secureyeoman',
-  jwtAudience: 'secureyeoman-api',
-};
-
 function makeDeps(): BreakGlassManagerDeps {
   return {
     storage: mockStorage as unknown as BreakGlassManagerDeps['storage'],
     auditChain: mockAuditChain as unknown as BreakGlassManagerDeps['auditChain'],
     logger: noopLogger(),
+    issueToken: async (sessionId, expiresAt) => `token:${sessionId}:${expiresAt}`,
   };
 }
 
 function makeManager(): BreakGlassManager {
-  return new BreakGlassManager(CONFIG, makeDeps());
+  return new BreakGlassManager(makeDeps());
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────
@@ -301,6 +296,29 @@ describe('BreakGlassManager', () => {
       expect(sessions[0]!.isActive).toBe(true); // not expired, not revoked
       expect(sessions[1]!.isActive).toBe(false); // expired
       expect(sessions[2]!.isActive).toBe(false); // revoked
+    });
+  });
+
+  // ── isSessionActive ───────────────────────────────────────────────
+
+  describe('isSessionActive()', () => {
+    const row = {
+      id: 's1',
+      recovery_key_id: 'k1',
+      created_at: 0,
+      expires_at: Date.now() + 3_600_000,
+      ip_address: null,
+      revoked_at: null,
+    };
+
+    it.each([
+      ['open', row, true],
+      ['past its hour', { ...row, expires_at: Date.now() - 1 }, false],
+      ['revoked', { ...row, revoked_at: Date.now() - 1 }, false],
+      ['unknown', null, false],
+    ])('for a session that is %s', async (_state, stored, active) => {
+      mockStorage.getSession.mockResolvedValue(stored);
+      expect(await makeManager().isSessionActive('s1')).toBe(active);
     });
   });
 

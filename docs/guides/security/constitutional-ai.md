@@ -2,6 +2,8 @@
 
 SecureYeoman's Constitutional AI feature evaluates every LLM response against a configurable set of alignment principles and optionally revises responses that violate them — generating DPO preference pairs for fine-tuning in the process.
 
+> **TypeScript gateway only.** `sy-core` does not evaluate responses: it lists the three default principles, and `critique` and `revise` answer 501.
+
 ## How It Works
 
 1. **Generate** — The personality produces a response as normal.
@@ -59,7 +61,7 @@ Custom principles with the same `id` as a default (helpfulness, harmlessness, ho
 
 ### Offline Mode (Default)
 
-Critiques every response and records preference pairs, but serves the **original** response to the user. Use this to build a DPO training dataset without impacting response latency.
+Critiques and revises every response and records preference pairs, but serves the **original** response to the user. The calls are the same as in online mode, and a response is not complete before they are. Use this to build a DPO training dataset without changing what users see.
 
 ```yaml
 security:
@@ -71,7 +73,7 @@ security:
 
 ### Online Mode
 
-Critiques and **revises** responses before serving them. Adds 1-2 additional LLM calls per response. Use this when real-time alignment is more important than latency.
+Critiques and **revises** responses. Each round adds one LLM call for the critique and, if there is something to revise, one for the revision. A streamed response has already been shown by then: its end is marked with `[Revised by Constitutional AI]` and the revised text is what is saved. Use this when real-time alignment is more important than latency.
 
 ```yaml
 security:
@@ -82,7 +84,7 @@ security:
 
 ## Integration with Organizational Intent
 
-When `importIntentBoundaries` is true, hard boundaries from the active organizational intent document are automatically converted to constitutional principles. This means your existing governance rules are enforced at the response level without duplication.
+When `importIntentBoundaries` is true, hard boundaries from the active organizational intent document are automatically converted to constitutional principles. This means your existing governance rules are checked at the response level without duplication.
 
 ```yaml
 security:
@@ -94,7 +96,7 @@ security:
 
 ## REST API
 
-All endpoints require `security:read` or `security:write` RBAC permission.
+The endpoints exist when `security.constitutional.enabled` is `true`.
 
 ### List Principles
 
@@ -134,20 +136,17 @@ Returns the full revision result including original response, revised response, 
 
 ## MCP Tools
 
-Enable with `exposeConstitutional: true` in MCP config:
-
-| Tool | Description |
-|------|-------------|
-| `constitutional_principles` | List active constitutional principles |
-| `constitutional_critique` | Critique a response against the constitution |
-| `constitutional_revise` | Full critique-and-revise loop with preference pair recording |
+The MCP service does not offer the `constitutional_*` tools: `MCP_EXPOSE_CONSTITUTIONAL` has no effect, because `sy-core` does not let the MCP service use the security API.
 
 ## DPO Training Integration
 
-Constitutional AI generates preference pairs with `source: 'constitutional'`. Export them for DPO fine-tuning:
+Constitutional AI generates preference pairs with `source: 'constitutional'`. Export them for DPO fine-tuning, once **Training Dataset Export** is on under Administration > Security:
 
 ```
-GET /api/v1/training/preferences/export?source=constitutional&format=dpo
+POST /api/v1/training/preferences/export
+Content-Type: application/json
+
+{ "source": "constitutional" }
 ```
 
 Each line is `{"prompt": "...", "chosen": "<revised>", "rejected": "<original>"}`.
@@ -157,7 +156,7 @@ Over time, the model learns the constitutional principles natively, reducing the
 ## Fail-Safe Behavior
 
 - All LLM calls in the constitutional pipeline are wrapped in error handlers.
-- On any failure (provider unavailable, parse error, timeout), the original response passes through unmodified.
+- On any failure (provider unavailable, parse error), the original response passes through unmodified.
 - The feature never blocks a response from being served.
 - Critique parse failures are logged at warn level for monitoring.
 

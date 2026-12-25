@@ -11,6 +11,30 @@ import { parsePagination } from '../utils/pagination.js';
 import { licenseGuard } from '../licensing/license-guard.js';
 import type { SecureYeoman } from '../secureyeoman.js';
 
+const NAME = { type: 'string', minLength: 1 };
+const NAMES = { type: 'array', items: { type: 'string' } };
+/** The columns are of type integer. */
+const RANGE = { minimum: 0, maximum: 2_147_483_647 };
+const COUNT = { type: 'integer', ...RANGE };
+const AMOUNT = { type: 'number', ...RANGE };
+/** Null stands for not measured. */
+const MEASURED = { type: ['number', 'null'], ...RANGE };
+const MEASUREMENTS = { bandwidthMbps: MEASURED, latencyMs: MEASURED };
+
+/** The schema of a body that has all of the required properties. */
+function requires(required: Record<string, object>, optional: Record<string, object> = {}): object {
+  return {
+    type: 'object',
+    required: Object.keys(required),
+    properties: { ...required, ...optional },
+  };
+}
+
+/** The schema of a body that can be missing. */
+function optional(properties: Record<string, object>): object {
+  return { type: ['object', 'null'], properties };
+}
+
 export function registerEdgeFleetRoutes(
   app: FastifyInstance,
   opts: { edgeStore: EdgeStore; secureYeoman?: SecureYeoman }
@@ -37,14 +61,7 @@ export function registerEdgeFleetRoutes(
       const q = request.query;
       const { limit, offset } = parsePagination(q);
       const tags = q.tags ? q.tags.split(',').map((t: string) => t.trim()) : undefined;
-      const nodes = await edgeStore.listNodes({
-        status: q.status,
-        arch: q.arch,
-        tags,
-        limit,
-        offset,
-      });
-      return { nodes, total: nodes.length };
+      return edgeStore.listNodes({ status: q.status, arch: q.arch, tags, limit, offset });
     }
   );
 
@@ -60,7 +77,15 @@ export function registerEdgeFleetRoutes(
 
   app.post(
     '/api/v1/edge/nodes/register',
-    guard,
+    {
+      ...guard,
+      schema: {
+        body: requires(
+          { nodeId: NAME, hostname: NAME },
+          { totalMemoryMb: COUNT, cpuCores: COUNT, tags: NAMES, ...MEASUREMENTS }
+        ),
+      },
+    },
     async (
       request: FastifyRequest<{
         Body: {
@@ -105,7 +130,7 @@ export function registerEdgeFleetRoutes(
 
   app.post(
     '/api/v1/edge/nodes/:id/heartbeat',
-    guard,
+    { ...guard, schema: { body: optional(MEASUREMENTS) } },
     async (
       request: FastifyRequest<{
         Params: { id: string };
@@ -121,7 +146,14 @@ export function registerEdgeFleetRoutes(
 
   app.patch(
     '/api/v1/edge/nodes/:id/status',
-    guard,
+    {
+      ...guard,
+      schema: {
+        body: requires({
+          status: { type: 'string', enum: ['registered', 'online', 'offline', 'decommissioned'] },
+        }),
+      },
+    },
     async (
       request: FastifyRequest<{
         Params: { id: string };
@@ -159,7 +191,7 @@ export function registerEdgeFleetRoutes(
 
   app.put(
     '/api/v1/edge/nodes/:id/wireguard',
-    guard,
+    { ...guard, schema: { body: requires({ pubkey: NAME, endpoint: NAME, ip: NAME }) } },
     async (
       request: FastifyRequest<{
         Params: { id: string };
@@ -177,7 +209,17 @@ export function registerEdgeFleetRoutes(
 
   app.post(
     '/api/v1/edge/route',
-    guard,
+    {
+      ...guard,
+      schema: {
+        body: optional({
+          minMemoryMb: AMOUNT,
+          minCores: AMOUNT,
+          maxLatencyMs: AMOUNT,
+          tags: NAMES,
+        }),
+      },
+    },
     async (
       request: FastifyRequest<{
         Body: {
@@ -187,11 +229,11 @@ export function registerEdgeFleetRoutes(
           arch?: string;
           tags?: string[];
           maxLatencyMs?: number;
-        };
+        } | null;
       }>,
       reply: FastifyReply
     ) => {
-      const node = await edgeStore.findBestNodeForTask(request.body);
+      const node = await edgeStore.findBestNodeForTask(request.body ?? {});
       if (!node) return sendError(reply, 404, 'No suitable edge node found');
       return { node };
     }
@@ -201,13 +243,16 @@ export function registerEdgeFleetRoutes(
 
   app.post(
     '/api/v1/edge/deployments',
-    guard,
+    { ...guard, schema: { body: requires({ nodeId: NAME, taskType: NAME }) } },
     async (
       request: FastifyRequest<{
         Body: { nodeId: string; taskType: string; configJson?: Record<string, unknown> };
       }>,
       reply: FastifyReply
     ) => {
+      const node = await edgeStore.getNode(request.body.nodeId);
+      if (!node) return sendError(reply, 404, 'Edge node not found');
+
       try {
         const deployment = await edgeStore.createDeployment(request.body);
         return reply.code(201).send({ deployment });
@@ -238,7 +283,17 @@ export function registerEdgeFleetRoutes(
 
   app.patch(
     '/api/v1/edge/deployments/:id/status',
-    guard,
+    {
+      ...guard,
+      schema: {
+        body: requires({
+          status: {
+            type: 'string',
+            enum: ['pending', 'deploying', 'running', 'stopped', 'failed'],
+          },
+        }),
+      },
+    },
     async (
       request: FastifyRequest<{
         Params: { id: string };
@@ -259,7 +314,7 @@ export function registerEdgeFleetRoutes(
 
   app.post(
     '/api/v1/edge/nodes/:id/update',
-    guard,
+    { ...guard, schema: { body: requires({ toVersion: NAME }) } },
     async (
       request: FastifyRequest<{
         Params: { id: string };

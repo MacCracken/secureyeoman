@@ -1,0 +1,57 @@
+# security.cyr — the two data-loss-prevention routes that need nothing but the classifier.
+#
+# Port of classify_text and scan_outbound (crates/sy-core/src/routes/security.rs) on src/privacy.cyr.
+# With a database sy-core also stores each classification, for GET /api/v1/security/dlp/classifications;
+# neither the table nor the other security routes are here.
+
+# A required and an optional text field of the request's body: (1, first, second), the second 0 when it
+# is absent or null, or (0, 0, 0) once a refusal has been sent.
+fn _dlp_request(conn, buf, blen, required, optional): (i64, Str, Str) {
+    var v = _json_request(conn, buf, blen);
+    if (v == 0) { return (0, 0, 0); }
+    var text = bayan_json_v_str(_field(v, required, 0));
+    if ((text == 0) || (json_opt_str(v, optional) == 0)) {
+        resp_json_err(conn, "422 Unprocessable Entity", "a text field is missing or is not a string");
+        return (0, 0, 0);
+    }
+    return (1, text, bayan_json_v_str(bayan_json_v_obj_get_by_cstr(v, optional)));
+}
+
+# POST /api/v1/security/dlp/classify {"text", "contentId"?} → how sensitive the text is, and why.
+fn handle_dlp_classify(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "POST", "/api/v1/security/dlp/classify") == 0) { return 0; }
+    var ok, text, content_id = _dlp_request(conn, buf, blen, "text", "contentId");
+    if (ok == 0) { return 0; }
+    if (content_id == 0) { content_id = uuid_v7(); }
+    var c: *Classification = dlp_classify(text);
+    var confidence = 0.95;
+    if (vec_len(c.rules) == 0) { confidence = 0.6; }
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("contentId"), json_v_str_new(content_id));
+    json_v_obj_set(o, str_lit("label"), json_v_str_new(dlp_level_name(c.level)));
+    json_v_obj_set(o, str_lit("confidence"), json_v_float_new(confidence));
+    json_v_obj_set(o, str_lit("piiFound"), _strs_json(c.pii));
+    json_v_obj_set(o, str_lit("keywordsFound"), _strs_json(c.keywords));
+    json_v_obj_set(o, str_lit("rulesTriggered"), _strs_json(c.rules));
+    json_v_obj_set(o, str_lit("engine"), json_v_str_new(str_lit("dlp-cyrius-v1")));
+    return resp_json(conn, "200 OK", o);
+}
+
+# POST /api/v1/security/dlp/scan {"content", "destination"?} → may this text leave? Not when it is
+# confidential or restricted.
+fn handle_dlp_scan(ctx, conn, buf, blen, params): i64 {
+    if (auth_require(conn, buf, blen, "POST", "/api/v1/security/dlp/scan") == 0) { return 0; }
+    var ok, content, destination = _dlp_request(conn, buf, blen, "content", "destination");
+    if (ok == 0) { return 0; }
+    var c: *Classification = dlp_classify(content);
+    var blocked = c.level >= DLP_CONFIDENTIAL;
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("allowed"), json_v_bool_new(blocked == 0));
+    json_v_obj_set(o, str_lit("blocked"), json_v_bool_new(blocked));
+    json_v_obj_set(o, str_lit("destination"), _str_or_null(destination));
+    json_v_obj_set(o, str_lit("level"), json_v_str_new(dlp_level_name(c.level)));
+    json_v_obj_set(o, str_lit("matchedPolicies"), _strs_json(c.rules));
+    json_v_obj_set(o, str_lit("piiFound"), _strs_json(c.pii));
+    json_v_obj_set(o, str_lit("engine"), json_v_str_new(str_lit("dlp-cyrius-v1")));
+    return resp_json(conn, "200 OK", o);
+}

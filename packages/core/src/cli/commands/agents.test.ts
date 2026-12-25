@@ -1,170 +1,83 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, expect, it } from 'vitest';
+import { gatewayError, runCommand, type Answer } from '../__tests__/run-command.js';
 import { agentsCommand } from './agents.js';
 
-function createStreams() {
-  let stdoutBuf = '';
-  let stderrBuf = '';
-  const stdout = {
-    write: (s: string) => {
-      stdoutBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  const stderr = {
-    write: (s: string) => {
-      stderrBuf += s;
-      return true;
-    },
-  } as NodeJS.WritableStream;
-  return { stdout, stderr, getStdout: () => stdoutBuf, getStderr: () => stderrBuf };
+/** As gateway/server.ts answers: allowBinaryAgents is in neither route. */
+function gateway(): Answer {
+  const policy = {
+    allowSubAgents: false,
+    allowA2A: true,
+    allowSwarms: false,
+    allowExtensions: false,
+  };
+  return ({ method, path, body }) => {
+    if (path !== '/api/v1/security/policy') return undefined;
+    if (method === 'GET') return policy;
+    const known = Object.entries(body as object).filter(([key]) => key in policy);
+    if (known.length === 0) return gatewayError(400, 'Bad Request', 'No valid fields provided');
+    return Object.assign(policy, Object.fromEntries(known));
+  };
 }
 
-function mockFetch(response: { ok: boolean; status: number; data: unknown }) {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn().mockResolvedValue({
-      ok: response.ok,
-      status: response.status,
-      headers: { get: () => 'application/json' },
-      json: async () => response.data,
-    })
+describe('agents', () => {
+  it.each([[], ['--help'], ['-h']])('shows help (%#)', async (...argv) => {
+    const { code, out } = await runCommand(agentsCommand, argv);
+    expect(code).toBe(0);
+    expect(out).toContain('Subcommands');
+    expect(out).toContain('SECUREYEOMAN_TOKEN');
+    // The server keeps the changes in its database.
+    expect(out).not.toContain('not persisted');
+  });
+
+  it('shows the flags', async () => {
+    const { code, out, requests } = await runCommand(
+      agentsCommand,
+      ['status', '--token', 'jwt'],
+      gateway()
+    );
+    expect(requests[0]!.headers.Authorization).toBe('Bearer jwt');
+    expect(code).toBe(0);
+    expect(out).toMatch(/disabled +sub-agents/);
+    expect(out).toMatch(/enabled +a2a/);
+    expect(out).toMatch(/disabled +swarms/);
+    // The server does not say it: "disabled" would be a guess.
+    expect(out).not.toContain('binary-agents');
+    const json = await runCommand(agentsCommand, ['status', '--json'], gateway());
+    expect(JSON.parse(json.out)).toEqual({ 'sub-agents': false, a2a: true, swarms: false });
+  });
+
+  it.each([
+    ['enable', 'sub-agents', { allowSubAgents: true }],
+    ['disable', 'a2a', { allowA2A: false }],
+    ['enable', 'swarms', { allowSwarms: true }],
+  ] as const)('%ss %s', async (verb, feature, change) => {
+    const { code, out, requests } = await runCommand(agentsCommand, [verb, feature], gateway());
+    expect(requests).toEqual([
+      expect.objectContaining({ method: 'PATCH', path: '/api/v1/security/policy', body: change }),
+    ]);
+    expect(code).toBe(0);
+    expect(out).toBe(`  ${feature} ${verb}d\n`);
+    const json = await runCommand(agentsCommand, [verb, feature, '--json'], gateway());
+    expect(JSON.parse(json.out)).toEqual({ feature, enabled: verb === 'enable' });
+  });
+
+  it.each([['enable'], ['enable', 'nope'], ['disable', 'binary-agents'], ['nope']])(
+    'refuses %s %s without a request',
+    async (...argv) => {
+      const { code, err, requests } = await runCommand(agentsCommand, argv, gateway());
+      expect(code).toBe(1);
+      expect(err).toContain('Usage: secureyeoman agents');
+      expect(requests).toEqual([]);
+    }
   );
-}
 
-describe('agents command', () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it('should print help with --help', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({ argv: ['--help'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('status');
-    expect(getStdout()).toContain('enable');
-    expect(getStdout()).toContain('disable');
-  });
-
-  it('should print help with no args', async () => {
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({ argv: [], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Subcommands');
-  });
-
-  it('should show status of all feature flags', async () => {
-    mockFetch({
-      ok: true,
-      status: 200,
-      data: {
-        allowSubAgents: false,
-        allowA2A: true,
-        allowSwarms: false,
-        allowBinaryAgents: false,
-      },
-    });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({ argv: ['status'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('sub-agents');
-    expect(getStdout()).toContain('a2a');
-    expect(getStdout()).toContain('swarms');
-  });
-
-  it('should show status as JSON', async () => {
-    mockFetch({
-      ok: true,
-      status: 200,
-      data: { allowSubAgents: true, allowA2A: false, allowSwarms: false, allowBinaryAgents: false },
-    });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({ argv: ['status', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as Record<string, boolean>;
-    expect(parsed['sub-agents']).toBe(true);
-    expect(parsed['a2a']).toBe(false);
-  });
-
-  it('should enable sub-agents', async () => {
-    mockFetch({
-      ok: true,
-      status: 200,
-      data: { allowSubAgents: true, allowA2A: false, allowSwarms: false },
-    });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({ argv: ['enable', 'sub-agents'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('sub-agents');
-
-    const fetchMock = vi.mocked(globalThis.fetch);
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string) as Record<string, boolean>;
-    expect(body.allowSubAgents).toBe(true);
-  });
-
-  it('should disable a2a', async () => {
-    mockFetch({ ok: true, status: 200, data: { allowA2A: false } });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({ argv: ['disable', 'a2a'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('a2a');
-
-    const fetchMock = vi.mocked(globalThis.fetch);
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    const body = JSON.parse(init.body as string) as Record<string, boolean>;
-    expect(body.allowA2A).toBe(false);
-  });
-
-  it('should enable and output JSON', async () => {
-    mockFetch({ ok: true, status: 200, data: { allowSwarms: true } });
-
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await agentsCommand.run({
-      argv: ['enable', 'swarms', '--json'],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout()) as { feature: string; enabled: boolean };
-    expect(parsed.feature).toBe('swarms');
-    expect(parsed.enabled).toBe(true);
-  });
-
-  it('should error on enable without feature', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await agentsCommand.run({ argv: ['enable'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('should error on unknown feature', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await agentsCommand.run({
-      argv: ['enable', 'unknown-thing' as string],
-      stdout,
-      stderr,
-    });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Usage');
-  });
-
-  it('should error on unknown subcommand', async () => {
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await agentsCommand.run({ argv: ['foo'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Unknown subcommand');
-  });
-
-  it('should handle server error gracefully', async () => {
-    mockFetch({ ok: false, status: 500, data: { error: 'Internal Server Error' } });
-
-    const { stdout, stderr, getStderr } = createStreams();
-    const code = await agentsCommand.run({ argv: ['status'], stdout, stderr });
-    expect(code).toBe(1);
-    expect(getStderr()).toContain('Cannot reach server');
+  it('shows why the server refuses', async () => {
+    for (const argv of [['status'], ['enable', 'a2a']]) {
+      const { code, err } = await runCommand(agentsCommand, argv, () =>
+        gatewayError(401, 'Unauthorized', 'Missing authentication credentials')
+      );
+      expect(code).toBe(1);
+      expect(err).toContain('Missing authentication credentials (HTTP 401). Pass --token');
+    }
   });
 });

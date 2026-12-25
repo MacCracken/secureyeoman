@@ -56,6 +56,8 @@ function makeMockBrain(overrides?: Partial<BrainManager>): BrainManager {
     runMaintenance: vi.fn().mockResolvedValue(MAINTENANCE_RESULT),
     queryAuditLogs: vi.fn().mockResolvedValue({ logs: [], total: 0 }),
     searchAuditLogs: vi.fn().mockResolvedValue({ logs: [], total: 0 }),
+    vectorEnabled: true,
+    vectorProblem: null,
     semanticSearch: vi.fn().mockResolvedValue([]),
     runConsolidation: vi.fn().mockResolvedValue({ consolidated: 0 }),
     getConsolidationSchedule: vi.fn().mockReturnValue('0 * * * *'),
@@ -930,14 +932,35 @@ describe('GET /api/v1/brain/logs/search', () => {
 // ── Semantic search ───────────────────────────────────────────────────
 
 describe('GET /api/v1/brain/search/similar', () => {
-  it('returns similar results', async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/brain/search/similar?query=hello',
-    });
+  const url = '/api/v1/brain/search/similar?query=hello';
+
+  it('returns similar results with what they say, without those deleted since', async () => {
+    const semanticSearch = vi.fn().mockResolvedValue([
+      { id: 'm1', score: 0.9, metadata: { type: 'memory' } },
+      { id: 'k1', score: 0.8, metadata: { type: 'knowledge' } },
+      { id: 'gone', score: 0.7, metadata: { type: 'memory' } },
+    ]);
+    const getMemory = vi.fn(async (id: string) => (id === 'gone' ? null : MEMORY));
+    const app = buildApp({ brainOverrides: { semanticSearch, getMemory } as never });
+    const res = await app.inject({ method: 'GET', url });
     expect(res.statusCode).toBe(200);
-    expect(res.json().results).toBeDefined();
+    expect(res.json().results).toEqual([
+      { id: 'm1', score: 0.9, metadata: { type: 'memory' }, content: MEMORY.content },
+      { id: 'k1', score: 0.8, metadata: { type: 'knowledge' }, content: KNOWLEDGE.content },
+    ]);
+  });
+
+  it('says whether it is not switched on or does not work', async () => {
+    const off = buildApp({ brainOverrides: { vectorEnabled: false } });
+    const res = await off.inject({ method: 'GET', url });
+    expect(res.statusCode).toBe(501);
+    expect(res.json().message).toContain('not switched on');
+
+    const vectorProblem = 'the vector store qdrant does not work';
+    const broken = buildApp({ brainOverrides: { vectorEnabled: false, vectorProblem } });
+    const answer = await broken.inject({ method: 'GET', url });
+    expect(answer.statusCode).toBe(503);
+    expect(answer.json().message).toBe(`Semantic search is not available: ${vectorProblem}`);
   });
 
   it('passes all query params to semanticSearch', async () => {
@@ -1002,22 +1025,47 @@ describe('GET /api/v1/brain/search/similar', () => {
 });
 
 describe('POST /api/v1/brain/reindex', () => {
-  it('triggers reindex', async () => {
-    const app = buildApp();
+  const reindex = vi.fn().mockResolvedValue({ memories: 5, knowledge: 3 });
+
+  it('rebuilds the index and says what it wrote', async () => {
+    const app = buildApp({ brainOverrides: { vectorEnabled: true, reindex } });
     const res = await app.inject({ method: 'POST', url: '/api/v1/brain/reindex' });
     expect(res.statusCode).toBe(200);
-    expect(res.json().message).toContain('Reindex');
-    expect(res.json().memoriesCount).toBe(5);
-    expect(res.json().knowledgeCount).toBe(3);
+    expect(res.json()).toEqual({
+      message: 'Reindex finished',
+      indexed: 8,
+      memoriesCount: 5,
+      knowledgeCount: 3,
+    });
+    expect(reindex).toHaveBeenCalledOnce();
+  });
+
+  it('says so when there is no index to rebuild', async () => {
+    const app = buildApp({ brainOverrides: { vectorEnabled: false } });
+    const res = await app.inject({ method: 'POST', url: '/api/v1/brain/reindex' });
+    expect(res.statusCode).toBe(501);
+    expect(res.json().message).toContain('Nothing was reindexed');
+  });
+
+  it('names the reason when the index does not work', async () => {
+    const app = buildApp({
+      brainOverrides: { vectorEnabled: false, vectorProblem: 'no answer from qdrant' },
+    });
+    const res = await app.inject({ method: 'POST', url: '/api/v1/brain/reindex' });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().message).toContain('no answer from qdrant');
   });
 
   it('returns 400 on error', async () => {
     const app = buildApp({
-      brainOverrides: { getStats: vi.fn().mockRejectedValue(new Error('stats failed')) },
+      brainOverrides: {
+        vectorEnabled: true,
+        reindex: vi.fn().mockRejectedValue(new Error('no embedding')),
+      },
     });
     const res = await app.inject({ method: 'POST', url: '/api/v1/brain/reindex' });
     expect(res.statusCode).toBe(400);
-    expect(res.json().message).toBe('stats failed');
+    expect(res.json().message).toBe('no embedding');
   });
 
   it('returns 429 when rate limited', async () => {

@@ -1,7 +1,8 @@
-//! Auth storage — API keys, users, roles, assignments, OAuth, SSO, WebAuthn CRUD via PostgreSQL.
+//! Auth storage — API keys, roles and assignments, OAuth tokens, break-glass,
+//! WebAuthn and token revocation via PostgreSQL.
 
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 
 /// API key row from auth.api_keys table.
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -23,19 +24,6 @@ pub struct ApiKeyRow {
     pub rate_limit_rpm: Option<i32>,
     pub rate_limit_tpd: Option<i32>,
     pub is_gateway_key: bool,
-}
-
-/// User row from auth.users table.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-pub struct UserRow {
-    pub id: String,
-    pub username: String,
-    pub role: String,
-    pub enabled: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub tenant_id: String,
 }
 
 /// One recorded API key request (auth.api_key_usage).
@@ -64,67 +52,6 @@ pub struct ApiKeyUsageSummaryRow {
     pub errors24h: i64,
     pub p50_latency_ms: i64,
     pub p95_latency_ms: i64,
-}
-
-/// Role row from auth.roles table.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-pub struct RoleRow {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub permissions: serde_json::Value,
-    pub is_system: bool,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub tenant_id: String,
-}
-
-/// Role assignment row from auth.role_assignments table.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-pub struct RoleAssignmentRow {
-    pub id: String,
-    pub user_id: String,
-    pub role_id: String,
-    pub assigned_by: String,
-    pub created_at: i64,
-    pub tenant_id: String,
-}
-
-/// OAuth token row from auth.oauth_tokens table.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-pub struct OAuthTokenRow {
-    pub id: String,
-    pub user_id: String,
-    pub provider: String,
-    pub provider_user_id: String,
-    pub access_token_hash: String,
-    pub refresh_token_hash: Option<String>,
-    pub scopes: serde_json::Value,
-    pub expires_at: Option<i64>,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub tenant_id: String,
-}
-
-/// SSO provider row from auth.sso_providers table.
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-#[serde(rename_all = "camelCase")]
-pub struct SsoProviderRow {
-    pub id: String,
-    pub name: String,
-    pub protocol: String,
-    pub issuer_url: String,
-    pub client_id: String,
-    pub metadata_url: Option<String>,
-    pub acs_url: Option<String>,
-    pub enabled: bool,
-    pub config: serde_json::Value,
-    pub created_at: i64,
-    pub updated_at: i64,
-    pub tenant_id: String,
 }
 
 /// WebAuthn credential row from the `webauthn_credentials` table. `public_key`
@@ -279,452 +206,467 @@ pub async fn get_usage_summary(
     .await
 }
 
-// ── Users ────────────────────────────────────────────────────────────────
+// ── Roles ────────────────────────────────────────────────────────────────
 
-/// List all users.
-pub async fn list_users(pool: &PgPool, tenant_id: &str) -> Result<Vec<UserRow>, sqlx::Error> {
-    sqlx::query_as::<_, UserRow>(
-        "SELECT * FROM auth.users WHERE tenant_id = $1 ORDER BY created_at DESC",
+/// A custom role (rbac.role_definitions). The built-in ones are not stored.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RoleRow {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub permissions_json: serde_json::Value,
+    pub inherit_from_json: Option<serde_json::Value>,
+}
+
+/// What a role is to be, as [`create_role`] and [`update_role`] store it.
+pub struct RoleDefinition<'a> {
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    /// `[{resource, actions}]`, the format of the TS gateway.
+    pub permissions: &'a serde_json::Value,
+    /// Role ids; a JSON array.
+    pub inherit_from: &'a serde_json::Value,
+}
+
+pub async fn list_roles(pool: &PgPool) -> Result<Vec<RoleRow>, sqlx::Error> {
+    sqlx::query_as::<_, RoleRow>(
+        "SELECT id, name, description, permissions_json, inherit_from_json
+         FROM rbac.role_definitions ORDER BY name ASC, id ASC",
     )
-    .bind(tenant_id)
     .fetch_all(pool)
     .await
 }
 
-/// Create a user.
-pub async fn create_user(
-    pool: &PgPool,
-    id: &str,
-    username: &str,
-    role: &str,
-    tenant_id: &str,
-) -> Result<UserRow, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, UserRow>(
-        "INSERT INTO auth.users (id, username, role, enabled, created_at, updated_at, tenant_id)
-         VALUES ($1, $2, $3, true, $4, $4, $5)
-         RETURNING *",
+pub async fn get_role(pool: &PgPool, id: &str) -> Result<Option<RoleRow>, sqlx::Error> {
+    sqlx::query_as::<_, RoleRow>(
+        "SELECT id, name, description, permissions_json, inherit_from_json
+         FROM rbac.role_definitions WHERE id = $1",
     )
     .bind(id)
-    .bind(username)
-    .bind(role)
-    .bind(now)
-    .bind(tenant_id)
-    .fetch_one(pool)
-    .await
-}
-
-/// Update a user's role.
-pub async fn update_user_role(
-    pool: &PgPool,
-    id: &str,
-    role: &str,
-    tenant_id: &str,
-) -> Result<Option<UserRow>, sqlx::Error> {
-    sqlx::query_as::<_, UserRow>(
-        "UPDATE auth.users SET role = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4 RETURNING *",
-    )
-    .bind(role)
-    .bind(now_ms())
-    .bind(id)
-    .bind(tenant_id)
     .fetch_optional(pool)
     .await
 }
 
-// ── Roles ────────────────────────────────────────────────────────────────
-
-/// List all roles.
-pub async fn list_roles(pool: &PgPool, tenant_id: &str) -> Result<Vec<RoleRow>, sqlx::Error> {
-    sqlx::query_as::<_, RoleRow>("SELECT * FROM auth.roles WHERE tenant_id = $1 ORDER BY name ASC")
-        .bind(tenant_id)
-        .fetch_all(pool)
-        .await
-}
-
-/// Get a role by ID.
-pub async fn get_role(
-    pool: &PgPool,
-    id: &str,
-    tenant_id: &str,
-) -> Result<Option<RoleRow>, sqlx::Error> {
-    sqlx::query_as::<_, RoleRow>("SELECT * FROM auth.roles WHERE id = $1 AND tenant_id = $2")
-        .bind(id)
-        .bind(tenant_id)
-        .fetch_optional(pool)
-        .await
-}
-
-/// Create a new role.
+/// `None` when the id is taken.
 pub async fn create_role(
     pool: &PgPool,
     id: &str,
-    name: &str,
-    description: &str,
-    permissions: &serde_json::Value,
-    tenant_id: &str,
-) -> Result<RoleRow, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, RoleRow>(
-        "INSERT INTO auth.roles (id, name, description, permissions, is_system, created_at, updated_at, tenant_id)
-         VALUES ($1, $2, $3, $4, false, $5, $5, $6)
-         RETURNING *",
-    )
-    .bind(id)
-    .bind(name)
-    .bind(description)
-    .bind(permissions)
-    .bind(now)
-    .bind(tenant_id)
-    .fetch_one(pool)
-    .await
-}
-
-/// Update a role's mutable fields (name, description, permissions).
-pub async fn update_role(
-    pool: &PgPool,
-    id: &str,
-    name: Option<&str>,
-    description: Option<&str>,
-    permissions: Option<&serde_json::Value>,
-    tenant_id: &str,
+    role: &RoleDefinition<'_>,
 ) -> Result<Option<RoleRow>, sqlx::Error> {
     sqlx::query_as::<_, RoleRow>(
-        "UPDATE auth.roles
-         SET name        = COALESCE($1, name),
-             description = COALESCE($2, description),
-             permissions = COALESCE($3, permissions),
-             updated_at  = $4
-         WHERE id = $5 AND tenant_id = $6
-         RETURNING *",
+        "INSERT INTO rbac.role_definitions
+           (id, name, description, permissions_json, inherit_from_json, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id, name, description, permissions_json, inherit_from_json",
     )
-    .bind(name)
-    .bind(description)
-    .bind(permissions)
-    .bind(now_ms())
     .bind(id)
-    .bind(tenant_id)
+    .bind(role.name)
+    .bind(role.description)
+    .bind(role.permissions)
+    .bind(role.inherit_from)
+    .bind(now_ms())
     .fetch_optional(pool)
     .await
 }
 
-/// Delete a role by ID.
-pub async fn delete_role(pool: &PgPool, id: &str, tenant_id: &str) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM auth.roles WHERE id = $1 AND tenant_id = $2")
+pub async fn update_role(
+    pool: &PgPool,
+    id: &str,
+    role: &RoleDefinition<'_>,
+) -> Result<Option<RoleRow>, sqlx::Error> {
+    sqlx::query_as::<_, RoleRow>(
+        "UPDATE rbac.role_definitions
+         SET name = $2, description = $3, permissions_json = $4, inherit_from_json = $5,
+             updated_at = $6
+         WHERE id = $1
+         RETURNING id, name, description, permissions_json, inherit_from_json",
+    )
+    .bind(id)
+    .bind(role.name)
+    .bind(role.description)
+    .bind(role.permissions)
+    .bind(role.inherit_from)
+    .bind(now_ms())
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn delete_role(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM rbac.role_definitions WHERE id = $1")
         .bind(id)
-        .bind(tenant_id)
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// How many users, API keys and other roles still use a role.
+pub async fn count_role_uses(pool: &PgPool, id: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM rbac.user_role_assignments
+                 WHERE role_id = $1 AND revoked_at IS NULL)
+              + (SELECT COUNT(*) FROM auth.api_keys WHERE role = $1 AND revoked_at IS NULL)
+              + (SELECT COUNT(*) FROM rbac.role_definitions WHERE inherit_from_json ? $1)",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// A role and every role it inherits from, with the permissions stored for
+/// each: none for a built-in role or one that does not exist. A cycle ends
+/// where it closes, as `UNION` keeps each id once.
+pub async fn role_lineage(
+    pool: &PgPool,
+    id: &str,
+) -> Result<Vec<(String, Option<serde_json::Value>)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE lineage (id) AS (
+           SELECT $1::text
+           UNION
+           SELECT parent.id
+           FROM lineage l
+           JOIN rbac.role_definitions d ON d.id = l.id
+           CROSS JOIN LATERAL jsonb_array_elements_text(
+             CASE jsonb_typeof(d.inherit_from_json)
+               WHEN 'array' THEN d.inherit_from_json ELSE '[]' END
+           ) AS parent (id)
+         )
+         SELECT l.id, d.permissions_json
+         FROM lineage l LEFT JOIN rbac.role_definitions d ON d.id = l.id
+         ORDER BY l.id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
 }
 
 // ── Role Assignments ─────────────────────────────────────────────────────
 
-/// List all role assignments.
-pub async fn list_role_assignments(
-    pool: &PgPool,
-    tenant_id: &str,
-) -> Result<Vec<RoleAssignmentRow>, sqlx::Error> {
+/// The role a user currently has by assignment (rbac.user_role_assignments).
+/// A user has at most one; revoked ones stay as history.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleAssignmentRow {
+    pub user_id: String,
+    pub role_id: String,
+}
+
+pub async fn list_role_assignments(pool: &PgPool) -> Result<Vec<RoleAssignmentRow>, sqlx::Error> {
     sqlx::query_as::<_, RoleAssignmentRow>(
-        "SELECT * FROM auth.role_assignments WHERE tenant_id = $1 ORDER BY created_at DESC",
+        "SELECT user_id, role_id FROM rbac.user_role_assignments
+         WHERE revoked_at IS NULL ORDER BY assigned_at DESC, id DESC",
     )
-    .bind(tenant_id)
     .fetch_all(pool)
     .await
 }
 
-/// Get role assignments for a specific user.
-pub async fn get_user_role_assignments(
+/// Give a user a role in place of the one assigned before.
+pub async fn assign_role(
     pool: &PgPool,
-    user_id: &str,
-    tenant_id: &str,
-) -> Result<Vec<RoleAssignmentRow>, sqlx::Error> {
-    sqlx::query_as::<_, RoleAssignmentRow>(
-        "SELECT * FROM auth.role_assignments WHERE user_id = $1 AND tenant_id = $2 ORDER BY created_at DESC",
-    )
-    .bind(user_id)
-    .bind(tenant_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// Create a role assignment.
-pub async fn create_role_assignment(
-    pool: &PgPool,
-    id: &str,
     user_id: &str,
     role_id: &str,
     assigned_by: &str,
-    tenant_id: &str,
-) -> Result<RoleAssignmentRow, sqlx::Error> {
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Two assignments at once would both insert, and one of them would fail
+    // on the index that allows one active role.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('rbac.assign:' || $1, 0))")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
     let now = now_ms();
-    sqlx::query_as::<_, RoleAssignmentRow>(
-        "INSERT INTO auth.role_assignments (id, user_id, role_id, assigned_by, created_at, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING *",
+    sqlx::query(
+        "UPDATE rbac.user_role_assignments SET revoked_at = $2
+         WHERE user_id = $1 AND revoked_at IS NULL",
     )
-    .bind(id)
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO rbac.user_role_assignments (user_id, role_id, assigned_by, assigned_at)
+         VALUES ($1, $2, $3, $4)",
+    )
     .bind(user_id)
     .bind(role_id)
     .bind(assigned_by)
     .bind(now)
-    .bind(tenant_id)
-    .fetch_one(pool)
-    .await
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
-/// Delete all role assignments for a user.
-pub async fn delete_role_assignment(
+/// Take the assigned role from a user, and with it the API keys they made while
+/// they had one: a key keeps its role, and nothing limits it to its owner's
+/// once no role is assigned. The number of keys revoked, or `None` when the
+/// user has no assigned role.
+pub async fn revoke_role(pool: &PgPool, user_id: &str) -> Result<Option<u64>, sqlx::Error> {
+    let now = now_ms();
+    let mut tx = pool.begin().await?;
+    let ended = sqlx::query(
+        "UPDATE rbac.user_role_assignments SET revoked_at = $2
+         WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if ended.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let keys = sqlx::query(
+        "UPDATE auth.api_keys k SET revoked_at = $2
+         WHERE k.user_id = $1 AND k.revoked_at IS NULL
+           AND EXISTS (SELECT 1 FROM rbac.user_role_assignments a
+                       WHERE a.user_id = k.user_id
+                         AND k.created_at BETWEEN a.assigned_at AND a.revoked_at)",
+    )
+    .bind(user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(keys.rows_affected()))
+}
+
+// ── Standing of a user ───────────────────────────────────────────────────
+
+/// The id of a user who signs in through OIDC. The subject is only unique per
+/// issuer.
+pub fn oidc_user_id(issuer: &str, subject: &str) -> String {
+    format!("oidc:{issuer}|{subject}")
+}
+
+fn oidc_subject(user_id: &str) -> Option<&str> {
+    let (_, subject) = user_id.strip_prefix("oidc:")?.split_once('|')?;
+    Some(subject)
+}
+
+/// Remember what the identity provider calls a user (lower-case email and
+/// user name), which is how a SCIM record is matched to them.
+pub async fn record_sso_identity(
     pool: &PgPool,
     user_id: &str,
-    tenant_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let result =
-        sqlx::query("DELETE FROM auth.role_assignments WHERE user_id = $1 AND tenant_id = $2")
-            .bind(user_id)
-            .bind(tenant_id)
-            .execute(pool)
-            .await?;
-    Ok(result.rows_affected() > 0)
+    names: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO auth.sso_identities (user_id, names, last_login_at) VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO UPDATE SET names = $2, last_login_at = $3",
+    )
+    .bind(user_id)
+    .bind(names)
+    .bind(now_ms())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserStanding {
+    /// Whether SCIM has the user active; `None` when it does not know them.
+    pub scim_active: Option<bool>,
+    pub assigned_role: Option<String>,
+}
+
+/// What an administrator and the identity provider last said about a user.
+///
+/// A SCIM record is the user's when its `externalId` is their OIDC subject, or
+/// else when it has a name or email of theirs. Of several by name an active
+/// one counts: a person who comes back may get a new record beside the old.
+pub async fn user_standing(pool: &PgPool, user_id: &str) -> Result<UserStanding, sqlx::Error> {
+    sqlx::query_as::<_, UserStanding>(
+        "WITH names AS (
+           SELECT unnest(names) AS name FROM auth.sso_identities WHERE user_id = $1
+           UNION ALL SELECT lower(email) FROM auth.users WHERE id = $1
+         )
+         SELECT
+           (SELECT s.active FROM scim.users s
+            WHERE s.external_id = $2
+               OR lower(s.user_name) = ANY (ARRAY(SELECT name FROM names))
+               OR lower(s.email) = ANY (ARRAY(SELECT name FROM names))
+            ORDER BY COALESCE(s.external_id = $2, false) DESC, s.active DESC
+            LIMIT 1) AS scim_active,
+           (SELECT a.role_id FROM rbac.user_role_assignments a
+            WHERE a.user_id = $1 AND a.revoked_at IS NULL) AS assigned_role",
+    )
+    .bind(user_id)
+    .bind(oidc_subject(user_id))
+    .fetch_one(pool)
+    .await
 }
 
 // ── OAuth Tokens ─────────────────────────────────────────────────────────
 
-/// List all OAuth tokens for a tenant.
-pub async fn list_oauth_tokens(
-    pool: &PgPool,
-    tenant_id: &str,
-) -> Result<Vec<OAuthTokenRow>, sqlx::Error> {
+/// A connected account (public.oauth_tokens), without its tokens: nothing
+/// that lists or removes one needs them.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthTokenRow {
+    pub id: String,
+    pub provider: String,
+    pub email: String,
+    /// The user's id at the provider.
+    pub user_id: String,
+    pub scopes: String,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Newest first, at most 1000.
+pub async fn list_oauth_tokens(pool: &PgPool) -> Result<Vec<OAuthTokenRow>, sqlx::Error> {
     sqlx::query_as::<_, OAuthTokenRow>(
-        "SELECT * FROM auth.oauth_tokens WHERE tenant_id = $1 ORDER BY created_at DESC",
+        "SELECT id, provider, email, user_id, scopes, expires_at, created_at, updated_at
+         FROM public.oauth_tokens ORDER BY created_at DESC LIMIT 1000",
     )
-    .bind(tenant_id)
     .fetch_all(pool)
     .await
 }
 
-/// Get an OAuth token by ID.
 pub async fn get_oauth_token(
     pool: &PgPool,
     id: &str,
-    tenant_id: &str,
 ) -> Result<Option<OAuthTokenRow>, sqlx::Error> {
     sqlx::query_as::<_, OAuthTokenRow>(
-        "SELECT * FROM auth.oauth_tokens WHERE id = $1 AND tenant_id = $2",
+        "SELECT id, provider, email, user_id, scopes, expires_at, created_at, updated_at
+         FROM public.oauth_tokens WHERE id = $1",
     )
     .bind(id)
-    .bind(tenant_id)
     .fetch_optional(pool)
     .await
 }
 
-/// Create an OAuth token.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_oauth_token(
-    pool: &PgPool,
-    id: &str,
-    user_id: &str,
-    provider: &str,
-    provider_user_id: &str,
-    access_token_hash: &str,
-    refresh_token_hash: Option<&str>,
-    scopes: &serde_json::Value,
-    expires_at: Option<i64>,
-    tenant_id: &str,
-) -> Result<OAuthTokenRow, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, OAuthTokenRow>(
-        "INSERT INTO auth.oauth_tokens (id, user_id, provider, provider_user_id, access_token_hash, refresh_token_hash, scopes, expires_at, created_at, updated_at, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10)
-         RETURNING *",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(provider)
-    .bind(provider_user_id)
-    .bind(access_token_hash)
-    .bind(refresh_token_hash)
-    .bind(scopes)
-    .bind(expires_at)
-    .bind(now)
-    .bind(tenant_id)
-    .fetch_one(pool)
-    .await
-}
-
-/// Delete an OAuth token (disconnect provider).
+/// The provider and email of the account that was removed.
 pub async fn delete_oauth_token(
     pool: &PgPool,
-    user_id: &str,
-    provider: &str,
-    tenant_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "DELETE FROM auth.oauth_tokens WHERE user_id = $1 AND provider = $2 AND tenant_id = $3",
-    )
-    .bind(user_id)
-    .bind(provider)
-    .bind(tenant_id)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
+    id: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as("DELETE FROM public.oauth_tokens WHERE id = $1 RETURNING provider, email")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
 }
 
-/// Delete an OAuth token by its primary ID.
-pub async fn delete_oauth_token_by_id(
+/// Remove every account of a provider; how many there were.
+pub async fn delete_provider_oauth_tokens(
     pool: &PgPool,
-    id: &str,
-    tenant_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM auth.oauth_tokens WHERE id = $1 AND tenant_id = $2")
-        .bind(id)
-        .bind(tenant_id)
+    provider: &str,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM public.oauth_tokens WHERE provider = $1")
+        .bind(provider)
         .execute(pool)
         .await?;
-    Ok(result.rows_affected() > 0)
+    Ok(result.rows_affected())
 }
 
-/// Update OAuth token timestamps (for refresh).
-pub async fn update_oauth_token(
+// ── Break-glass ──────────────────────────────────────────────────────────
+
+/// Replace the recovery key; only its hash is stored.
+pub async fn rotate_recovery_key(
     pool: &PgPool,
     id: &str,
-    access_token_hash: &str,
-    refresh_token_hash: Option<&str>,
-    expires_at: Option<i64>,
-    tenant_id: &str,
-) -> Result<Option<OAuthTokenRow>, sqlx::Error> {
-    sqlx::query_as::<_, OAuthTokenRow>(
-        "UPDATE auth.oauth_tokens SET access_token_hash = $1, refresh_token_hash = $2, expires_at = $3, updated_at = $4
-         WHERE id = $5 AND tenant_id = $6
-         RETURNING *",
+    key_hash: &str,
+) -> Result<(), sqlx::Error> {
+    let now = now_ms();
+    let mut tx = pool.begin().await?;
+    // One rotation at a time, or two keys would be left valid.
+    sqlx::query("LOCK TABLE break_glass.recovery_keys IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE break_glass.recovery_keys SET rotated_at = $1 WHERE rotated_at IS NULL")
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO break_glass.recovery_keys (id, key_hash, created_at) VALUES ($1, $2, $3)",
     )
-    .bind(access_token_hash)
-    .bind(refresh_token_hash)
-    .bind(expires_at)
-    .bind(now_ms())
     .bind(id)
-    .bind(tenant_id)
+    .bind(key_hash)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+/// The id and hash of the recovery key in force.
+pub async fn active_recovery_key(pool: &PgPool) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, key_hash FROM break_glass.recovery_keys
+         WHERE rotated_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
     .fetch_optional(pool)
     .await
 }
 
-// ── SSO Providers ────────────────────────────────────────────────────────
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BreakGlassSessionRow {
+    /// Also the id (`jti`) of the session's token.
+    pub id: String,
+    pub recovery_key_id: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub ip_address: Option<String>,
+    pub revoked_at: Option<i64>,
+}
 
-/// List all SSO providers.
-pub async fn list_sso_providers(
+pub async fn create_break_glass_session(
     pool: &PgPool,
-    tenant_id: &str,
-) -> Result<Vec<SsoProviderRow>, sqlx::Error> {
-    sqlx::query_as::<_, SsoProviderRow>(
-        "SELECT * FROM auth.sso_providers WHERE tenant_id = $1 ORDER BY name ASC",
+    session: &BreakGlassSessionRow,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO break_glass.sessions
+           (id, recovery_key_id, created_at, expires_at, ip_address, revoked_at)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
-    .bind(tenant_id)
+    .bind(&session.id)
+    .bind(&session.recovery_key_id)
+    .bind(session.created_at)
+    .bind(session.expires_at)
+    .bind(&session.ip_address)
+    .bind(session.revoked_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Newest first.
+pub async fn list_break_glass_sessions(
+    pool: &PgPool,
+) -> Result<Vec<BreakGlassSessionRow>, sqlx::Error> {
+    sqlx::query_as::<_, BreakGlassSessionRow>(
+        "SELECT id, recovery_key_id, created_at, expires_at, ip_address, revoked_at
+         FROM break_glass.sessions ORDER BY created_at DESC LIMIT 1000",
+    )
     .fetch_all(pool)
     .await
 }
 
-/// Get an SSO provider by ID.
-pub async fn get_sso_provider(
+/// End a session and with it its token. `false` when there is no such session
+/// or it was revoked before.
+pub async fn revoke_break_glass_session(
     pool: &PgPool,
     id: &str,
-    tenant_id: &str,
-) -> Result<Option<SsoProviderRow>, sqlx::Error> {
-    sqlx::query_as::<_, SsoProviderRow>(
-        "SELECT * FROM auth.sso_providers WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(id)
-    .bind(tenant_id)
-    .fetch_optional(pool)
-    .await
-}
-
-/// Create an SSO provider.
-#[allow(clippy::too_many_arguments)]
-pub async fn create_sso_provider(
-    pool: &PgPool,
-    id: &str,
-    name: &str,
-    protocol: &str,
-    issuer_url: &str,
-    client_id: &str,
-    metadata_url: Option<&str>,
-    acs_url: Option<&str>,
-    config: &serde_json::Value,
-    tenant_id: &str,
-) -> Result<SsoProviderRow, sqlx::Error> {
-    let now = now_ms();
-    sqlx::query_as::<_, SsoProviderRow>(
-        "INSERT INTO auth.sso_providers (id, name, protocol, issuer_url, client_id, metadata_url, acs_url, enabled, config, created_at, updated_at, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $9, $10)
-         RETURNING *",
-    )
-    .bind(id)
-    .bind(name)
-    .bind(protocol)
-    .bind(issuer_url)
-    .bind(client_id)
-    .bind(metadata_url)
-    .bind(acs_url)
-    .bind(config)
-    .bind(now)
-    .bind(tenant_id)
-    .fetch_one(pool)
-    .await
-}
-
-/// Update an SSO provider's mutable fields.
-#[allow(clippy::too_many_arguments)]
-pub async fn update_sso_provider(
-    pool: &PgPool,
-    id: &str,
-    name: Option<&str>,
-    issuer_url: Option<&str>,
-    client_id: Option<&str>,
-    metadata_url: Option<&str>,
-    acs_url: Option<&str>,
-    enabled: Option<bool>,
-    config: Option<&serde_json::Value>,
-    tenant_id: &str,
-) -> Result<Option<SsoProviderRow>, sqlx::Error> {
-    sqlx::query_as::<_, SsoProviderRow>(
-        "UPDATE auth.sso_providers
-         SET name         = COALESCE($1, name),
-             issuer_url   = COALESCE($2, issuer_url),
-             client_id    = COALESCE($3, client_id),
-             metadata_url = COALESCE($4, metadata_url),
-             acs_url      = COALESCE($5, acs_url),
-             enabled      = COALESCE($6, enabled),
-             config       = COALESCE($7, config),
-             updated_at   = $8
-         WHERE id = $9 AND tenant_id = $10
-         RETURNING *",
-    )
-    .bind(name)
-    .bind(issuer_url)
-    .bind(client_id)
-    .bind(metadata_url)
-    .bind(acs_url)
-    .bind(enabled)
-    .bind(config)
-    .bind(now_ms())
-    .bind(id)
-    .bind(tenant_id)
-    .fetch_optional(pool)
-    .await
-}
-
-/// Delete an SSO provider.
-pub async fn delete_sso_provider(
-    pool: &PgPool,
-    id: &str,
-    tenant_id: &str,
+    user_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM auth.sso_providers WHERE id = $1 AND tenant_id = $2")
-        .bind(id)
-        .bind(tenant_id)
-        .execute(pool)
-        .await?;
-    Ok(result.rows_affected() > 0)
+    let ended: Option<String> = sqlx::query_scalar(
+        "WITH ended AS (
+           UPDATE break_glass.sessions SET revoked_at = $3
+           WHERE id = $1 AND revoked_at IS NULL
+           RETURNING id, expires_at
+         ), dead_token AS (
+           INSERT INTO auth.revoked_tokens (jti, user_id, revoked_at, expires_at)
+           SELECT id, $2, $3, expires_at FROM ended
+           ON CONFLICT (jti) DO NOTHING
+         )
+         SELECT id FROM ended",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(now_ms())
+    .fetch_optional(pool)
+    .await?;
+    Ok(ended.is_some())
 }
 
 // ── WebAuthn Credentials ─────────────────────────────────────────────────
@@ -737,9 +679,9 @@ pub async fn list_webauthn_credentials(
     pool: &PgPool,
     user_id: &str,
 ) -> Result<Vec<WebAuthnCredentialRow>, sqlx::Error> {
-    sqlx::query_as::<_, WebAuthnCredentialRow>(&format!(
+    sqlx::query_as::<_, WebAuthnCredentialRow>(AssertSqlSafe(format!(
         "SELECT {WEBAUTHN_COLS} FROM webauthn_credentials WHERE user_id = $1 ORDER BY created_at DESC"
-    ))
+    )))
     .bind(user_id)
     .fetch_all(pool)
     .await
@@ -757,11 +699,11 @@ pub async fn create_webauthn_credential(
     transports: &[String],
 ) -> Result<WebAuthnCredentialRow, sqlx::Error> {
     let now = now_ms();
-    sqlx::query_as::<_, WebAuthnCredentialRow>(&format!(
+    sqlx::query_as::<_, WebAuthnCredentialRow>(AssertSqlSafe(format!(
         "INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key, counter, transports, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING {WEBAUTHN_COLS}"
-    ))
+    )))
     .bind(id)
     .bind(user_id)
     .bind(credential_id)
@@ -874,55 +816,6 @@ pub async fn take_oauth_state(
     .await
 }
 
-/// Record a password reset request.
-pub async fn create_password_reset(
-    pool: &PgPool,
-    user_id: &str,
-    token_hash: &str,
-    tenant_id: &str,
-) -> Result<(), sqlx::Error> {
-    let now = now_ms();
-    let expires = now + 3_600_000; // 1 hour
-    sqlx::query(
-        "INSERT INTO auth.password_resets (id, user_id, token_hash, expires_at, created_at, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(uuid::Uuid::now_v7().to_string())
-    .bind(user_id)
-    .bind(token_hash)
-    .bind(expires)
-    .bind(now)
-    .bind(tenant_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Record a break-glass session.
-pub async fn create_break_glass_session(
-    pool: &PgPool,
-    id: &str,
-    user_id: &str,
-    reason: &str,
-    expires_at: i64,
-    tenant_id: &str,
-) -> Result<(), sqlx::Error> {
-    let now = now_ms();
-    sqlx::query(
-        "INSERT INTO auth.break_glass_sessions (id, user_id, reason, expires_at, created_at, tenant_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(reason)
-    .bind(expires_at)
-    .bind(now)
-    .bind(tenant_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 // ── Token Revocation ───────────────────────────────────────────────────
 
 /// Revoke a token by JTI. Idempotent (ON CONFLICT DO NOTHING).
@@ -955,6 +848,7 @@ pub async fn revoke_token_once(
     user_id: &str,
     expires_at: i64,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
     let row: Option<(String,)> = sqlx::query_as(
         "INSERT INTO auth.revoked_tokens (jti, user_id, revoked_at, expires_at)
          VALUES ($1, $2, $3, $4) ON CONFLICT (jti) DO NOTHING
@@ -964,8 +858,9 @@ pub async fn revoke_token_once(
     .bind(user_id)
     .bind(now_ms())
     .bind(expires_at)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(row.is_some())
 }
 

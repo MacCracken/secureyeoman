@@ -93,6 +93,47 @@ describe('SearchBar', () => {
     });
   });
 
+  it('looks through a full page, and says what it left out', async () => {
+    const [task] = createTaskList(1);
+    mockFetchTasks.mockResolvedValue({
+      tasks: Array.from({ length: 100 }, (_, i) => ({ ...task, id: `t${i}`, name: `Job ${i}` })),
+      total: 250,
+    });
+    renderComponent();
+    const input = screen.getByLabelText('Global search');
+    await userEvent.type(input, 'job 99');
+    expect(await screen.findByText('Job 99')).toBeInTheDocument();
+    expect(screen.getByText('Only the 100 newest tasks were searched.')).toBeInTheDocument();
+    // Once, not for every letter
+    expect(mockFetchTasks.mock.calls).toEqual([[{ limit: 100 }]]);
+    expect(mockFetchSecurityEvents).toHaveBeenCalledWith({ limit: 100 });
+
+    await userEvent.clear(input);
+    await userEvent.type(input, 'job');
+    expect(await screen.findByText('The first 10 of 100 matches')).toBeInTheDocument();
+  });
+
+  it('tells what could not be searched, next to what was found elsewhere', async () => {
+    mockFetchSecurityEvents.mockRejectedValue(new Error('Insufficient permissions'));
+    renderComponent();
+    await userEvent.type(screen.getByLabelText('Global search'), 'deployment');
+    expect(await screen.findByText('Run deployment script')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The security events could not be searched: Insufficient permissions'
+    );
+  });
+
+  it('does not say that nothing was found when nothing could be searched', async () => {
+    mockFetchTasks.mockRejectedValue(new Error('Database not available'));
+    mockFetchSecurityEvents.mockRejectedValue(new Error('Database not available'));
+    renderComponent();
+    await userEvent.type(screen.getByLabelText('Global search'), 'deployment');
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert')).toHaveLength(2);
+    });
+    expect(screen.queryByText('No results found')).not.toBeInTheDocument();
+  });
+
   it('clears search when X button is clicked', async () => {
     const user = userEvent.setup();
     renderComponent();

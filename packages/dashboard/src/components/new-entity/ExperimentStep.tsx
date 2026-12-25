@@ -1,4 +1,7 @@
 import { ChevronDown } from 'lucide-react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { createExperiment } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import type { WizardState } from './useWizardState';
 
 interface ExperimentStepProps {
@@ -6,7 +9,6 @@ interface ExperimentStepProps {
   setExperiment: WizardState['setExperiment'];
   goBack: () => void;
   handleClose: () => void;
-  navigateTo: (path: string) => void;
 }
 
 export function ExperimentStep({
@@ -14,8 +16,16 @@ export function ExperimentStep({
   setExperiment,
   goBack,
   handleClose,
-  navigateTo,
 }: ExperimentStepProps) {
+  const queryClient = useQueryClient();
+  const createMut = useMutation({
+    mutationFn: createExperiment,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['experiments'] });
+      handleClose();
+    },
+  });
+
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
@@ -51,17 +61,23 @@ export function ExperimentStep({
       <p className="text-xs text-muted-foreground">
         Creates an experiment with Control and Variant A variants (50% traffic each).
       </p>
+      <ErrorNote error={createMut.error} />
       <div className="flex justify-end gap-2 pt-2">
         <button onClick={handleClose} className="btn btn-ghost">
           Cancel
         </button>
         <button
-          disabled={!experiment.name.trim()}
+          disabled={!experiment.name.trim() || createMut.isPending}
           className="btn btn-ghost"
           onClick={() => {
-            navigateTo(
-              `/experiments?create=true&name=${encodeURIComponent(experiment.name)}&description=${encodeURIComponent(experiment.description)}`
-            );
+            createMut.mutate({
+              name: experiment.name.trim(),
+              description: experiment.description.trim(),
+              variants: [
+                { name: 'Control', config: {}, trafficPercent: 50 },
+                { name: 'Variant A', config: {}, trafficPercent: 50 },
+              ],
+            });
           }}
         >
           Create

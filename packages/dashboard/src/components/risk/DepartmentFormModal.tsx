@@ -45,6 +45,8 @@ interface DepartmentFormModalProps {
     complianceTargets: ComplianceTarget[];
   }) => void;
   department?: DepartmentData;
+  saving?: boolean;
+  error?: string;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -104,6 +106,8 @@ export function DepartmentFormModal({
   onClose,
   onSubmit,
   department,
+  saving = false,
+  error,
 }: DepartmentFormModalProps) {
   const isEdit = !!department?.id;
 
@@ -173,13 +177,14 @@ export function DepartmentFormModal({
       if (!name.trim()) return;
       onSubmit({
         name: name.trim(),
-        description: description.trim() || undefined,
-        mission: mission.trim() || undefined,
+        // An update leaves out what is undefined, so a cleared text is sent as an empty one.
+        description: description.trim() || (isEdit ? '' : undefined),
+        mission: mission.trim() || (isEdit ? '' : undefined),
         riskAppetite: appetite,
         complianceTargets: targets.filter((t) => t.framework.trim()),
       });
     },
-    [name, description, mission, appetite, targets, onSubmit]
+    [name, description, mission, appetite, targets, isEdit, onSubmit]
   );
 
   if (!open) return null;
@@ -398,6 +403,12 @@ export function DepartmentFormModal({
             </div>
           </div>
 
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+
           {/* Actions */}
           <div className="flex items-center justify-end gap-3 pt-2 border-t border-border">
             <button
@@ -410,7 +421,7 @@ export function DepartmentFormModal({
             <button
               type="submit"
               className="px-4 py-2 text-sm font-medium text-white bg-primary rounded-sm hover:bg-primary/90 transition-colors disabled:opacity-50"
-              disabled={!name.trim()}
+              disabled={!name.trim() || saving}
             >
               {isEdit ? 'Save Changes' : 'Create Department'}
             </button>

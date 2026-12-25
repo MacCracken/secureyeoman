@@ -93,13 +93,13 @@ describe('IntegrationManager', () => {
       const schema = {
         safeParse: vi.fn().mockReturnValue({
           success: false,
-          error: { errors: [{ path: ['token'], message: 'Required' }] },
+          error: { issues: [{ path: ['token'], message: 'Required' }] },
         }),
       };
       manager.registerPlatform('slack' as any, () => makeIntegration() as any, schema as any);
       await expect(
         manager.createIntegration({ platform: 'slack', displayName: 'S', config: {} } as any)
-      ).rejects.toThrow('Invalid config for platform "slack"');
+      ).rejects.toThrow('Invalid config for platform "slack": token: Required');
     });
   });
 
@@ -493,8 +493,58 @@ describe('IntegrationManager', () => {
     });
   });
 
+  describe('sendMessage — long texts and waiting', () => {
+    it('splits a text that the platform would refuse, and stores it as one message', async () => {
+      const { manager, storage } = makeManager();
+      const integration = makeIntegration({ platformRateLimit: { maxPerSecond: 100 } });
+      manager.registerPlatform('slack' as any, () => integration as any);
+      await manager.startIntegration('int-1');
+
+      const text = `${'a'.repeat(3000)}\n\n${'b'.repeat(3000)}`;
+      await manager.sendMessage('int-1', 'c', text, { audioBase64: 'x' }, { personalityId: 'p' });
+      expect(integration.sendMessage.mock.calls.map((c: any[]) => c[1])).toEqual([
+        'a'.repeat(3000),
+        'b'.repeat(3000),
+      ]);
+      expect(integration.sendMessage.mock.calls[1][2].audioBase64).toBeUndefined();
+      expect(storage.storeMessage).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ text, personalityId: 'p', metadata: { audioBase64: undefined } })
+      );
+    });
+
+    it('puts on record what arrived when a later part fails', async () => {
+      const { manager, storage, logger } = makeManager();
+      const integration = makeIntegration({ platformRateLimit: { maxPerSecond: 100 } });
+      integration.sendMessage.mockResolvedValueOnce('m1').mockRejectedValueOnce(new Error('gone'));
+      manager.registerPlatform('slack' as any, () => integration as any);
+      await manager.startIntegration('int-1');
+      await manager.sendMessage('int-1', 'c', `${'a'.repeat(3000)}\n${'b'.repeat(3000)}`);
+      expect(storage.storeMessage.mock.calls[0][0].text).toBe('a'.repeat(3000));
+      expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('1 of 2'));
+    });
+
+    it('waits for the rate limit when the sender can', async () => {
+      const { manager } = makeManager();
+      const integration = makeIntegration({ platformRateLimit: { maxPerSecond: 5 } });
+      manager.registerPlatform('slack' as any, () => integration as any);
+      await manager.startIntegration('int-1');
+      for (let i = 0; i < 7; i++) {
+        await manager.sendMessage('int-1', 'c', `m${i}`, {}, { waitMs: 5_000 });
+      }
+      expect(integration.sendMessage).toHaveBeenCalledTimes(7);
+    });
+
+    it('can send at all on a platform with less than one message per second', async () => {
+      const { manager } = makeManager();
+      const integration = makeIntegration({ platformRateLimit: { maxPerSecond: 0.03 } });
+      manager.registerPlatform('slack' as any, () => integration as any);
+      await manager.startIntegration('int-1');
+      await expect(manager.sendMessage('int-1', 'c', 'm')).resolves.toBe('msg-id-1');
+    });
+  });
+
   describe('auto-reconnect — reconnect failure path', () => {
-    it('removes integration from registry when reconnect fails', async () => {
+    it('is not running after a failed reconnect', async () => {
       const { manager, storage, logger } = makeManager(
         {},
         { maxRetries: 5, baseDelayMs: 0, healthCheckIntervalMs: 100_000 }
@@ -523,6 +573,120 @@ describe('IntegrationManager', () => {
       expect(manager.isRunning('int-1')).toBe(false);
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('reconnect attempt'));
       expect(storage.updateStatus).toHaveBeenCalledWith('int-1', 'error', 'still down');
+    });
+
+    /** Starts fine, turns unhealthy, and then fails to start `failures` times. */
+    async function lostConnection(failures: number, storageOverrides: any = {}) {
+      const made = makeManager(storageOverrides, { maxRetries: 3, baseDelayMs: 0 });
+      let starts = 0;
+      made.manager.registerPlatform('slack' as any, () => {
+        const nr = starts++;
+        return makeIntegration({
+          isHealthy: vi.fn().mockReturnValue(nr > 0),
+          start: vi.fn(() =>
+            nr > 0 && nr <= failures ? Promise.reject(new Error('still down')) : Promise.resolve()
+          ),
+        }) as any;
+      });
+      await made.manager.startIntegration('int-1');
+      await made.manager.runHealthChecks();
+      expect(made.manager.isRunning('int-1')).toBe(false);
+      return { ...made, starts: () => starts };
+    }
+
+    it('tries again at the next health checks until the connection is back', async () => {
+      const { manager, storage, starts } = await lostConnection(2);
+
+      await manager.runHealthChecks();
+      expect(manager.isRunning('int-1')).toBe(false);
+
+      await manager.runHealthChecks();
+      expect(manager.isHealthy('int-1')).toBe(true);
+      expect(storage.updateStatus).toHaveBeenLastCalledWith('int-1', 'connected');
+
+      await manager.runHealthChecks();
+      expect(starts()).toBe(4);
+    });
+
+    it('gives up after the last retry and says so', async () => {
+      const { manager, storage, starts } = await lostConnection(100);
+      for (let i = 0; i < 6; i++) await manager.runHealthChecks();
+
+      expect(starts()).toBe(1 + 3);
+      expect(storage.updateStatus).toHaveBeenLastCalledWith(
+        'int-1',
+        'error',
+        'Max reconnect retries exceeded'
+      );
+    });
+
+    it('survives a database that is away, and records the end at the next check', async () => {
+      vi.useFakeTimers();
+      try {
+        const { manager, storage, logger } = makeManager(
+          {},
+          { maxRetries: 0, healthCheckIntervalMs: 1_000 }
+        );
+        manager.registerPlatform(
+          'slack' as any,
+          () => makeIntegration({ isHealthy: vi.fn().mockReturnValue(false) }) as any
+        );
+        await manager.startIntegration('int-1');
+        storage.updateStatus.mockRejectedValueOnce(new Error('database away'));
+
+        manager.startHealthChecks();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(logger.error).toHaveBeenLastCalledWith(expect.stringContaining('database away'));
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        manager.stopHealthChecks();
+        expect(storage.updateStatus.mock.settledResults.at(-1)).toMatchObject({
+          type: 'fulfilled',
+        });
+        expect(storage.updateStatus).toHaveBeenLastCalledWith(
+          'int-1',
+          'error',
+          'Max reconnect retries exceeded'
+        );
+        expect(storage.updateStatus).toHaveBeenCalledTimes(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not start again what was stopped between two attempts', async () => {
+      const { manager, storage, starts } = await lostConnection(1);
+
+      await manager.stopIntegration('int-1');
+      expect(storage.updateStatus).toHaveBeenLastCalledWith('int-1', 'disconnected');
+
+      await manager.runHealthChecks();
+      expect(starts()).toBe(2);
+    });
+
+    it.each([
+      ['deleted', null],
+      ['disabled', { ...CONFIG, enabled: false }],
+    ])('does not start again what was %s between two attempts', async (_what, config) => {
+      const getIntegration = vi.fn().mockResolvedValue(CONFIG);
+      const { manager, storage, starts } = await lostConnection(1, { getIntegration });
+      storage.updateStatus.mockClear();
+
+      getIntegration.mockResolvedValue(config);
+      for (let i = 0; i < 6; i++) await manager.runHealthChecks();
+
+      expect(starts()).toBe(2);
+      expect(storage.updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('can be started by hand between two attempts', async () => {
+      const { manager, starts } = await lostConnection(1);
+
+      await manager.startIntegration('int-1');
+      expect(manager.isHealthy('int-1')).toBe(true);
+
+      await manager.runHealthChecks();
+      expect(starts()).toBe(3);
     });
 
     it('reconnect stop errors are silently ignored', async () => {
@@ -639,6 +803,10 @@ describe('IntegrationManager', () => {
       // First failed, second succeeded
       expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('Failed to auto-start'));
       expect(manager.isRunning('int-2')).toBe(true);
+
+      // The network may only come up after the start of the machine
+      await manager.runHealthChecks();
+      expect(manager.isRunning('int-1')).toBe(true);
     });
   });
 

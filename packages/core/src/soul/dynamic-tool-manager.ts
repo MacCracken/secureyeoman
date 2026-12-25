@@ -303,9 +303,12 @@ export class DynamicToolManager {
 
   // ── Registry queries ─────────────────────────────────────────────────────
 
-  /** Returns true if a tool with the given name is registered in the live registry. */
+  /**
+   * Returns true if a tool with the given name is registered in the live registry, and the
+   * policy still allows dynamic tools: it can be withdrawn while the registry is full.
+   */
   has(toolName: string): boolean {
-    return this.registry.has(toolName);
+    return this.policyRef.allowDynamicTools && this.registry.has(toolName);
   }
 
   /**
@@ -314,6 +317,7 @@ export class DynamicToolManager {
    * allowDynamicTools is enabled, making them callable alongside skill tools.
    */
   getSchemas(): Tool[] {
+    if (!this.policyRef.allowDynamicTools) return [];
     return Array.from(this.registry.values()).map(({ tool }) => ({
       name: tool.name,
       description: tool.description,

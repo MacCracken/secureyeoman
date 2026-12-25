@@ -15,7 +15,6 @@ vi.mock('../api/client', () => ({
   createAgentProfile: vi.fn(),
   deleteAgentProfile: vi.fn(),
   fetchDelegationMessages: vi.fn(),
-  fetchAgentConfig: vi.fn(),
   fetchSecurityPolicy: vi.fn(),
   // Phase 89 — profile skills
   fetchProfileSkills: vi.fn().mockResolvedValue({ skills: [] }),
@@ -26,7 +25,6 @@ vi.mock('../api/client', () => ({
 
 import * as api from '../api/client';
 
-const mockFetchAgentConfig = vi.mocked(api.fetchAgentConfig);
 const mockFetchSecurityPolicy = vi.mocked(api.fetchSecurityPolicy);
 const mockFetchAgentProfiles = vi.mocked(api.fetchAgentProfiles);
 const mockFetchActiveDelegations = vi.mocked(api.fetchActiveDelegations);
@@ -121,10 +119,6 @@ const MOCK_DELEGATIONS = {
 describe('SubAgentsPage', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    mockFetchAgentConfig.mockResolvedValue({
-      config: { enabled: true },
-      allowedBySecurityPolicy: true,
-    });
     mockFetchSecurityPolicy.mockResolvedValue({
       allowSubAgents: true,
       allowA2A: false,
@@ -184,11 +178,7 @@ describe('SubAgentsPage', () => {
     expect(await screen.findByText('Sub-Agents')).toBeInTheDocument();
   });
 
-  it('shows disabled state when config.enabled is false and security policy disallows', async () => {
-    mockFetchAgentConfig.mockResolvedValue({
-      config: { enabled: false },
-      allowedBySecurityPolicy: false,
-    });
+  it('shows disabled state when the security policy disallows it', async () => {
     mockFetchSecurityPolicy.mockResolvedValue({
       allowSubAgents: false,
       allowA2A: false,
@@ -238,10 +228,6 @@ describe('SubAgentsPage', () => {
   });
 
   it('shows enabled state when allowSubAgents policy is true', async () => {
-    mockFetchAgentConfig.mockResolvedValue({
-      config: { enabled: false },
-      allowedBySecurityPolicy: true,
-    });
     mockFetchSecurityPolicy.mockResolvedValue({
       allowSubAgents: true,
       allowA2A: false,
@@ -285,68 +271,6 @@ describe('SubAgentsPage', () => {
       contentGuardrailsBlockedTopics: [],
       contentGuardrailsGroundingEnabled: false,
       contentGuardrailsGroundingMode: 'flag' as const,
-    });
-    renderComponent();
-    expect(await screen.findByText('Active')).toBeInTheDocument();
-  });
-
-  it('shows enabled state when only securityPolicy.allowSubAgents is true', async () => {
-    mockFetchAgentConfig.mockResolvedValue({
-      config: { enabled: false },
-      allowedBySecurityPolicy: false,
-    });
-    mockFetchSecurityPolicy.mockResolvedValue({
-      allowSubAgents: true,
-      allowA2A: false,
-      allowSwarms: false,
-      allowExtensions: false,
-      allowExecution: true,
-      allowProactive: false,
-      allowExperiments: false,
-      allowStorybook: false,
-      allowMultimodal: false,
-      allowDesktopControl: false,
-      allowCamera: false,
-      allowDynamicTools: false,
-      sandboxDynamicTools: true,
-      allowAnomalyDetection: false,
-      sandboxGvisor: false,
-      sandboxWasm: false,
-      sandboxCredentialProxy: false,
-      allowNetworkTools: false,
-      allowNetBoxWrite: false,
-      allowWorkflows: false,
-      allowCommunityGitFetch: false,
-      allowTwingate: false,
-      allowOrgIntent: false,
-      allowIntentEditor: false,
-      allowCodeEditor: true,
-      allowAdvancedEditor: false,
-      allowTrainingExport: false,
-      promptGuardMode: 'warn' as const,
-      responseGuardMode: 'warn' as const,
-      jailbreakThreshold: 0.5,
-      jailbreakAction: 'warn' as const,
-      strictSystemPromptConfidentiality: false,
-      abuseDetectionEnabled: true,
-      contentGuardrailsEnabled: false,
-      contentGuardrailsPiiMode: 'disabled' as const,
-      contentGuardrailsToxicityEnabled: false,
-      contentGuardrailsToxicityMode: 'warn' as const,
-      contentGuardrailsToxicityThreshold: 0.7,
-      contentGuardrailsBlockList: [],
-      contentGuardrailsBlockedTopics: [],
-      contentGuardrailsGroundingEnabled: false,
-      contentGuardrailsGroundingMode: 'flag' as const,
-    });
-    renderComponent();
-    expect(await screen.findByText('Active')).toBeInTheDocument();
-  });
-
-  it('shows enabled state when only config.enabled is true', async () => {
-    mockFetchAgentConfig.mockResolvedValue({
-      config: { enabled: true },
-      allowedBySecurityPolicy: false,
     });
     renderComponent();
     expect(await screen.findByText('Active')).toBeInTheDocument();
@@ -728,7 +652,7 @@ describe('SubAgentsPage', () => {
     await screen.findByText('Active');
     await user.click(screen.getByText('Profiles'));
     await waitFor(() => {
-      const skillsBtns = screen.getAllByText(/Skills \(\d+\)/);
+      const skillsBtns = screen.getAllByText('Skills');
       expect(skillsBtns.length).toBeGreaterThan(0);
     });
   });

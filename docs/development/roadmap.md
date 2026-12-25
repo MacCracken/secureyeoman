@@ -6,7 +6,9 @@
 
 ## Hybrid TypeScript/Rust Architecture
 
-**Status**: **0.5.0 — Rust-native, migration repair complete.** All 16 repair phases done. Node.js eliminated. sy-core is the sole application binary (971+ routes, 85 modules). Full middleware stack (13 layers including fingerprinting), true SSE chat streaming, RBAC enforcement, ownership guards, API key validation, JTI token revocation, persistent vector store (pgvector), dashboard endpoint gap-fill (27 endpoints), response shape alignment. 170 tests passing. See **[Migration Findings](migration-finds.md)** for the full audit and repair log.
+**Status:** the repository holds two servers. `sy-core` (Rust) is where new work goes and what `Dockerfile` and `docker-compose.yml` build. The TypeScript gateway (`packages/core`) is the one to be retired, but it is still what the released binaries and the published container image contain. See [Migration Findings](migration-finds.md) for the repair log up to 0.5.0.
+
+- [ ] **Switch the released binaries and the published image to `sy-core`.** What it lacks compared to the gateway is listed under [Endpoints that answer 501](#endpoints-that-answer-501). The command-line client's `chaos`, `federated`, `iac`, `pac`, `replay` and `eval` commands work only with `sy-core`: the gateway never registers the routes of 13 groups (AgentEval, Chaos, Cognitive, Federated, Iac, Observability, PolicyAsCode, Pretrain, PromptVersioning, Replay, SandboxProfile, ShrutiVoice, VoiceProfile).
 
 > **Correction (0.5.4 review, 2026-09-25):** checked against the schema the server ships with, much of the Rust DB layer does not work — API key validation did not (fixed in 0.5.4), and the pgvector store queried a `brain.vectors` table no migration creates (ported in 0.5.4). See [Rust DB layer vs. the shipped schema](#rust-db-layer-vs-the-shipped-schema-p0).
 
@@ -53,33 +55,59 @@ The areas 0.5.4 did not cover: the audit chain, the MCP tools, sy-edge, workflow
 ### Workflows and orchestration
 
 - [ ] **Step types the Rust engine does not run** (now failing the step instead of faking success): `human_approval`, `webhook`, `tool`/MCP, `swarm`, `council`, `resource`, `notification`, `a2a_delegate`, the training and CI steps, `subworkflow`, `code_execution` and the rest. `human_approval` needs the TS approval queue.
-- [ ] Cancelling a run stops it only on the instance executing it. Have the engine check the run's status between tiers.
-- [ ] Swarm, council and team runs cannot be cancelled mid-run, and their fan-out is uncapped (their tables are also part of the drift below).
+- [ ] A team run cannot be cancelled over the API; deleting the team stops its runs.
+- [ ] The agent steps of workflows do not count towards the limit of 5 agents per server.
+- [ ] Agent profiles of a type other than `llm` cannot be run.
+- [ ] Nothing in `sy-core` writes agent traces or delegation messages, so the trace and message routes show only what the TypeScript gateway recorded.
 
 ### Data plane and integrations
 
-- [ ] **`/api/v1/gateway`** dropped the TS per-key quotas (rpm/tpd), personality binding and usage recording, and lets the caller choose the model.
+- [ ] **`/api/v1/gateway`** ignores the quotas of an API key (requests per minute, tokens per day) and lets the caller choose the model.
 - [ ] **Stored secrets** live in `security.policy` as plaintext and are loaded into the process environment at boot (`set_var` in a multi-threaded runtime). Move them to an encrypted store and hand them to the code that needs them.
-- [ ] **OAuth tokens:** the Rust code uses `auth.oauth_tokens`; the shipped table is `public.oauth_tokens` (part of the `db/auth.rs` drift). Until it is ported, OAuth-connected Gmail/GitHub accounts are invisible to the Rust routes.
-- [ ] Capture consent (screen/camera) lifecycle checks are missing; the capture tables are part of the drift, which hides it.
-- [ ] Chat requests may carry `system`-role history; memory recall ignores personality scoping; memory caps and episodic expiry are not enforced; a partial `PUT` of a personality or memory replaces the whole record.
-- [ ] Endpoints that now answer 501 need an implementation or removal: the guardrail pipeline, constitutional critique/revision, secret rotation, license activation (verify a signed key, as TS did), the integration ping (the MCP diagnostics tool also calls it with `GET`).
+- [ ] **OAuth accounts** that the gateway connected can be listed and disconnected, but the Rust integrations do not use their tokens: Gmail, GitHub and the others take an access token from the integration's settings or the environment.
+- [ ] `sy-core` does not enforce the memory cap, and gives the episodic memories that it stores no end. It deletes those that the gateway gave one.
+- [ ] **Outbound webhooks are stored but never delivered**, and data loss prevention scans only what a client sends to its scan route.
+- [ ] **Integrations send, but do not receive.** There are no message adapters, so "started" means that the credentials were accepted, and routing rules are not applied.
+- [ ] **User accounts cannot sign in** with a password. Single sign-on works with the one OpenID Connect provider from the environment.
+- [ ] **MCP servers of others do not work on either server.** The TypeScript gateway sends a tool call to `/api/v1/internal/tool-call`, which only SecureYeoman's own MCP service has, never starts a server that runs as a command, and does not ask any server for its tools. `sy-core` answers 501. An MCP client is needed (in Rust, for example `rmcp`); until then the prebuilt servers under Connections > MCP are only entries in a list.
+- [ ] On the TypeScript gateway, `automationLevel` asks for approval only of the tools that create things: MCP tools that change or delete something run at once. The emergency stop does not reach a sub-agent that is already running.
+- [ ] When a stream breaks off after some text, the TypeScript gateway lets the fallback model answer from the start, so the user reads both.
+- [ ] Tenant quotas are not enforced, and "local-first" is stored but not used when a model is chosen.
+- [ ] Nothing creates notifications apart from the API.
+- [ ] The MCP service calls core with its own role `service`, not with the rights of the user who runs a tool, so tools that need more (tasks, workflows, metrics, training, multimodal) get 403. Forward the caller's identity instead of widening the role.
+- [ ] License activation: verify a signed key, as TS did.
+- [ ] **The TypeScript gateway runs nothing in its sandbox.** No handler is registered for tasks, code execution starts a plain child process, and dynamic tools get no sandbox (`sandboxManager: undefined` in `platform-module.ts`). Both would hand over a closure, which a confined process cannot run: the code must travel as text with its input. The time limit of a task does not reach the sandbox either (30 seconds).
+- [ ] On the TypeScript gateway, `allowExtensions` does not stop hooks once `extensions.enabled` is set, and `allowProactive` and `allowMultimodal` create their services only at the next start.
+- [ ] **Semantic search on the TypeScript gateway** needs an embedding model and a Qdrant, Chroma or AGNOS service: the released binary cannot load FAISS, and no back end uses the pgvector columns that `sy-core` uses. The Daimon back end cannot work, because Daimon has no vector routes. The sections `brain.consolidation`, `brain.contextRetrieval`, `brain.workingMemory` and `brain.salience` of the configuration have no effect.
+- [ ] The audit events of the standalone agent go nowhere: nothing records them, and no server takes them.
+- [ ] **Shared editing across servers.** Two `sy-core` servers over one database show each other's edits only when they save the next one of their own. The TypeScript gateway overwrites the stored document without merging, so do not run both for the same text. `sy-core` has no orderly shutdown: stopping it can lose the last 2 seconds. The stored document stays behind when its personality or skill is deleted.
+- [ ] A health check of an MCP server, A2A peer, federation peer or outbound webhook accepts any public host name, also one that points to a private address (`net::is_public_http_url` does not resolve names).
+- [ ] **Onboarding:** both servers create FRIDAY and T.Ron at the first start, so the wizard that [ADR 010](../adr/010-identity-and-soul-system.md) describes never appears. Decide whether a new installation asks or starts with a default.
+
+### Endpoints that answer 501
+
+`sy-core` says so where it lacks the engine behind a feature. Each needs an implementation or removal:
+
+- [ ] **Execution:** running tasks, code and extension hooks; the sandbox, its artifact scans and the quarantine; terminal commands, tech stack detection and git worktrees; workspace search and replace in the editor.
+- [ ] **MCP:** tool calls through the server. It keeps the list of tools but has no connection to the servers that offer them. The switches of a personality and the credentials stored for a server take effect only then. Servers are checked on request, not periodically, and none is switched off after repeated failures ([ADR 008](../adr/008-mcp-server-and-tools.md) describes both). Two registrations of a new name at the same moment can create two entries.
+- [ ] **Training and evaluation:** fine-tuning, pre-training, hyperparameter search, online updates, dataset files and refreshes, the model judge and side-by-side comparisons, A/B tests, evaluation runs, replaying agent traces, batch inference, federated rounds, cohort, fairness and SHAP analyses, and the record of which conversations went into a dataset.
+- [ ] **Media:** vision, speech, transcription, image generation, voice settings and previews, desktop control, screen and camera streams, haptics.
+- [ ] **Operations:** taking, restoring and downloading backups; changing the system settings and the admin password; generating TLS certificates; rotating secrets; pinging integrations; updating edge nodes and deploying to them.
+- [ ] **Security:** the guardrail pipeline (prompt and response guard, jailbreak, toxicity, blocked topics and grounding), constitutional critique and revision, sandbox isolation levels, anomaly detection, risk assessment runs, the Statement of Applicability, chaos experiments, and deploying and evaluating policies with OPA.
+- [ ] **Automation:** alert rules and proactive triggers, delivery of outbound webhooks, memory consolidation, syncing the brain with a folder, simulation ticks.
+- [ ] **Connections:** SAML, adding single sign-on providers, connecting OAuth accounts, provider account keys, A2A delegation and discovery, peer messaging, syncing IaC templates and policy bundles from git, and messages through platforms other than GitHub, Gmail, Google Calendar, Jira, Linear, Notion, Todoist and Twitter.
 
 ### sy-edge
 
-- [ ] Registration: the parent does not serve `/api/v1/a2a/peers/local`; the edge sends a Bearer token where the TS parent expected `X-API-Key`, advertises its bind address (`0.0.0.0`) and sends no heartbeat. Port the parent route, then fix the client.
+- [ ] A node whose heartbeats stop is not marked offline, and `POST /api/v1/edge/route` can still choose it.
 - [ ] Run the node unprivileged by default (packaging): as root, the allowed readers (`cat`, `grep`, …) can read any file.
 - [ ] The scheduler, OTA updates and mDNS are not implemented (they answer 501 or log so).
 
 ### Dashboard
 
-- [ ] Rust list endpoints still answer bare arrays and rows whose fields differ from the TS types (the client now tolerates the arrays; some fields render blank, and `total` is the page length for some paged lists). Fix the shapes server-side.
-- [ ] A single-use refresh token shared by several tabs: one tab's refresh can log the others out.
+- [ ] The connector screens that the server lacks routes for were taken out: web page, GitHub wiki and Mneme connectors, personality versions, prompt preview and external brain sync. Bring them back with the routes.
+- [ ] The Playwright tests need a run against a real `sy-core`.
 - [ ] The refresh token is kept in `localStorage` even without "remember me".
-
-### Release checks
-
-- [ ] `cargo audit` and `cargo deny` were not run for 0.5.5 (not installed in the release environment). Run them, and add both to CI, which runs neither.
 
 ## 0.5.4 — Security & correctness review (shipped 2026-09-26)
 
@@ -98,35 +126,10 @@ sy-core builds its SQL as runtime strings, so nothing checks it against the sche
 
 By the 0.5.4 release the core daily-use modules are ported, each with a DB-backed test: soul skills and config, chat feedback and memories, workflow versions, personality mood, users and notification preferences, the marketplace community sync, brain documents and the pgvector store, events, voice, risk and MCP. The report then stood at 296 working statements of 677.
 
-At the 0.5.5 release: **311 of 691 work**, 318 fail to parse, 54 fail to decode, and none decodes only until the first `NULL`. (0.5.5 replaced the audit storage, routed the security events feed through it, and dropped code for tables the schema lacks.)
+At the 0.5.5 release 311 of 691 worked. Since then every module was ported or dropped, module by module, each with DB-backed tests in `crates/sy-core/tests/db_*.rs`. CI runs the script as a blocking step, so a statement that does not fit the schema fails the build.
 
-What remains, worst first, as failing/checked:
-- `db/training.rs` 64/72
-- `db/security.rs` 38/51
-- `db/agents.rs` 31/47 (swarms, councils, teams)
-- `db/auth.rs` 24/41 (users, roles, assignments, OAuth tokens, SSO providers, password resets, break-glass)
-- `db/responsible_ai.rs` 22/22
-- `db/federation.rs` 17/19
-- `db/extensions.rs` 12/16
-- `db/edge.rs` 9/9
-- `db/proactive.rs` 9/9
-- `db/tenants.rs` 8/9
-- `db/eval.rs` 7/12
-- `db/simulation.rs` 7/7 (scenarios, runs)
-- `db/chaos.rs` 6/7
-- `db/execution.rs` 6/8
-
-Most gaps are model ports, not renames: the Rust structs were written for a different table shape than the TS schema. Examples are `auth.roles` vs `rbac.role_definitions`, and `bigint` epoch-ms columns decoded as `DateTime`.
-
-- [ ] Port module by module. Each port gets a DB-backed test in `crates/sy-core/tests/db_*.rs`; these are skipped unless `SY_TEST_DATABASE_URL` is set, and CI sets it. Burn the report down to zero, then make `check-sql-drift.py` a blocking CI step.
-- [ ] Decide per module whether the TS table is the model to keep, or the Rust shape plus a new migration. The server applies `packages/core/src/storage/migrations/*.sql` at boot; there is no Rust-side copy yet.
-- [ ] The ports answer 501 where the TS behaviour needs an engine the Rust core lacks:
-  - running a risk assessment;
-  - voice preview (text-to-speech) and ElevenLabs cloning;
-  - URL ingestion into the knowledge base;
-  - webhook delivery of events (the test-send);
-  - MCP client connections (`/api/v1/mcp/resources` lists none).
-- [ ] The schema's embedding columns are `vector(384)`. The OpenAI (1536) and `nomic-embed-text` (768) providers cannot index into them, so recall falls back to full-text search. Either request 384-dimension embeddings, or migrate the columns.
+- [ ] Statements that are built at runtime cannot be checked by the script; only their tests cover them.
+- [ ] The schema's embedding columns are `vector(384)`. Models of another width, such as `nomic-embed-text` (768) and `text-embedding-ada-002` (1536), cannot index into them, so recall falls back to full-text search. The default models fit.
 
 ### RBAC follow-ups
 
@@ -195,20 +198,15 @@ These shipped on `main` ahead of the 0.5.1 tag. Tests still green: 462 Rust + 41
 
 ### Remaining P0 — must close before 0.5.1 tag
 
-- [ ] **Delete legacy `packages/core/`** — 113 MB of orphan TS source. No package imports `@secureyeoman/core` (verified). *Active references that block a naive `rm -rf`:*
-  - `Dockerfile.dev:96` and `scripts/build-binary.sh:112` still copy `packages/core/src/storage/migrations/*.sql` into the runtime image / binary — and those files *are* the schema sy-core applies at boot (there is no Rust-side copy yet). Move them under `crates/sy-core/` first, then update the COPY paths and the Rust CI job.
-  - `scripts/build-binary.sh:138, 161` reference `packages/core/src/cli.ts` and `packages/core/src/agent/cli.ts` for the legacy Bun-compiled paths (lines around them are commented out, but the file still references them). Verify and remove.
-  - `.github/workflows/release-binary.yml:133` uses `packages/core/dist/cli.js` for SBOM generation — port to a Rust equivalent or invoke from the live binary.
-  - `.github/workflows/ci.yml:74` uploads `packages/core/coverage/lcov.info` — remove the step.
-  - `scripts/release.sh:69` and `scripts/set-version.sh:18` enumerate `packages/core/package.json` in the version-set list — drop it.
-  - `scripts/check-code.sh:23` falls back to `packages/core/tsconfig.json` for non-dashboard/non-shared TS files — switch fallback or delete the branch.
-  - After all references are migrated, `git rm -r packages/core` and confirm `npm ci && npm run build && docker compose --env-file .env.dev up` still succeed.
+- [ ] **Delete `packages/core/`** once the releases are built from `sy-core` (see [above](#hybrid-typescriptrust-architecture)). Until then it is shipped code. What refers to it:
+  - The SQL migrations in `packages/core/src/storage/migrations/` are the schema of both servers; `sy-core` embeds them (`crates/sy-core/src/db/migrate.rs`), and `Dockerfile`, `Dockerfile.dev`, `Dockerfile.agent`, `scripts/build-binary.sh` and `ci.yml` copy or apply them. Move them under `crates/sy-core/`.
+  - `scripts/build-binary.sh` and `Dockerfile.agent` compile `src/cli.ts` and `src/agent/cli.ts` with Bun.
+  - `release-binary.yml` generates the SBOM with `packages/core/dist/cli.js`; `ci.yml` runs its tests and uploads their coverage.
+  - `scripts/set-version.sh` and `scripts/check-code.sh` name its `package.json` and `tsconfig.json`.
 - [ ] **Decide on git-history rewrite for the leaked files** — `secureyeoman-edge` (7.2 MB binary, commit `e87be08c`), `.claude/projects/.../feedback_no_gh.md` and `project_theme_sync.md` (commit `c414a892`) are out of `HEAD` but still in history. Pre-public-tag is the right time to `git filter-repo` if we're going to. Decision pending; if we do, force-push the rewritten history before any external consumers exist.
-- [ ] **Marketplace seeding regression** (P0, ship-blocker carried over from 0.5.0 prep) — see [Marketplace seeding regression](#marketplace-seeding-regression) below.
 
 ### Remaining P1 — finish in 0.5.1 cycle, do not block tag if scoped out
 
-- [ ] **`vi.mock` hoisting in `packages/mcp/src/tools/network-tools.test.ts`** — 8 calls inside `beforeEach` blocks emit Vitest deprecation warnings ("will become an error in a future version"). Tests pass today. Refactor: hoist a single `vi.mock('node:child_process', …)` and `vi.mock('ssh2', …)` to module scope with `vi.fn()` placeholders, set per-test behavior with `vi.mocked(execFile).mockImplementation(…)` in each `beforeEach`. Verify all 1235 MCP tests still pass.
 - [ ] **React-19 `eslint-plugin-react-hooks@7` warnings (68)** — covered by the existing [Defensive-guard audit (dashboard)](#defensive-guard-audit-dashboard) entry; this is the breakdown by rule:
   - 32× `react-hooks/set-state-in-effect` (cascading-render risk)
   - 28× `react-hooks/refs` (ref access during render — bypasses re-renders)
@@ -216,9 +214,7 @@ These shipped on `main` ahead of the 0.5.1 tag. Tests still green: 462 Rust + 41
   - 2× `react-hooks/purity`, 1× `preserve-manual-memoization`, 1× `incompatible-library`
   - Hot files: `AgentWorldWidget.tsx` (20), `EditorPage.tsx` (12), `ExcalidrawWidget.tsx` (7), `AdvancedEditorPage.tsx` (4), `PersonalTab.tsx` (4). Refactor to refs-via-callback / state-via-ref-update or move side effects to event handlers per the React 19 guidance the rule cites.
   - Lint total is 70 warnings / 0 errors as of 2026-09-25: the above plus 1 `react-refresh/only-export-components` in `knowledge/KnowledgeBaseContext.tsx` (context export next to its provider), newly detected by `eslint-plugin-react-refresh` 0.5.7.
-- [ ] **Major Rust dep bumps still deferred** (the 2026-09-25 refresh took `bote 0.92`, `toml 1`, `tower-http 0.7`, `jsonwebtoken 11`, `base64 0.23`, `sysinfo 0.38`; `jni 0.22` and `tokio-tungstenite 0.29` arrived transitively — see CHANGELOG):
-  - **RustCrypto majors** — `aes-gcm 0.11`, `sha2 0.11`, `hmac`/`hkdf 0.13`, `md-5 0.11`, `x25519-dalek`/`ed25519-dalek 3`, `rand 0.10`, `argon2 0.6`. No advisory; `openidconnect 4`, `oauth2 5`, `sqlx 0.8`, `rsa`, `p256`/`p384` still pin the `sha2 0.10`/`rand 0.8` stack, so bumping ours today adds a second copy of every crate. Revisit when those move (it's a focused change in `crypto/mod.rs`, `tee`, `routes/auth.rs`).
-  - **MSRV-gated** — `sqlx 0.9` needs Rust 1.94 (and touches 96 files), `sysinfo 0.39` needs 1.95. MSRV stays **1.91** (verified: build + 498 tests); raising it is a deliberate decision that unlocks both.
+- [ ] **Rust dependencies held back**
   - `shabda`/`shabdakosh`/`svara 2.0` (dhvani G2P/TTS family) — only relevant once `dhvani` is re-enabled (commented out; not in the lock graph).
 
 ---
@@ -230,24 +226,6 @@ A runtime crash in `SandboxConfigPanel` during 0.5.0 release prep traced to the 
 - [ ] **Enforce the guard pattern** — Add an ESLint rule flagging `\?\.[A-Za-z_][A-Za-z_0-9]*\.map\(` or adopt `@typescript-eslint/no-unsafe-optional-chaining` so new crashes of this shape fail CI. Without the rule, regressions will keep landing.
 - [ ] **Type-narrowing-via-side-effect audit** — TypeScript narrowed `capabilities?.technologies.map(…)` such that `capabilities` was treated as non-`undefined` *inside* the map body. Scan for other places where a chained guard on one level masks a needed guard at another.
 
-### Marketplace seeding regression
-
-> ✅ **RESOLVED in 0.5.1 (2026-06-07).** The 46 first-party items (skills + themes + personalities) are embedded from the canonical TS `BUILTIN_SKILLS` list and seeded idempotently (`source='builtin'`, stable id, `ON CONFLICT DO NOTHING`) by `db::seed::seed_marketplace_skills`, called from `seed_defaults` on first boot. The history below is retained for context.
-
-Reported during 0.5.0 release prep: marketplace items disappeared from the running instance. Likely a seed drift during the TS→Rust migration.
-
-> **Note on scope:** this is a *marketplace* issue, not a community one. Marketplace is the DB-seeded, curated content source. Community is a repo sync from `secureyeoman-community-repo`, pulled dynamically — it does not need seeding, so "missing community content" would be a sync-health issue tracked separately.
-
-**Confirmed root cause** (verified against a clean `docker compose down -v` + `build --no-cache` + `up` on 2026-04-18): the three SQL migrations in `packages/core/src/storage/migrations/` create the `marketplace.skills` table but contain **no seed `INSERT`s**. The personality + agent seeds fire (FRIDAY, T.Ron, 9 built-in agent profiles), but no first-party marketplace rows are ever written. All `INSERT INTO marketplace.skills` calls in the Rust `sy-core` are in dynamic code paths (`routes/marketplace.rs` user-install flow, `db/marketplace.rs` programmatic helpers) — nothing runs at boot. The TS package had a marketplace seed module that wasn't ported during the Rust migration.
-
-Note on schema: `marketplace.skills` is a unified table for both content sources, distinguished by a `source` column (`'marketplace'` | `'community'` | `'local'`). Community rows are populated by the repo-sync path and are working; only `source='marketplace'` rows are missing.
-
-Items to work through:
-
-- [ ] **Port the marketplace seed** — Extract the canonical list of first-party marketplace items from the TS `packages/core/src/marketplace/` seed module and wire it into a Rust `sy-core` seed function called on first boot (or as `004_marketplace_seed.sql` migration, whichever matches the project's seeding convention).
-- [ ] **Parity smoke test** — Assert `SELECT COUNT(*) FROM marketplace.skills WHERE source='marketplace'` is non-zero after a fresh boot with an empty volume. Without this, a future seed regression would again go unnoticed.
-- [ ] **Spot-check adjacent subsystems for the same pattern** — Skills, personalities, workflows. Personalities (FRIDAY/T.Ron) and agents (9 built-in profiles) seed correctly; verify workflows and any other marketplace-aware subsystem.
-
 ### Test-coverage gap
 
 Every dashboard component test mocks fully-populated happy-path data. No test in the suite calls `mockResolvedValue(undefined)`, `mockResolvedValue({})`, or `mockRejectedValue(…)`. The SandboxConfigPanel crash was invisible because tests never exercise a `useQuery` returning `data: undefined` or a response shape drift.
@@ -257,8 +235,6 @@ Every dashboard component test mocks fully-populated happy-path data. No test in
 
 ### Dependency cleanup
 
-- [ ] **zod 4 migration** — Root `overrides` pin `zod: 3.25.76` because zod 4's inference OOMs `tsc` even at 18 GB heap. Revisit once upstream type-perf work lands. Consumers currently forced to v3: `@anthropic-ai/sdk@0.90`, `openai@6.34`, `@modelcontextprotocol/sdk@1.29`, `eslint-plugin-react-hooks@7.1`. See the [dependency watch](./dependency-watch.md) entry.
-- [ ] **Frontend/tooling majors deferred** — each is its own bite: TypeScript 7 (native compiler), React 19 (+ `@types/react` 19), Vite 8 + `@vitejs/plugin-react` 6, Vitest 5, `tailwind-merge` 3 (nothing imports it; dropping it is simpler), `recharts` 3, `sigma` 3 / `@react-sigma` 5, `jsdom` 30, `@testing-library/jest-dom` 7. The `packages/core`-only majors (`openai` 7, `@anthropic-ai/sdk` 0.128, `@slack/bolt` 5, `better-sqlite3` 13, `ioredis` 6, `imapflow` 2, `pdf-parse` 2, `@fastify/compress` 9, `@fastify/multipart` 10) are better retired with `packages/core` than migrated.
 - [ ] **typescript-eslint `projectService: true`** — Current config uses `parserOptions.project: [...]` array (loads full TS programs for type-aware lint). `projectService` reuses the TS language service and uses materially less memory. Would let `lint`/`typecheck` scripts drop back toward default heap.
 
 ### Rust platform expansion
@@ -267,9 +243,9 @@ Every dashboard component test mocks fully-populated happy-path data. No test in
 
 ### Release pipeline cleanup
 
-- [ ] **`release-binary.yml` action pins are a major or two behind** — `ci.yml` moved to checkout/setup-node/upload-artifact v7 + setup-helm v5 on 2026-09-25, but the SHA-pinned release workflow still uses checkout/setup-node/upload-artifact v4, download-artifact v4, cosign-installer v3, attest-build-provenance v2, action-gh-release v2 and docker/* v3 (latest: v7/v7/v7, v8, v4 = cosign 3, v4, v3, v4). The cosign 3 and attestation majors change signing defaults — bump with a tag dry-run, not blind.
 - [ ] **`DT=` local vars in `release-binary.yml`** — The sign-blob and release-notes steps still set `DT="${{ steps.version.outputs.version }}"` for inline use. Works, but redundant since the CalVer→compact transform is gone. Cosmetic.
-- [ ] **Orphan TS edge runtime** — `packages/core/src/edge/` is a Bun-compiled edge runtime replaced by Rust `sy-edge`. The `compile_edge_binary` function in `build-binary.sh` that called it was already removed. The directory itself is a delete candidate once we confirm no TS package still imports from it.
+- [ ] **Test files that never run** — `soul`, `brain`, `spirit`, `marketplace` and `gateway/auth-middleware` (`.test.ts` in `packages/core/src`) are left over from the split into `*-db-*.test.ts`, which hold every one of their tests. Delete them, with their entries in `DB_TEST_EXCLUDE`.
+- [ ] **TS edge runtime** — `packages/core/src/edge/` is replaced by Rust `sy-edge`, and `build-binary.sh` no longer builds it. The gateway still registers `edge-fleet-routes.ts` from it; the rest is a delete candidate.
 
 ---
 
@@ -441,6 +417,7 @@ Non-phase items tracked for future improvement. Pick up opportunistically or whe
 
 *Requires full system stack (SY + Ifran + PG + Docker).*
 
+- [ ] **Ifran has no server any more.** It has been ported to Cyrius and is a command-line program: nothing answers on `IFRAN_API_URL` (8420), so the `/api/v1/ifran/*` proxy, the `ifran_*` MCP tools and the model controller card have nothing to talk to. Decide whether SY drives the CLI or Ifran gets a server again. The compose services `synapse` and `synapse-dev` still carry its old name; their image and repository no longer exist, which also keeps the profile `full-dev` from starting.
 - [ ] **Training delegation lifecycle** — Submit job, poll status through `pending→running→completed`. Requires a model loaded in Ifran + dataset.
 - [ ] **gRPC bridge connectivity** — Verify `ReportProgress` stream and `RegisterCompletedModel`. Requires full SY+Ifran stack with gRPC ports.
 - [ ] **SSE streaming relay** — Verify job log streaming end-to-end. Requires active training job.
@@ -569,7 +546,7 @@ Items below are planned but demand-gated or lower priority. Grouped by theme. Im
 
 *Unified shipping operations via MCP integrations and native tools. Manage multi-carrier shipping, track packages, optimize fulfillment, and automate logistics workflows from within SecureYeoman.*
 
-- [ ] **Logistics MCP tools (native)** — Built-in `logistics_*` MCP tool set: `logistics_track_shipment`, `logistics_get_rates`, `logistics_create_label`, `logistics_address_verify`. Unified interface across carriers via EasyPost or direct carrier APIs. Registered in `manifest.ts`, gated by `exposeLogisticsTools` flag.
+- [ ] **Logistics MCP tools (native)** — Built-in `logistics_*` MCP tool set: `logistics_track_shipment`, `logistics_get_rates`, `logistics_create_label`, `logistics_address_verify`. Unified interface across carriers via EasyPost or direct carrier APIs. Gated by `exposeLogisticsTools` flag.
 - [ ] **Shipment tracking dashboard widget** — Real-time package tracking card: carrier, status, ETA, map visualization. Multi-shipment list with filter/search. Status change notifications via proactive engine.
 - [ ] **Shipping workflow templates** — Pre-built workflows: order-to-ship automation (new order → rate shop → cheapest label → tracking notification), return processing, batch label generation, carrier performance comparison.
 - [ ] **Address validation integration** — Validate and autocorrect shipping addresses before label purchase. Surface suggestions in chat and dashboard. Reduces failed deliveries.
@@ -727,7 +704,7 @@ See [dependency-watch.md](dependency-watch.md) for tracked third-party dependenc
 - [Go-Live Checklist](go-live-checklist.md)
 - [System Architecture](../adr/001-system-architecture.md)
 - [API Reference](../api/)
-- [Security Model](../security/security-model.md)
+- [Security Model](../guides/security/security-model.md)
 - [Configuration Reference](../configuration.md)
 - [Getting Started Guide](../guides/getting-started/getting-started.md)
 - [Dependency Watch](dependency-watch.md)
@@ -736,4 +713,4 @@ See [dependency-watch.md](dependency-watch.md) for tracked third-party dependenc
 
 ---
 
-*Last updated: 2026-04-18. See [Changelog](../../CHANGELOG.md) for full history of completed work.*
+*Last updated: 2026-12-25. See [Changelog](../../CHANGELOG.md) for full history of completed work.*

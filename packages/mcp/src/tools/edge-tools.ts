@@ -10,37 +10,22 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
+import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
 import {
   wrapToolHandler,
   jsonResponse,
+  writeResponse,
+  errorResponse,
   registerDisabledStub,
-  createHttpClient,
+  pathSegment,
 } from './tool-utils.js';
 
 const DISABLED_MSG = 'Edge tools are disabled. Set MCP_EXPOSE_EDGE_TOOLS=true to enable.';
 
-function syClient() {
-  const url = (process.env.SECUREYEOMAN_API_URL ?? 'http://localhost:3927').replace(/\/$/, '');
-  return createHttpClient(url);
-}
-
-async function api(
-  method: 'get' | 'post' | 'put' | 'delete' | 'patch',
-  path: string,
-  body?: unknown
-): Promise<unknown> {
-  const client = syClient();
-  const res = await client[method](path, body);
-  if (!res.ok) {
-    const msg = (res.body as { error?: string })?.error ?? `HTTP ${res.status}`;
-    throw new Error(`Edge API error: ${msg}`);
-  }
-  return res.body;
-}
-
 export function registerEdgeTools(
   server: McpServer,
+  client: CoreApiClient,
   config: McpServiceConfig,
   middleware: ToolMiddleware
 ): void {
@@ -70,13 +55,11 @@ export function registerEdgeTools(
       },
     },
     wrapToolHandler('edge_list', middleware, async ({ status, arch, tags }) => {
-      const params = new URLSearchParams();
-      if (status) params.set('status', status);
-      if (arch) params.set('arch', arch);
-      if (tags) params.set('tags', tags);
-      const qs = params.toString();
-      const result = await api('get', `/api/v1/edge/nodes${qs ? '?' + qs : ''}`);
-      return jsonResponse(result);
+      const query: Record<string, string> = {};
+      if (status) query.status = status;
+      if (arch) query.arch = arch;
+      if (tags) query.tags = tags;
+      return jsonResponse(await client.get('/api/v1/edge/nodes', query));
     })
   );
 
@@ -96,7 +79,10 @@ export function registerEdgeTools(
             'Target edge node ID. If omitted, auto-selects best node based on requirements.'
           ),
         taskType: z.string().describe('Task type: inference, collection, monitoring, or custom'),
-        config: z.record(z.unknown()).optional().describe('Task configuration as key-value pairs'),
+        config: z
+          .record(z.string(), z.unknown())
+          .optional()
+          .describe('Task configuration as key-value pairs'),
         requirements: z
           .object({
             minMemoryMb: z.number().optional(),
@@ -118,27 +104,29 @@ export function registerEdgeTools(
 
         // Auto-route if no nodeId specified
         if (!targetNodeId && requirements) {
-          const routed = (await api('post', '/api/v1/edge/route', requirements)) as {
-            node?: { id: string };
-          };
+          const routed = await client.post<{ node?: { id: string } }>(
+            '/api/v1/edge/route',
+            requirements
+          );
           if (!routed.node) {
-            return jsonResponse({
-              error: 'No suitable edge node found for the given requirements',
-            });
+            return errorResponse('No suitable edge node found for the given requirements');
           }
           targetNodeId = routed.node.id;
         }
 
         if (!targetNodeId) {
-          return jsonResponse({ error: 'Either nodeId or requirements must be provided' });
+          return errorResponse('Either nodeId or requirements must be provided');
         }
 
-        const result = await api('post', '/api/v1/edge/deployments', {
+        const result = await client.post('/api/v1/edge/deployments', {
           nodeId: targetNodeId,
+          // The TypeScript gateway reads taskType and configJson, sy-core name and config.
           taskType,
           configJson: config ?? {},
+          name: taskType,
+          config: config ?? {},
         });
-        return jsonResponse(result);
+        return writeResponse(result);
       }
     )
   );
@@ -165,16 +153,12 @@ export function registerEdgeTools(
       'edge_update',
       middleware,
       async ({ nodeId, toVersion, sha256, ed25519Signature }) => {
-        const result = await api(
-          'post',
-          `/api/v1/edge/nodes/${encodeURIComponent(nodeId)}/update`,
-          {
-            toVersion,
-            sha256,
-            ed25519Signature,
-          }
-        );
-        return jsonResponse(result);
+        const result = await client.post(`/api/v1/edge/nodes/${pathSegment(nodeId)}/update`, {
+          toVersion,
+          sha256,
+          ed25519Signature,
+        });
+        return writeResponse(result);
       }
     )
   );
@@ -192,7 +176,7 @@ export function registerEdgeTools(
       },
     },
     wrapToolHandler('edge_health', middleware, async ({ nodeId }) => {
-      const result = await api('get', `/api/v1/edge/nodes/${encodeURIComponent(nodeId)}`);
+      const result = await client.get(`/api/v1/edge/nodes/${pathSegment(nodeId)}`);
       return jsonResponse(result);
     })
   );
@@ -210,11 +194,8 @@ export function registerEdgeTools(
       },
     },
     wrapToolHandler('edge_decommission', middleware, async ({ nodeId }) => {
-      const result = await api(
-        'post',
-        `/api/v1/edge/nodes/${encodeURIComponent(nodeId)}/decommission`
-      );
-      return jsonResponse(result);
+      const result = await client.post(`/api/v1/edge/nodes/${pathSegment(nodeId)}/decommission`);
+      return writeResponse(result);
     })
   );
 }

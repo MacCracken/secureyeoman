@@ -163,17 +163,29 @@ describe('PreferencesTab', () => {
     });
   });
 
-  it('handles export error gracefully', async () => {
+  it('says why the pairs were not exported or deleted', async () => {
     const user = userEvent.setup();
-    mockExport.mockRejectedValue(new Error('Network error'));
+    mockFetch.mockResolvedValue({ pairs: mockPairs } as any);
+    mockExport.mockRejectedValue(new Error('Database not available'));
+    mockDelete.mockRejectedValue(new Error('Preference pair not found'));
     renderTab();
-    await waitFor(() => {
-      expect(screen.getByText('Export DPO')).toBeInTheDocument();
-    });
-    // Should not throw
-    await user.click(screen.getByText('Export DPO'));
-    // Component still renders fine
-    expect(screen.getByText('Preference Pairs (DPO)')).toBeInTheDocument();
+    await user.click(await screen.findByText('Export DPO'));
+    expect(
+      await screen.findByText('The pairs were not exported: Database not available')
+    ).toBeInTheDocument();
+    await user.click((await screen.findAllByTitle('Delete'))[0]);
+    expect(
+      await screen.findByText('The pair was not deleted: Preference pair not found')
+    ).toBeInTheDocument();
+  });
+
+  it('does not call pairs that could not be loaded missing', async () => {
+    mockFetch.mockRejectedValue(new Error('Database not available'));
+    renderTab();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load the preference pairs: Database not available'
+    );
+    expect(screen.queryByText(/No preference pairs recorded yet/)).not.toBeInTheDocument();
   });
 
   it('filters by source when source filter changed', async () => {

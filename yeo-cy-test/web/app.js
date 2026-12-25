@@ -18,26 +18,87 @@ const api = async (url, init) => {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json());
 };
-let token = null;
-let role = null;
-function authHeaders(base) {
-  if (token) base["Authorization"] = "Bearer " + token;
-  return base;
+let session = null;
+let turns = 0;
+const isAuthed = () => session !== null;
+const isAdmin = () => session !== null && session.role === "admin";
+const bearer = (who) => who ? { Authorization: "Bearer " + who.accessToken } : {};
+const postJson = (url, body, who) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...bearer(who) }, body: JSON.stringify(body) });
+async function redeem(mine) {
+  const res = await postJson("/api/v1/auth/refresh", { refreshToken: mine.refreshToken }, null);
+  if (res.status === 401) {
+    if (session === mine) session = null;
+    return false;
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const next = (await res.json());
+  mine.accessToken = next.accessToken;
+  mine.refreshToken = next.refreshToken;
+  return true;
 }
-const jsonInit = (method, body) => ({ method, headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ body }) });
-async function login(password) {
-  const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
-  if (!res.ok) throw new Error(`sign-in failed (HTTP ${res.status})`);
-  token = ((await res.json())).token;
-  const me = await fetch("/api/me", { headers: { "Authorization": "Bearer " + token } });
-  role = me.ok ? ((await me.json())).role : null;
+async function renew(mine) {
+  if (!mine.renewal) mine.renewal = redeem(mine);
+  try {
+    return await mine.renewal;
+  } finally {
+    mine.renewal = null;
+  }
 }
-function logout() {
-  token = null;
-  role = null;
+async function send(method, url, body) {
+  const mine = session;
+  const once = () => {
+    if (body === undefined) return fetch(url, { method, headers: bearer(mine) });
+    return fetch(url, { method, headers: { "Content-Type": "application/json", ...bearer(mine) }, body });
+  };
+  const res = await once();
+  if (res.status !== 401 || !mine || session !== mine) return res;
+  if (!(await renew(mine)) || session !== mine) return res;
+  return once();
 }
-const isAuthed = () => token !== null;
-const isAdmin = () => role === "admin";
+async function sendNote(method, url, body) {
+  const res = await send(method, url, JSON.stringify({ body }));
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json());
+}
+async function openSession(password) {
+  const res = await postJson("/api/v1/auth/login", { password }, null);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const opened = (await res.json());
+  try {
+    const me = await fetch("/api/v1/auth/me", { headers: bearer(opened) });
+    if (!me.ok) throw new Error(`HTTP ${me.status}`);
+    opened.role = ((await me.json())).role;
+  } catch(e) {
+    endSession(opened);
+    throw e;
+  }
+  return opened;
+}
+async function endSession(old) {
+  const once = () => postJson("/api/v1/auth/logout", { refreshToken: old.refreshToken }, old);
+  const used = old.accessToken;
+  try {
+    let res = await once();
+    if (res.status === 401 && old.accessToken !== used) res = await once();
+    if (res.status === 401) {
+      if (!(await renew(old))) return;
+      res = await once();
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  } catch(e) {
+    report(`the server could not end the session you left: ${e.message}`, null);
+  }
+}
+function signOut() {
+  const old = session;
+  session = null;
+  turns++;
+  unsentTexts.replaceChildren();
+  shown = "";
+  if (old) endSession(old);
+  history.replaceState(null, "", "#/");
+  goTo("#/");
+}
 async function listNotes() {
   return api("/api/notes");
 }
@@ -45,140 +106,212 @@ async function getNote(id) {
   return api(`/api/notes/${id}`);
 }
 async function addNote(body) {
-  return api("/api/notes", jsonInit("POST", body));
+  return sendNote("POST", "/api/notes", body);
 }
 async function updateNote(id, body) {
-  return api(`/api/notes/${id}`, jsonInit("PUT", body));
+  return sendNote("PUT", `/api/notes/${id}`, body);
 }
 async function deleteNote(id) {
-  const res = await fetch(`/api/notes/${id}`, { method: "DELETE", headers: authHeaders({}) });
+  const res = await send("DELETE", `/api/notes/${id}`);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
 }
-function Header(active) {
+const topbar = h("header", { className: "topbar" });
+const failures = h("div", null);
+const unsentTexts = h("div", null);
+const main = h("main", null);
+let address = "";
+let shown = "";
+let drawings = 0;
+function drawHeader() {
+  const active = address.indexOf("#/notes") === 0 ? "notes" : address === "#/login" ? "login" : "home";
   const cls = (name) => (name === active ? "tab active" : "tab");
-  const session = isAuthed() ? h("a", { className: "tab session", href: "#/logout" }, `${role} · sign out`) : h("a", { className: cls("login"), href: "#/login" }, "Sign in");
-  return (h("header", { className: "topbar" }, h("span", { className: "brand" }, "SecureYeoman"), h("nav", null, h("a", { className: cls("home"), href: "#/" }, "Home"), h("a", { className: cls("notes"), href: "#/notes" }, "Notes"), session)));
+  topbar.replaceChildren(h("span", { className: "brand" }, "SecureYeoman"), h("nav", null, h("a", { className: cls("home"), href: "#/" }, "Home"), h("a", { className: cls("notes"), href: "#/notes" }, "Notes"), session ? h("a", { className: "tab session", href: "#/logout" }, `${session.role} · sign out`) : h("a", { className: cls("login"), href: "#/login" }, "Sign in")));
 }
-function mount(active, view) {
-  const app = document.getElementById("app");
-  app.replaceChildren(Header(active), view);
+function report(message, unsent) {
+  const line = h("p", { className: "err" }, `error: ${message}`);
+  const kept = unsent ? h("div", null, line, h("pre", { className: "unsent", style: "white-space: pre-wrap" }, unsent), h("button", { className: "discard", onclick: () => kept.remove() }, "discard this text")) : null;
+  if (kept) unsentTexts.append(kept); else failures.append(line);
+  drawHeader();
+  window.scrollTo(0, 0);
+  return kept || line;
 }
-function showErr(active, msg) {
-  mount(active, h("section", { className: "view" }, h("p", { className: "err" }, `error: ${msg}`)));
+function mount(view) {
+  const old = shown === address ? main.querySelector("input, textarea") : null;
+  const field = view.querySelector("input, textarea");
+  const typing = old !== null && old === document.activeElement;
+  if (old && field) {
+    main.append(view);
+    const place = field.parentNode;
+    if (place.moveBefore) place.moveBefore(old, field); else place.insertBefore(old, field);
+    field.remove();
+    main.firstChild.remove();
+  } else {
+    main.replaceChildren(view);
+  }
+  shown = address;
+  if (typing) old.focus();
+  if (old && old.value && !field) report("you are signed out", old.value);
+}
+async function draw() {
+  address = location.hash;
+  drawings++;
+  const mine = drawings;
+  if (address === "#/logout") {
+    signOut();
+    return;
+  }
+  drawHeader();
+  try {
+    const view = await load();
+    if (mine === drawings) mount(view);
+  } catch(e) {
+    if (mine !== drawings) return;
+    if (shown !== address) main.replaceChildren();
+    shown = address;
+    report(`not loaded: ${e.message}`, null);
+  }
+}
+function load() {
+  if (address === "#/login") return Login();
+  if (address !== "#/notes" && address.indexOf("#/notes/") !== 0) return Home();
+  const id = parseInt(address.slice(8), 10);
+  return Number.isNaN(id) ? Notes() : NoteDetail(id);
+}
+function goTo(next) {
+  address = next;
+  location.hash = next;
+  draw();
+}
+function backToList(here) {
+  if (here === drawings || location.hash === "#/notes") goTo("#/notes");
 }
 function fmtTime(created) {
   return new Date(created * 1000).toLocaleString();
 }
-function NoteRow({ note }) {
+function DeleteButton({ id }) {
+  const here = drawings;
   const onDelete = async () => {
+    failures.replaceChildren();
     try {
-      await deleteNote(note.id);
-      await showNotes();
+      await deleteNote(id);
+      backToList(here);
     } catch(e) {
-      showErr("notes", e.message);
+      report(`note ${id} not deleted: ${e.message}`, null);
     }
   };
-  const del = isAdmin() ? h("button", { className: "del", onclick: onDelete }, "delete") : null;
-  return (h("li", { className: "note", "data-id": note.id }, h("a", { className: "body", href: `#/notes/${note.id}` }, note.body), h("span", { className: "meta" }, h("time", null, fmtTime(note.created)), del)));
+  return isAdmin() ? h("button", { className: "del", onclick: onDelete }, "delete") : null;
 }
-async function showHome() {
-  try {
-    const health = await api("/api/health");
-    const notes = await listNotes();
-    mount("home", h("section", { className: "view" }, h("h1", null, "Dashboard"), h("dl", { className: "stats" }, h("dt", null, "Service"), h("dd", null, health.service), h("dt", null, "Status"), h("dd", { className: "ok" }, health.status), h("dt", null, "Version"), h("dd", null, health.version), h("dt", null, "Notes"), h("dd", null, `${notes.length}`), h("dt", null, "Session"), h("dd", null, isAuthed() ? `${role}` : "signed out"))));
-  } catch(e) {
-    showErr("home", e.message);
-  }
+function NoteRow({ note }) {
+  return (h("li", { className: "note", "data-id": note.id }, h("a", { className: "body", href: `#/notes/${note.id}` }, note.body), h("span", { className: "meta" }, h("time", null, fmtTime(note.created)), DeleteButton({ id: note.id }))));
 }
-async function showLogin() {
+async function Home() {
+  const health = await api("/api/health");
+  const notes = await listNotes();
+  return (h("section", { className: "view" }, h("h1", null, "Dashboard"), h("dl", { className: "stats" }, h("dt", null, "Service"), h("dd", null, health.service), h("dt", null, "Status"), h("dd", { className: "ok" }, health.status), h("dt", null, "Version"), h("dd", null, health.version), h("dt", null, "Notes"), h("dd", null, `${notes.length}`), h("dt", null, "Session"), h("dd", null, session ? session.role : "signed out"))));
+}
+async function Login() {
   const onLogin = async (ev) => {
     ev.preventDefault();
-    const input = document.getElementById("pw");
-    const pw = input.value;
+    const pw = (document.getElementById("pw")).value;
     if (!pw) return;
+    failures.replaceChildren();
+    turns++;
+    const mine = turns;
     try {
-      await login(pw);
-      location.hash = "#/notes";
+      const next = await openSession(pw);
+      const unused = mine === turns ? session : next;
+      if (unused) endSession(unused);
+      if (mine !== turns) return;
+      session = next;
+      goTo(location.hash === "#/login" ? "#/notes" : location.hash);
     } catch(e) {
-      showErr("login", e.message);
+      if (mine === turns) report(`sign-in failed: ${e.message}`, null);
     }
   };
-  mount("login", h("section", { className: "view" }, h("h1", null, "Sign in"), h("form", { className: "loginform", onsubmit: onLogin }, h("input", { id: "pw", type: "password", placeholder: "password", autocomplete: "off" }), h("button", null, "Sign in")), h("p", { className: "hint" }, "admin → changeme · user → user1234")));
+  return (h("section", { className: "view" }, h("h1", null, "Sign in"), h("form", { className: "loginform", onsubmit: onLogin }, h("input", { id: "pw", type: "password", placeholder: "password", autocomplete: "off" }), h("button", null, "Sign in")), h("p", { className: "hint" }, "admin → changeme · operator → user1234")));
 }
-async function showNotes() {
-  let notes;
-  try {
-    notes = await listNotes();
-  } catch(e) {
-    showErr("notes", e.message);
-    return;
-  }
+async function Notes() {
+  const notes = await listNotes();
+  const here = drawings;
   const onAdd = async (ev) => {
     ev.preventDefault();
     const input = document.getElementById("b");
     const body = input.value.trim();
     if (!body) return;
+    const mine = session;
+    failures.replaceChildren();
+    input.value = "";
     try {
       await addNote(body);
-      await showNotes();
-    } catch(err) {
-      showErr("notes", err.message);
+      backToList(here);
+    } catch(e) {
+      const same = session && session === mine && shown === address;
+      const field = (same ? document.getElementById("b") : null);
+      if (field) field.value = field.value ? `${body} ${field.value}` : body;
+      report(`note not added: ${e.message}`, field ? null : body);
     }
   };
-  const adder = isAuthed() ? h("form", { className: "addform", onsubmit: onAdd }, h("input", { id: "b", placeholder: "write a note…", autocomplete: "off" }), h("button", null, "Add")) : h("p", { className: "signin-hint" }, h("a", { href: "#/login" }, "Sign in"), "to add notes");
-  mount("notes", h("section", { className: "view" }, h("h1", null, "Notes"), adder, h("ul", { className: "notes" }, notes.map((note) => NoteRow({ note }))), h("footer", { className: "count" }, `${notes.length} note(s)`)));
+  const adder = isAuthed() ? h("form", { className: "addform", onsubmit: onAdd }, h("input", { id: "b", placeholder: "write a note…", autocomplete: "off" }), h("button", null, "Add")) : h("p", { className: "signin-hint" }, h("a", { href: "#/login" }, "Sign in"), " to add notes");
+  return (h("section", { className: "view" }, h("h1", null, "Notes"), adder, h("ul", { className: "notes" }, notes.map((note) => NoteRow({ note }))), h("footer", { className: "count" }, `${notes.length} note(s)`)));
 }
-async function showNote(id) {
-  let note;
-  try {
-    note = await getNote(id);
-  } catch(e) {
-    showErr("notes", `note ${id}: ${e.message}`);
-    return;
-  }
+const saves = {};
+function save(id, body) {
+  const before = saves[id];
+  if (before && before.body === body && before.by === session) return before.done;
+  const own = { body, by: session, done: null };
+  const run = async () => {
+    try {
+      if (before) await before.done;
+    } catch(e) {
+    }
+    try {
+      if (session !== own.by) throw new Error("you are signed out");
+      await updateNote(id, body);
+    } finally {
+      if (saves[id] === own) saves[id] = null;
+    }
+  };
+  saves[id] = own;
+  own.done = run();
+  return own.done;
+}
+async function NoteDetail(id) {
+  const note = await getNote(id);
+  const here = drawings;
+  let refused = null;
   const onSave = async (ev) => {
     ev.preventDefault();
-    const input = document.getElementById("edit");
-    const body = input.value.trim();
-    if (!body) return;
+    const field = document.getElementById("edit");
+    const body = field.value;
+    if (!body.trim()) return;
+    failures.replaceChildren();
     try {
-      await updateNote(id, body);
-      location.hash = "#/notes";
-    } catch(err) {
-      showErr("notes", err.message);
+      await save(id, body);
+      if (refused) refused.remove();
+      if (saves[id]) return;
+      if (here !== drawings || field.value === body) backToList(here);
+    } catch(e) {
+      if (refused) refused.remove();
+      refused = report(`note ${id} not saved: ${e.message}`, session && here === drawings ? null : body);
     }
   };
-  const onDelete = async () => {
-    try {
-      await deleteNote(id);
-      location.hash = "#/notes";
-    } catch(err) {
-      showErr("notes", err.message);
-    }
-  };
-  const editor = isAuthed() ? h("form", { className: "editform", onsubmit: onSave }, h("input", { id: "edit", value: note.body, autocomplete: "off" }), h("button", null, "Save")) : h("p", { className: "signin-hint" }, h("a", { href: "#/login" }, "Sign in"), "to edit");
-  const del = isAdmin() ? h("button", { className: "del", onclick: onDelete }, "delete") : null;
-  mount("notes", h("section", { className: "view" }, h("h1", null, `Note #${id}`), editor, h("p", { className: "when" }, `created ${fmtTime(note.created)}`), h("p", { className: "actions" }, h("a", { className: "back", href: "#/notes" }, "← all notes"), del)));
+  const editor = isAuthed() ? h("form", { className: "editform", onsubmit: onSave }, h("textarea", { id: "edit", rows: "6", cols: "40", value: note.body }), h("button", null, "Save")) : h("p", { className: "signin-hint" }, h("a", { href: "#/login" }, "Sign in"), " to edit");
+  return (h("section", { className: "view" }, h("h1", null, `Note #${id}`), editor, h("p", { className: "when" }, `created ${fmtTime(note.created)}`), h("p", { className: "actions" }, h("a", { className: "back", href: "#/notes" }, "← all notes"), DeleteButton({ id }))));
 }
-function route() {
-  const h = location.hash;
-  if (h.indexOf("#/notes/") === 0) {
-    const id = parseInt(h.slice(8), 10);
-    if (Number.isNaN(id)) {
-      showNotes();
-    } else {
-      showNote(id);
-    }
-  } else if (h === "#/notes") {
-    showNotes();
-  } else if (h === "#/login") {
-    showLogin();
-  } else if (h === "#/logout") {
-    logout();
-    location.hash = "#/";
-  } else {
-    showHome();
-  }
+function open() {
+  failures.replaceChildren();
+  draw();
 }
-window.addEventListener("hashchange", route);
-route();
+window.addEventListener("hashchange", () => {
+  if (location.hash !== address) open();
+});
+window.addEventListener("click", (ev) => {
+  if (ev.detail < 2) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+}, true);
+window.addEventListener("click", (ev) => {
+  if ((ev.target).hash === location.hash) open();
+});
+document.getElementById("app").replaceChildren(topbar, failures, unsentTexts, main);
+draw();

@@ -7,13 +7,9 @@ import {
   TrendingUp,
   Clock,
   Bell,
-  Plus,
-  Check,
   X,
-  Play,
   Pause,
   Trash2,
-  FlaskConical,
   ArrowRight,
   ShieldAlert,
   Loader2,
@@ -25,12 +21,8 @@ import {
   fetchProactiveStatus,
   fetchBuiltinTriggers,
   fetchSecurityPolicy,
-  createProactiveTrigger,
-  enableProactiveTrigger,
   disableProactiveTrigger,
   deleteProactiveTrigger,
-  testProactiveTrigger,
-  approveProactiveSuggestion,
   dismissProactiveSuggestion,
   clearExpiredSuggestions,
   convertPatternToTrigger,
@@ -38,20 +30,36 @@ import {
   type ProactiveSuggestionData,
   type ProactivePatternData,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 type Tab = 'overview' | 'triggers' | 'suggestions' | 'patterns';
+
+/** The queries that show the triggers and the suggestions; the overview shows both. */
+const TRIGGER_QUERIES = ['proactive-triggers', 'proactive-builtins', 'proactive-status'];
+const SUGGESTION_QUERIES = ['proactive-suggestions', 'proactive-status'];
+
+function useRefresh(queries: string[]) {
+  const queryClient = useQueryClient();
+  return () => {
+    queries.forEach((key) => void queryClient.invalidateQueries({ queryKey: [key] }));
+  };
+}
 
 export function ProactivePage() {
   const [activeTab, setActiveTab] = useState<Tab>('overview');
   const _queryClient = useQueryClient();
 
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
   });
 
   const proactiveEnabled = securityPolicy?.allowProactive ?? false;
+
+  if (policyError && !securityPolicy) {
+    return <ErrorNote error={policyError} prefix="Could not load the security settings" />;
+  }
 
   if (!proactiveEnabled) {
     return (
@@ -88,16 +96,20 @@ export function ProactivePage() {
         <p className="text-sm text-muted-foreground mt-0.5">
           Automated triggers, suggestions, and behavioral patterns — act before being asked
         </p>
+        <p className="text-xs text-muted-foreground mt-1">
+          This server does not run triggers yet, so none can be created, enabled or tested and no
+          suggestion approved. Existing triggers can be disabled and deleted, suggestions dismissed.
+        </p>
       </div>
 
-      <div className="flex gap-1 border-b">
+      <div className="flex gap-1 border-b overflow-x-auto scrollbar-hide">
         {tabs.map((tab) => (
           <button
             key={tab.key}
             onClick={() => {
               setActiveTab(tab.key);
             }}
-            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
+            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === tab.key
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -120,13 +132,13 @@ export function ProactivePage() {
 // ── Overview Tab ──────────────────────────────────────────────────────
 
 function OverviewTab() {
-  const { data: status } = useQuery({
+  const { data: status, error: statusError } = useQuery({
     queryKey: ['proactive-status'],
     queryFn: fetchProactiveStatus,
     refetchInterval: 10000,
   });
 
-  const { data: builtins } = useQuery({
+  const { data: builtins, error: builtinsError } = useQuery({
     queryKey: ['proactive-builtins'],
     queryFn: fetchBuiltinTriggers,
   });
@@ -137,28 +149,32 @@ function OverviewTab() {
 
   return (
     <div className="space-y-6">
+      <ErrorNote
+        error={statusError ?? builtinsError}
+        prefix="Could not load the state of the triggers"
+      />
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           title="Active Triggers"
-          value={triggers.enabled ?? 0}
+          value={triggers.enabled ?? '—'}
           icon={<Zap className="w-5 h-5" />}
-          subtitle={`${triggers.total ?? 0} total`}
+          subtitle={`${triggers.total ?? '—'} total`}
         />
         <StatCard
           title="Pending Suggestions"
-          value={suggestions.pending ?? 0}
+          value={suggestions.pending ?? '—'}
           icon={<Inbox className="w-5 h-5" />}
         />
         <StatCard
           title="Patterns Detected"
-          value={patterns.detected ?? 0}
+          value={patterns.detected ?? '—'}
           icon={<TrendingUp className="w-5 h-5" />}
         />
         <StatCard
           title="Triggers by Type"
-          value={triggers.total ?? 0}
+          value={triggers.total ?? '—'}
           icon={<Clock className="w-5 h-5" />}
-          subtitle={`${triggers.byType?.schedule ?? 0} sched, ${triggers.byType?.event ?? 0} event`}
+          subtitle={`${triggers.byType?.schedule ?? '—'} sched, ${triggers.byType?.event ?? '—'} event`}
         />
       </div>
 
@@ -266,30 +282,22 @@ const BUILTIN_TRIGGER_CATALOG: {
 // ── Triggers Tab ──────────────────────────────────────────────────────
 
 function TriggersTab() {
-  const [showCreate, setShowCreate] = useState(false);
-  const queryClient = useQueryClient();
+  const refresh = useRefresh(TRIGGER_QUERIES);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['proactive-triggers'],
     queryFn: () => fetchProactiveTriggers(),
   });
 
-  const enableMut = useMutation({
-    mutationFn: enableProactiveTrigger,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['proactive-triggers'] }),
-  });
-
   const disableMut = useMutation({
     mutationFn: disableProactiveTrigger,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['proactive-triggers'] }),
+    onSuccess: refresh,
   });
 
   const deleteMut = useMutation({
     mutationFn: deleteProactiveTrigger,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['proactive-triggers'] }),
+    onSuccess: refresh,
   });
-
-  const testMut = useMutation({ mutationFn: testProactiveTrigger });
 
   const triggers = data?.triggers ?? [];
 
@@ -297,50 +305,30 @@ function TriggersTab() {
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <p className="text-sm text-muted-foreground">{triggers.length} trigger(s)</p>
-        <button
-          onClick={() => {
-            setShowCreate(!showCreate);
-          }}
-          className="btn btn-ghost flex items-center gap-2 text-sm px-3 py-2"
-        >
-          <Plus className="w-4 h-4" />
-          New Trigger
-        </button>
       </div>
 
-      {showCreate && (
-        <CreateTriggerForm
-          onClose={() => {
-            setShowCreate(false);
-          }}
-        />
-      )}
+      <ErrorNote error={disableMut.error} prefix="Could not disable the trigger" />
+      <ErrorNote error={deleteMut.error} prefix="Could not delete the trigger" />
 
       {isLoading ? (
         <div className="flex justify-center py-8">
           <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <ErrorNote error={error} prefix="Could not load the triggers" />
       ) : triggers.length === 0 ? (
-        <div className="card p-8 text-center text-muted-foreground">
-          No triggers configured yet. Create one or enable a built-in trigger.
-        </div>
+        <div className="card p-8 text-center text-muted-foreground">No triggers configured.</div>
       ) : (
         <div className="space-y-2">
           {triggers.map((trigger) => (
             <TriggerRow
               key={trigger.id}
               trigger={trigger}
-              onEnable={() => {
-                enableMut.mutate(trigger.id);
-              }}
               onDisable={() => {
                 disableMut.mutate(trigger.id);
               }}
               onDelete={() => {
                 deleteMut.mutate(trigger.id);
-              }}
-              onTest={() => {
-                testMut.mutate(trigger.id);
               }}
             />
           ))}
@@ -352,16 +340,12 @@ function TriggersTab() {
 
 function TriggerRow({
   trigger,
-  onEnable,
   onDisable,
   onDelete,
-  onTest,
 }: {
   trigger: ProactiveTriggerData;
-  onEnable: () => void;
   onDisable: () => void;
   onDelete: () => void;
-  onTest: () => void;
 }) {
   const typeColors: Record<string, string> = {
     schedule: 'bg-blue-500/10 text-blue-500',
@@ -392,20 +376,15 @@ function TriggerRow({
         )}
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          onClick={onTest}
-          className="p-1.5 rounded-sm hover:bg-muted/50 text-muted-foreground"
-          title="Test trigger"
-        >
-          <FlaskConical className="w-4 h-4" />
-        </button>
-        <button
-          onClick={trigger.enabled ? onDisable : onEnable}
-          className={`p-1.5 rounded-sm hover:bg-muted/50 ${trigger.enabled ? 'text-green-500' : 'text-muted-foreground'}`}
-          title={trigger.enabled ? 'Disable' : 'Enable'}
-        >
-          {trigger.enabled ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-        </button>
+        {trigger.enabled && (
+          <button
+            onClick={onDisable}
+            className="p-1.5 rounded-sm hover:bg-muted/50 text-green-500"
+            title="Disable"
+          >
+            <Pause className="w-4 h-4" />
+          </button>
+        )}
         {!trigger.builtin && (
           <button
             onClick={onDelete}
@@ -420,209 +399,26 @@ function TriggerRow({
   );
 }
 
-function CreateTriggerForm({ onClose }: { onClose: () => void }) {
-  const queryClient = useQueryClient();
-  const [name, setName] = useState('');
-  const [type, setType] = useState<'schedule' | 'event' | 'pattern' | 'webhook' | 'llm'>(
-    'schedule'
-  );
-  const [cron, setCron] = useState('0 9 * * 1-5');
-  const [eventType, setEventType] = useState('');
-  const [actionType, setActionType] = useState<'message' | 'remind'>('message');
-  const [actionContent, setActionContent] = useState('');
-  const [approvalMode, setApprovalMode] = useState<'auto' | 'suggest' | 'manual'>('suggest');
-
-  const createMut = useMutation({
-    mutationFn: createProactiveTrigger,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['proactive-triggers'] });
-      onClose();
-    },
-  });
-
-  const handleSubmit = () => {
-    const condition =
-      type === 'schedule'
-        ? { type: 'schedule' as const, cron, timezone: 'UTC' }
-        : type === 'event'
-          ? { type: 'event' as const, eventType }
-          : type === 'pattern'
-            ? { type: 'pattern' as const, patternId: '', minConfidence: 0.7 }
-            : type === 'webhook'
-              ? { type: 'webhook' as const, path: '/proactive/hook', method: 'POST' as const }
-              : { type: 'llm' as const, prompt: actionContent, evaluationIntervalMs: 3600000 };
-
-    const action =
-      actionType === 'message'
-        ? { type: 'message' as const, content: actionContent }
-        : { type: 'remind' as const, content: actionContent, category: 'user_trigger' };
-
-    createMut.mutate({
-      name,
-      enabled: true,
-      type,
-      condition,
-      action,
-      approvalMode,
-      cooldownMs: 0,
-      limitPerDay: 0,
-    });
-  };
-
-  return (
-    <div className="card p-4 space-y-4 border-primary/30">
-      <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold">New Trigger</h3>
-        <button onClick={onClose} className="p-1 rounded-sm hover:bg-muted/50">
-          <X className="w-4 h-4" />
-        </button>
-      </div>
-
-      <div className="grid grid-cols-2 gap-4">
-        <div>
-          <label className="text-xs font-medium text-muted-foreground">Name</label>
-          <input
-            value={name}
-            onChange={(e) => {
-              setName(e.target.value);
-            }}
-            className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background"
-            placeholder="My trigger"
-          />
-        </div>
-        <div>
-          <label className="text-xs font-medium text-muted-foreground">Type</label>
-          <select
-            value={type}
-            onChange={(e) => {
-              setType(e.target.value as any);
-            }}
-            className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background"
-          >
-            <option value="schedule">Schedule (Cron)</option>
-            <option value="event">Event</option>
-            <option value="pattern">Pattern</option>
-            <option value="webhook">Webhook</option>
-            <option value="llm">LLM</option>
-          </select>
-        </div>
-      </div>
-
-      {type === 'schedule' && (
-        <div>
-          <label className="text-xs font-medium text-muted-foreground">Cron Expression</label>
-          <input
-            value={cron}
-            onChange={(e) => {
-              setCron(e.target.value);
-            }}
-            className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background font-mono"
-            placeholder="0 9 * * 1-5"
-          />
-        </div>
-      )}
-
-      {type === 'event' && (
-        <div>
-          <label className="text-xs font-medium text-muted-foreground">Event Type</label>
-          <input
-            value={eventType}
-            onChange={(e) => {
-              setEventType(e.target.value);
-            }}
-            className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background"
-            placeholder="integration_disconnected"
-          />
-        </div>
-      )}
-
-      <div className="grid grid-cols-2 gap-4">
-        <div>
-          <label className="text-xs font-medium text-muted-foreground">Action Type</label>
-          <select
-            value={actionType}
-            onChange={(e) => {
-              setActionType(e.target.value as any);
-            }}
-            className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background"
-          >
-            <option value="message">Message</option>
-            <option value="remind">Remind</option>
-          </select>
-        </div>
-        <div>
-          <label className="text-xs font-medium text-muted-foreground">Approval Mode</label>
-          <select
-            value={approvalMode}
-            onChange={(e) => {
-              setApprovalMode(e.target.value as any);
-            }}
-            className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background"
-          >
-            <option value="auto">Auto-execute</option>
-            <option value="suggest">Suggest first</option>
-            <option value="manual">Manual only</option>
-          </select>
-        </div>
-      </div>
-
-      <div>
-        <label className="text-xs font-medium text-muted-foreground">Content</label>
-        <textarea
-          value={actionContent}
-          onChange={(e) => {
-            setActionContent(e.target.value);
-          }}
-          className="w-full mt-1 px-3 py-2 text-sm border rounded-md bg-background resize-none"
-          rows={3}
-          placeholder="Enter the message or reminder content..."
-        />
-      </div>
-
-      <div className="flex justify-end gap-2">
-        <button
-          onClick={onClose}
-          className="px-4 py-2 text-sm border rounded-md hover:bg-muted/50 transition-colors"
-        >
-          Cancel
-        </button>
-        <button
-          onClick={handleSubmit}
-          disabled={!name || !actionContent || createMut.isPending}
-          className="px-4 py-2 text-sm bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors disabled:opacity-50"
-        >
-          {createMut.isPending ? 'Creating...' : 'Create Trigger'}
-        </button>
-      </div>
-    </div>
-  );
-}
-
 // ── Suggestions Tab ───────────────────────────────────────────────────
 
 function SuggestionsTab() {
   const [filter, setFilter] = useState<'pending' | 'all'>('pending');
-  const queryClient = useQueryClient();
+  const refresh = useRefresh(SUGGESTION_QUERIES);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['proactive-suggestions', filter],
     queryFn: () => fetchProactiveSuggestions(filter === 'pending' ? { status: 'pending' } : {}),
     refetchInterval: 5000,
   });
 
-  const approveMut = useMutation({
-    mutationFn: approveProactiveSuggestion,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['proactive-suggestions'] }),
-  });
-
   const dismissMut = useMutation({
     mutationFn: dismissProactiveSuggestion,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['proactive-suggestions'] }),
+    onSuccess: refresh,
   });
 
   const clearMut = useMutation({
     mutationFn: clearExpiredSuggestions,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['proactive-suggestions'] }),
+    onSuccess: refresh,
   });
 
   const suggestions = data?.suggestions ?? [];
@@ -658,10 +454,15 @@ function SuggestionsTab() {
         </button>
       </div>
 
+      <ErrorNote error={dismissMut.error} prefix="Could not dismiss the suggestion" />
+      <ErrorNote error={clearMut.error} prefix="Could not clear the expired suggestions" />
+
       {isLoading ? (
         <div className="flex justify-center py-8">
           <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <ErrorNote error={error} prefix="Could not load the suggestions" />
       ) : suggestions.length === 0 ? (
         <div className="card p-8 text-center text-muted-foreground">
           No suggestions{filter === 'pending' ? ' pending' : ''}.
@@ -672,9 +473,6 @@ function SuggestionsTab() {
             <SuggestionRow
               key={suggestion.id}
               suggestion={suggestion}
-              onApprove={() => {
-                approveMut.mutate(suggestion.id);
-              }}
               onDismiss={() => {
                 dismissMut.mutate(suggestion.id);
               }}
@@ -688,11 +486,9 @@ function SuggestionsTab() {
 
 function SuggestionRow({
   suggestion,
-  onApprove,
   onDismiss,
 }: {
   suggestion: ProactiveSuggestionData;
-  onApprove: () => void;
   onDismiss: () => void;
 }) {
   const statusColors: Record<string, string> = {
@@ -727,13 +523,6 @@ function SuggestionRow({
       {suggestion.status === 'pending' && (
         <div className="flex items-center gap-1.5 shrink-0">
           <button
-            onClick={onApprove}
-            className="p-1.5 rounded-sm hover:bg-green-500/10 text-green-500"
-            title="Approve"
-          >
-            <Check className="w-4 h-4" />
-          </button>
-          <button
             onClick={onDismiss}
             className="p-1.5 rounded-sm hover:bg-muted/50 text-muted-foreground"
             title="Dismiss"
@@ -751,7 +540,7 @@ function SuggestionRow({
 function PatternsTab() {
   const queryClient = useQueryClient();
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['proactive-patterns'],
     queryFn: fetchProactivePatterns,
   });
@@ -769,19 +558,20 @@ function PatternsTab() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
-        Patterns are automatically detected from your interaction history. Convert them to triggers
-        to automate recurring actions.
+        Patterns are recurring actions found in your interaction history. This server does not look
+        for them yet.
       </p>
+
+      <ErrorNote error={convertMut.error} prefix="Could not convert the pattern" />
 
       {isLoading ? (
         <div className="flex justify-center py-8">
           <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <ErrorNote error={error} prefix="Could not load the patterns" />
       ) : patterns.length === 0 ? (
-        <div className="card p-8 text-center text-muted-foreground">
-          No patterns detected yet. Patterns will appear as your Personalities learn from your
-          interactions.
-        </div>
+        <div className="card p-8 text-center text-muted-foreground">No patterns detected.</div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2">
           {patterns.map((pattern) => (

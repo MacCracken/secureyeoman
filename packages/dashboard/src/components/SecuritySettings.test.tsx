@@ -36,7 +36,11 @@ vi.mock('../api/client', () => ({
   deleteSecret: vi.fn(),
 }));
 
+// It has its own tests
+vi.mock('./SandboxConfigPanel', () => ({ default: () => null }));
+
 import * as api from '../api/client';
+import type { SecurityPolicy } from '../api/client';
 
 const mockFetchRoles = vi.mocked(api.fetchRoles);
 const mockFetchAssignments = vi.mocked(api.fetchAssignments);
@@ -895,9 +899,7 @@ describe('SecuritySettings', () => {
   it('renders a dedicated Editor card (separate from Developers)', async () => {
     renderComponent();
     // The Editor card heading should exist — it's a separate card from Developers
-    const headings = await screen.findAllByRole('heading');
-    const editorHeading = headings.find((h) => h.textContent === 'Editor');
-    expect(editorHeading).toBeDefined();
+    expect(await screen.findByRole('heading', { name: 'Editor' })).toBeInTheDocument();
   });
 
   it('Code Editor and Advanced Editor Mode are NOT inside the Developers card', async () => {
@@ -1308,6 +1310,137 @@ describe('SecuritySettings', () => {
     renderComponent();
     expect(await screen.findByText('Clear')).toBeInTheDocument();
   });
+
+  // ── Fields that are typed or dragged ──────────────────────────
+
+  /** A server that stores what it is sent, and answers after a moment. */
+  async function stubStore() {
+    let stored = await api.fetchSecurityPolicy();
+    const saved: Partial<SecurityPolicy>[] = [];
+    const answer = () =>
+      new Promise<SecurityPolicy>((r) =>
+        setTimeout(() => {
+          r(stored);
+        }, 20)
+      );
+    mockFetchSecurityPolicy.mockImplementation(answer);
+    mockUpdateSecurityPolicy.mockImplementation((change) => {
+      saved.push(change);
+      stored = { ...stored, ...change };
+      return answer();
+    });
+    return saved;
+  }
+
+  const fieldUnder = (label: string) =>
+    screen.getByText(label).closest('.space-y-1')!.querySelector('input, textarea')!;
+
+  it('lets the user type a list of several lines and saves it once, at the end', async () => {
+    const saved = await stubStore();
+    const user = userEvent.setup();
+    renderComponent();
+    await expandContentGuardrails();
+    const field = fieldUnder('Block List');
+    await user.type(field, 'alpha{Enter}{Enter} regex:be+ta {Enter}');
+    expect(field).toHaveValue('alpha\n\n regex:be+ta \n');
+    expect(field).toHaveFocus();
+    expect(saved).toEqual([]);
+
+    await user.tab();
+    expect(saved).toEqual([{ contentGuardrailsBlockList: ['alpha', 'regex:be+ta'] }]);
+    await waitFor(() => {
+      expect(field).toHaveValue('alpha\nregex:be+ta');
+    });
+  });
+
+  it('keeps what is typed while an earlier change is being saved', async () => {
+    const saved = await stubStore();
+    const user = userEvent.setup();
+    renderComponent();
+    await expandContentGuardrails();
+    const url = fieldUnder('Classifier URL');
+    await user.type(url, 'http://a');
+    await user.click(fieldUnder('Blocked Topics'));
+    await user.click(url);
+    await user.type(url, '/b');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(url).toHaveValue('http://a/b');
+    await user.tab();
+    expect(saved).toEqual([
+      { contentGuardrailsToxicityClassifierUrl: 'http://a' },
+      { contentGuardrailsToxicityClassifierUrl: 'http://a/b' },
+    ]);
+  });
+
+  it('saves that a field was emptied again while the first change is on its way', async () => {
+    const saved = await stubStore();
+    renderComponent();
+    await expandContentGuardrails();
+    const field = fieldUnder('Blocked Topics');
+    for (const value of ['politics', '']) {
+      fireEvent.change(field, { target: { value } });
+      fireEvent.blur(field);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    expect(saved.map((change) => change.contentGuardrailsBlockedTopics)).toEqual([
+      ['politics'],
+      [],
+    ]);
+    expect(field).toHaveValue('');
+  });
+
+  it('saves a slider when it is released', async () => {
+    const saved = await stubStore();
+    renderComponent();
+    await expandPromptSecurity();
+    const slider = fieldUnder('Jailbreak Score Threshold');
+    for (const value of ['0.55', '0.6', '0.65']) fireEvent.change(slider, { target: { value } });
+    expect(slider).toHaveValue('0.65');
+    expect(saved).toEqual([]);
+
+    fireEvent.pointerUp(slider);
+    fireEvent.blur(slider);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(saved).toEqual([{ jailbreakThreshold: 0.65 }]);
+    expect(slider).toHaveValue('0.65');
+  });
+
+  it('obeys the click on a switch that also ends the typing in a field', async () => {
+    const saved = await stubStore();
+    const user = userEvent.setup();
+    renderComponent();
+    await expandContentGuardrails();
+    await user.type(fieldUnder('Blocked Topics'), 'politics');
+    const toggle = screen.getByLabelText('Toggle Lifecycle Extensions');
+    await user.pointer({ keys: '[MouseLeft>]', target: toggle });
+    await new Promise((r) => setTimeout(r, 10));
+    await user.pointer({ keys: '[/MouseLeft]', target: toggle });
+    expect(saved).toEqual([
+      { contentGuardrailsBlockedTopics: ['politics'] },
+      { allowExtensions: true },
+    ]);
+  });
+
+  it('offers no editing when the stored policy could not be loaded', async () => {
+    mockFetchSecurityPolicy.mockRejectedValue(new Error('Database unavailable'));
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database unavailable');
+    expect(screen.queryAllByRole('switch')).toEqual([]);
+    expect(screen.queryByText('Content Guardrails')).not.toBeInTheDocument();
+  });
+
+  it('says so when a change could not be saved, and keeps the text', async () => {
+    await stubStore();
+    mockUpdateSecurityPolicy.mockRejectedValue(new Error('Database unavailable'));
+    const user = userEvent.setup();
+    renderComponent();
+    await expandContentGuardrails();
+    const field = fieldUnder('Blocked Topics');
+    await user.type(field, 'politics');
+    await user.tab();
+    expect(await screen.findByRole('alert')).toHaveTextContent('Database unavailable');
+    expect(field).toHaveValue('politics');
+  });
 });
 
 // ── RolesSettings ─────────────────────────────────────────────────────
@@ -1485,7 +1618,7 @@ describe('UserRoleAssignments', () => {
     renderUserRoleAssignments();
     await screen.findByText('alice');
     await user.click(screen.getByText(/Assign Role/));
-    expect(screen.getByPlaceholderText('e.g. admin')).toBeInTheDocument();
+    expect(screen.getByLabelText('User ID')).toBeInTheDocument();
     expect(screen.getByText('Select a role...')).toBeInTheDocument();
   });
 

@@ -8,6 +8,8 @@
  *      compared on path segments (`/data` does not admit `/data-secrets`).
  *   3. Symlinks are resolved before the allowlist check; a write resolves its
  *      parent directory and never follows a link at the final component.
+ *   4. Nothing is written into a git directory: its config and hooks name
+ *      programs that git runs.
  */
 
 import * as fs from 'node:fs/promises';
@@ -25,6 +27,7 @@ const DISABLED_MSG =
 
 const MAX_READ_SIZE = 10 * 1024 * 1024; // 10MB
 const MAX_WRITE_SIZE = 1 * 1024 * 1024; // 1MB
+const MAX_MATCHES = 100;
 
 export function registerFilesystemTools(
   server: McpServer,
@@ -96,6 +99,11 @@ export function registerFilesystemTools(
         throw new Error(`Content too large (max ${MAX_WRITE_SIZE} bytes)`);
       }
       const filePath = await validateRealPath(args.path);
+      if (await isInGitDirectory(filePath)) {
+        throw new Error(
+          `"${filePath}" belongs to a git repository's own data, which is not writable`
+        );
+      }
       // O_NOFOLLOW: a link swapped in after the check is refused, not followed.
       const handle = await fs.open(
         filePath,
@@ -131,40 +139,73 @@ export function registerFilesystemTools(
   server.registerTool(
     'fs_search',
     {
-      description: 'Search files by glob pattern (requires MCP_EXPOSE_FILESYSTEM=true)',
+      description:
+        'Search files by glob pattern (requires MCP_EXPOSE_FILESYSTEM=true). ' +
+        'Returns at most 100 matches, and the directories that could not be read.',
       inputSchema: {
-        pattern: z.string().describe('Glob pattern'),
+        pattern: z
+          .string()
+          .describe(
+            'Glob pattern. Without a slash it is compared with file names at any depth ("*.ts"), ' +
+              'otherwise with the path below the base directory ("src/*.ts", "**/test/*.ts")'
+          ),
         path: z.string().optional().describe('Base directory for search'),
       },
     },
     wrapToolHandler('fs_search', middleware, async (args) => {
       if (!config.exposeFilesystem) return errorResponse(DISABLED_MSG);
-      const basePath = args.path ? await validateRealPath(args.path) : config.allowedPaths[0];
-      if (!basePath) {
-        throw new Error('No base path available for search');
-      }
+      const base = args.path ?? config.allowedPaths[0];
+      if (!base) throw new Error('No base path available for search');
+      const basePath = await validateRealPath(base);
 
       // Simple recursive search (not using glob library to avoid extra deps)
-      const results: string[] = [];
+      const matches: string[] = [];
+      const unreadable: string[] = [];
+      let truncated = false;
       const patternRegex = globToRegex(args.pattern);
+      const byName = !args.pattern.includes('/');
 
       async function walk(dir: string): Promise<void> {
-        if (results.length >= 100) return; // Safety limit
         const entries = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of entries) {
           const fullPath = path.join(dir, entry.name);
           if (entry.isDirectory()) {
-            await walk(fullPath);
-          } else if (patternRegex.test(entry.name)) {
-            results.push(fullPath);
+            // One closed or vanished directory must not hide the rest.
+            await walk(fullPath).catch(() => unreadable.push(fullPath));
+          } else if (patternRegex.test(byName ? entry.name : path.relative(basePath, fullPath))) {
+            truncated = matches.length >= MAX_MATCHES;
+            if (!truncated) matches.push(fullPath);
           }
+          if (truncated) return;
         }
       }
 
       await walk(basePath);
-      return jsonResponse(results);
+      return jsonResponse({ matches, truncated, unreadable });
     })
   );
+}
+
+/**
+ * Whether a file is, or lies in, what git keeps for a repository: anything named
+ * `.git` (a directory, or the file that points to one), and directories that git
+ * recognises by their contents, such as bare repositories.
+ */
+async function isInGitDirectory(file: string): Promise<boolean> {
+  for (let current = file; current !== path.dirname(current); current = path.dirname(current)) {
+    if (path.basename(current).toLowerCase() === '.git') return true;
+    if (current === file) continue;
+    const signs = await Promise.all(
+      ['HEAD', 'objects', 'refs'].map((name) =>
+        fs.lstat(path.join(current, name)).then(
+          () => true,
+          () => false
+        )
+      )
+    );
+    if (signs.every(Boolean)) return true;
+  }
+  return false;
 }
 
 class PathValidationError extends Error {
@@ -174,10 +215,14 @@ class PathValidationError extends Error {
   }
 }
 
+/** `*` and `?` stay within a name, `**` crosses directories, `**\/` also matches none. */
 function globToRegex(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  return new RegExp(`^${escaped}$`);
+  const source = glob.replace(/\*\*\/|\*\*|[*?]|[.+^${}()|[\]\\]/g, (token) => {
+    if (token === '**/') return '(?:.*/)?';
+    if (token === '**') return '.*';
+    if (token === '*') return '[^/]*';
+    if (token === '?') return '[^/]';
+    return `\\${token}`;
+  });
+  return new RegExp(`^${source}$`);
 }

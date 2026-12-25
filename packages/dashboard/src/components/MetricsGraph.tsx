@@ -5,19 +5,22 @@
  */
 
 import { useMemo } from 'react';
-import ReactFlow, {
-  Node,
-  Edge,
-  Handle,
+import {
   Background,
   Controls,
+  Handle,
   MiniMap,
-  NodeTypes,
   Position,
-} from 'reactflow';
-import 'reactflow/dist/style.css';
+  ReactFlow,
+  type Edge,
+  type Node,
+  type NodeProps,
+  type NodeTypes,
+} from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
 import { Shield, Activity, Database, Cpu, Network, Server, Link } from 'lucide-react';
 import type { MetricsSnapshot, HealthStatus, McpServerConfig } from '../types';
+import { above, figure } from '../utils/figure';
 
 interface MetricsGraphProps {
   metrics?: MetricsSnapshot;
@@ -26,21 +29,20 @@ interface MetricsGraphProps {
   onNodeClick?: (nodeId: string) => void;
 }
 
+type SystemNodeType = Node<{
+  label: string;
+  value: string | number;
+  icon: React.ReactNode;
+  status: 'ok' | 'warning' | 'error' | 'unknown';
+}>;
+
 // Custom node component with explicit handles for all four sides
-function SystemNode({
-  data,
-}: {
-  data: {
-    label: string;
-    value: string | number;
-    icon: React.ReactNode;
-    status: 'ok' | 'warning' | 'error';
-  };
-}) {
+function SystemNode({ data }: NodeProps<SystemNodeType>) {
   const statusColor = {
     ok: 'bg-success/20 border-success',
     warning: 'bg-warning/20 border-warning',
     error: 'bg-destructive/20 border-destructive',
+    unknown: 'bg-muted border-border',
   }[data.status];
 
   return (
@@ -71,15 +73,33 @@ const nodeTypes: NodeTypes = {
   system: SystemNode,
 };
 
+const CORE_LABELS: Record<HealthStatus['status'], string> = {
+  ok: 'Online',
+  degraded: 'Degraded',
+  error: 'Unreachable',
+};
+
+/** Undefined: not known */
+const checkStatus = (ok: boolean | undefined) =>
+  ok === undefined ? 'unknown' : ok ? 'ok' : 'error';
+const checkColor = (ok: boolean | undefined) =>
+  ok === undefined ? '#6b7280' : ok ? '#22c55e' : '#ef4444';
+
 export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: MetricsGraphProps) {
-  const dbConnected = health?.checks?.database ?? false;
-  const auditValid = health?.checks?.auditChain ?? false;
-  const coreOk = health?.status === 'ok';
+  const dbConnected = health?.checks?.database;
+  const auditValid = health?.checks?.auditChain;
+  const core = health?.status;
   const enabledMcp = mcpServers?.filter((s) => s.enabled).length ?? 0;
-  const totalMcp = mcpServers?.length ?? 0;
+  const totalMcp = mcpServers?.length;
 
   const { nodes, edges } = useMemo(() => {
-    const nodes: Node[] = [
+    const inProgress = metrics?.tasks?.inProgress;
+    const queueDepth = metrics?.tasks?.queueDepth;
+    const memoryPercent = metrics?.resources?.memoryPercent;
+    const injections = metrics?.security?.injectionAttemptsTotal;
+    const threats = [metrics?.security?.blockedRequestsTotal, injections].filter((v) => v != null);
+
+    const nodes: SystemNodeType[] = [
       // Central Agent Node
       {
         id: 'agent',
@@ -87,9 +107,14 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 280, y: 150 },
         data: {
           label: 'Agent Core',
-          value: coreOk ? `${metrics?.tasks?.inProgress ?? 0} active` : 'Degraded',
+          value:
+            core === 'ok' && inProgress != null
+              ? `${inProgress} active`
+              : core
+                ? CORE_LABELS[core]
+                : 'Unknown',
           icon: <Shield className="w-4 h-4" />,
-          status: coreOk ? 'ok' : 'error',
+          status: checkStatus(core && core === 'ok'),
         },
       },
       // Task Queue
@@ -99,9 +124,9 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 50, y: 50 },
         data: {
           label: 'Task Queue',
-          value: metrics?.tasks?.queueDepth ?? 0,
+          value: figure(queueDepth),
           icon: <Activity className="w-4 h-4" />,
-          status: (metrics?.tasks?.queueDepth ?? 0) > 10 ? 'warning' : 'ok',
+          status: queueDepth == null ? 'unknown' : queueDepth > 10 ? 'warning' : 'ok',
         },
       },
       // Database (Postgres)
@@ -111,9 +136,9 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 510, y: 50 },
         data: {
           label: 'Postgres',
-          value: dbConnected ? 'Connected' : 'Down',
+          value: dbConnected === undefined ? 'Unknown' : dbConnected ? 'Connected' : 'Down',
           icon: <Server className="w-4 h-4" />,
-          status: dbConnected ? 'ok' : 'error',
+          status: checkStatus(dbConnected),
         },
       },
       // Audit Chain
@@ -123,9 +148,9 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 510, y: 150 },
         data: {
           label: 'Audit Chain',
-          value: metrics?.security?.auditEntriesTotal ?? 0,
+          value: figure(metrics?.security?.auditEntriesTotal),
           icon: <Database className="w-4 h-4" />,
-          status: auditValid ? 'ok' : 'error',
+          status: checkStatus(auditValid),
         },
       },
       // Resources
@@ -135,9 +160,9 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 50, y: 250 },
         data: {
           label: 'Memory',
-          value: `${(metrics?.resources?.memoryUsedMb ?? 0).toFixed(0)} MB`,
+          value: figure(metrics?.resources?.memoryUsedMb, (v) => `${v.toFixed(0)} MB`),
           icon: <Cpu className="w-4 h-4" />,
-          status: (metrics?.resources?.memoryPercent ?? 0) > 80 ? 'warning' : 'ok',
+          status: memoryPercent == null ? 'unknown' : memoryPercent > 80 ? 'warning' : 'ok',
         },
       },
       // Security
@@ -147,11 +172,9 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 510, y: 250 },
         data: {
           label: 'Security',
-          value:
-            (metrics?.security?.blockedRequestsTotal ?? 0) +
-            (metrics?.security?.injectionAttemptsTotal ?? 0),
+          value: figure(threats.length > 0 ? threats.reduce((sum, v) => sum + v, 0) : null),
           icon: <Network className="w-4 h-4" />,
-          status: (metrics?.security?.injectionAttemptsTotal ?? 0) > 0 ? 'warning' : 'ok',
+          status: injections == null ? 'unknown' : injections > 0 ? 'warning' : 'ok',
         },
       },
       // MCP Servers
@@ -161,9 +184,16 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         position: { x: 50, y: 150 },
         data: {
           label: 'MCP Servers',
-          value: `${enabledMcp}/${totalMcp}`,
+          value: totalMcp === undefined ? 'Unknown' : `${enabledMcp}/${totalMcp}`,
           icon: <Link className="w-4 h-4" />,
-          status: totalMcp === 0 ? 'warning' : enabledMcp > 0 ? 'ok' : 'error',
+          status:
+            totalMcp === undefined
+              ? 'unknown'
+              : totalMcp === 0
+                ? 'warning'
+                : enabledMcp > 0
+                  ? 'ok'
+                  : 'error',
         },
       },
     ];
@@ -174,7 +204,7 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         id: 'tasks-agent',
         source: 'tasks',
         target: 'agent',
-        animated: (metrics?.tasks?.inProgress ?? 0) > 0,
+        animated: above(inProgress, 0),
         style: { stroke: '#0ea5e9' },
       },
       // Agent → Database
@@ -185,7 +215,7 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         sourceHandle: undefined,
         targetHandle: undefined,
         animated: dbConnected,
-        style: { stroke: dbConnected ? '#22c55e' : '#ef4444', strokeWidth: 2 },
+        style: { stroke: checkColor(dbConnected), strokeWidth: 2 },
       },
       // Agent → Audit (via database)
       {
@@ -195,7 +225,7 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         sourceHandle: 'bottom',
         targetHandle: 'top',
         animated: auditValid && dbConnected,
-        style: { stroke: auditValid ? '#22c55e' : '#ef4444' },
+        style: { stroke: checkColor(auditValid) },
       },
       // MCP → Agent
       {
@@ -212,7 +242,7 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         target: 'agent',
         sourceHandle: undefined,
         targetHandle: undefined,
-        style: { stroke: (metrics?.resources?.memoryPercent ?? 0) > 80 ? '#f59e0b' : '#6b7280' },
+        style: { stroke: above(memoryPercent, 80) ? '#f59e0b' : '#6b7280' },
       },
       // Agent → Security
       {
@@ -221,15 +251,13 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         target: 'security',
         sourceHandle: undefined,
         targetHandle: undefined,
-        animated: (metrics?.security?.injectionAttemptsTotal ?? 0) > 0,
-        style: {
-          stroke: (metrics?.security?.injectionAttemptsTotal ?? 0) > 0 ? '#ef4444' : '#f59e0b',
-        },
+        animated: above(injections, 0),
+        style: { stroke: above(injections, 0) ? '#ef4444' : '#f59e0b' },
       },
     ];
 
     return { nodes, edges };
-  }, [metrics, coreOk, dbConnected, auditValid, enabledMcp, totalMcp]);
+  }, [metrics, core, dbConnected, auditValid, enabledMcp, totalMcp]);
 
   return (
     <div className="h-[280px] sm:h-[350px] lg:h-[400px] w-full rounded-lg border bg-muted/20">
@@ -239,17 +267,19 @@ export function MetricsGraph({ metrics, health, mcpServers, onNodeClick }: Metri
         nodeTypes={nodeTypes}
         onNodeClick={(_, node) => onNodeClick?.(node.id)}
         fitView
-        fitViewOptions={{ padding: 0.2 }}
+        // React Flow 12+ reads a bare number as pixels; this is the former ratio of 0.2, per side
+        fitViewOptions={{ padding: '8.3%' }}
         attributionPosition="bottom-left"
         proOptions={{ hideAttribution: true }}
       >
         <Background color="#888" gap={16} size={1} />
         <Controls showInteractive={false} className="left-1! bottom-1! sm:left-2! sm:bottom-2!" />
-        <MiniMap
+        <MiniMap<SystemNodeType>
           nodeColor={(node) => {
-            const status = node.data?.status as string;
+            const status = node.data?.status;
             if (status === 'error') return '#ef4444';
             if (status === 'warning') return '#f59e0b';
+            if (status === 'unknown') return '#6b7280';
             return '#22c55e';
           }}
           maskColor="rgba(0, 0, 0, 0.1)"

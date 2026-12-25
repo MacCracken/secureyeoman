@@ -150,7 +150,7 @@ describe('OAuthTokenService', () => {
       const svc = new OAuthTokenService({
         storage,
         logger,
-        googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+        credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
       });
 
       mockFetch.mockResolvedValue({
@@ -177,7 +177,7 @@ describe('OAuthTokenService', () => {
       const svc = new OAuthTokenService({
         storage,
         logger,
-        googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+        credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
       });
 
       mockFetch.mockResolvedValue({ ok: false, text: async () => 'invalid_grant' });
@@ -197,7 +197,7 @@ describe('OAuthTokenService', () => {
       const svc = new OAuthTokenService({
         storage,
         logger,
-        googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+        credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
       });
 
       mockFetch.mockRejectedValue(new Error('network timeout'));
@@ -217,7 +217,7 @@ describe('OAuthTokenService', () => {
       const svc = new OAuthTokenService({
         storage,
         logger,
-        googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+        credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
       });
 
       const result = await svc.getValidToken('gmail', 'user@example.com');
@@ -232,7 +232,7 @@ describe('OAuthTokenService', () => {
         refreshToken: 'ref-tok',
       });
       const storage = makeStorage({ getByEmail: vi.fn().mockResolvedValue(token) });
-      const svc = new OAuthTokenService({ storage, logger }); // no googleCredentials
+      const svc = new OAuthTokenService({ storage, logger }); // no credentials
 
       const result = await svc.getValidToken('gmail', 'user@example.com');
       expect(result).toBe('access-tok-123');
@@ -261,7 +261,7 @@ describe('OAuthTokenService', () => {
       const svc = new OAuthTokenService({
         storage,
         logger,
-        googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+        credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
       });
 
       const result = await svc.forceRefreshById('nonexistent-id');
@@ -279,7 +279,7 @@ describe('OAuthTokenService', () => {
       const svc = new OAuthTokenService({
         storage,
         logger,
-        googleCredentials: { clientId: 'cid', clientSecret: 'csec' },
+        credentials: () => ({ clientId: 'cid', clientSecret: 'csec' }),
       });
 
       const result = await svc.forceRefreshById('tok-1');

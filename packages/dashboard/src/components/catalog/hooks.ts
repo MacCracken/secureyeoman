@@ -6,11 +6,12 @@
 import { useState, useRef, useEffect } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
+  installCommunityPersonality,
   installMarketplaceSkill,
   uninstallMarketplaceSkill,
   syncCommunitySkills,
 } from '../../api/client';
-import type { Personality } from '../../types';
+import type { CatalogSkill, Personality } from '../../types';
 
 interface SyncResult {
   added: number;
@@ -30,14 +31,27 @@ interface SyncResult {
 
 export type { SyncResult };
 
+/** A personality of the community repository, stored in the catalog as `personality:{directory}`. */
+export function isCommunityPersonality(skill: CatalogSkill): boolean {
+  return skill.source === 'community' && skill.category.startsWith('personality');
+}
+
+/** Whether a personality came from the community: the server puts the origin in its description. */
+export function isFromCommunity(personality: Personality): boolean {
+  return (personality.description ?? '').startsWith('[community:');
+}
+
+interface CatalogAction {
+  skill: CatalogSkill;
+  personalityId?: string;
+}
+
 /**
  * Wraps install + uninstall mutations with loading state tracking per item.
  * `invalidateKeys` controls which query keys are invalidated on success.
  */
 export function useCatalogInstall(invalidateKeys: string[][]) {
   const queryClient = useQueryClient();
-  const [installingId, setInstallingId] = useState<string | null>(null);
-  const [uninstallingId, setUninstallingId] = useState<string | null>(null);
 
   const invalidate = () => {
     for (const key of invalidateKeys) {
@@ -46,38 +60,33 @@ export function useCatalogInstall(invalidateKeys: string[][]) {
   };
 
   const installMut = useMutation({
-    mutationFn: ({ id, personalityId }: { id: string; personalityId?: string }) =>
-      installMarketplaceSkill(id, personalityId),
-    onSuccess: () => {
-      invalidate();
-      setInstallingId(null);
-    },
-    onError: () => {
-      setInstallingId(null);
-    },
+    // The general route would make a skill of a community personality.
+    mutationFn: ({ skill, personalityId }: CatalogAction): Promise<unknown> =>
+      isCommunityPersonality(skill)
+        ? installCommunityPersonality(skill.id)
+        : installMarketplaceSkill(skill.id, personalityId),
+    onSuccess: invalidate,
   });
 
   const uninstallMut = useMutation({
-    mutationFn: ({ id, personalityId }: { id: string; personalityId?: string }) =>
-      uninstallMarketplaceSkill(id, personalityId),
-    onSuccess: () => {
-      invalidate();
-      setUninstallingId(null);
-    },
-    onError: () => {
-      setUninstallingId(null);
-    },
+    mutationFn: ({ skill, personalityId }: CatalogAction) =>
+      uninstallMarketplaceSkill(skill.id, personalityId),
+    onSuccess: invalidate,
   });
 
   return {
-    installingId,
-    setInstallingId,
-    uninstallingId,
-    setUninstallingId,
-    installMut,
-    uninstallMut,
-    isInstalling: (id: string) => installingId === id && installMut.isPending,
-    isUninstalling: (id: string) => uninstallingId === id && uninstallMut.isPending,
+    install: (skill: CatalogSkill, personalityId?: string) => {
+      uninstallMut.reset();
+      installMut.mutate({ skill, personalityId });
+    },
+    uninstall: (skill: CatalogSkill, personalityId?: string) => {
+      installMut.reset();
+      uninstallMut.mutate({ skill, personalityId });
+    },
+    isInstalling: (id: string) => installMut.isPending && installMut.variables.skill.id === id,
+    isUninstalling: (id: string) =>
+      uninstallMut.isPending && uninstallMut.variables.skill.id === id,
+    error: installMut.error ?? uninstallMut.error,
     invalidate,
   };
 }

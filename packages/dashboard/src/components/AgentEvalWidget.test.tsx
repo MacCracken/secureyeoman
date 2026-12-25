@@ -9,10 +9,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AgentEvalWidget } from './AgentEvalWidget';
 
 // Mock auth
-vi.mock('../api/client', () => ({
-  getAccessToken: vi.fn(() => 'test-token'),
-}));
-
 // Mock fetch
 const mockFetch = vi.fn();
 global.fetch = mockFetch;

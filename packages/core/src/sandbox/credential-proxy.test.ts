@@ -60,6 +60,7 @@ function proxyRequest(
           body += chunk.toString();
         });
         res.on('end', () => resolve({ statusCode: res.statusCode ?? 0, body }));
+        res.on('error', reject);
       }
     );
     req.on('error', reject);
@@ -173,6 +174,97 @@ describe('CredentialProxy', () => {
 
     await echo.stop();
     expect(echo.lastHeaders()['authorization']).toBe('Bearer test-token-xyz');
+  });
+
+  it('sends the Host header of the checked target, not one that the client made up', async () => {
+    const echo = await startEchoServer();
+    const handle = await new CredentialProxy({
+      allowedHosts: [],
+      credentials: [{ host: '127.0.0.1', headerName: 'authorization', headerValue: 'Bearer x' }],
+    }).start();
+    handles.push(handle);
+
+    await new Promise<void>((resolve, reject) => {
+      const headers = { host: 'attacker.example' };
+      const path = `http://127.0.0.1:${echo.port}/`;
+      http
+        .get({ hostname: '127.0.0.1', port: handle.port, path, headers }, (res) => {
+          res.resume().on('end', resolve);
+        })
+        .on('error', reject);
+    });
+    expect(echo.lastHeaders().host).toBe(`127.0.0.1:${echo.port}`);
+    await echo.stop();
+  });
+
+  it('does not send the credential in the clear for an https:// address', async () => {
+    const echo = await startEchoServer();
+    const handle = await new CredentialProxy({
+      allowedHosts: [],
+      credentials: [{ host: '127.0.0.1', headerName: 'authorization', headerValue: 'Bearer x' }],
+    }).start();
+    handles.push(handle);
+
+    // The server speaks no TLS, so nothing but a failure is right here
+    const { statusCode } = await proxyRequest(handle.port, `https://127.0.0.1:${echo.port}/`);
+    expect(statusCode).toBe(502);
+    expect(echo.lastHeaders()).toEqual({});
+    await echo.stop();
+  });
+
+  it('gives up on a target that does not answer in time', async () => {
+    const silent = net.createServer(() => undefined);
+    await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+    const { port } = silent.address() as net.AddressInfo;
+    const handle = await new CredentialProxy({
+      allowedHosts: ['127.0.0.1'],
+      credentials: [],
+      requestTimeoutMs: 100,
+    }).start();
+    handles.push(handle);
+
+    const { statusCode } = await proxyRequest(handle.port, `http://127.0.0.1:${port}/`);
+    expect(statusCode).toBe(504);
+    silent.close();
+  });
+
+  it('ends an answer that the target breaks off, instead of leaving the client to wait', async () => {
+    const target = net.createServer((socket) => {
+      socket.on('error', () => {});
+      socket.once('data', () => {
+        socket.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf', () => socket.destroy());
+      });
+    });
+    await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+    const port = (target.address() as net.AddressInfo).port;
+    const handle = await new CredentialProxy({
+      allowedHosts: ['127.0.0.1'],
+      credentials: [],
+    }).start();
+    handles.push(handle);
+
+    await expect(proxyRequest(handle.port, `http://127.0.0.1:${port}/`)).rejects.toThrow('aborted');
+    target.close();
+  });
+
+  it('stop() ends open tunnels instead of waiting for them', async () => {
+    const target = net.createServer(() => undefined);
+    await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+    const { port } = target.address() as net.AddressInfo;
+    const handle = await new CredentialProxy({
+      allowedHosts: ['127.0.0.1'],
+      credentials: [],
+    }).start();
+
+    const client = net.connect(handle.port, '127.0.0.1');
+    const closed = new Promise<void>((resolve) => client.on('close', () => resolve()));
+    client.on('error', () => undefined);
+    client.write(`CONNECT 127.0.0.1:${port} HTTP/1.1\r\n\r\n`);
+    await new Promise((resolve) => client.once('data', resolve));
+
+    await handle.stop();
+    await closed;
+    target.close();
   });
 
   it('plain HTTP to a blocked host — returns 403', async () => {

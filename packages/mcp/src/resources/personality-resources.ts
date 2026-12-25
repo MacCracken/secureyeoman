@@ -3,10 +3,11 @@
  * yeoman://personalities/{id}/prompt
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 
 import { buildFrontMatter } from '../utils/front-matter.js';
+import { idSegment } from './id-segment.js';
 
 export function registerPersonalityResources(server: McpServer, client: CoreApiClient): void {
   server.resource(
@@ -29,11 +30,10 @@ export function registerPersonalityResources(server: McpServer, client: CoreApiC
 
   server.resource(
     'personality-entry',
-    'secureyeoman://personality/{id}',
+    new ResourceTemplate('secureyeoman://personality/{id}', { list: undefined }),
     { description: 'A specific personality', mimeType: 'application/json' },
-    async (uri: URL) => {
-      const id = uri.pathname.split('/').pop() ?? '';
-      const result = await client.get(`/api/v1/soul/personalities/${id}`);
+    async (uri, variables) => {
+      const result = await client.get(`/api/v1/soul/personalities/${idSegment(variables)}`);
       return {
         contents: [
           {
@@ -48,16 +48,14 @@ export function registerPersonalityResources(server: McpServer, client: CoreApiC
 
   server.resource(
     'personality-prompt',
-    'yeoman://personalities/{id}/prompt',
+    new ResourceTemplate('yeoman://personalities/{id}/prompt', { list: undefined }),
     {
       description:
         'Personality system prompt as text/markdown with YAML front matter for agent-to-agent discovery',
       mimeType: 'text/markdown',
     },
-    async (uri: URL) => {
-      // URI path: /personalities/{id}/prompt  →  ['', 'personalities', id, 'prompt']
-      const id = uri.pathname.split('/')[2] ?? '';
-      const result = await client.get(`/api/v1/soul/personalities/${id}`);
+    async (uri, variables) => {
+      const result = await client.get(`/api/v1/soul/personalities/${idSegment(variables)}`);
       const raw = result as Record<string, unknown>;
       const p = (raw.personality ?? raw) as Record<string, unknown>;
       const systemPrompt = (p.systemPrompt as string) ?? '';

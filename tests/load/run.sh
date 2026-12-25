@@ -46,6 +46,8 @@ if ! curl -sf "$BASE_URL/health" >/dev/null 2>&1; then
   exit 1
 fi
 
+FAILED=0
+
 run_test() {
   local name="$1"
   local script="$2"
@@ -57,7 +59,7 @@ run_test() {
     --env "BASE_URL=$BASE_URL" \
     --out "json=$RESULTS_DIR/${name}_${ts}.json" \
     --summary-export "$RESULTS_DIR/${name}_${ts}_summary.json" \
-    "$script" || true
+    "$script" || FAILED=1
   echo ""
 }
 
@@ -76,9 +78,10 @@ case "$SUITE" in
     ;;
   all)
     run_test "api-endpoints" "$SCRIPT_DIR/api-endpoints.js"
-    run_test "auth-flow" "$SCRIPT_DIR/auth-flow.js"
     run_test "websocket" "$SCRIPT_DIR/websocket.js"
     run_test "task-creation" "$SCRIPT_DIR/task-creation.js"
+    # Last: it uses up the login limit, and the other tests log in first
+    run_test "auth-flow" "$SCRIPT_DIR/auth-flow.js"
     ;;
   *)
     echo "Unknown suite: $SUITE"
@@ -88,3 +91,7 @@ case "$SUITE" in
 esac
 
 echo "═══ Load tests complete. Results in: $RESULTS_DIR ═══"
+if [ "$FAILED" -ne 0 ]; then
+  echo "At least one test failed or missed a threshold."
+  exit 1
+fi

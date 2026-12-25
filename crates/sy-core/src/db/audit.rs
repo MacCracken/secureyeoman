@@ -15,9 +15,10 @@
 //! deletes the oldest entries and appends a signed record of where the chain
 //! now starts; verification accepts that start and nothing else.
 
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 /// `integrity_previous_hash` of the first entry.
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -290,14 +291,31 @@ pub async fn append_batch(
         return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
+    lock_chain(&mut tx).await?;
+    let written = append_locked(&mut tx, signing_key, entries).await?;
+    tx.commit().await?;
+    Ok(written)
+}
+
+/// One writer to the chain at a time, until the transaction ends.
+async fn lock_chain(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(APPEND_LOCK)
-        .execute(&mut *tx)
+        .execute(conn)
         .await?;
-    let last: Option<AuditEntryRow> = sqlx::query_as(&format!(
+    Ok(())
+}
+
+/// Append inside a transaction that already holds the chain lock.
+async fn append_locked(
+    conn: &mut PgConnection,
+    signing_key: &str,
+    entries: &[NewAuditEntry],
+) -> Result<Vec<AuditEntryRow>, sqlx::Error> {
+    let last: Option<AuditEntryRow> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM audit.entries ORDER BY seq DESC LIMIT 1"
-    ))
-    .fetch_optional(&mut *tx)
+    )))
+    .fetch_optional(&mut *conn)
     .await?;
     let mut previous_hash = last
         .as_ref()
@@ -348,13 +366,12 @@ pub async fn append_batch(
         .bind(&row.integrity_signature)
         .bind(&row.integrity_previous_hash)
         .bind(&row.tenant_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut *conn)
         .await?;
         row.seq = seq;
         previous_hash = hash;
         written.push(row);
     }
-    tx.commit().await?;
     Ok(written)
 }
 
@@ -376,12 +393,14 @@ pub struct Verification {
 
 /// Where retention says the chain now starts: the first retained entry and
 /// the hash it links to. Taken from the latest signed retention record.
-async fn retention_anchor(pool: &PgPool) -> Result<Option<(String, String)>, sqlx::Error> {
+async fn retention_anchor(
+    conn: &mut PgConnection,
+) -> Result<Option<(String, String)>, sqlx::Error> {
     let meta: Option<(Option<Value>,)> = sqlx::query_as(
         "SELECT metadata FROM audit.entries WHERE event = $1 ORDER BY seq DESC LIMIT 1",
     )
     .bind(RETENTION_EVENT)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     Ok(meta.and_then(|(m,)| {
         let m = m?;
@@ -393,69 +412,62 @@ async fn retention_anchor(pool: &PgPool) -> Result<Option<(String, String)>, sql
 }
 
 /// Walk the whole chain in order, recomputing every link and signature.
+///
+/// One query reads every row. `seq` only gives the order: no hash covers it,
+/// so a walk that used it to find its next page would skip rows that someone
+/// gave the lowest or a repeated value.
 pub async fn verify_chain(pool: &PgPool, signing_key: &str) -> Result<Verification, sqlx::Error> {
-    const PAGE: i64 = 1000;
-    let anchor = retention_anchor(pool).await?;
-    let fail = |checked: i64, at: &str, error: &str| Verification {
-        valid: false,
-        entries_checked: checked,
-        broken_at: Some(at.to_string()),
-        error: Some(error.to_string()),
-        verified_at: now_ms(),
-    };
+    // One snapshot for both queries: a retention run between them would
+    // otherwise read as a broken link.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    // Its own signature is checked in the walk, like that of every row.
+    let anchor = retention_anchor(&mut tx).await?;
 
     let mut checked = 0i64;
     let mut expected_previous: Option<String> = None;
-    let mut after_seq = i64::MIN;
-    loop {
-        let rows: Vec<AuditEntryRow> = sqlx::query_as(&format!(
-            "SELECT {COLUMNS} FROM audit.entries WHERE seq > $1 ORDER BY seq ASC LIMIT $2"
-        ))
-        .bind(after_seq)
-        .bind(PAGE)
-        .fetch_all(pool)
-        .await?;
-        let Some(last) = rows.last() else { break };
-        after_seq = last.seq;
-        for row in &rows {
-            checked += 1;
-            let linked = match &expected_previous {
-                Some(expected) => &row.integrity_previous_hash == expected,
-                // The first entry starts the chain, or is where a signed
-                // retention record says it now starts.
-                None => {
-                    row.integrity_previous_hash == GENESIS_HASH
-                        || anchor.as_ref().is_some_and(|(id, prev)| {
-                            id == &row.id && prev == &row.integrity_previous_hash
-                        })
-                }
-            };
-            if !linked {
-                return Ok(fail(
-                    checked,
-                    &row.id,
-                    "Chain link broken: previous hash mismatch",
-                ));
+    let mut broken: Option<(String, &str)> = None;
+    let mut rows = sqlx::query_as::<_, AuditEntryRow>(AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM audit.entries ORDER BY seq ASC"
+    )))
+    .fetch(&mut *tx);
+    while let Some(row) = rows.try_next().await? {
+        checked += 1;
+        let linked = match &expected_previous {
+            Some(expected) => &row.integrity_previous_hash == expected,
+            // The first entry starts the chain, or is where a signed
+            // retention record says it now starts.
+            None => {
+                row.integrity_previous_hash == GENESIS_HASH
+                    || anchor.as_ref().is_some_and(|(id, prev)| {
+                        id == &row.id && prev == &row.integrity_previous_hash
+                    })
             }
-            let hash = entry_hash(row);
-            let expected_sig = sign(&hash, &row.integrity_previous_hash, signing_key);
-            if !crate::crypto::secure_compare(
-                row.integrity_signature.as_bytes(),
-                expected_sig.as_bytes(),
-            ) {
-                return Ok(fail(checked, &row.id, "Signature verification failed"));
-            }
-            expected_previous = Some(hash);
-        }
-        if (rows.len() as i64) < PAGE {
+        };
+        if !linked {
+            broken = Some((row.id, "Chain link broken: previous hash mismatch"));
             break;
         }
+        let hash = entry_hash(&row);
+        let expected_sig = sign(&hash, &row.integrity_previous_hash, signing_key);
+        if !crate::crypto::secure_compare(
+            row.integrity_signature.as_bytes(),
+            expected_sig.as_bytes(),
+        ) {
+            broken = Some((row.id, "Signature verification failed"));
+            break;
+        }
+        expected_previous = Some(hash);
     }
+    drop(rows);
+    let (broken_at, error) = broken.unzip();
     Ok(Verification {
-        valid: true,
+        valid: broken_at.is_none(),
         entries_checked: checked,
-        broken_at: None,
-        error: None,
+        broken_at,
+        error: error.map(str::to_string),
         verified_at: now_ms(),
     })
 }
@@ -473,6 +485,14 @@ pub struct EntryFilter<'a> {
     pub task_id: Option<&'a str>,
 }
 
+/// What an [`EntryFilter`] matches; its fields are $1 to $6.
+const WHERE: &str = "WHERE ($1::bigint IS NULL OR \"timestamp\" >= $1)
+      AND ($2::bigint IS NULL OR \"timestamp\" <= $2)
+      AND (cardinality($3::text[]) = 0 OR level = ANY($3))
+      AND (cardinality($4::text[]) = 0 OR event = ANY($4))
+      AND ($5::text IS NULL OR user_id = $5)
+      AND ($6::text IS NULL OR task_id = $6)";
+
 /// Matching entries, newest first, and how many match in all.
 pub async fn list_entries(
     pool: &PgPool,
@@ -480,27 +500,23 @@ pub async fn list_entries(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<AuditEntryRow>, i64), sqlx::Error> {
-    const WHERE: &str = "WHERE ($1::bigint IS NULL OR \"timestamp\" >= $1)
-          AND ($2::bigint IS NULL OR \"timestamp\" <= $2)
-          AND (cardinality($3::text[]) = 0 OR level = ANY($3))
-          AND (cardinality($4::text[]) = 0 OR event = ANY($4))
-          AND ($5::text IS NULL OR user_id = $5)
-          AND ($6::text IS NULL OR task_id = $6)";
     let levels: Vec<String> = filter.levels.iter().map(|s| s.to_string()).collect();
     let events: Vec<String> = filter.events.iter().map(|s| s.to_string()).collect();
-    let (total,): (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM audit.entries {WHERE}"))
-        .bind(filter.from)
-        .bind(filter.to)
-        .bind(&levels)
-        .bind(&events)
-        .bind(filter.user_id)
-        .bind(filter.task_id)
-        .fetch_one(pool)
-        .await?;
-    let rows = sqlx::query_as(&format!(
+    let (total,): (i64,) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM audit.entries {WHERE}"
+    )))
+    .bind(filter.from)
+    .bind(filter.to)
+    .bind(&levels)
+    .bind(&events)
+    .bind(filter.user_id)
+    .bind(filter.task_id)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM audit.entries {WHERE}
          ORDER BY \"timestamp\" DESC, seq DESC LIMIT $7 OFFSET $8"
-    ))
+    )))
     .bind(filter.from)
     .bind(filter.to)
     .bind(&levels)
@@ -515,9 +531,9 @@ pub async fn list_entries(
 }
 
 pub async fn get_entry(pool: &PgPool, id: &str) -> Result<Option<AuditEntryRow>, sqlx::Error> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM audit.entries WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await
@@ -539,25 +555,42 @@ pub async fn oldest_timestamp(pool: &PgPool) -> Result<Option<i64>, sqlx::Error>
     Ok(row.map(|(t,)| t))
 }
 
-/// Rows for export, oldest first, capped at `limit`.
+/// How often each of `events` occurred since `from` (Unix ms), as
+/// `(event, bucket, count)` with buckets of `bucket_ms` counted from `from`.
+pub async fn count_events(
+    pool: &PgPool,
+    events: &[&str],
+    from: i64,
+    bucket_ms: i64,
+) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT event, (\"timestamp\" - $2) / $3 AS bucket, COUNT(*) FROM audit.entries
+         WHERE event = ANY($1) AND \"timestamp\" >= $2 GROUP BY 1, 2",
+    )
+    .bind(events)
+    .bind(from)
+    .bind(bucket_ms)
+    .fetch_all(pool)
+    .await
+}
+
+/// Matching rows for export, oldest first, capped at `limit`.
 pub async fn export_entries(
     pool: &PgPool,
-    from: Option<i64>,
-    to: Option<i64>,
-    user_id: Option<&str>,
+    filter: &EntryFilter<'_>,
     limit: i64,
 ) -> Result<Vec<AuditEntryRow>, sqlx::Error> {
-    sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM audit.entries
-         WHERE ($1::bigint IS NULL OR \"timestamp\" >= $1)
-           AND ($2::bigint IS NULL OR \"timestamp\" <= $2)
-           AND ($3::text IS NULL OR user_id = $3)
-         ORDER BY seq ASC
-         LIMIT $4"
-    ))
-    .bind(from)
-    .bind(to)
-    .bind(user_id)
+    let levels: Vec<String> = filter.levels.iter().map(|s| s.to_string()).collect();
+    let events: Vec<String> = filter.events.iter().map(|s| s.to_string()).collect();
+    sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM audit.entries {WHERE} ORDER BY seq ASC LIMIT $7"
+    )))
+    .bind(filter.from)
+    .bind(filter.to)
+    .bind(&levels)
+    .bind(&events)
+    .bind(filter.user_id)
+    .bind(filter.task_id)
     .bind(limit.clamp(1, 1_000_000))
     .fetch_all(pool)
     .await
@@ -567,8 +600,9 @@ pub async fn export_entries(
 
 /// Delete entries older than `max_age_days` and, past that, the oldest beyond
 /// `max_entries`; then append a signed record of where the chain now starts,
-/// so verification can tell retention from someone deleting history. Returns
-/// (deleted, remaining).
+/// so verification can tell retention from someone deleting history. If the
+/// chain did not verify before, the record says so: retention may delete the
+/// very entry that shows the tampering. Returns (deleted, remaining).
 pub async fn enforce_retention(
     pool: &PgPool,
     signing_key: &str,
@@ -576,22 +610,23 @@ pub async fn enforce_retention(
     max_entries: i64,
     applied_by: Option<&str>,
 ) -> Result<(i64, i64), sqlx::Error> {
+    let before = verify_chain(pool, signing_key).await?;
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(APPEND_LOCK)
-        .execute(&mut *tx)
-        .await?;
+    lock_chain(&mut tx).await?;
     let cutoff = now_ms().saturating_sub(max_age_days.saturating_mul(86_400_000));
-    let by_age = sqlx::query("DELETE FROM audit.entries WHERE \"timestamp\" < $1")
-        .bind(cutoff)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected() as i64;
-    // Keep max_entries - 1, leaving room for the retention record itself.
-    let by_count = sqlx::query(
-        "DELETE FROM audit.entries WHERE seq IN (
-             SELECT seq FROM audit.entries ORDER BY seq DESC OFFSET $1)",
+    // Only ever the start of the chain: entries written while the clock was
+    // wrong carry an old time in the middle of it, and deleting those would
+    // break the link across the gap. Of the newest entries, max_entries - 1
+    // stay, leaving room for the retention record itself.
+    let deleted = sqlx::query(
+        "DELETE FROM audit.entries
+         WHERE seq < COALESCE(
+                   (SELECT MIN(seq) FROM audit.entries WHERE \"timestamp\" >= $1),
+                   9223372036854775807)
+            OR seq <= COALESCE(
+                   (SELECT seq FROM audit.entries ORDER BY seq DESC OFFSET $2 LIMIT 1), -1)",
     )
+    .bind(cutoff)
     .bind(max_entries.saturating_sub(1).max(0))
     .execute(&mut *tx)
     .await?
@@ -601,25 +636,34 @@ pub async fn enforce_retention(
     )
     .fetch_optional(&mut *tx)
     .await?;
-    tx.commit().await?;
-
-    let deleted = by_age + by_count;
+    // In the same transaction as the delete: without this record the first
+    // retained entry links to nothing, which verification reports as tampering.
     if deleted > 0 {
-        let mut record = NewAuditEntry::new(
-            RETENTION_EVENT,
-            "info",
-            &format!("Audit retention removed {deleted} entries"),
-        )
-        .metadata(serde_json::json!({
+        let (level, message) = if before.valid {
+            ("info", format!("Audit retention removed {deleted} entries"))
+        } else {
+            (
+                "error",
+                format!("Audit retention removed {deleted} entries of a chain that did not verify"),
+            )
+        };
+        let mut metadata = serde_json::json!({
             "deleted": deleted,
             "maxAgeDays": max_age_days,
             "maxEntries": max_entries,
             "firstRetainedId": first.as_ref().map(|(id, _)| id),
             "firstRetainedPreviousHash": first.as_ref().map(|(_, prev)| prev),
-        }));
+            "chainValid": before.valid,
+        });
+        if !before.valid {
+            metadata["brokenAt"] = before.broken_at.into();
+            metadata["chainError"] = before.error.into();
+        }
+        let mut record = NewAuditEntry::new(RETENTION_EVENT, level, &message).metadata(metadata);
         record.user_id = applied_by.map(str::to_string);
-        append(pool, signing_key, &record).await?;
+        append_locked(&mut tx, signing_key, std::slice::from_ref(&record)).await?;
     }
+    tx.commit().await?;
     Ok((deleted, count_entries(pool).await?))
 }
 

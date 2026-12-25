@@ -8,13 +8,14 @@
 import { spawn } from 'node:child_process';
 import type { RuntimeType, ExecutionSession, OutputChunk } from './types.js';
 
+interface RunOptions {
+  timeout: number;
+  signal?: AbortSignal;
+}
+
 export interface RuntimeAdapter {
   name: RuntimeType;
-  execute(
-    code: string,
-    session: ExecutionSession,
-    opts: { timeout: number }
-  ): AsyncIterable<OutputChunk>;
+  execute(code: string, session: ExecutionSession, opts: RunOptions): AsyncIterable<OutputChunk>;
   validateCode(code: string): { valid: boolean; errors: string[] };
   cleanup(session: ExecutionSession): Promise<void>;
 }
@@ -24,9 +25,8 @@ export interface RuntimeAdapter {
 async function* spawnAndStream(
   command: string,
   args: string[],
-  code: string,
-  timeout: number
-): AsyncIterable<OutputChunk & { _exitCode?: number }> {
+  { timeout, signal }: RunOptions
+): AsyncIterable<OutputChunk> {
   // Restricted environment — strip sensitive vars to prevent exfiltration
   const safeEnv: Record<string, string> = {};
   const ALLOWED_ENV_PREFIXES = ['PATH', 'HOME', 'USER', 'LANG', 'LC_', 'TERM', 'TZ', 'TMPDIR'];
@@ -36,70 +36,76 @@ async function* spawnAndStream(
     }
   }
 
-  const child = spawn(command, [...args, code], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    timeout,
-    killSignal: 'SIGKILL', // ensure process actually dies on timeout
+  signal?.throwIfAborted();
+  const child = spawn(command, args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: safeEnv,
+    // A process group of its own: what the code starts itself has to end with it, or it would
+    // go on after the time limit and keep the output open.
+    detached: true,
   });
-
-  // Close stdin immediately — we pass code via argument
-  child.stdin.end();
 
   // Collect chunks in a buffer that the consumer will drain via the async iterator.
-  const chunks: (OutputChunk & { _exitCode?: number })[] = [];
-  let done = false;
+  const chunks: OutputChunk[] = [];
+  let ended = false;
+  let gone = false;
   let resolveWait: (() => void) | null = null;
 
-  const enqueue = (chunk: OutputChunk & { _exitCode?: number }) => {
-    chunks.push(chunk);
-    if (resolveWait) {
-      const r = resolveWait;
-      resolveWait = null;
-      r();
-    }
+  const enqueue = (stream: OutputChunk['stream'], data: string, exitCode?: number) => {
+    if (exitCode !== undefined) ended = true;
+    chunks.push({ stream, data, timestamp: Date.now(), exitCode });
+    resolveWait?.();
+    resolveWait = null;
   };
 
+  const kill = () => {
+    if (gone || child.pid === undefined) return;
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      // All of it has ended
+    }
+  };
+  const timer = setTimeout(() => {
+    enqueue('stderr', `\nStopped: the code ran longer than ${timeout} ms\n`);
+    kill();
+  }, timeout);
+  signal?.addEventListener('abort', kill, { once: true });
+
   child.stdout.on('data', (data: Buffer) => {
-    enqueue({ stream: 'stdout', data: data.toString(), timestamp: Date.now() });
+    enqueue('stdout', data.toString());
   });
-
   child.stderr.on('data', (data: Buffer) => {
-    enqueue({ stream: 'stderr', data: data.toString(), timestamp: Date.now() });
+    enqueue('stderr', data.toString());
   });
-
   child.on('close', (exitCode) => {
-    enqueue({ stream: 'stdout', data: '', timestamp: Date.now(), _exitCode: exitCode ?? 1 });
-    done = true;
-    if (resolveWait) {
-      const r = resolveWait;
-      resolveWait = null;
-      r();
-    }
+    // What the code has left running in the background would have no time limit any more
+    kill();
+    gone = true;
+    if (!ended) enqueue('stdout', '', exitCode ?? 1);
   });
-
   child.on('error', (err) => {
-    enqueue({ stream: 'stderr', data: err.message, timestamp: Date.now(), _exitCode: 1 });
-    done = true;
-    if (resolveWait) {
-      const r = resolveWait;
-      resolveWait = null;
-      r();
-    }
+    if (!ended) enqueue('stderr', err.message, 1);
   });
 
-  while (true) {
-    if (chunks.length > 0) {
-      const chunk = chunks.shift()!;
-      yield chunk;
-      if (chunk._exitCode !== undefined) return;
-    } else if (done) {
-      return;
-    } else {
-      await new Promise<void>((resolve) => {
-        resolveWait = resolve;
-      });
+  try {
+    while (true) {
+      const chunk = chunks.shift();
+      if (chunk) {
+        yield chunk;
+        if (chunk.exitCode !== undefined) break;
+      } else {
+        await new Promise<void>((resolve) => {
+          resolveWait = resolve;
+        });
+      }
     }
+    signal?.throwIfAborted();
+  } finally {
+    // Also when the consumer has had enough of the output
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', kill);
+    kill();
   }
 }
 
@@ -185,14 +191,8 @@ const SHELL_DANGEROUS = [
 export class NodeRuntime implements RuntimeAdapter {
   name: RuntimeType = 'node';
 
-  async *execute(
-    code: string,
-    _session: ExecutionSession,
-    opts: { timeout: number }
-  ): AsyncIterable<OutputChunk> {
-    for await (const chunk of spawnAndStream('node', ['-e'], code, opts.timeout)) {
-      yield { stream: chunk.stream, data: chunk.data, timestamp: chunk.timestamp };
-    }
+  execute(code: string, _session: ExecutionSession, opts: RunOptions): AsyncIterable<OutputChunk> {
+    return spawnAndStream('node', ['-e', code], opts);
   }
 
   validateCode(code: string): { valid: boolean; errors: string[] } {
@@ -215,14 +215,8 @@ export class NodeRuntime implements RuntimeAdapter {
 export class PythonRuntime implements RuntimeAdapter {
   name: RuntimeType = 'python';
 
-  async *execute(
-    code: string,
-    _session: ExecutionSession,
-    opts: { timeout: number }
-  ): AsyncIterable<OutputChunk> {
-    for await (const chunk of spawnAndStream('python3', ['-c'], code, opts.timeout)) {
-      yield { stream: chunk.stream, data: chunk.data, timestamp: chunk.timestamp };
-    }
+  execute(code: string, _session: ExecutionSession, opts: RunOptions): AsyncIterable<OutputChunk> {
+    return spawnAndStream('python3', ['-c', code], opts);
   }
 
   validateCode(code: string): { valid: boolean; errors: string[] } {
@@ -245,14 +239,8 @@ export class PythonRuntime implements RuntimeAdapter {
 export class ShellRuntime implements RuntimeAdapter {
   name: RuntimeType = 'shell';
 
-  async *execute(
-    code: string,
-    _session: ExecutionSession,
-    opts: { timeout: number }
-  ): AsyncIterable<OutputChunk> {
-    for await (const chunk of spawnAndStream('sh', ['-c'], code, opts.timeout)) {
-      yield { stream: chunk.stream, data: chunk.data, timestamp: chunk.timestamp };
-    }
+  execute(code: string, _session: ExecutionSession, opts: RunOptions): AsyncIterable<OutputChunk> {
+    return spawnAndStream('sh', ['-c', code], opts);
   }
 
   validateCode(code: string): { valid: boolean; errors: string[] } {

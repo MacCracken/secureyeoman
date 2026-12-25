@@ -11,6 +11,9 @@ import {
   createTestStack,
   createTestGateway,
   loginAndGetToken,
+  setupTestDb,
+  teardownTestDb,
+  truncateAllTables,
   type TestStack,
 } from './helpers.js';
 
@@ -19,7 +22,9 @@ let app: FastifyInstance;
 let adminToken: string;
 
 beforeAll(async () => {
-  stack = createTestStack();
+  await setupTestDb();
+  await truncateAllTables();
+  stack = await createTestStack();
   await stack.auditChain.initialize();
   app = await createTestGateway(stack);
   const tokens = await loginAndGetToken(app);
@@ -29,6 +34,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   stack.cleanup();
+  await teardownTestDb();
 });
 
 describe('RBAC Enforcement', () => {
@@ -59,11 +65,7 @@ describe('RBAC Enforcement', () => {
   });
 
   it('unauthenticated should not access protected endpoints', async () => {
-    const endpoints = [
-      '/api/v1/metrics',
-      '/api/v1/tasks',
-      '/api/v1/security/events',
-    ];
+    const endpoints = ['/api/v1/metrics', '/api/v1/tasks', '/api/v1/security/events'];
 
     for (const url of endpoints) {
       const res = await app.inject({
@@ -130,7 +132,7 @@ describe('RBAC Enforcement', () => {
         method: 'GET',
         url: '/api/v1/metrics',
         headers: { Authorization: `Bearer ${adminToken}` },
-      }),
+      })
     );
 
     const results = await Promise.all(promises);

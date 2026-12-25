@@ -24,6 +24,23 @@ describe('CostCalculator', () => {
     expect(cost).toBeCloseTo(0.0105, 4);
   });
 
+  it('counts cached input in full where no price for it is listed', () => {
+    expect(calc.calculate('openai', 'gpt-4o', usage(1_000_000, 0, 1_000_000))).toBeCloseTo(2.5, 6);
+  });
+
+  it('adds what Anthropic charges for writing the prompt cache', () => {
+    const written = { ...usage(1_000_000, 0), cacheWriteTokens: 400_000 };
+    // 600k at $3 and 400k at $3.75
+    expect(calc.calculate('anthropic', 'claude-sonnet-4-6', written)).toBeCloseTo(3.3, 6);
+  });
+
+  it('gives a dated or suffixed id the price of the model it names', () => {
+    const million = usage(1_000_000, 0);
+    expect(calc.calculate('openai', 'gpt-4o-2024-11-20', million)).toBeCloseTo(2.5, 6);
+    expect(calc.calculate('openai', 'gpt-4o-mini-2024-07-18', million)).toBeCloseTo(0.15, 6);
+    expect(calc.calculate('openai', 'o1-2024-12-17', million)).toBeCloseTo(15, 6);
+  });
+
   it('should calculate Claude with cached tokens', () => {
     // claude-sonnet-4-20250514: $3/1M input, $15/1M output, $0.3/1M cached
     const cost = calc.calculate('anthropic', 'claude-sonnet-4-20250514', usage(1000, 500, 400));
@@ -86,6 +103,33 @@ describe('CostCalculator', () => {
     expect(pricing.outputPer1M).toBe(15);
   });
 
+  it.each([
+    ['claude-opus-5-6', 4 + 20],
+    ['claude-sonnet-5-6', 2 + 10],
+    ['claude-opus-4-6', 5 + 25],
+    ['claude-sonnet-4-6', 3 + 15],
+    ['claude-haiku-4-5', 1 + 5],
+    // Listed by the API, but not in the registry
+    ['claude-haiku-4-5-20251001', 1 + 5],
+    ['claude-opus-4-5-20251101', 5 + 25],
+    ['claude-opus-4-8', 5 + 25],
+    ['claude-opus-5', 5 + 25],
+    // Retired: past usage keeps its price
+    ['claude-opus-4-20250514', 15 + 75],
+    ['claude-opus-4-1-20250805', 15 + 75],
+    ['claude-sonnet-4-5-20250929', 3 + 15],
+  ])('prices %s', (model, dollars) => {
+    expect(calc.calculate('anthropic', model, usage(1_000_000, 1_000_000))).toBeCloseTo(dollars, 6);
+  });
+
+  it('prices Haiku 5.5 by the length of the prompt', () => {
+    const price = (input: number, cached = 0) =>
+      calc.calculate('anthropic', 'claude-haiku-5-5', usage(input, 10_000, cached));
+    expect(price(100_000)).toBeCloseTo(0.01 + 0.005, 6);
+    expect(price(100_001)).toBeCloseTo(0.05 + 0.025, 6);
+    expect(price(200_000, 200_000)).toBeCloseTo(0.01 + 0.025, 6);
+  });
+
   it('should handle zero usage', () => {
     const cost = calc.calculate('anthropic', 'claude-sonnet-4-20250514', usage(0, 0));
     expect(cost).toBe(0);
@@ -104,8 +148,16 @@ describe('getAvailableModels', () => {
   it('should include expected Anthropic models', () => {
     const models = getAvailableModels();
     const anthropicNames = models.anthropic.map((m) => m.model);
-    expect(anthropicNames).toContain('claude-sonnet-4-20250514');
-    expect(anthropicNames).toContain('claude-opus-4-20250514');
+    expect(anthropicNames).toContain('claude-sonnet-4-6');
+    expect(anthropicNames).toContain('claude-opus-5-6');
+  });
+
+  it('should not offer models that are priced for past usage only', () => {
+    const models = getAvailableModels();
+    const names = Object.values(models).flatMap((list) => list.map((m) => m.model));
+    expect(names).not.toContain('claude-sonnet-4-20250514');
+    expect(names).not.toContain('claude-sonnet-4-5');
+    expect(models).not.toHaveProperty('unknown');
   });
 
   it('should include expected OpenAI models', () => {
@@ -307,7 +359,7 @@ describe('getAvailableModelsAsync', () => {
 
     // Should still have static anthropic models
     expect(models['anthropic']).toBeDefined();
-    expect(models['anthropic'].map((m) => m.model)).toContain('claude-sonnet-4-20250514');
+    expect(models['anthropic'].map((m) => m.model)).toContain('claude-sonnet-4-6');
   });
 
   it('should merge dynamically fetched Grok models when XAI_API_KEY is set', async () => {

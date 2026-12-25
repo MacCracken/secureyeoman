@@ -6,6 +6,7 @@ import type { DelegationConfig } from '@secureyeoman/shared';
 const { MockAIClient } = vi.hoisted(() => {
   const MockAIClient = vi.fn().mockImplementation(function () {
     return {
+      getToolLimit: () => 128,
       chat: vi.fn().mockResolvedValue({
         id: 'test-response',
         content: 'Test result from sub-agent',

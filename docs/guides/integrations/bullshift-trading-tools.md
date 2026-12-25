@@ -1,6 +1,6 @@
 # BullShift Trading Tools — MCP Integration Guide
 
-SecureYeoman's MCP service exposes 5 tools that connect to a
+SecureYeoman's MCP service has tools that connect to a
 [BullShift](https://github.com/MacCracken/bullshift) REST API server, letting
 any MCP client (Claude Desktop, SecureYeoman agents, your own scripts) query
 positions and submit trades through natural language or tool calls.
@@ -52,15 +52,31 @@ INFO  bullshift_core::api_server > BullShift API server listening on 0.0.0.0:878
 
 ## Step 2 — Configure SecureYeoman MCP
 
-Set `BULLSHIFT_API_URL` in your MCP environment (`.env` or shell):
+Set these in your MCP environment (`.env` or shell):
 
 ```env
+MCP_EXPOSE_BULLSHIFT_TOOLS=true
 BULLSHIFT_API_URL=http://localhost:8787
 ```
 
-If omitted, the tools default to `http://localhost:8787`.
+The group is off without the first variable. If the second is omitted, the tools use `http://localhost:8787`.
 
-Restart the SecureYeoman MCP service after setting the variable.
+Restart the SecureYeoman MCP service after setting them.
+
+An MCP client such as Claude Desktop now sees the tools. For SecureYeoman's own chat, switch the
+group on in core as well: **Connections > MCP > YEOMAN MCP > Ecosystem Tools > BullShift Trading &
+Market Data**, or with the API:
+
+```bash
+curl -X PATCH http://localhost:18789/api/v1/mcp/config \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"exposeBullshiftTools": true}'
+```
+
+The personality needs its own switch too. It is off by default: in the personality editor, open
+**Body - Endowments > MCP Connections** and switch on **BullShift Trading & Market Data** under
+**Infrastructure Tools** (`exposeBullshift` under `mcpFeatures` in its `body`). Chat uses tools only
+with the gateway (released binaries, published container image), not with `sy-core`.
 
 ---
 
@@ -73,6 +89,16 @@ Restart the SecureYeoman MCP service after setting the variable.
 | `bullshift_get_positions`  | All open positions with entry price and P&L      |
 | `bullshift_submit_order`   | Place a market, limit, stop, or stop-limit order |
 | `bullshift_cancel_order`   | Cancel an open order by ID                       |
+| `bullshift_market_quote`   | Quote from BullShift's connected broker          |
+| `bullshift_algo_strategies`, `bullshift_get_strategy`, `bullshift_create_strategy`, `bullshift_algo_signals` | Algorithmic strategies and their signals |
+| `bullshift_sentiment`, `bullshift_sentiment_signals` | Sentiment for a symbol, raw signals |
+| `bullshift_list_alerts`, `bullshift_create_alert` | Alert webhooks |
+| `bullshift_alert_rules`, `bullshift_create_alert_rule`, `bullshift_delete_alert_rule` | Alert rules based on a metric |
+| `bullshift_ai_providers`, `bullshift_add_ai_provider`, `bullshift_configure_ai_provider`, `bullshift_test_ai_provider`, `bullshift_ai_chat` | AI providers configured in BullShift |
+
+The same switch turns on tools that work without BullShift: `market_quote`, `market_historical`
+and `market_search` need `ALPHAVANTAGE_API_KEY` or `FINNHUB_API_KEY` for the MCP service, and
+`trading_journal_log` writes a trade to the knowledge base.
 
 ### Example prompts (Claude Desktop / SecureYeoman chat)
 
@@ -121,13 +147,4 @@ Alpaca credentials are invalid or the account is restricted.
 
 ---
 
-## Roadmap
-
-The following integration paths are planned but not yet implemented:
-
-- **SecureYeoman as AI provider in BullShift** (2026.5.x) — BearlyManaged will call
-  SecureYeoman's `/api/v1/chat` for strategy generation.
-- **Full BullShift integration adapter** (2026.6.x) — event subscriptions, bi-directional
-  routing, trade audit via SecureYeoman's cryptographic audit chain.
-
-See [ADR 008 — MCP Server & Tools](../adr/008-mcp-server-and-tools.md) for the full decision record.
+See [ADR 008 — MCP Server & Tools](../../adr/008-mcp-server-and-tools.md) for the full decision record.

@@ -136,7 +136,9 @@ describe('github-actions-tools', () => {
       const { globalToolRegistry } = await import('./tool-utils.js');
       const result = await globalToolRegistry.get('gha_list_workflows')!({ owner: 'o', repo: 'r' });
       expect(result.isError).toBe(true);
-      expect((result.content[0] as { text: string }).text).toContain('exposeGithubActions=true');
+      expect((result.content[0] as { text: string }).text).toContain(
+        'MCP_EXPOSE_GITHUB_ACTIONS=true'
+      );
     });
 
     it('returns isError when exposeGithubActions=false (gha_dispatch_workflow)', async () => {

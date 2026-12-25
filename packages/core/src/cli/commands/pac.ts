@@ -10,7 +10,12 @@ import {
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
+  formatTime,
+  handleLicenseError,
+  LONG_TIMEOUT_MS,
 } from '../utils.js';
 
 const USAGE = `
@@ -19,15 +24,19 @@ Usage: secureyeoman pac <subcommand> [options]
 Subcommands:
   bundles                  List policy bundles
   show <bundleId>          Show bundle details
-  sync                     Sync bundles from Git repository
+  sync                     Sync bundles from Git repository and deploy them (exit code 1
+                           when one of them is not deployed)
   deploy <bundleName>      Deploy a policy bundle
-  deployments              List deployments
-  rollback                 Rollback to previous deployment
-  evaluate [--input JSON]  Evaluate policy against input
+  deployments              List deployments, newest first
+  rollback <bundleName> <deploymentId>
+                           Deploy the bundle of an earlier deployment again
+  evaluate <policyId> [--input JSON]
+                           Evaluate a policy, which is an OPA data path (security.mfa/allow)
+                           or a CEL expression, against the input
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
@@ -67,7 +76,7 @@ export const pacCommand: Command = {
         case 'deployments':
           return await runDeployments(ctx, baseUrl, token, jsonOutput);
         case 'rollback':
-          return await runRollback(ctx, baseUrl, token, jsonOutput);
+          return await runRollback(ctx, baseUrl, token, jsonOutput, args);
         case 'evaluate':
           return await runEvaluate(ctx, baseUrl, token, jsonOutput, args);
         default:
@@ -89,24 +98,25 @@ async function runBundles(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/policy-as-code/bundles', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch bundles\n');
+  const res = await apiCall(baseUrl, '/api/v1/policy-as-code/bundles?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch bundles: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const bundles = (res.data as any)?.bundles ?? [];
+  const { items: bundles = [], total } = res.data as any;
   if (bundles.length === 0) {
     ctx.stdout.write('  No policy bundles found.\n');
     return 0;
   }
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Policy Bundles')} (${bundles.length})\n\n`);
+  ctx.stdout.write(`\n  ${c.bold('Policy Bundles')} (${formatCount(bundles.length, total)})\n\n`);
   for (const b of bundles) {
-    ctx.stdout.write(`  ${c.cyan(b.name ?? b.id)}  ${b.version ?? ''}  ${b.status ?? ''}\n`);
+    const state = b.valid ? c.green('valid') : c.red('invalid');
+    ctx.stdout.write(`  ${c.cyan(b.metadata.name)}  ${b.metadata.version}  ${state}  ${b.id}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -126,22 +136,29 @@ async function runShow(
     ctx.stderr.write('Usage: secureyeoman pac show <bundleId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/policy-as-code/bundles/${bundleId}`, { token });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to fetch bundle: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(
+    baseUrl,
+    `/api/v1/policy-as-code/bundles/${encodeURIComponent(bundleId)}`,
+    { token }
+  );
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch bundle: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const bundle = (res.data as any)?.bundle ?? res.data;
+  const bundle = res.data as any;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Bundle Details')}\n\n`);
-  ctx.stdout.write(`  Name:     ${bundle?.name ?? ''}\n`);
-  ctx.stdout.write(`  Version:  ${bundle?.version ?? ''}\n`);
-  ctx.stdout.write(`  Status:   ${bundle?.status ?? ''}\n`);
-  ctx.stdout.write(`  Policies: ${bundle?.policies?.length ?? 0}\n`);
+  ctx.stdout.write(`  ID:       ${bundle.id}\n`);
+  ctx.stdout.write(`  Name:     ${bundle.metadata.name}\n`);
+  ctx.stdout.write(`  Version:  ${bundle.metadata.version}\n`);
+  ctx.stdout.write(`  Valid:    ${bundle.valid ? c.green('yes') : c.red('no')}\n`);
+  for (const error of bundle.validationErrors ?? []) ctx.stdout.write(`    - ${error}\n`);
+  ctx.stdout.write(`  Policies: ${bundle.files?.length ?? 0}\n`);
+  for (const file of bundle.files ?? []) ctx.stdout.write(`    - ${file.path}\n`);
   ctx.stdout.write('\n');
   return 0;
 }
@@ -157,18 +174,35 @@ async function runSync(
   const res = await apiCall(baseUrl, '/api/v1/policy-as-code/sync', {
     method: 'POST',
     token,
+    timeoutMs: LONG_TIMEOUT_MS,
   });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to sync bundles\n');
+  if (!res.ok) {
+    if (handleLicenseError(res, ctx.stderr)) return 1;
+    ctx.stderr.write(`Failed to sync bundles: ${apiErrorMessage(res)}\n`);
     return 1;
   }
+  const { bundles, deployments } = res.data as any;
+  // Counted here: deploymentCount includes those that did not load.
+  const deployed = deployments.filter((d: any) => d.status === 'deployed').length;
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
+  } else {
+    ctx.stdout.write(
+      `  Sync complete: ${bundles.length} bundle(s) synced, ${deployed} deployed.\n`
+    );
+    for (const b of bundles) {
+      if (!b.valid)
+        ctx.stderr.write(`  Not deployed, because it is invalid: ${b.name} (${b.id})\n`);
+    }
+    for (const d of deployments) {
+      if (d.status !== 'deployed') {
+        ctx.stderr.write(
+          `  Deployment ${d.id} is ${d.status}: some policies of ${d.bundleName} could not be loaded\n`
+        );
+      }
+    }
   }
-  const data = res.data as any;
-  ctx.stdout.write(`  Sync complete: ${data?.synced ?? 0} bundle(s) synced.\n`);
-  return 0;
+  return deployed === bundles.length ? 0 : 1;
 }
 
 // ── deploy ──────────────────────────────────────────────────────────────────
@@ -185,21 +219,36 @@ async function runDeploy(
     ctx.stderr.write('Usage: secureyeoman pac deploy <bundleName>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/policy-as-code/bundles/${bundleName}/deploy`, {
-    method: 'POST',
-    token,
-  });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to deploy bundle: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(
+    baseUrl,
+    `/api/v1/policy-as-code/bundles/${encodeURIComponent(bundleName)}/deploy`,
+    { method: 'POST', token, timeoutMs: LONG_TIMEOUT_MS }
+  );
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to deploy bundle: ${apiErrorMessage(res)}\n`);
     return 1;
   }
+  const { bundle, deployment } = res.data as any;
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
+  } else if (deployment) {
+    reportDeployment(ctx, `Deployed ${bundleName}`, deployment);
+  } else {
+    ctx.stderr.write(`Not deployed, because ${bundleName} is invalid:\n`);
+    for (const error of bundle.errors) ctx.stderr.write(`  - ${error}\n`);
   }
-  const data = res.data as any;
-  ctx.stdout.write(`  Deployed ${bundleName} (deployment: ${data?.deploymentId ?? 'unknown'})\n`);
-  return 0;
+  return deployment?.status === 'deployed' ? 0 : 1;
+}
+
+/** The server also records a deployment, as "invalid", when it could not load all policies. */
+function reportDeployment(ctx: CommandContext, done: string, deployment: any): void {
+  if (deployment.status === 'deployed') {
+    ctx.stdout.write(`  ${done} (deployment: ${deployment.id})\n`);
+  } else {
+    ctx.stderr.write(
+      `Deployment ${deployment.id} is ${deployment.status}: ${deployment.errorCount} policies could not be loaded\n`
+    );
+  }
 }
 
 // ── deployments ─────────────────────────────────────────────────────────────
@@ -210,9 +259,9 @@ async function runDeployments(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/policy-as-code/deployments', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch deployments\n');
+  const res = await apiCall(baseUrl, '/api/v1/policy-as-code/deployments?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch deployments: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -228,7 +277,7 @@ async function runDeployments(
   ctx.stdout.write(`\n  ${c.bold('Deployments')} (${deployments.length})\n\n`);
   for (const d of deployments) {
     ctx.stdout.write(
-      `  ${c.cyan(d.id?.slice(0, 8) ?? '')}  ${d.bundleName ?? ''}  ${d.status ?? ''}\n`
+      `  ${c.cyan(d.id)}  ${d.bundleName} ${d.bundleVersion}  ${d.status}  ${formatTime(d.deployedAt)}\n`
     );
   }
   ctx.stdout.write('\n');
@@ -241,23 +290,33 @@ async function runRollback(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
-  jsonOutput: boolean
+  jsonOutput: boolean,
+  args: string[]
 ): Promise<number> {
+  const [bundleName, targetDeploymentId] = args;
+  if (!bundleName || !targetDeploymentId) {
+    ctx.stderr.write(
+      'Usage: secureyeoman pac rollback <bundleName> <deploymentId>\n' +
+        '"secureyeoman pac deployments" lists the deployments.\n'
+    );
+    return 1;
+  }
   const res = await apiCall(baseUrl, '/api/v1/policy-as-code/rollback', {
     method: 'POST',
     token,
+    body: { bundleName, targetDeploymentId },
   });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to rollback deployment\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to rollback deployment: ${apiErrorMessage(res)}\n`);
     return 1;
   }
+  const { deployment } = res.data as any;
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
+  } else {
+    reportDeployment(ctx, `Rolled back to ${targetDeploymentId}`, deployment);
   }
-  const data = res.data as any;
-  ctx.stdout.write(`  Rollback complete (restored: ${data?.restoredDeploymentId ?? 'unknown'})\n`);
-  return 0;
+  return deployment.status === 'deployed' ? 0 : 1;
 }
 
 // ── evaluate ────────────────────────────────────────────────────────────────
@@ -271,6 +330,11 @@ async function runEvaluate(
 ): Promise<number> {
   const inputResult = extractFlag(args, 'input', 'i');
   const inputStr = inputResult.value;
+  const policyId = inputResult.rest[0];
+  if (!policyId) {
+    ctx.stderr.write('Usage: secureyeoman pac evaluate <policyId> [--input JSON]\n');
+    return 1;
+  }
   let input: unknown = {};
   if (inputStr) {
     try {
@@ -284,10 +348,10 @@ async function runEvaluate(
   const res = await apiCall(baseUrl, '/api/v1/policy-as-code/evaluate', {
     method: 'POST',
     token,
-    body: { input },
+    body: { policyId, input },
   });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to evaluate policy\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to evaluate policy: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -296,16 +360,11 @@ async function runEvaluate(
   }
   const data = res.data as any;
   const c = colorContext(ctx.stdout);
-  const verdict = data?.verdict ?? 'unknown';
-  const verdictColor = verdict === 'allow' ? c.green : verdict === 'deny' ? c.red : c.yellow;
   ctx.stdout.write(`\n  ${c.bold('Policy Evaluation')}\n\n`);
-  ctx.stdout.write(`  Verdict:    ${verdictColor(verdict)}\n`);
-  ctx.stdout.write(`  Violations: ${data?.violations?.length ?? 0}\n`);
-  if (data?.violations?.length > 0) {
-    for (const v of data.violations) {
-      ctx.stdout.write(`    - ${v.rule ?? v.message ?? v}\n`);
-    }
-  }
+  ctx.stdout.write(`  Verdict:      ${data.allowed ? c.green('allow') : c.red('deny')}\n`);
+  ctx.stdout.write(`  Reason:       ${data.reason}\n`);
+  ctx.stdout.write(`  Enforcement:  ${data.enforcement}\n`);
+  ctx.stdout.write(`  Engine:       ${data.engine}\n`);
   ctx.stdout.write('\n');
   return 0;
 }

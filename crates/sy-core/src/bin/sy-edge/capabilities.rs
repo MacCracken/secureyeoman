@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 
+use crate::env_value;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EdgeCapabilities {
@@ -24,9 +26,14 @@ pub fn detect() -> EdgeCapabilities {
     let arch = std::env::consts::ARCH.to_string();
     let platform = std::env::consts::OS.to_string();
 
-    let sys = sysinfo::System::new_all();
-    let total_memory_mb = sys.total_memory() / (1024 * 1024);
-    let cpu_cores = sys.cpus().len();
+    let (total_memory_mb, cpu_cores) = match sysinfo::System::new_all() {
+        Ok(sys) => (sys.total_memory() / (1024 * 1024), sys.cpus().len()),
+        Err(e) => {
+            tracing::warn!("cannot read system information: {e}");
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            (0, cores)
+        }
+    };
 
     let has_gpu = detect_gpu();
     let has_tpu = detect_tpu();
@@ -57,7 +64,7 @@ pub fn detect() -> EdgeCapabilities {
     if cpu_cores >= 4 {
         tags.push("multi-core".into());
     }
-    if let Ok(custom) = std::env::var("SECUREYEOMAN_EDGE_TAGS") {
+    if let Some(custom) = env_value("SECUREYEOMAN_EDGE_TAGS") {
         for tag in custom.split(',') {
             let t = tag.trim();
             if !t.is_empty() {

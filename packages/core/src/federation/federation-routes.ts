@@ -11,7 +11,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
 import type { FederationManager } from './federation-manager.js';
-import type { FederationStorage } from './federation-storage.js';
+import type { FederationPeer, FederationStorage } from './federation-storage.js';
 import type { SecureYeoman } from '../secureyeoman.js';
 import { licenseGuard } from '../licensing/license-guard.js';
 
@@ -19,7 +19,12 @@ export interface FederationRoutesOptions {
   federationManager: FederationManager;
   federationStorage: FederationStorage;
   brainManager?: {
-    semanticSearch(query: string, opts?: { limit?: number }): Promise<unknown[]>;
+    /** false while the server has no vector index to search */
+    vectorEnabled?: boolean;
+    semanticSearch(
+      query: string,
+      opts?: { limit?: number; type?: 'knowledge' }
+    ): Promise<unknown[]>;
   };
   marketplaceManager?: {
     search(query?: string, opts?: { origin?: string; limit?: number }): Promise<unknown[]>;
@@ -33,13 +38,14 @@ export interface FederationRoutesOptions {
 }
 
 /**
- * Validate the incoming federation Bearer token.
- * Returns true if authenticated, false if a 401 was already sent via reply.
+ * Validate the incoming federation Bearer token, and that the peer may use the feature.
+ * Returns true if so, false if a 401 or 403 was already sent via reply.
  */
 async function peerAuthPreHandler(
   request: FastifyRequest,
   reply: FastifyReply,
-  federationManager: FederationManager
+  federationManager: FederationManager,
+  feature: keyof FederationPeer['features']
 ): Promise<boolean> {
   const authHeader = request.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) {
@@ -50,6 +56,10 @@ async function peerAuthPreHandler(
   const peer = await federationManager.validateIncomingSecret(rawSecret);
   if (!peer) {
     await sendError(reply, 401, 'Invalid federation secret');
+    return false;
+  }
+  if (!peer.features?.[feature]) {
+    await sendError(reply, 403, `The feature "${feature}" is switched off for this peer`);
     return false;
   }
   // Attach peer to request for downstream use
@@ -273,17 +283,24 @@ export function registerFederationRoutes(
   );
 
   // ── Peer-incoming routes (custom Bearer auth) ─────────────────────────────
+  // Public for the login hook, because a peer has no account here: each one checks the shared
+  // secret first, with peerAuthPreHandler.
+  const peerRoute = { config: { access: 'public' } } as const;
 
   // Federated knowledge search — called by peer instances
-  app.get('/api/v1/federation/knowledge/search', async (request, reply) => {
-    const ok = await peerAuthPreHandler(request, reply, federationManager);
+  app.get('/api/v1/federation/knowledge/search', peerRoute, async (request, reply) => {
+    const ok = await peerAuthPreHandler(request, reply, federationManager, 'knowledge');
     if (!ok) return;
     if (!brainManager) return sendError(reply, 503, 'Brain manager not available');
+    if (brainManager.vectorEnabled === false) {
+      return sendError(reply, 503, 'This instance has no vector memory to search');
+    }
     const qs = request.query as Record<string, string>;
     const query = qs.q ?? '';
     const { limit } = parsePagination(qs, { maxLimit: 100, defaultLimit: 10 });
     try {
-      const entries = await brainManager.semanticSearch(query, { limit });
+      // Memories are of the conversations here; a peer asks for knowledge
+      const entries = await brainManager.semanticSearch(query, { limit, type: 'knowledge' });
       return reply.send({ entries });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
@@ -291,8 +308,8 @@ export function registerFederationRoutes(
   });
 
   // Federated marketplace listing — called by peer instances
-  app.get('/api/v1/federation/marketplace', async (request, reply) => {
-    const ok = await peerAuthPreHandler(request, reply, federationManager);
+  app.get('/api/v1/federation/marketplace', peerRoute, async (request, reply) => {
+    const ok = await peerAuthPreHandler(request, reply, federationManager, 'marketplace');
     if (!ok) return;
     if (!marketplaceManager) return sendError(reply, 503, 'Marketplace manager not available');
     const qs = request.query as Record<string, string>;
@@ -307,8 +324,9 @@ export function registerFederationRoutes(
   // Federated skill detail — called by peer instances
   app.get(
     '/api/v1/federation/marketplace/:skillId',
+    peerRoute,
     async (request: FastifyRequest<{ Params: { skillId: string } }>, reply) => {
-      const ok = await peerAuthPreHandler(request, reply, federationManager);
+      const ok = await peerAuthPreHandler(request, reply, federationManager, 'marketplace');
       if (!ok) return;
       if (!marketplaceManager) return sendError(reply, 503, 'Marketplace manager not available');
       const { skillId } = request.params;

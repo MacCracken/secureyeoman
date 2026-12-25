@@ -1,13 +1,11 @@
 //! Comms routes — peer-to-peer encrypted communication via sy-crypto.
 //!
-//! No database module — uses sy-crypto native layer for identity and
-//! message handling.
+//! There is no identity, transport or peer store yet: the lists are empty, and
+//! adding a peer or moving a message answers 501.
 
-use axum::extract::Path;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
 
 use crate::state::AppState;
 
@@ -15,10 +13,10 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/comms/identity", get(get_identity))
         .route("/api/v1/comms/peers", get(list_peers))
-        .route("/api/v1/comms/peers/{id}", post(add_peer))
-        .route("/api/v1/comms/send", post(send_message))
+        .route("/api/v1/comms/peers/{id}", post(no_transport))
+        .route("/api/v1/comms/send", post(no_transport))
         .route("/api/v1/comms/log", get(message_log))
-        .route("/api/v1/comms/message", post(receive_message))
+        .route("/api/v1/comms/message", post(no_transport))
 }
 
 /// GET /api/v1/comms/identity — get local comms identity.
@@ -43,35 +41,6 @@ async fn list_peers() -> impl IntoResponse {
     .into_response()
 }
 
-/// POST /api/v1/comms/peers/{id} — add a peer by ID.
-async fn add_peer(Path(id): Path<String>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "peerId": id,
-        "status": "pending",
-        "message": "Peer add request queued — handshake pending",
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SendMessageRequest {
-    peer_id: String,
-    content: String,
-    encrypted: Option<bool>,
-}
-
-/// POST /api/v1/comms/send — send a message to a peer.
-async fn send_message(Json(body): Json<SendMessageRequest>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "peerId": body.peer_id,
-        "encrypted": body.encrypted.unwrap_or(true),
-        "status": "queued",
-        "message": "Message queued for delivery",
-    }))
-    .into_response()
-}
-
 /// GET /api/v1/comms/log — message log.
 async fn message_log() -> impl IntoResponse {
     Json(serde_json::json!({
@@ -82,21 +51,8 @@ async fn message_log() -> impl IntoResponse {
     .into_response()
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReceiveMessageRequest {
-    from_peer: String,
-    content: String,
-    signature: Option<String>,
-}
-
-/// POST /api/v1/comms/message — receive an incoming message.
-async fn receive_message(Json(body): Json<ReceiveMessageRequest>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "fromPeer": body.from_peer,
-        "verified": body.signature.is_some(),
-        "status": "received",
-        "message": "Message received and queued for processing",
-    }))
-    .into_response()
+async fn no_transport() -> impl IntoResponse {
+    crate::routes::respond::not_implemented(
+        "Peer messaging needs a comms identity and transport, which sy-core does not have yet",
+    )
 }

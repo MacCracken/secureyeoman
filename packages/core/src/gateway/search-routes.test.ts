@@ -23,6 +23,7 @@ vi.mock('node:fs', () => ({
   readFileSync: vi.fn(() => 'hello world foo bar\nfoo baz\n'),
   writeFileSync: vi.fn(),
   statSync: vi.fn(() => ({ size: 100 })),
+  realpathSync: (path: string) => path,
 }));
 vi.mock('../utils/process-env.js', () => ({
   buildSafeEnv: () => ({}),
@@ -63,7 +64,7 @@ describe('search-routes', () => {
       const res = await app.inject({
         method: 'POST',
         url: '/api/v1/editor/search',
-        payload: { query: 'test', cwd: '/nonexistent' },
+        payload: { query: 'test', cwd: '/tmp/nonexistent' },
       });
       expect(res.statusCode).toBe(400);
     });

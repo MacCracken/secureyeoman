@@ -12,6 +12,7 @@ import { DocumentManager } from '../brain/document-manager.js';
 import { CognitiveMemoryStorage } from '../brain/cognitive-memory-store.js';
 import { CognitiveMemoryManager } from '../brain/cognitive-memory-manager.js';
 import { ExternalBrainSync } from '../brain/external-sync.js';
+import { VectorIndexKeeper } from '../brain/vector/index-keeper.js';
 import { StrategyStorage } from '../soul/strategy-storage.js';
 import type { AuditChain } from '../logging/audit-chain.js';
 import type { AuditChainStorage } from '../logging/audit-chain.js';
@@ -34,6 +35,7 @@ export class BrainModule extends BaseModule {
   private memoryAuditScheduler: import('../brain/audit/scheduler.js').MemoryAuditScheduler | null =
     null;
   private externalBrainSync: ExternalBrainSync | null = null;
+  private vectorIndexKeeper: VectorIndexKeeper | null = null;
   private strategyStorage: StrategyStorage | null = null;
 
   constructor(private readonly deps: BrainModuleDeps) {
@@ -163,9 +165,26 @@ export class BrainModule extends BaseModule {
       this.memoryAuditScheduler.start();
       this.logger.debug('Memory audit scheduler started');
     }
+
+    // Step 6.7.2: Semantic search. The gateway starts whether or not its services answer.
+    if (this.config.brain?.vector?.enabled && this.brainStorage && this.brainManager) {
+      this.vectorIndexKeeper = new VectorIndexKeeper({
+        config: this.config.brain.vector,
+        storage: this.brainStorage,
+        brainManager: this.brainManager,
+        logger: this.logger.child({ component: 'VectorIndexKeeper' }),
+      });
+      this.vectorIndexKeeper.start();
+    }
   }
 
   async cleanup(): Promise<void> {
+    // Stop semantic search
+    if (this.vectorIndexKeeper) {
+      await this.vectorIndexKeeper.stop();
+      this.vectorIndexKeeper = null;
+    }
+
     // Stop external brain sync
     if (this.externalBrainSync) {
       this.externalBrainSync.stop();

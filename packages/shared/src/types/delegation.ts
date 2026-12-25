@@ -7,6 +7,7 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Agent Profile ─────────────────────────────────────────────────
 
@@ -65,12 +66,14 @@ export const AgentProfileCreateSchema = AgentProfileBaseSchema.omit({
 
 export type AgentProfileCreate = z.infer<typeof AgentProfileCreateSchema>;
 
-export const AgentProfileUpdateSchema = AgentProfileBaseSchema.omit({
-  id: true,
-  isBuiltin: true,
-  createdAt: true,
-  updatedAt: true,
-}).partial();
+export const AgentProfileUpdateSchema = partialWithoutDefaults(
+  AgentProfileBaseSchema.omit({
+    id: true,
+    isBuiltin: true,
+    createdAt: true,
+    updatedAt: true,
+  })
+);
 
 export type AgentProfileUpdate = z.infer<typeof AgentProfileUpdateSchema>;
 
@@ -121,23 +124,22 @@ export interface DelegationResult {
   subDelegations: DelegationResult[];
 }
 
-export const DelegationResultSchema: z.ZodType<DelegationResult, z.ZodTypeDef, unknown> = z.lazy(
-  () =>
-    z.object({
-      delegationId: z.string(),
-      profile: z.string(),
-      status: DelegationStatusSchema,
-      result: z.string().nullable(),
-      error: z.string().nullable(),
-      tokenUsage: z.object({
-        prompt: z.number(),
-        completion: z.number(),
-        total: z.number(),
-      }),
-      durationMs: z.number(),
-      subDelegations: z.array(DelegationResultSchema).default([]),
-    })
-) as z.ZodType<DelegationResult, z.ZodTypeDef, unknown>;
+export const DelegationResultSchema: z.ZodType<DelegationResult> = z.lazy(() =>
+  z.object({
+    delegationId: z.string(),
+    profile: z.string(),
+    status: DelegationStatusSchema,
+    result: z.string().nullable(),
+    error: z.string().nullable(),
+    tokenUsage: z.object({
+      prompt: z.number(),
+      completion: z.number(),
+      total: z.number(),
+    }),
+    durationMs: z.number(),
+    subDelegations: z.array(DelegationResultSchema).default([]),
+  })
+);
 
 // ─── Sub-Agent Info (active listing) ───────────────────────────────
 
@@ -171,14 +173,14 @@ export const DelegationConfigSchema = z
         default: z.number().int().positive().max(500000).default(50000),
         max: z.number().int().positive().max(1000000).default(200000),
       })
-      .default({}),
+      .prefault({}),
     context: z
       .object({
         sealOnComplete: z.boolean().default(true),
         brainWriteScope: z.enum(['none', 'delegated', 'all']).default('delegated'),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type DelegationConfig = z.infer<typeof DelegationConfigSchema>;

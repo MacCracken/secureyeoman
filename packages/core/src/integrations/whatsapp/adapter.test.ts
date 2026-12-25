@@ -24,7 +24,7 @@ const {
   const sockEventHandlers = new Map<string, (...args: unknown[]) => unknown>();
 
   const mockSockSendMessage = vi.fn().mockResolvedValue({ key: { id: 'wa-msg-id-1' } });
-  const mockSockEnd = vi.fn();
+  const mockSockEnd = vi.fn().mockResolvedValue(undefined);
   const mockSaveCreds = vi.fn();
 
   const mockSockEv = {
@@ -204,6 +204,17 @@ describe('WhatsAppIntegration', () => {
       expect(mockMakeWASocket).toHaveBeenCalledWith(expect.objectContaining({ auth: {} }));
     });
 
+    it('should pass a logger with every method baileys calls, on child loggers too', async () => {
+      await integration.init(makeConfig(), makeDeps());
+      await integration.start();
+      const { logger } = mockMakeWASocket.mock.calls[0]![0];
+      for (const target of [logger, logger.child({ class: 'ns' })]) {
+        for (const method of ['trace', 'debug', 'info', 'warn', 'error', 'child']) {
+          expect(() => target[method]('x')).not.toThrow();
+        }
+      }
+    });
+
     it('should register creds.update handler on socket events', async () => {
       await integration.init(makeConfig(), makeDeps());
       await integration.start();
@@ -254,6 +265,28 @@ describe('WhatsAppIntegration', () => {
       await integration.init(makeConfig(), makeDeps());
       await integration.start();
       await integration.stop();
+      expect(integration.isHealthy()).toBe(false);
+    });
+
+    it('should log a socket that fails to close instead of rejecting', async () => {
+      const deps = makeDeps();
+      mockSockEnd.mockRejectedValueOnce(new Error('close failed'));
+      await integration.init(makeConfig(), deps);
+      await integration.start();
+      await expect(integration.stop()).resolves.toBeUndefined();
+      await vi.waitFor(() => {
+        expect(deps.logger.warn).toHaveBeenCalledWith(
+          { error: 'close failed' },
+          expect.any(String)
+        );
+      });
+    });
+
+    it('should not wait for the peer to close the connection', async () => {
+      mockSockEnd.mockReturnValueOnce(new Promise(() => {}));
+      await integration.init(makeConfig(), makeDeps());
+      await integration.start();
+      await expect(integration.stop()).resolves.toBeUndefined();
       expect(integration.isHealthy()).toBe(false);
     });
 

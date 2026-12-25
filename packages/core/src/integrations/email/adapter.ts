@@ -12,6 +12,7 @@ import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/
 import type { Integration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
 import { toErrorMessage } from '../../utils/errors.js';
+import { isAutomaticMail } from '../inbound-policy.js';
 
 // ─── Config ─────────────────────────────────────────────────
 
@@ -78,6 +79,11 @@ export class EmailIntegration implements Integration {
       },
       tls: { rejectUnauthorized },
       logger: false,
+    });
+    // Without a listener, a lost connection is an uncaught exception that ends the process.
+    // The client is closed by then: isHealthy() turns false and the manager reconnects.
+    this.imapClient.on('error', (err: Error) => {
+      this.logger?.warn({ error: toErrorMessage(err) }, 'Email IMAP connection lost');
     });
 
     // Create SMTP transport
@@ -198,9 +204,12 @@ export class EmailIntegration implements Integration {
 
     const mailOptions: Record<string, unknown> = {
       from: this.fromAddress,
-      to: chatId,
+      // The chat is a thread; an answer names the person it goes to
+      to: metadata?.to ?? chatId,
       subject,
       text,
+      // Keeps the answering programs of others from answering (RFC 3834)
+      ...(metadata?.automated === true && { headers: { 'Auto-Submitted': 'auto-replied' } }),
     };
 
     if (inReplyTo) mailOptions.inReplyTo = inReplyTo;
@@ -211,6 +220,8 @@ export class EmailIntegration implements Integration {
   }
 
   isHealthy(): boolean {
+    // Without reading there is no IMAP connection that could be lost
+    if (!this.emailConfig?.enableRead) return this.running;
     return this.running && (this.imapClient?.usable ?? false);
   }
 
@@ -281,8 +292,11 @@ export class EmailIntegration implements Integration {
     // Extract text body from raw source
     const bodyText = msg.source ? this.extractTextFromSource(msg.source) : '';
 
-    // Derive chatId from threading headers for thread grouping
-    const chatId = this.deriveThreadId(messageId, inReplyTo);
+    const references = this.header(msg.source, 'References');
+
+    // The first mail of a thread stands first in the references. Without them an answer to
+    // our answer would begin a new conversation.
+    const chatId = this.deriveThreadId(messageId, references.split(/\s+/)[0] || inReplyTo);
 
     const unified: UnifiedMessage = {
       id: `email_${msg.uid}`,
@@ -299,6 +313,8 @@ export class EmailIntegration implements Integration {
         subject,
         messageId,
         inReplyTo,
+        references,
+        automated: isAutomaticMail((name) => this.header(msg.source, name), senderAddress),
       },
       timestamp: envelope.date
         ? envelope.date instanceof Date
@@ -308,6 +324,15 @@ export class EmailIntegration implements Integration {
     };
 
     await this.deps!.onMessage(unified);
+  }
+
+  /** A header of the mail itself, with its folded lines joined; '' without it. */
+  private header(source: Buffer | undefined, name: string): string {
+    const head = source?.toString('utf-8').split('\r\n\r\n', 1)[0] ?? '';
+    const lines = head.replace(/\r\n[ \t]+/g, ' ').split('\r\n');
+    const prefix = `${name.toLowerCase()}:`;
+    const line = lines.find((l) => l.toLowerCase().startsWith(prefix));
+    return line?.slice(prefix.length).trim() ?? '';
   }
 
   /** Extract text/plain content from raw email source */

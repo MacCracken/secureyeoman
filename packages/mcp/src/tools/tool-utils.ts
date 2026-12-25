@@ -2,8 +2,9 @@
  * Tool utilities — shared helpers for wrapping tool handlers with middleware.
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { ZodTypeAny } from 'zod';
+import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z, type ZodType } from 'zod';
+import type { McpToolManifest } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
 
@@ -17,14 +18,71 @@ export const globalToolRegistry = new Map<
   (args: Record<string, unknown>) => Promise<ToolResult>
 >();
 
+type ToolDefinition = Pick<RegisteredTool, 'description' | 'inputSchema'>;
+
+/** The definitions of the tools in globalToolRegistry, as recordToolSchemas has seen them. */
+const toolDefinitions = new Map<string, ToolDefinition>();
+
 /** Clear the global tool registry. Call on server re-init to prevent stale entries. */
 export function clearGlobalToolRegistry(): void {
   globalToolRegistry.clear();
+  toolDefinitions.clear();
 }
+
+/** Keep the definition of every tool that is registered from now on: core calls and lists by it. */
+export function recordToolSchemas(server: McpServer): void {
+  for (const method of ['tool', 'registerTool'] as const) {
+    const register = server[method].bind(server) as (...args: unknown[]) => RegisteredTool;
+    server[method] = ((name: string, ...rest: unknown[]) => {
+      const tool = register(name, ...rest);
+      toolDefinitions.set(name, { description: tool.description, inputSchema: tool.inputSchema });
+      return tool;
+    }) as never;
+  }
+}
+
+const inputSchemaOf = (tool: ToolDefinition | undefined): ZodType =>
+  (tool?.inputSchema as ZodType | undefined) ?? z.object({});
+
+/** The registered tools, described as the MCP protocol does in its answer to tools/list. */
+export function describeRegisteredTools(): McpToolManifest[] {
+  return [...toolDefinitions].map(([name, tool]) => ({
+    name,
+    description: tool.description ?? '',
+    inputSchema: z.toJSONSchema(inputSchemaOf(tool), { target: 'draft-7', io: 'input' }),
+  }));
+}
+
+/**
+ * Call a tool without the MCP protocol. The SDK checks the arguments of the
+ * calls it receives and fills in defaults; the handlers rely on both.
+ * Returns undefined when there is no such tool.
+ */
+export async function callRegisteredTool(
+  name: string,
+  args: unknown
+): Promise<ToolResult | undefined> {
+  const handler = globalToolRegistry.get(name);
+  if (!handler) return undefined;
+  const parsed = await inputSchemaOf(toolDefinitions.get(name)).safeParseAsync(args ?? {});
+  if (!parsed.success) {
+    return errorResponse(`Invalid arguments for tool "${name}": ${z.prettifyError(parsed.error)}`);
+  }
+  return handler(parsed.data as Record<string, unknown>);
+}
+
+/**
+ * Binary data goes in image or resource content, never as base64 in a text:
+ * text is searched for secrets and may be altered.
+ */
+export type ToolContent =
+  | { type: 'text'; text: string }
+  | { type: 'image'; data: string; mimeType: string }
+  | { type: 'resource'; resource: { uri: string; mimeType: string; blob: string } };
 
 export interface ToolResult {
   [key: string]: unknown;
-  content: { type: 'text'; text: string }[];
+  content: ToolContent[];
   isError?: boolean;
 }
 
@@ -73,10 +131,10 @@ export function wrapToolHandler<T extends Record<string, unknown>>(
       return redacted;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return {
-        content: [{ type: 'text', text: `Tool "${toolName}" failed: ${message}` }],
-        isError: true,
-      };
+      // An error can quote the output of a program or the answer of a service.
+      return middleware.secretRedactor.redact(
+        errorResponse(`Tool "${toolName}" failed: ${message}`)
+      ) as ToolResult;
     }
   };
 
@@ -92,9 +150,14 @@ export function wrapToolHandler<T extends Record<string, unknown>>(
 
 // ── Shared Response Helpers ──────────────────────────────────────────────────
 
-/** Wrap any data as a JSON-formatted MCP tool result. */
+/** Wrap any data as a JSON-formatted MCP tool result; a text (a diff, a log) stays as it is. */
 export function jsonResponse(data: unknown): ToolResult {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+  return textResponse(typeof data === 'string' ? data : JSON.stringify(data, null, 2));
+}
+
+/** The answer to a write: some services confirm it without a body. */
+export function writeResponse(data: unknown): ToolResult {
+  return jsonResponse(data ?? { success: true });
 }
 
 /** Return a labelled text block (e.g. "Agent Details\n---\n{...}"). */
@@ -173,32 +236,74 @@ export interface HttpResult {
 
 /** Parse a fetch Response body, preferring JSON, falling back to text. */
 export async function parseResponseBody(res: Response): Promise<unknown> {
+  // A body can be read only once, so take it as text first.
+  const text = await res.text().catch(() => '');
   try {
-    return await res.json();
+    return JSON.parse(text);
   } catch {
-    return await res.text().catch(() => '');
+    return text;
   }
 }
+
+/**
+ * One segment of a request path. A tool argument must not reach another path
+ * than the one meant: encoding covers `/`, `?` and `#`, but not the names that
+ * URL parsing resolves.
+ */
+export function pathSegment(value: unknown): string {
+  const segment = typeof value === 'number' ? String(value) : value;
+  if (typeof segment !== 'string' || ['', '.', '..'].includes(segment)) {
+    throw new Error(`Not a valid name or id: "${segment}"`);
+  }
+  return encodeURIComponent(segment);
+}
+
+/** A `..` that comes from a tool argument; URL parsing would resolve it to another route. */
+const DOT_SEGMENT = /\/(\.|%2e){1,2}(?=[/?#]|$)/i;
+
+const READ_TIMEOUT_MS = 30_000;
+/** Longer than the minute for which core and the MCP SDK's client wait for a tool. */
+const WRITE_TIMEOUT_MS = 120_000;
 
 /**
  * Minimal HTTP client factory for tool files that call external REST APIs.
  * Eliminates the repeated get/post/put/delete helpers in agnos-tools,
  * agnostic-tools, trading-tools, etc.
+ *
+ * Every request has a time limit; pass `timeoutMs` for work that may take longer.
  */
 export function createHttpClient(baseUrl: string, defaultHeaders: Record<string, string> = {}) {
   const base = baseUrl.replace(/\/$/, '');
   const headers = { 'Content-Type': 'application/json', ...defaultHeaders };
 
-  async function request(method: string, path: string, body?: unknown): Promise<HttpResult> {
-    const opts: RequestInit = { method, headers };
+  async function request(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs = method === 'GET' ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS
+  ): Promise<HttpResult> {
+    if (DOT_SEGMENT.test(path.split('?')[0]!)) throw new Error(`Not a valid path: ${path}`);
+    const signal = AbortSignal.timeout(timeoutMs);
+    const opts: RequestInit = { method, headers, signal };
     if (body !== undefined) opts.body = JSON.stringify(body);
-    const res = await fetch(`${base}${path}`, opts);
-    return { ok: res.ok, status: res.status, body: await parseResponseBody(res) };
+    try {
+      const res = await fetch(`${base}${path}`, opts);
+      const parsed = await parseResponseBody(res);
+      // A body that breaks off is parsed as an empty one.
+      signal.throwIfAborted();
+      return { ok: res.ok, status: res.status, body: parsed };
+    } catch (err) {
+      if (signal.aborted) {
+        throw new Error(`No answer from ${base} within ${timeoutMs / 1000} s`, { cause: err });
+      }
+      throw err;
+    }
   }
 
   return {
     get: (path: string) => request('GET', path),
-    post: (path: string, body?: unknown) => request('POST', path, body),
+    post: (path: string, body?: unknown, timeoutMs?: number) =>
+      request('POST', path, body, timeoutMs),
     put: (path: string, body?: unknown) => request('PUT', path, body),
     delete: (path: string) => request('DELETE', path),
     patch: (path: string, body?: unknown) => request('PATCH', path, body),
@@ -221,15 +326,18 @@ export function createHttpClient(baseUrl: string, defaultHeaders: Record<string,
 export interface ApiProxyToolDef<T extends Record<string, unknown> = Record<string, unknown>> {
   name: string;
   description: string;
-  inputSchema: Record<string, ZodTypeAny>;
+  inputSchema: Record<string, ZodType>;
   method?: 'get' | 'post' | 'put' | 'delete';
   /** Build the request path (may embed args for path params). */
   buildPath: (args: T) => string;
-  /** Build query string params for GET requests. */
+  /** Build query string params for GET and DELETE requests. */
   buildQuery?: (args: T) => Record<string, string>;
   /** Build the request body for POST/PUT requests. */
   buildBody?: (args: T) => unknown;
 }
+
+/** What a proxy tool needs from its client: the core client, or an adapter for another REST API. */
+export type ApiProxyClient = Pick<CoreApiClient, 'get' | 'post' | 'put' | 'delete'>;
 
 /**
  * Register a single API-proxy MCP tool.
@@ -239,7 +347,7 @@ export interface ApiProxyToolDef<T extends Record<string, unknown> = Record<stri
  */
 export function registerApiProxyTool<T extends Record<string, unknown>>(
   server: McpServer,
-  client: CoreApiClient,
+  client: ApiProxyClient,
   middleware: ToolMiddleware,
   def: ApiProxyToolDef<T>
 ): void {
@@ -252,20 +360,13 @@ export function registerApiProxyTool<T extends Record<string, unknown>>(
     wrapToolHandler(name, middleware, async (args: any) => {
       const typedArgs = args as T;
       const path = buildPath(typedArgs);
-      let result: unknown;
+      const query = buildQuery?.(typedArgs);
+      const body = buildBody ? buildBody(typedArgs) : typedArgs;
 
-      if (method === 'get') {
-        const query = buildQuery ? buildQuery(typedArgs) : undefined;
-        result = await client.get(path, query);
-      } else if (method === 'post') {
-        result = await client.post(path, buildBody ? buildBody(typedArgs) : typedArgs);
-      } else if (method === 'put') {
-        result = await client.put(path, buildBody ? buildBody(typedArgs) : typedArgs);
-      } else {
-        result = await client.delete(path);
-      }
-
-      return jsonResponse(result);
+      if (method === 'get') return jsonResponse(await client.get(path, query));
+      if (method === 'post') return writeResponse(await client.post(path, body));
+      if (method === 'put') return writeResponse(await client.put(path, body));
+      return writeResponse(await client.delete(path, query));
     })
   );
 }

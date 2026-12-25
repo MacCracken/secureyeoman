@@ -6,14 +6,40 @@
 import type { FastifyInstance } from 'fastify';
 import type { EventDispatcher } from './event-dispatcher.js';
 import type { EventSubscriptionStore } from './event-subscription-store.js';
-import { ALL_EVENT_TYPES, type EventType } from './types.js';
+import { ALL_EVENT_TYPES, type EventSubscription, type EventType } from './types.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
 import { uuidv7 } from '../utils/crypto.js';
+import { isPrivateUrl } from '../utils/ssrf-guard.js';
 
 export interface EventRoutesOptions {
   dispatcher: EventDispatcher;
   store: EventSubscriptionStore;
+}
+
+/** A subscription as a caller sees it: the secret goes in and never comes out, as on sy-core. */
+function presented({ secret, ...subscription }: EventSubscription) {
+  return { ...subscription, hasSecret: secret !== null };
+}
+
+/** What is wrong with the address or the retry policy of a request, if something is. */
+function invalid(body: {
+  webhookUrl?: string;
+  retryPolicy?: { maxRetries: number; backoffMs: number };
+}): string | null {
+  if (body.webhookUrl !== undefined && isPrivateUrl(body.webhookUrl)) {
+    return 'webhookUrl must be an http(s) URL outside of private and internal networks';
+  }
+  if (body.retryPolicy) {
+    const { maxRetries, backoffMs } = body.retryPolicy;
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 10) {
+      return 'retryPolicy.maxRetries must be a whole number from 0 to 10';
+    }
+    if (!Number.isInteger(backoffMs) || backoffMs < 0 || backoffMs > 3_600_000) {
+      return 'retryPolicy.backoffMs must be a whole number from 0 to 3600000';
+    }
+  }
+  return null;
 }
 
 export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptions): void {
@@ -50,6 +76,9 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
         }
       }
 
+      const fault = invalid(body);
+      if (fault) return sendError(reply, 400, fault);
+
       const id = await store.createSubscription({
         name: body.name,
         eventTypes: body.eventTypes as EventType[],
@@ -62,7 +91,7 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
       });
 
       const subscription = await store.getSubscription(id);
-      return reply.code(201).send({ subscription });
+      return reply.code(201).send({ subscription: subscription && presented(subscription) });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
     }
@@ -78,7 +107,7 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
         limit,
         offset,
       });
-      return reply.send(result);
+      return reply.send({ ...result, subscriptions: result.subscriptions.map(presented) });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
     }
@@ -89,7 +118,7 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
     try {
       const subscription = await store.getSubscription(req.params.id);
       if (!subscription) return sendError(reply, 404, 'Subscription not found');
-      return reply.send({ subscription });
+      return reply.send({ subscription: presented(subscription) });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
     }
@@ -119,6 +148,9 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
         }
       }
 
+      const fault = invalid(body);
+      if (fault) return sendError(reply, 400, fault);
+
       await store.updateSubscription(req.params.id, {
         name: body.name,
         eventTypes: body.eventTypes as EventType[] | undefined,
@@ -130,7 +162,7 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
       });
 
       const updated = await store.getSubscription(req.params.id);
-      return reply.send({ subscription: updated });
+      return reply.send({ subscription: updated && presented(updated) });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
     }
@@ -181,7 +213,8 @@ export function registerEventRoutes(app: FastifyInstance, opts: EventRoutesOptio
           data: { test: true, message: 'This is a test event from SecureYeoman' },
         };
 
-        await dispatcher.emit(testEvent);
+        // To this subscription only: the others would take it for something that happened
+        await dispatcher.deliverTo(subscription, testEvent);
         return reply.send({ sent: true, event: testEvent });
       } catch (err) {
         return sendError(reply, 500, toErrorMessage(err));

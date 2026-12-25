@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import type { IntentManager } from './manager.js';
 import type { AuditChain } from '../logging/audit-chain.js';
 import type { InputValidator } from '../security/input-validator.js';
-import { OrgIntentDocSchema } from './schema.js';
+import { OrgIntentDocSchema, OrgIntentUpdateSchema } from './schema.js';
 import type { EnforcementEventType } from './schema.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
@@ -37,12 +37,10 @@ export function registerIntentRoutes(app: FastifyInstance, opts: IntentRoutesOpt
   app.post('/api/v1/intent', async (req, reply) => {
     const parsed = OrgIntentDocSchema.safeParse(req.body);
     if (!parsed.success) {
-      return sendError(reply, 400, parsed.error.errors.map((e) => e.message).join('; '));
+      return sendError(reply, 400, parsed.error.issues.map((e) => e.message).join('; '));
     }
     try {
       const record = await storage.createIntent(parsed.data);
-      // Sync any rego policies to OPA sidecar on creation
-      await intentManager.syncPoliciesWithOpa(record);
       await auditChain?.record({
         event: 'intent_doc_created',
         level: 'info',
@@ -98,20 +96,16 @@ export function registerIntentRoutes(app: FastifyInstance, opts: IntentRoutesOpt
   // ── PUT /api/v1/intent/:id — update intent doc ────────────────────────────
   app.put<{ Params: { id: string } }>('/api/v1/intent/:id', async (req, reply) => {
     const { id } = req.params;
-    const parsed = OrgIntentDocSchema.partial().safeParse(req.body);
+    const parsed = OrgIntentUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
-      return sendError(reply, 400, parsed.error.errors.map((e) => e.message).join('; '));
+      return sendError(reply, 400, parsed.error.issues.map((e) => e.message).join('; '));
     }
     try {
       const record = await storage.updateIntent(id, parsed.data);
       if (!record) return sendError(reply, 404, 'Intent document not found');
-      // Sync rego policies to OPA sidecar (no-op if OPA not configured)
-      await intentManager.syncPoliciesWithOpa(record);
-      // If this is the active intent, reload in manager
-      if (record.isActive) {
-        await intentManager.reloadActiveIntent();
-      }
-      return reply.send({ intent: record });
+      // If this is the active intent, reload in manager; that uploads its Rego policies to OPA
+      const policyErrors = record.isActive ? await intentManager.reloadActiveIntent() : [];
+      return reply.send({ intent: record, ...(policyErrors.length > 0 ? { policyErrors } : {}) });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
     }
@@ -137,14 +131,14 @@ export function registerIntentRoutes(app: FastifyInstance, opts: IntentRoutesOpt
       const record = await storage.getIntentDoc(id);
       if (!record) return sendError(reply, 404, 'Intent document not found');
       await storage.setActiveIntent(id);
-      await intentManager.reloadActiveIntent();
+      const policyErrors = await intentManager.reloadActiveIntent();
       await auditChain?.record({
         event: 'intent_doc_activated',
         level: 'info',
         message: `Intent doc activated: ${record.name}`,
         metadata: { intentId: id, name: record.name },
       });
-      return reply.send({ success: true });
+      return reply.send({ success: true, ...(policyErrors.length > 0 ? { policyErrors } : {}) });
     } catch (err) {
       return sendError(reply, 500, toErrorMessage(err));
     }

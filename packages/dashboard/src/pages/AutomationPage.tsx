@@ -4,8 +4,7 @@
  * single page with a Tasks | Workflows tab switcher.
  */
 
-import { useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useTabParam } from '../hooks/useTabParam';
 import { OpenTasks } from '../components/TaskHistory';
 import { WorkflowsPage } from './WorkflowsPage';
 
@@ -17,13 +16,7 @@ const TAB_LABELS: Record<AutoTab, string> = {
 };
 
 export function AutomationPage() {
-  const [searchParams] = useSearchParams();
-  // Initialize tab from URL param; create=true implies tasks tab.
-  const [activeTab, setActiveTab] = useState<AutoTab>(() => {
-    const t = searchParams.get('tab');
-    if (t === 'workflows') return 'workflows';
-    return 'tasks';
-  });
+  const [activeTab, setActiveTab] = useTabParam<AutoTab>(['tasks', 'workflows'], 'tasks');
 
   return (
     <div className="space-y-4 sm:space-y-6">

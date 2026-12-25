@@ -120,10 +120,9 @@ describe('EdgeStore', () => {
 
   describe('listNodes', () => {
     it('should apply filters', async () => {
-      (mockPool.query as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ rows: [] });
       await store.listNodes({ status: 'online', arch: 'arm64', limit: 50 });
 
-      const [sql, params] = (mockPool.query as ReturnType<typeof vi.fn>).mock.calls[0]!;
+      const [sql, params] = (mockPool.query as ReturnType<typeof vi.fn>).mock.lastCall!;
       expect(sql).toContain('WHERE');
       expect(params).toContain('online');
       expect(params).toContain('arm64');
@@ -131,10 +130,9 @@ describe('EdgeStore', () => {
     });
 
     it('should list without filters', async () => {
-      (mockPool.query as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ rows: [] });
       await store.listNodes();
 
-      const [sql] = (mockPool.query as ReturnType<typeof vi.fn>).mock.calls[0]!;
+      const [sql] = (mockPool.query as ReturnType<typeof vi.fn>).mock.lastCall!;
       expect(sql).not.toContain('WHERE');
     });
   });

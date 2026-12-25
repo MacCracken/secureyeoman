@@ -23,19 +23,11 @@ function mockIntegrationManager(integrations: unknown[] = [JIRA_INTEGRATION]) {
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    json: () => Promise.resolve(body),
-  } as Response;
+  return Response.json(body, { status });
 }
 
 function emptyResponse(status = 204): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    json: () => Promise.reject(new Error('No body on 204')),
-  } as Response;
+  return new Response(null, { status });
 }
 
 function errorResponse(status: number, messages: string[]): Response {

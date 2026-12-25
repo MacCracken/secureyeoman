@@ -23,7 +23,7 @@ import {
   mapMessagesToOAI,
   mapToolsToOAI,
   mapOAIResponse,
-  mapOAIStreamChunk,
+  mapOAIStream,
   buildOAIRequestBody,
   parseOAISSEStream,
 } from './oai-compat.js';
@@ -99,9 +99,7 @@ export class HooshProvider extends BaseProvider {
       throw new InvalidResponseError('hoosh', 'No response body for streaming');
     }
 
-    for await (const chunk of parseOAISSEStream(response.body.getReader(), new TextDecoder())) {
-      yield* mapOAIStreamChunk(chunk);
-    }
+    yield* mapOAIStream(parseOAISSEStream(response.body.getReader(), new TextDecoder()));
   }
 
   // ─── Gateway Discovery ──────────────────────────────────────

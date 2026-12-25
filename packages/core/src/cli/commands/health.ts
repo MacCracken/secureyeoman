@@ -8,6 +8,7 @@ import {
   extractCommonFlags,
   formatUptime,
   apiCall,
+  apiErrorMessage,
   colorContext,
 } from '../utils.js';
 
@@ -25,7 +26,7 @@ export const healthCommand: Command = {
 Usage: ${this.usage}
 
 Options:
-      --url <url>    Server URL (default: http://127.0.0.1:3000)
+      --url <url>    Server URL (default: http://127.0.0.1:18789)
       --json         Output raw JSON
   -h, --help         Show this help
 \n`);
@@ -38,12 +39,12 @@ Options:
     try {
       const result = await apiCall(baseUrl, '/health');
 
-      if (!result.ok) {
-        ctx.stderr.write(`Health check failed (HTTP ${String(result.status)})\n`);
+      const data = result.data as Record<string, unknown>;
+      // A failed check is a 503 that says which one it was.
+      if (typeof data?.status !== 'string') {
+        ctx.stderr.write(`Health check failed: ${apiErrorMessage(result)}\n`);
         return 1;
       }
-
-      const data = result.data as Record<string, unknown>;
 
       if (jsonOutput) {
         ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
@@ -51,7 +52,7 @@ Options:
       }
 
       const c = colorContext(ctx.stdout);
-      const status = data.status as string;
+      const { status } = data;
       const version = data.version as string;
       const uptime = data.uptime as number;
       const checks = data.checks as Record<string, boolean>;

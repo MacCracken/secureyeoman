@@ -6,6 +6,7 @@
  * Streaming via NDJSON (newline-delimited JSON) response parsing.
  */
 
+import { randomUUID } from 'node:crypto';
 import type {
   AIRequest,
   AIResponse,
@@ -22,9 +23,17 @@ import type { SecureLogger } from '../../logging/logger.js';
 
 const DEFAULT_BASE_URL = 'http://localhost:11434';
 
+/**
+ * How long Ollama may be silent during a download. It reports the progress all the
+ * time, except while it checks the finished files, which takes minutes for a large
+ * model. fetch gives up after 300 seconds by itself, without saying why.
+ */
+const PULL_SILENCE_MS = 290_000;
+
 interface OllamaMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  tool_name?: string;
   tool_calls?: { function: { name: string; arguments: Record<string, unknown> } }[];
 }
 
@@ -91,40 +100,62 @@ export class OllamaProvider extends BaseProvider {
 
   /**
    * Stream model pull progress from Ollama's pull API (NDJSON).
-   * Yields OllamaPullProgress objects as the model downloads.
-   * Throws on error lines.
+   * Yields OllamaPullProgress objects as the model downloads, which may take hours.
+   * Throws on error lines, when Ollama falls silent, and when the download ends early.
+   *
+   * Ollama stops the download when `signal` is aborted or the caller stops
+   * iterating, and goes on where it was the next time.
    */
   static async *pull(
     baseUrl: string,
-    model: string
+    model: string,
+    opts: { signal?: AbortSignal; silenceMs?: number } = {}
   ): AsyncGenerator<OllamaPullProgress, void, unknown> {
-    const res = await fetch(`${baseUrl}/api/pull`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, stream: true }),
-      signal: AbortSignal.timeout(60_000),
-    });
-
-    if (!res.ok) {
-      throw new Error(`Ollama pull failed: HTTP ${res.status}`);
-    }
-
-    if (!res.body) {
-      throw new Error('No response body for pull stream');
-    }
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    const { signal, silenceMs = PULL_SILENCE_MS } = opts;
+    const connection = new AbortController();
+    const answer = async <T>(waitingFor: Promise<T>): Promise<T> => {
+      const timer = setTimeout(() => {
+        connection.abort(
+          new Error(`Ollama has sent nothing for ${Math.round(silenceMs / 1000)} seconds`)
+        );
+      }, silenceMs);
+      try {
+        return await waitingFor;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      const res = await answer(
+        fetch(`${baseUrl}/api/pull`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model, stream: true }),
+          signal: signal ? AbortSignal.any([signal, connection.signal]) : connection.signal,
+        })
+      );
 
-        buffer += decoder.decode(value, { stream: true });
+      if (!res.ok) {
+        throw new Error(`Ollama pull failed: HTTP ${res.status}`);
+      }
+
+      if (!res.body) {
+        throw new Error('No response body for pull stream');
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let complete = false;
+
+      for (let done = false; !done;) {
+        const chunk = await answer(reader.read());
+        done = chunk.done;
+        buffer += decoder.decode(chunk.value, { stream: !done });
         const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
+        // The last line is complete only when nothing follows
+        buffer = done ? '' : (lines.pop() ?? '');
 
         for (const line of lines) {
           if (!line.trim()) continue;
@@ -132,18 +163,14 @@ export class OllamaProvider extends BaseProvider {
           if (progress.error) {
             throw new Error(progress.error);
           }
+          complete = progress.status === 'success';
           yield progress;
         }
       }
 
-      // Handle any remaining data
-      if (buffer.trim()) {
-        const progress = JSON.parse(buffer) as OllamaPullProgress;
-        if (progress.error) throw new Error(progress.error);
-        yield progress;
-      }
+      if (!complete) throw new Error('Ollama ended the download before it was complete');
     } finally {
-      reader.releaseLock();
+      connection.abort();
     }
   }
 
@@ -190,6 +217,7 @@ export class OllamaProvider extends BaseProvider {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const toolCalls: ToolCall[] = [];
 
     try {
       while (true) {
@@ -214,16 +242,9 @@ export class OllamaProvider extends BaseProvider {
             yield { type: 'content_delta', content: chunk.message.content };
           }
 
-          if (chunk.message?.tool_calls?.length) {
-            for (const tc of chunk.message.tool_calls) {
-              yield {
-                type: 'tool_call_delta',
-                toolCall: {
-                  id: `ollama-${Date.now()}`,
-                  name: tc.function.name,
-                },
-              };
-            }
+          for (const toolCall of this.mapToolCalls(chunk)) {
+            toolCalls.push(toolCall);
+            yield { type: 'tool_call_delta', toolCall: { id: toolCall.id, name: toolCall.name } };
           }
 
           if (chunk.done) {
@@ -233,7 +254,12 @@ export class OllamaProvider extends BaseProvider {
               cachedTokens: 0,
               totalTokens: (chunk.prompt_eval_count ?? 0) + (chunk.eval_count ?? 0),
             };
-            yield { type: 'done', stopReason: 'end_turn', usage };
+            yield {
+              type: 'done',
+              stopReason: toolCalls.length > 0 ? 'tool_use' : 'end_turn',
+              usage,
+              toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+            };
           }
         }
       }
@@ -263,15 +289,19 @@ export class OllamaProvider extends BaseProvider {
   }
 
   private mapMessages(messages: AIMessage[]): OllamaMessage[] {
+    const toolNames = new Map<string, string>();
     return messages.map((msg): OllamaMessage => {
       if (msg.role === 'tool' && msg.toolResult) {
+        // Ollama has no ids for calls: the name says which one the result belongs to
         return {
           role: 'tool',
+          tool_name: toolNames.get(msg.toolResult.toolCallId),
           content: msg.toolResult.content,
         };
       }
 
       if (msg.role === 'assistant' && msg.toolCalls?.length) {
+        for (const tc of msg.toolCalls) toolNames.set(tc.id, tc.name);
         return {
           role: 'assistant',
           content: msg.content ?? '',
@@ -299,18 +329,16 @@ export class OllamaProvider extends BaseProvider {
     }));
   }
 
-  private mapResponse(data: OllamaChatResponse, model: string): AIResponse {
-    const toolCalls: ToolCall[] = [];
+  private mapToolCalls(data: OllamaChatResponse): ToolCall[] {
+    return (data.message?.tool_calls ?? []).map((tc) => ({
+      id: `ollama-${randomUUID()}`,
+      name: tc.function.name,
+      arguments: tc.function.arguments ?? {},
+    }));
+  }
 
-    if (data.message.tool_calls?.length) {
-      for (const tc of data.message.tool_calls) {
-        toolCalls.push({
-          id: `ollama-${Date.now()}-${toolCalls.length}`,
-          name: tc.function.name,
-          arguments: tc.function.arguments,
-        });
-      }
-    }
+  private mapResponse(data: OllamaChatResponse, model: string): AIResponse {
+    const toolCalls = this.mapToolCalls(data);
 
     const usage: TokenUsage = {
       inputTokens: data.prompt_eval_count ?? 0,

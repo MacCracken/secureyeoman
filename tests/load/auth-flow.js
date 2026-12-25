@@ -3,6 +3,10 @@
  *
  * Tests login/refresh/logout cycle and rate limit enforcement.
  * Run: k6 run tests/load/auth-flow.js
+ *
+ * The server allows 5 logins per window from one address by default, and sy-core
+ * counts refreshes with them, so the cycle runs only once a minute. For real load,
+ * raise the server's login limit and set LOGINS_PER_MINUTE to match.
  */
 
 import http from 'k6/http';
@@ -12,16 +16,23 @@ import { BASE_URL, authHeaders } from './helpers.js';
 
 const errorRate = new Rate('errors');
 const ADMIN_PASSWORD = __ENV.ADMIN_PASSWORD || 'test-admin-password-32chars!!';
+const LOGINS_PER_MINUTE = Number(__ENV.LOGINS_PER_MINUTE || 1);
 
 export const options = {
   scenarios: {
     auth_cycle: {
-      executor: 'per-vu-iterations',
-      vus: 10,
-      iterations: 50,
+      executor: 'constant-arrival-rate',
+      rate: LOGINS_PER_MINUTE,
+      timeUnit: '1m',
+      // Two logins by default: with one per test before this in `run.sh all`, that is five.
+      // Ends before the rate limit test starts, which would lock out a third.
+      duration: '90s',
+      preAllocatedVUs: 10,
     },
+    // Uses up the login limit of this address, so it has to come last
     rate_limit_test: {
       executor: 'per-vu-iterations',
+      exec: 'rateLimitTest',
       vus: 1,
       iterations: 1,
       startTime: '2m',
@@ -30,6 +41,8 @@ export const options = {
   thresholds: {
     http_req_duration: ['p(95)<200', 'p(99)<500'],
     errors: ['rate<0.01'],
+    'checks{scenario:auth_cycle}': ['rate>0.99'],
+    'checks{scenario:rate_limit_test}': ['rate==1'],
   },
 };
 

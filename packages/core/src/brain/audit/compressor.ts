@@ -126,7 +126,7 @@ export class MemoryCompressor {
               },
               importance: Math.max(...group.map((m) => m.importance)),
             },
-            personalityId
+            group[0]!.personalityId ?? undefined
           );
 
           // Archive originals
@@ -135,6 +135,7 @@ export class MemoryCompressor {
               group.map((mem) =>
                 this.auditStorage.archiveMemory({
                   originalMemoryId: mem.id,
+                  personalityId: mem.personalityId,
                   originalContent: mem.content,
                   originalImportance: mem.importance,
                   originalContext: mem.context,
@@ -215,6 +216,7 @@ export class MemoryCompressor {
                 nonAnchor.map((mem) =>
                   this.auditStorage.archiveMemory({
                     originalMemoryId: mem.id,
+                    personalityId: mem.personalityId,
                     originalContent: mem.content,
                     originalImportance: mem.importance,
                     originalContext: mem.context,
@@ -239,6 +241,8 @@ export class MemoryCompressor {
   }
 
   // ── Helpers ────────────────────────────────────────────────
+  // Both only put memories of one personality together: what it remembers must
+  // not reach another one.
 
   private groupByContext(memories: Memory[]): Memory[][] {
     const groups: Memory[][] = [];
@@ -251,7 +255,7 @@ export class MemoryCompressor {
       assigned.add(mem.id);
 
       for (const other of memories) {
-        if (assigned.has(other.id)) continue;
+        if (assigned.has(other.id) || other.personalityId !== mem.personalityId) continue;
         if (this.contextOverlap(mem.context, other.context) > 0.5) {
           group.push(other);
           assigned.add(other.id);
@@ -288,7 +292,7 @@ export class MemoryCompressor {
       assigned.add(mem.id);
 
       for (const other of memories) {
-        if (assigned.has(other.id)) continue;
+        if (assigned.has(other.id) || other.personalityId !== mem.personalityId) continue;
         if (this.contentSimilarity(mem.content, other.content) >= threshold) {
           cluster.push(other);
           assigned.add(other.id);

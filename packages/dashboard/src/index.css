@@ -4,6 +4,9 @@
 @source '../index.html';
 @source '../src/**/*.{js,ts,jsx,tsx}';
 
+/* `dark:` follows the theme that is chosen here, not the preference of the operating system. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 /*
   Theme colours resolve per element (`inline`), so `bg-primary/20` and friends follow
   the theme variables below wherever they are set.
@@ -98,6 +101,8 @@
 
 /* CSS Variables for theming */
 :root {
+  /* What the browser draws itself (checkboxes, date pickers, scrollbars) follows the theme. */
+  color-scheme: light;
   --background: 0 0% 100%;
   --foreground: 222.2 84% 4.9%;
   --card: 0 0% 100%;
@@ -127,6 +132,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: 222.2 84% 4.9%;
   --foreground: 210 40% 98%;
   --card: 222.2 84% 4.9%;
@@ -141,8 +147,8 @@
   --muted-foreground: 215 20.2% 65.1%;
   --accent: 217.2 32.6% 17.5%;
   --accent-foreground: 210 40% 98%;
-  --destructive: 0 62.8% 30.6%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 84% 62%;
+  --destructive-foreground: 222.2 84% 4.9%;
   --border: 217.2 32.6% 17.5%;
   --input: 217.2 32.6% 17.5%;
   --ring: 199 89% 48%;
@@ -168,8 +174,8 @@ html[data-theme="tokyonight"] {
   --muted-foreground: 228 30% 60%;
   --accent: 228 27% 22%;
   --accent-foreground: 230 73% 86%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 67%;
+  --destructive-foreground: 225 27% 14%;
   --border: 232 29% 34%;
   --input: 232 29% 34%;
   --ring: 267 84% 81%;
@@ -193,8 +199,8 @@ html[data-theme="everforest"] {
   --muted-foreground: 38 15% 55%;
   --accent: 200 13% 27%;
   --accent-foreground: 38 31% 74%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 76%;
+  --destructive-foreground: 200 15% 20%;
   --border: 200 12% 32%;
   --input: 200 12% 32%;
   --ring: 96 33% 63%;
@@ -218,8 +224,8 @@ html[data-theme="ayu"] {
   --muted-foreground: 37 6% 52%;
   --accent: 210 20% 14%;
   --accent-foreground: 37 8% 73%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 61%;
+  --destructive-foreground: 210 22% 8%;
   --border: 210 18% 18%;
   --input: 210 18% 18%;
   --ring: 40 75% 61%;
@@ -243,8 +249,8 @@ html[data-theme="catppuccin"] {
   --muted-foreground: 226 20% 60%;
   --accent: 237 17% 27%;
   --accent-foreground: 226 68% 88%;
-  --destructive: 0 63% 50%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 71%;
+  --destructive-foreground: 240 21% 15%;
   --border: 233 14% 40%;
   --input: 233 14% 40%;
   --ring: 267 84% 81%;
@@ -268,8 +274,8 @@ html[data-theme="catppuccin-macchiato"] {
   --muted-foreground: 226 20% 61%;
   --accent: 234 18% 31%;
   --accent-foreground: 226 68% 89%;
-  --destructive: 0 63% 50%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 75%;
+  --destructive-foreground: 232 23% 19%;
   --border: 228 14% 41%;
   --input: 228 14% 41%;
   --ring: 267 83% 80%;
@@ -293,8 +299,8 @@ html[data-theme="gruvbox"] {
   --muted-foreground: 43 20% 55%;
   --accent: 0 0% 22%;
   --accent-foreground: 43 59% 81%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 70%;
+  --destructive-foreground: 0 0% 16%;
   --border: 0 0% 28%;
   --input: 0 0% 28%;
   --ring: 43 71% 47%;
@@ -318,8 +324,8 @@ html[data-theme="kanagawa"] {
   --muted-foreground: 43 12% 55%;
   --accent: 207 38% 25%;
   --accent-foreground: 43 27% 80%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 73%;
+  --destructive-foreground: 240 12% 14%;
   --border: 213 25% 28%;
   --input: 213 25% 28%;
   --ring: 217 55% 67%;
@@ -343,8 +349,8 @@ html[data-theme="nord"] {
   --muted-foreground: 218 14% 60%;
   --accent: 220 16% 32%;
   --accent-foreground: 218 27% 88%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 78%;
+  --destructive-foreground: 220 16% 22%;
   --border: 220 16% 32%;
   --input: 220 16% 32%;
   --ring: 213 32% 63%;
@@ -368,8 +374,8 @@ html[data-theme="matrix"] {
   --muted-foreground: 120 70% 35%;
   --accent: 120 100% 6%;
   --accent-foreground: 120 100% 50%;
-  --destructive: 0 100% 40%;
-  --destructive-foreground: 0 0% 100%;
+  --destructive: 0 100% 50%;
+  --destructive-foreground: 0 0% 4%;
   --border: 120 100% 20%;
   --input: 120 100% 20%;
   --ring: 120 100% 40%;
@@ -393,8 +399,8 @@ html[data-theme="one-dark"] {
   --muted-foreground: 220 9% 50%;
   --accent: 220 14% 24%;
   --accent-foreground: 220 14% 71%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 71%;
+  --destructive-foreground: 220 13% 18%;
   --border: 220 14% 28%;
   --input: 220 14% 28%;
   --ring: 207 82% 66%;
@@ -418,8 +424,8 @@ html[data-theme="dracula"] {
   --muted-foreground: 225 20% 58%;
   --accent: 231 15% 21%;
   --accent-foreground: 60 30% 96%;
-  --destructive: 0 63% 50%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 67%;
+  --destructive-foreground: 231 15% 18%;
   --border: 225 33% 38%;
   --input: 225 33% 38%;
   --ring: 265 89% 78%;
@@ -443,8 +449,8 @@ html[data-theme="solarized-dark"] {
   --muted-foreground: 186 6% 42%;
   --accent: 192 63% 16%;
   --accent-foreground: 186 8% 55%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 70%;
+  --destructive-foreground: 193 100% 11%;
   --border: 193 63% 17%;
   --input: 193 63% 17%;
   --ring: 205 69% 49%;
@@ -468,8 +474,8 @@ html[data-theme="monokai"] {
   --muted-foreground: 60 10% 65%;
   --accent: 63 11% 25%;
   --accent-foreground: 60 30% 96%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 76%;
+  --destructive-foreground: 70 8% 15%;
   --border: 55 7% 27%;
   --input: 55 7% 27%;
   --ring: 80 76% 53%;
@@ -493,8 +499,8 @@ html[data-theme="github-dark"] {
   --muted-foreground: 213 14% 60%;
   --accent: 215 28% 15%;
   --accent-foreground: 213 27% 93%;
-  --destructive: 0 63% 31%;
-  --destructive-foreground: 210 40% 98%;
+  --destructive: 0 80% 62%;
+  --destructive-foreground: 215 28% 9%;
   --border: 215 14% 21%;
   --input: 215 14% 21%;
   --ring: 212 84% 53%;
@@ -593,7 +599,7 @@ html[data-theme="horizon"] {
   --muted-foreground: 222 10% 52%;
   --accent: 222 14% 21%;
   --accent-foreground: 200 6% 84%;
-  --destructive: 349 78% 50%;
+  --destructive: 349 80% 66%;
   --destructive-foreground: 222 18% 13%;
   --border: 222 12% 28%;
   --input: 222 12% 28%;
@@ -793,7 +799,7 @@ html[data-theme="synthwave"] {
   --muted-foreground: 270 20% 58%;
   --accent: 258 22% 25%;
   --accent-foreground: 270 42% 92%;
-  --destructive: 0 80% 60%;
+  --destructive: 0 80% 68%;
   --destructive-foreground: 258 26% 17%;
   --border: 258 18% 32%;
   --input: 258 18% 32%;
@@ -818,7 +824,7 @@ html[data-theme="palenight"] {
   --muted-foreground: 225 12% 52%;
   --accent: 230 14% 28%;
   --accent-foreground: 225 18% 73%;
-  --destructive: 0 63% 50%;
+  --destructive: 0 80% 73%;
   --destructive-foreground: 230 18% 20%;
   --border: 230 12% 34%;
   --input: 230 12% 34%;
@@ -843,7 +849,7 @@ html[data-theme="nightowl"] {
   --muted-foreground: 213 18% 55%;
   --accent: 207 40% 16%;
   --accent-foreground: 213 32% 89%;
-  --destructive: 0 63% 50%;
+  --destructive: 0 80% 62%;
   --destructive-foreground: 207 95% 8%;
   --border: 207 30% 22%;
   --input: 207 30% 22%;
@@ -1146,6 +1152,11 @@ html[data-theme="nightowl"] {
   :focus-visible {
     outline: 2px solid hsl(var(--ring));
     outline-offset: 2px;
+  }
+
+  /* Recharts 3 makes every chart focusable: keep the ring for the keyboard, not for clicks */
+  .recharts-surface:focus:not(:focus-visible) {
+    outline: none;
   }
 
   /* Accessibility: 44px minimum touch targets on coarse-pointer devices */

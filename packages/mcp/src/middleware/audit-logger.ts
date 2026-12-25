@@ -27,8 +27,14 @@ export function createAuditLogger(client: CoreApiClient): AuditLoggerMiddleware 
     async log(entry: AuditEntry): Promise<void> {
       try {
         await client.post('/api/v1/audit', entry);
-      } catch {
-        // Audit logging is best-effort — don't fail the tool call
+      } catch (err) {
+        // Best effort: the tool call goes on, but a record that core did not take
+        // must not vanish. Arguments stay out of the service log.
+        const { toolName, success, duration } = entry.metadata ?? {};
+        const reason = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+        process.stderr.write(
+          `[secureyeoman-mcp] Audit record NOT stored: ${JSON.stringify({ event: entry.event, toolName, success, duration, reason })}\n`
+        );
       }
     },
 
@@ -43,11 +49,13 @@ export function createAuditLogger(client: CoreApiClient): AuditLoggerMiddleware 
       try {
         const result = await fn();
         const duration = Date.now() - start;
+        // Tools report most failures in their result instead of throwing.
+        const success = (result as { isError?: boolean } | null | undefined)?.isError !== true;
         await this.log({
           event: 'mcp_tool_call',
-          level: 'info',
-          message: `MCP tool call: ${toolName}`,
-          metadata: { toolName, args: safeArgs, duration, success: true },
+          level: success ? 'info' : 'error',
+          message: success ? `MCP tool call: ${toolName}` : `MCP tool call failed: ${toolName}`,
+          metadata: { toolName, args: safeArgs, duration, success },
         });
         return result;
       } catch (err) {
@@ -61,7 +69,7 @@ export function createAuditLogger(client: CoreApiClient): AuditLoggerMiddleware 
             args: safeArgs,
             duration,
             success: false,
-            error: err instanceof Error ? err.message : String(err),
+            error: redactor.redact(err instanceof Error ? err.message : String(err)),
           },
         });
         throw err;

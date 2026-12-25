@@ -1,5 +1,6 @@
-import { memo, useState, useCallback } from 'react';
-import { NodeProps, NodeResizer } from 'reactflow';
+import { memo, useCallback, useContext, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { NodeResizer, type Node, type NodeProps } from '@xyflow/react';
 import {
   Terminal,
   Code2,
@@ -26,6 +27,7 @@ import {
   Maximize2,
 } from 'lucide-react';
 import type { CanvasWidgetType } from './canvas-registry';
+import { CanvasActionsContext } from './canvas-actions';
 import { TerminalWidget } from './widgets/TerminalWidget';
 import { EditorWidget } from './widgets/EditorWidget';
 import { FrozenOutputWidget } from './widgets/FrozenOutputWidget';
@@ -39,7 +41,9 @@ import { MissionCardNode } from './widgets/MissionCardNode';
 import { ChatWidget } from './widgets/ChatWidget';
 import { ExcalidrawWidget } from './widgets/ExcalidrawWidget';
 import { TradingDashboardWidget } from '../finance/TradingDashboardWidget';
+import { TerminalGated } from '../editor/TerminalGated';
 import { EntityWidget } from '../EntityWidget';
+import { ErrorBoundary } from '../common/ErrorBoundary';
 
 export interface CanvasWidgetConfig {
   worktreeId?: string;
@@ -62,10 +66,11 @@ export interface CanvasWidgetData {
   title: string;
   minimized: boolean;
   config: CanvasWidgetConfig;
-  onClose?: (nodeId: string) => void;
-  onFreezeOutput?: (nodeId: string, command: string, output: string, exitCode: number) => void;
-  onConfigChange?: (nodeId: string, config: CanvasWidgetConfig) => void;
 }
+
+// React Flow requires node data to be a Record<string, unknown>. An interface has no implicit
+// index signature, but a mapped copy of it does.
+export type CanvasNode = Node<Pick<CanvasWidgetData, keyof CanvasWidgetData>>;
 
 const WIDGET_ICONS: Record<CanvasWidgetType, React.ReactNode> = {
   terminal: <Terminal className="w-3.5 h-3.5" />,
@@ -93,27 +98,30 @@ const WIDGET_ICONS: Record<CanvasWidgetType, React.ReactNode> = {
 
 function WidgetContent({ data, nodeId }: { data: CanvasWidgetData; nodeId: string }) {
   const { widgetType, config } = data;
+  const actions = useContext(CanvasActionsContext);
 
-  const onFreezeOutput = data.onFreezeOutput
-    ? (cmd: string, out: string, code: number) => {
-        data.onFreezeOutput!(nodeId, cmd, out, code);
-      }
-    : undefined;
+  const onFreezeOutput = (cmd: string, out: string, code: number) => {
+    actions.onFreezeOutput(nodeId, cmd, out, code);
+  };
 
-  const onConfigChange = data.onConfigChange
-    ? (cfg: CanvasWidgetConfig) => {
-        data.onConfigChange!(nodeId, cfg);
-      }
-    : undefined;
+  const onConfigChange = (cfg: CanvasWidgetConfig) => {
+    actions.onConfigChange(nodeId, cfg);
+  };
 
   switch (widgetType) {
     case 'terminal':
-      return <TerminalWidget worktreeId={config.worktreeId} onFreezeOutput={onFreezeOutput} />;
+      return (
+        <TerminalGated>
+          <TerminalWidget worktreeId={config.worktreeId} onFreezeOutput={onFreezeOutput} />
+        </TerminalGated>
+      );
     case 'editor':
       return (
         <EditorWidget
           filePath={config.filePath}
-          onConfigChange={(fp) => onConfigChange?.({ ...config, filePath: fp })}
+          onConfigChange={(fp) => {
+            onConfigChange({ ...config, filePath: fp });
+          }}
         />
       );
     case 'frozen-output':
@@ -127,12 +135,18 @@ function WidgetContent({ data, nodeId }: { data: CanvasWidgetData; nodeId: strin
     case 'task-kanban':
       return <TaskKanbanWidget />;
     case 'git-panel':
-      return <GitPanelWidget worktreeId={config.worktreeId} />;
+      return (
+        <TerminalGated>
+          <GitPanelWidget worktreeId={config.worktreeId} />
+        </TerminalGated>
+      );
     case 'pipeline':
       return (
         <PipelineWidget
           workflowRunId={config.workflowRunId}
-          onConfigChange={(id) => onConfigChange?.({ ...config, workflowRunId: id })}
+          onConfigChange={(id) => {
+            onConfigChange({ ...config, workflowRunId: id });
+          }}
         />
       );
     case 'cicd-monitor':
@@ -141,7 +155,9 @@ function WidgetContent({ data, nodeId }: { data: CanvasWidgetData; nodeId: strin
       return (
         <MissionCardNode
           cardId={config.missionCardId}
-          onConfigChange={(cfg) => onConfigChange?.({ ...config, ...cfg })}
+          onConfigChange={(cfg) => {
+            onConfigChange({ ...config, ...cfg });
+          }}
         />
       );
     case 'chat':
@@ -152,14 +168,18 @@ function WidgetContent({ data, nodeId }: { data: CanvasWidgetData; nodeId: strin
           sceneJson={config.excalidrawSceneJson}
           documentId={config.excalidrawDocumentId}
           nodeId={nodeId}
-          onConfigChange={(cfg) => onConfigChange?.({ ...config, ...cfg })}
+          onConfigChange={(cfg) => {
+            onConfigChange({ ...config, ...cfg });
+          }}
         />
       );
     case 'trading-dashboard':
       return (
         <TradingDashboardWidget
           nodeId={nodeId}
-          onConfigChange={(cfg) => onConfigChange?.({ ...config, ...cfg })}
+          onConfigChange={(cfg) => {
+            onConfigChange({ ...config, ...cfg });
+          }}
         />
       );
     case 'tee-status':
@@ -185,15 +205,33 @@ export const CanvasWidget = memo(function CanvasWidget({
   id,
   data,
   selected,
-}: NodeProps<CanvasWidgetData>) {
+}: NodeProps<CanvasNode>) {
+  const { onClose } = useContext(CanvasActionsContext);
   const [minimized, setMinimized] = useState(data.minimized ?? false);
   const [fullscreen, setFullscreen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState(data.title);
 
+  // The content is rendered into an element of its own, and that element is moved between the
+  // node and the fullscreen dialog. Rendering it in two places would remount it, and the widgets
+  // keep their text, scrollback and messages in local state.
+  const [contentEl] = useState(() => {
+    const el = document.createElement('div');
+    // nokey: React Flow leaves keys alone that are pressed in here. It recognises text fields by
+    // itself, but not a drawing: an arrow key that moves a shape would move the widget as well.
+    el.className = 'h-full nokey';
+    return el;
+  });
+  const contentSlot = useCallback(
+    (slot: HTMLDivElement | null) => {
+      slot?.appendChild(contentEl);
+    },
+    [contentEl]
+  );
+
   const handleClose = useCallback(() => {
-    data.onClose?.(id);
-  }, [id, data]);
+    onClose(id);
+  }, [id, onClose]);
 
   const handleMinimize = useCallback(() => {
     setMinimized((v) => !v);
@@ -260,23 +298,6 @@ export const CanvasWidget = memo(function CanvasWidget({
     </div>
   );
 
-  if (fullscreen) {
-    return (
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`${titleInput} — fullscreen`}
-        className="fixed inset-0 z-9999 bg-background flex flex-col"
-        style={{ pointerEvents: 'all' }}
-      >
-        {titleBar}
-        <div className="flex-1 overflow-auto">
-          <WidgetContent data={data} nodeId={id} />
-        </div>
-      </div>
-    );
-  }
-
   return (
     <>
       <NodeResizer
@@ -289,13 +310,35 @@ export const CanvasWidget = memo(function CanvasWidget({
         className="bg-card border rounded-lg shadow-md flex flex-col overflow-hidden"
         style={{ width: '100%', height: '100%', minWidth: 240 }}
       >
-        {titleBar}
-        {!minimized && (
-          <div className="flex-1 overflow-auto">
-            <WidgetContent data={data} nodeId={id} />
-          </div>
+        {!fullscreen && (
+          <>
+            {titleBar}
+            <div ref={contentSlot} className="flex-1 overflow-auto" hidden={minimized} />
+          </>
         )}
       </div>
+      {fullscreen &&
+        // Outside the canvas: a transformed ancestor would confine position: fixed to the node.
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${titleInput} — fullscreen`}
+            className="fixed inset-0 z-9999 bg-background flex flex-col"
+          >
+            {titleBar}
+            <div ref={contentSlot} className="flex-1 overflow-auto" />
+          </div>,
+          document.body
+        )}
+      {createPortal(
+        // One failing widget must not take down the canvas: the layout is stored, so it would
+        // fail again on every visit and could not be removed.
+        <ErrorBoundary fallbackTitle={`${data.title} failed`}>
+          <WidgetContent data={data} nodeId={id} />
+        </ErrorBoundary>,
+        contentEl
+      )}
     </>
   );
 });

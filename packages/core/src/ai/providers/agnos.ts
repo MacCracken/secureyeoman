@@ -20,7 +20,7 @@ import {
   mapMessagesToOAI,
   mapToolsToOAI,
   mapOAIResponse,
-  mapOAIStreamChunk,
+  mapOAIStream,
   buildOAIRequestBody,
   parseOAISSEStream,
 } from './oai-compat.js';
@@ -98,9 +98,7 @@ export class AGNOSProvider extends BaseProvider {
       throw new InvalidResponseError('agnos', 'No response body for streaming');
     }
 
-    for await (const chunk of parseOAISSEStream(response.body.getReader(), new TextDecoder())) {
-      yield* mapOAIStreamChunk(chunk);
-    }
+    yield* mapOAIStream(parseOAISSEStream(response.body.getReader(), new TextDecoder()));
   }
 
   // ─── Helpers ─────────────────────────────────────────────────

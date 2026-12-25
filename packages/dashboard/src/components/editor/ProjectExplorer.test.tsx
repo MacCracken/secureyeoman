@@ -292,4 +292,43 @@ describe('ProjectExplorer', () => {
     });
     expect(screen.queryByText('.')).not.toBeInTheDocument();
   });
+
+  it('says why a directory could not be read instead of calling it empty', async () => {
+    mockExec.mockRejectedValue(new Error('Running terminal commands is not implemented'));
+    renderExplorer();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Running terminal commands is not implemented'
+    );
+    expect(screen.queryByText('Empty directory')).not.toBeInTheDocument();
+  });
+
+  it('does not open a file that could not be read', async () => {
+    mockExec
+      .mockResolvedValueOnce({ output: 'f secret.txt', error: '', exitCode: 0, cwd: '/tmp' })
+      .mockResolvedValueOnce({ output: '', error: 'Permission denied', exitCode: 1, cwd: '/tmp' });
+    const { props } = renderExplorer();
+    await userEvent.click(await screen.findByTestId('tree-node-secret.txt'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Permission denied');
+    expect(props.onOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps the new name when renaming fails, and quotes names for the shell', async () => {
+    mockExec.mockImplementation(async (cmd) =>
+      cmd.startsWith('mv')
+        ? { output: '', error: 'mv: cannot move', exitCode: 1, cwd: '/tmp' }
+        : { output: 'f $(id).txt', error: '', exitCode: 0, cwd: '/tmp' }
+    );
+    renderExplorer();
+    await userEvent.pointer({
+      target: await screen.findByTestId('tree-node-$(id).txt'),
+      keys: '[MouseRight]',
+    });
+    await userEvent.click(screen.getByText('Rename'));
+    const input = screen.getByDisplayValue('$(id).txt');
+    await userEvent.clear(input);
+    await userEvent.type(input, 'b.txt{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent('mv: cannot move');
+    expect(mockExec).toHaveBeenCalledWith("mv '/tmp/$(id).txt' '/tmp/b.txt'", '/tmp');
+    expect(screen.getByDisplayValue('b.txt')).toBeInTheDocument();
+  });
 });

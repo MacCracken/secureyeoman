@@ -94,10 +94,24 @@ pub struct WorkflowStep {
     /// otherwise, or when it cannot be evaluated, the step is skipped.
     #[serde(default)]
     pub condition: Option<String>,
+    /// `fail` (the default), `continue`, `skip` or `fallback`.
     #[serde(default)]
     pub on_error: Option<String>,
+    /// With `onError: "fallback"`, the step that runs in this one's place. It
+    /// runs for no other reason.
+    #[serde(default)]
+    pub fallback_step_id: Option<String>,
     #[serde(default)]
     pub retry_policy: Option<RetryPolicy>,
+}
+
+impl WorkflowStep {
+    /// The step its error policy falls back to, if that policy is chosen.
+    fn fallback(&self) -> Option<&str> {
+        self.fallback_step_id
+            .as_deref()
+            .filter(|_| self.on_error.as_deref() == Some("fallback"))
+    }
 }
 
 /// Retry policy for a step.
@@ -142,6 +156,22 @@ pub struct StepResult {
     pub status: String,
 }
 
+/// What a finished step hands on: `output` to later steps, `record` to the
+/// run's step history.
+struct StepOutput {
+    output: serde_json::Value,
+    record: serde_json::Value,
+}
+
+impl From<serde_json::Value> for StepOutput {
+    fn from(output: serde_json::Value) -> Self {
+        Self {
+            record: output.clone(),
+            output,
+        }
+    }
+}
+
 /// Complete workflow execution result.
 #[derive(Debug, Clone)]
 pub struct WorkflowResult {
@@ -166,6 +196,21 @@ pub struct StepRecord {
     /// Unix ms.
     pub started_at: i64,
     pub completed_at: i64,
+}
+
+impl StepRecord {
+    fn new(step: &WorkflowStep, status: &'static str, started_at: i64) -> Self {
+        Self {
+            step_id: step.id.clone(),
+            step_name: step.name.clone(),
+            step_type: type_name(step.step_type),
+            status,
+            output: serde_json::Value::Null,
+            error: None,
+            started_at,
+            completed_at: now_ms(),
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -282,11 +327,34 @@ fn skip_reason(step: &WorkflowStep, context: &WorkflowContext) -> Option<String>
     }
 }
 
+/// Note a step that does not run.
+fn skip(
+    step: &WorkflowStep,
+    reason: &str,
+    context: &mut WorkflowContext,
+    records: &mut Vec<StepRecord>,
+) {
+    debug!(step = step.id, reason, "step skipped");
+    context.steps.insert(
+        step.id.clone(),
+        StepResult {
+            output: serde_json::Value::Null,
+            status: "skipped".to_string(),
+        },
+    );
+    records.push(StepRecord {
+        error: Some(reason.to_string()),
+        ..StepRecord::new(step, "skipped", now_ms())
+    });
+}
+
 // ── Topological Sort ────────────────────────────────────────────────────
 
 /// Kahn's algorithm — returns tiers of parallel-executable step IDs.
 ///
-/// Each tier contains steps whose dependencies are all in prior tiers.
+/// Each tier contains steps whose dependencies are all in prior tiers. A
+/// fallback step comes after the steps that fall back to it, so whatever
+/// depends on it waits until it is known whether it runs.
 /// Returns Err if a cycle is detected.
 pub fn topological_sort(steps: &[WorkflowStep]) -> Result<Vec<Vec<String>>, WorkflowError> {
     let step_ids: HashSet<&str> = steps.iter().map(|s| s.id.as_str()).collect();
@@ -309,6 +377,13 @@ pub fn topological_sort(steps: &[WorkflowStep]) -> Result<Vec<Vec<String>>, Work
                 .entry(dep.as_str())
                 .or_default()
                 .push(step.id.as_str());
+        }
+        if let Some(fallback) = step.fallback().filter(|id| step_ids.contains(id)) {
+            *in_degree.entry(fallback).or_insert(0) += 1;
+            dependents
+                .entry(step.id.as_str())
+                .or_default()
+                .push(fallback);
         }
     }
 
@@ -479,122 +554,134 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
             steps: HashMap::new(),
             input: definition.input.clone(),
         };
-        let (mut completed, mut failed, mut skipped) = (0, 0, 0);
+        let find = |id: &str| definition.steps.iter().find(|s| s.id == id);
+        let fallbacks: HashSet<&str> = definition
+            .steps
+            .iter()
+            .filter_map(WorkflowStep::fallback)
+            .collect();
 
         for tier in &tiers {
             let mut runnable: Vec<&WorkflowStep> = Vec::new();
-            for step in tier
-                .iter()
-                .filter_map(|id| definition.steps.iter().find(|s| s.id == *id))
-            {
-                match skip_reason(step, &context) {
-                    Some(reason) => {
-                        debug!(step = step.id, reason, "step skipped");
-                        context.steps.insert(
-                            step.id.clone(),
-                            StepResult {
-                                output: serde_json::Value::Null,
-                                status: "skipped".to_string(),
-                            },
-                        );
-                        let now = now_ms();
-                        records.push(StepRecord {
-                            step_id: step.id.clone(),
-                            step_name: step.name.clone(),
-                            step_type: type_name(step.step_type),
-                            status: "skipped",
-                            output: serde_json::Value::Null,
-                            error: Some(reason),
-                            started_at: now,
-                            completed_at: now,
-                        });
-                        skipped += 1;
+            for step in tier.iter().filter_map(|id| find(id)) {
+                if fallbacks.contains(step.id.as_str()) {
+                    // Every step that could fall back to it is done by now.
+                    if !context.steps.contains_key(&step.id) {
+                        skip(step, "no step fell back to it", &mut context, &mut records);
                     }
-                    None => runnable.push(step),
+                } else if let Some(reason) = skip_reason(step, &context) {
+                    skip(step, &reason, &mut context, &mut records);
+                } else {
+                    runnable.push(step);
                 }
             }
 
             // Every runnable step runs, MAX_PARALLEL_STEPS at a time.
             for batch in runnable.chunks(MAX_PARALLEL_STEPS) {
-                let started_at = now_ms();
-                let results = futures::future::join_all(
-                    batch.iter().map(|step| self.execute_step(step, &context)),
-                )
-                .await;
-                let completed_at = now_ms();
+                let mut batch = batch.to_vec();
+                while !batch.is_empty() {
+                    let started_at = now_ms();
+                    let results = futures::future::join_all(
+                        batch.iter().map(|step| self.execute_step(step, &context)),
+                    )
+                    .await;
 
-                for (step, result) in batch.iter().zip(results) {
-                    let mut record = StepRecord {
-                        step_id: step.id.clone(),
-                        step_name: step.name.clone(),
-                        step_type: type_name(step.step_type),
-                        status: "completed",
-                        output: serde_json::Value::Null,
-                        error: None,
-                        started_at,
-                        completed_at,
-                    };
-                    match result {
-                        Ok(output) => {
-                            record.output = output.clone();
-                            records.push(record);
-                            context.steps.insert(
-                                step.id.clone(),
-                                StepResult {
-                                    output,
-                                    status: "completed".to_string(),
-                                },
-                            );
-                            completed += 1;
-                        }
-                        Err(e) => {
-                            record.status = "failed";
-                            record.error = Some(e.to_string());
-                            records.push(record);
-                            failed += 1;
-                            let on_error = step.on_error.as_deref().unwrap_or("fail");
-                            match on_error {
-                                "continue" | "skip" => {
-                                    warn!(step = step.id, error = %e, "step failed, continuing");
-                                    context.steps.insert(
-                                        step.id.clone(),
-                                        StepResult {
-                                            output: serde_json::json!({"error": e.to_string()}),
-                                            status: "failed".to_string(),
-                                        },
-                                    );
-                                }
-                                _ => {
-                                    return (
-                                        Err(WorkflowError::StepFailed {
-                                            step: step.id.clone(),
-                                            error: e.to_string(),
-                                        }),
-                                        records,
-                                    );
-                                }
+                    let mut fallen_back: Vec<&WorkflowStep> = Vec::new();
+                    for (step, result) in batch.iter().zip(results) {
+                        let e = match result {
+                            Ok(done) => {
+                                records.push(StepRecord {
+                                    output: done.record,
+                                    ..StepRecord::new(step, "completed", started_at)
+                                });
+                                context.steps.insert(
+                                    step.id.clone(),
+                                    StepResult {
+                                        output: done.output,
+                                        status: "completed".to_string(),
+                                    },
+                                );
+                                continue;
                             }
+                            Err(e) => e,
+                        };
+                        records.push(StepRecord {
+                            error: Some(e.to_string()),
+                            ..StepRecord::new(step, "failed", started_at)
+                        });
+                        let fallback = step.fallback().and_then(find);
+                        match step.on_error.as_deref() {
+                            Some("continue" | "skip") => {
+                                warn!(step = step.id, error = %e, "step failed, continuing");
+                            }
+                            Some("fallback") if fallback.is_some() => {
+                                warn!(step = step.id, error = %e, "step failed, falling back");
+                                fallen_back.extend(fallback);
+                            }
+                            _ => {
+                                return (
+                                    Err(WorkflowError::StepFailed {
+                                        step: step.id.clone(),
+                                        error: e.to_string(),
+                                    }),
+                                    records,
+                                );
+                            }
+                        }
+                        context.steps.insert(
+                            step.id.clone(),
+                            StepResult {
+                                output: serde_json::json!({"error": e.to_string()}),
+                                status: "failed".to_string(),
+                            },
+                        );
+                    }
+
+                    // Fallback steps run at once, before anything that depends
+                    // on the failed step, and once however many fall back.
+                    batch.clear();
+                    for step in fallen_back {
+                        if context.steps.contains_key(&step.id)
+                            || batch.iter().any(|s| s.id == step.id)
+                        {
+                            continue;
+                        }
+                        match skip_reason(step, &context) {
+                            Some(reason) => skip(step, &reason, &mut context, &mut records),
+                            None => batch.push(step),
                         }
                     }
                 }
             }
         }
 
-        // Final output is the last step's output
-        let final_output = definition
+        // The final output is the last step's, or that of the step it fell
+        // back to. A fallback step itself is never the last: it may not have
+        // run at all.
+        let result_of = |step: &WorkflowStep| context.steps.get(&step.id);
+        let mut last = definition
             .steps
-            .last()
-            .and_then(|s| context.steps.get(&s.id))
+            .iter()
+            .rfind(|s| !fallbacks.contains(s.id.as_str()));
+        while let Some(fallback) = last
+            .filter(|s| result_of(s).is_some_and(|r| r.status == "failed"))
+            .and_then(|s| s.fallback().and_then(find))
+        {
+            last = Some(fallback);
+        }
+        let final_output = last
+            .and_then(result_of)
             .map(|r| r.output.clone())
             .unwrap_or(serde_json::Value::Null);
 
+        let count = |status| records.iter().filter(|r| r.status == status).count();
         (
             Ok(WorkflowResult {
                 outputs: context.steps,
                 final_output,
-                steps_completed: completed,
-                steps_failed: failed,
-                steps_skipped: skipped,
+                steps_completed: count("completed"),
+                steps_failed: count("failed"),
+                steps_skipped: count("skipped"),
             }),
             records,
         )
@@ -605,7 +692,7 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
         &self,
         step: &WorkflowStep,
         context: &WorkflowContext,
-    ) -> Result<serde_json::Value, WorkflowError> {
+    ) -> Result<StepOutput, WorkflowError> {
         let (max_attempts, backoff_ms) = retry_bounds(step.retry_policy.as_ref());
 
         let mut last_error = None;
@@ -644,7 +731,7 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
         &self,
         step: &WorkflowStep,
         context: &WorkflowContext,
-    ) -> Result<serde_json::Value, DelegationError> {
+    ) -> Result<StepOutput, DelegationError> {
         match step.step_type {
             StepType::Agent => {
                 let task = step
@@ -662,8 +749,10 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
                 let budget = step
                     .config
                     .get("maxTokenBudget")
-                    .and_then(|b| b.as_u64())
-                    .unwrap_or(4096) as u32;
+                    .and_then(serde_json::Value::as_u64)
+                    // As TS: 0 is "not set", so the profile's budget applies.
+                    .filter(|b| *b > 0)
+                    .map(|b| u32::try_from(b).unwrap_or(u32::MAX));
                 let ctx = step
                     .config
                     .get("contextTemplate")
@@ -681,11 +770,20 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
                             .config
                             .get("modelOverride")
                             .and_then(|m| m.as_str())
+                            .filter(|m| !m.is_empty())
                             .map(|s| s.to_string()),
+                        system_prompt: None,
                     })
                     .await?;
 
-                Ok(serde_json::json!({"result": result.result, "tokensUsed": result.tokens_used}))
+                // Later steps read the reply itself (`{{steps.x.output}}`).
+                Ok(StepOutput {
+                    record: serde_json::json!({
+                        "result": result.result,
+                        "tokensUsed": result.tokens_used,
+                    }),
+                    output: serde_json::Value::String(result.result),
+                })
             }
 
             StepType::Condition => {
@@ -699,7 +797,7 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
                     warn!(step = step.id, error = %e, "workflow condition could not be evaluated");
                     false
                 });
-                Ok(serde_json::json!(result))
+                Ok(serde_json::json!(result).into())
             }
 
             StepType::Transform => {
@@ -709,13 +807,13 @@ impl<D: AgentDelegate> WorkflowEngine<D> {
                     .and_then(|t| t.as_str())
                     .unwrap_or("");
                 let resolved = resolve_template(template, context);
-                Ok(serde_json::json!(resolved))
+                Ok(serde_json::json!(resolved).into())
             }
 
             StepType::Delay => {
                 let ms = delay_ms(&step.config);
                 tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-                Ok(serde_json::json!({"delayedMs": ms}))
+                Ok(serde_json::json!({"delayedMs": ms}).into())
             }
 
             // Not implemented here yet. Failing is the only honest outcome: a
@@ -757,6 +855,7 @@ mod tests {
             trigger_mode: None,
             condition: None,
             on_error: None,
+            fallback_step_id: None,
             retry_policy: None,
         }
     }
@@ -865,6 +964,7 @@ mod tests {
                 trigger_mode: None,
                 condition: None,
                 on_error: None,
+                fallback_step_id: None,
                 retry_policy: None,
             }],
         };
@@ -1040,5 +1140,207 @@ mod tests {
             (1, 5)
         );
         assert_eq!(retry_bounds(None), (1, 1000));
+    }
+
+    /// Says "approve" when asked to review, tells its limits when asked for
+    /// them, repeats its task otherwise, and fails for the profile "broken".
+    struct ScriptedDelegate;
+
+    impl AgentDelegate for ScriptedDelegate {
+        async fn delegate(
+            &self,
+            params: DelegationParams,
+        ) -> Result<crate::orchestration::delegation::DelegationResult, DelegationError> {
+            if params.profile == "broken" {
+                return Err(DelegationError::Failed("model is down".into()));
+            }
+            Ok(crate::orchestration::delegation::DelegationResult {
+                id: "d".into(),
+                result: match params.task.as_str() {
+                    "review" => "approve".into(),
+                    "limits" => {
+                        format!("{:?} {:?}", params.max_token_budget, params.model_override)
+                    }
+                    task => format!("say \"{task}\""),
+                },
+                tokens_used: 12,
+                prompt_tokens: 5,
+                success: true,
+                error: None,
+            })
+        }
+    }
+
+    fn agent(id: &str, deps: &[&str], profile: &str, task: &str) -> WorkflowStep {
+        WorkflowStep {
+            step_type: StepType::Agent,
+            config: serde_json::json!({ "profile": profile, "taskTemplate": task }),
+            ..step(id, deps)
+        }
+    }
+
+    /// `step`, falling back to `fallback` when it fails.
+    fn falling_back(step: WorkflowStep, fallback: &str) -> WorkflowStep {
+        WorkflowStep {
+            on_error: Some("fallback".into()),
+            fallback_step_id: Some(fallback.into()),
+            ..step
+        }
+    }
+
+    fn statuses(records: &[StepRecord]) -> Vec<(&str, &str)> {
+        records
+            .iter()
+            .map(|r| (r.step_id.as_str(), r.status))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_agent_step_hands_on_its_reply_as_text() {
+        let mut gated = transform("gated", &["review"], "shipped");
+        gated.condition = Some("steps.review.output == 'approve'".into());
+        let def = definition(vec![
+            agent("research", &[], "researcher", "x"),
+            agent(
+                "sum",
+                &["research"],
+                "summarizer",
+                "Summarise: {{steps.research.output}}",
+            ),
+            agent("review", &["sum"], "reviewer", "review"),
+            gated,
+        ]);
+        let (result, records) = WorkflowEngine::new(ScriptedDelegate)
+            .execute_recorded(&def)
+            .await;
+        let result = result.unwrap();
+        assert_eq!(result.outputs["sum"].output, "say \"Summarise: say \"x\"\"");
+        assert_eq!(result.outputs["gated"].status, "completed");
+        // The run's history still shows what the step cost.
+        assert_eq!(
+            records[2].output,
+            serde_json::json!({"result": "approve", "tokensUsed": 12})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_step_without_limits_leaves_them_to_the_profile() {
+        for (config, want) in [
+            (serde_json::json!({}), "None None"),
+            // What the form sends for fields left empty.
+            (
+                serde_json::json!({ "maxTokenBudget": 0, "modelOverride": "" }),
+                "None None",
+            ),
+            (
+                serde_json::json!({ "maxTokenBudget": 9, "modelOverride": "m" }),
+                "Some(9) Some(\"m\")",
+            ),
+        ] {
+            let mut step = agent("a", &[], "researcher", "limits");
+            for (key, value) in config.as_object().unwrap() {
+                step.config[key] = value.clone();
+            }
+            let result = WorkflowEngine::new(ScriptedDelegate)
+                .execute(&definition(vec![step]))
+                .await
+                .unwrap();
+            assert_eq!(result.final_output, want, "{config}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_final_output_is_that_of_the_step_that_did_the_last_work() {
+        let engine = WorkflowEngine::new(ScriptedDelegate);
+        for (profile, want) in [("writer", "say \"x\""), ("broken", "rescued")] {
+            let def = definition(vec![
+                transform("first", &[], "first"),
+                falling_back(agent("last", &["first"], profile, "x"), "rescue"),
+                transform("rescue", &[], "rescued"),
+            ]);
+            let result = engine.execute(&def).await.unwrap();
+            assert_eq!(result.final_output, want, "{profile}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_runs_its_fallback_once_and_the_run_goes_on() {
+        let def = definition(vec![
+            falling_back(agent("a", &[], "broken", "x"), "rescue"),
+            falling_back(agent("b", &[], "broken", "x"), "rescue"),
+            // Depends on the failed step only, yet sees what replaced it.
+            transform(
+                "after",
+                &["a"],
+                "{{steps.a.status}}/{{steps.rescue.output}}",
+            ),
+            transform("rescue", &[], "rescued"),
+            transform("last", &["rescue"], "{{steps.rescue.status}}"),
+        ]);
+        let (result, records) = WorkflowEngine::new(ScriptedDelegate)
+            .execute_recorded(&def)
+            .await;
+        let result = result.unwrap();
+        assert_eq!(result.outputs["after"].output, "failed/rescued");
+        assert_eq!(result.final_output, "completed");
+        assert_eq!(
+            records.iter().filter(|r| r.step_id == "rescue").count(),
+            1,
+            "{:?}",
+            statuses(&records)
+        );
+        assert_eq!((result.steps_completed, result.steps_failed), (3, 2));
+        assert!(records[0].error.as_deref().unwrap().contains("down"));
+    }
+
+    #[tokio::test]
+    async fn an_unused_fallback_does_not_run_and_holds_nothing_up() {
+        let def = definition(vec![
+            falling_back(transform("a", &[], "fine"), "rescue"),
+            transform("rescue", &[], "rescued"),
+            transform("last", &["rescue"], "{{steps.rescue.status}}"),
+        ]);
+        let result = WorkflowEngine::new(ScriptedDelegate)
+            .execute(&def)
+            .await
+            .unwrap();
+        assert_eq!(result.outputs["rescue"].status, "skipped");
+        assert_eq!(result.final_output, "skipped");
+
+        // Without the fallback policy the reference means nothing: the step is
+        // an ordinary one.
+        let mut plain = def.clone();
+        plain.steps[0].on_error = Some("continue".into());
+        let result = WorkflowEngine::new(ScriptedDelegate)
+            .execute(&plain)
+            .await
+            .unwrap();
+        assert_eq!(result.outputs["rescue"].status, "completed");
+    }
+
+    #[tokio::test]
+    async fn fallbacks_chain_and_a_missing_or_failing_one_fails_the_run() {
+        let engine = WorkflowEngine::new(ScriptedDelegate);
+        let chain = definition(vec![
+            falling_back(agent("a", &[], "broken", "x"), "b"),
+            falling_back(agent("b", &[], "broken", "x"), "c"),
+            transform("c", &[], "third time lucky"),
+        ]);
+        let (result, records) = engine.execute_recorded(&chain).await;
+        assert_eq!(result.unwrap().final_output, "third time lucky");
+        assert_eq!(
+            statuses(&records),
+            [("a", "failed"), ("b", "failed"), ("c", "completed")]
+        );
+
+        let dangling = definition(vec![falling_back(agent("a", &[], "broken", "x"), "gone")]);
+        assert!(engine.execute(&dangling).await.is_err());
+
+        let failing = definition(vec![
+            falling_back(agent("a", &[], "broken", "x"), "b"),
+            agent("b", &[], "broken", "x"),
+        ]);
+        let error = engine.execute(&failing).await.unwrap_err().to_string();
+        assert!(error.contains("'b'"), "{error}");
     }
 }

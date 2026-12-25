@@ -192,6 +192,6 @@ OpenAI TTS supports `tts-1` (fast, lower quality) and `tts-1-hd` (slower, higher
 
 ## Related
 
-- [ADR 009 — Integrations & Platforms](../adr/009-integrations-and-platforms.md)
-- [REST API Reference](../api/rest-api.md)
-- [Notifications Guide](notifications.md)
+- [ADR 009 — Integrations & Platforms](../../adr/009-integrations-and-platforms.md)
+- [REST API Reference](../../api/rest-api.md)
+- [Notifications Guide](../platform-features/notifications.md)

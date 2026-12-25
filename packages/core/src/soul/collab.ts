@@ -17,7 +17,7 @@
  */
 
 import * as Y from 'yjs';
-import type { WebSocket } from 'ws';
+import type { WebSocket } from '@fastify/websocket';
 import type { SoulStorage } from './storage.js';
 import { getLogger } from '../logging/logger.js';
 import { errorToString } from '../utils/errors.js';

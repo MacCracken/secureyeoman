@@ -6,7 +6,7 @@
  * Run:  cd packages/core && npx vitest bench
  */
 
-import { bench, describe, vi } from 'vitest';
+import { test, vi } from 'vitest';
 import { BrainManager } from './manager.js';
 import type { BrainStorage } from './storage.js';
 import type { BrainConfig } from '@secureyeoman/shared';
@@ -15,7 +15,8 @@ import type { BrainConfig } from '@secureyeoman/shared';
 
 function makeMockStorage(): BrainStorage {
   return {
-    storeMemory: vi.fn().mockResolvedValue({
+    getMemoryCount: vi.fn().mockResolvedValue(100),
+    createMemory: vi.fn().mockResolvedValue({
       id: 'mem-1',
       type: 'episodic',
       content: 'test',
@@ -83,31 +84,32 @@ const mockDeps = {
 
 // ── Benchmarks ────────────────────────────────────────────────────────────────
 
-describe('BrainManager — remember (mocked storage)', () => {
+test('BrainManager — remember (mocked storage)', async ({ bench }) => {
   const manager = new BrainManager(makeMockStorage(), mockConfig, mockDeps);
 
-  bench('remember short content', async () => {
-    await manager.remember('episodic', 'Short fact about security.', 'bench');
-  });
-
-  bench('remember medium content (500 chars)', async () => {
-    const content = 'Security is important for web applications. '.repeat(11);
-    await manager.remember('episodic', content, 'bench');
-  });
+  await bench.compare(
+    bench('remember short content', async () => {
+      await manager.remember('episodic', 'Short fact about security.', 'bench');
+    }),
+    bench('remember medium content (500 chars)', async () => {
+      const content = 'Security is important for web applications. '.repeat(11);
+      await manager.remember('episodic', content, 'bench');
+    })
+  );
 });
 
-describe('BrainManager — recall (mocked storage)', () => {
+test('BrainManager — recall (mocked storage)', async ({ bench }) => {
   const manager = new BrainManager(makeMockStorage(), mockConfig, mockDeps);
 
-  bench('recall with empty results', async () => {
+  await bench('recall with empty results', async () => {
     await manager.recall({ search: 'What do you know about security?' });
-  });
+  }).run();
 });
 
-describe('BrainManager — getEnabledSkills (mocked storage)', () => {
+test('BrainManager — getEnabledSkills (mocked storage)', async ({ bench }) => {
   const manager = new BrainManager(makeMockStorage(), mockConfig, mockDeps);
 
-  bench('getEnabledSkills', async () => {
+  await bench('getEnabledSkills', async () => {
     await manager.getEnabledSkills();
-  });
+  }).run();
 });

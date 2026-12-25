@@ -18,12 +18,41 @@
 #
 # Route handlers: fn(app_ctx, conn, req_buf, req_len, params): i64
 #   write via resp_*(conn, ...) [sandhi's Conn seam → HTTP + HTTPS], body via
-#   http_body_*, path params via sandhi_route_param_int. ONE handler set serves
+#   req_body_*, path params via sandhi_route_param_int. ONE handler set serves
 #   plaintext (run_pooled + router_handler_cp) and TLS (run_pooled_tls +
 #   router_handler_c).
 
 # cstring literal -> borrowed Str (json_v_* want Str).
 fn str_lit(c): Str { return str_new(c, strlen(c)); }
+
+# "error: <what><detail>" on standard output, where the server's other messages go.
+fn error_line(what, detail): i64 {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, "error: ");
+    str_builder_add_cstr(sb, what);
+    str_builder_add_cstr(sb, detail);
+    return str_println(str_builder_build(sb));
+}
+
+# ── memory ──
+# The global heap never gives anything back, so what grows with a request or with the data comes from
+# one of these two.
+
+const REQUEST_MEMORY = 1048576;      # per worker; a request body whose JSON needs more is refused
+
+# This request's own memory: sandhi rewinds it before the worker's next request. The heap elsewhere.
+fn request_mem(): i64 {
+    var a = sandhi_server_request_arena();
+    if (a == 0) { return default_alloc(); }
+    return a;
+}
+
+# Memory that grows as needed, for answers whose size the data decides. mem_free gives it all back.
+fn mem_new(): i64 { return arena_allocator_growable(65536); }
+fn mem_free(a): i64 { return arena_free(allocator_state(a)); }
+
+# Sets `name` in the JSON object `o`, whose tree is in `a`.
+fn put_a(a, o, name, v): i64 { return bayan_json_v_obj_set_a(a, o, str_new_a(a, name, strlen(name)), v); }
 
 # ── Response framing over sandhi's Conn seam ──
 # The probe's handlers carry a status as a "CODE Msg" cstr (e.g. "200 OK");
@@ -45,12 +74,18 @@ fn _status_msg(status): i64 {
     return status + i;
 }
 
+# Two of the seven headers sy-core adds (middleware/security_headers.rs). Its CSP is for a server with
+# no pages and would block this one's; its HSTS would close the plaintext port to a browser. No CORS
+# header is sent: the frontend is same-origin, and sy-core answers other origins only when configured.
+# Answers without a body and sandhi's own (404, 405, 413) go without these two.
+var RESPONSE_HEADERS = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n";
+
 # Frame status line + headers + body and write over the conn. sandhi owns the
 # framing (Content-Type/Length, Connection: close) and the transport seam
-# (plaintext sock_send vs chunked tls_write); the CORS header rides extra_headers.
+# (plaintext sock_send vs chunked tls_write).
 fn resp_bytes(conn, status, ctype, body_ptr, body_len): i64 {
     return sandhi_server_send_response_c(conn, _status_code(status), _status_msg(status),
-    ctype, body_ptr, body_len, "Access-Control-Allow-Origin: *\r\n");
+      ctype, body_ptr, body_len, RESPONSE_HEADERS);
 }
 
 # Send a Str body with the given status + content type.
@@ -58,10 +93,13 @@ fn resp_raw(conn, status, ctype, body): i64 {
     return resp_bytes(conn, status, ctype, str_data(body), str_len(body));
 }
 
-# Send a built json value (json_v_*) with the given status.
-fn resp_json(conn, status, jv): i64 {
-    return resp_raw(conn, status, "application/json", json_v_build(jv));
+# Send a built json value (json_v_*) with the given status, its text drawn from `a`.
+fn resp_json_a(a, conn, status, jv): i64 {
+    var text = bayan_json_v_build_a(a, jv);
+    if (text == 0) { text = json_v_build(jv); }      # `a` is full
+    return resp_raw(conn, status, "application/json", text);
 }
+fn resp_json(conn, status, jv): i64 { return resp_json_a(request_mem(), conn, status, jv); }
 
 fn resp_json_err(conn, status, msg): i64 {
     var o = json_v_obj_new();
@@ -69,12 +107,18 @@ fn resp_json_err(conn, status, msg): i64 {
     return resp_json(conn, status, o);
 }
 
-# Read a static file (relative to CWD) and send it, or 404 if absent.
-fn resp_file(conn, path, ctype): i64 {
-    var buf = alloc(262144);
-    var n = file_read_all(path, buf, 262144);
-    if (n <= 0) { return resp_json_err(conn, "404 Not Found", "file not found"); }
-    return resp_bytes(conn, "200 OK", ctype, buf, n);
+# A file the server needs at startup, whole. 0, with the reason printed, when it cannot be read or is empty;
+# `missing` is what to say when it is not there.
+fn startup_file(path, missing): Str {
+    var n = 0;
+    var p = file_read_whole(path, &n);
+    if ((p == 0) && (n != 0 - 2)) { error_line("cannot read ", path); return 0; }        # -2: ENOENT
+    if ((p == 0) || (n == 0)) { error_line(missing, path); return 0; }
+    return str_new(p, n);
+}
+
+fn static_load(path): Str {
+    return startup_file(path, "this frontend file is missing or empty (./build.sh makes web/app.js): ");
 }
 
 # ── Request body accessors (over sandhi; bytes after "\r\n\r\n") ──

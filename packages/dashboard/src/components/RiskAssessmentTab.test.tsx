@@ -11,7 +11,6 @@ vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/client')>();
   return {
     ...actual,
-    runRiskAssessment: vi.fn(),
     fetchRiskAssessments: vi.fn(),
     fetchRiskAssessment: vi.fn(),
     downloadRiskReport: vi.fn(),
@@ -37,7 +36,6 @@ import * as api from '../api/client';
 const mockFetchRiskAssessments = vi.mocked(api.fetchRiskAssessments);
 const mockFetchRiskFindings = vi.mocked(api.fetchRiskFindings);
 const mockFetchRiskFeeds = vi.mocked(api.fetchRiskFeeds);
-const mockRunRiskAssessment = vi.mocked(api.runRiskAssessment);
 
 // ── Helpers ──────────────────────────────────────────────────────
 
@@ -181,65 +179,6 @@ describe('RiskAssessmentTab', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('sandbox-tab')).toBeInTheDocument();
-    });
-  });
-
-  it('opens the Run Assessment modal from overview', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-
-    await waitFor(() => screen.getByText('Run Assessment'));
-
-    await user.click(screen.getByText('Run Assessment'));
-
-    await waitFor(() => {
-      expect(screen.getByText('Run New Assessment')).toBeInTheDocument();
-    });
-
-    // Modal should show domain checkboxes
-    expect(screen.getByText('security')).toBeInTheDocument();
-    expect(screen.getByText('governance')).toBeInTheDocument();
-    expect(screen.getByText('infrastructure')).toBeInTheDocument();
-  });
-
-  it('closes the Run Assessment modal on Cancel', async () => {
-    const user = userEvent.setup();
-    renderComponent();
-
-    await waitFor(() => screen.getByText('Run Assessment'));
-    await user.click(screen.getByText('Run Assessment'));
-
-    await waitFor(() => screen.getByText('Run New Assessment'));
-
-    await user.click(screen.getByText('Cancel'));
-
-    await waitFor(() => {
-      expect(screen.queryByText('Run New Assessment')).not.toBeInTheDocument();
-    });
-  });
-
-  it('submits a risk assessment from the modal', async () => {
-    const user = userEvent.setup();
-    mockRunRiskAssessment.mockResolvedValue({
-      id: 'a-new',
-      name: 'test',
-      status: 'running',
-    } as never);
-
-    renderComponent();
-
-    await waitFor(() => screen.getByText('Run Assessment'));
-    await user.click(screen.getByText('Run Assessment'));
-
-    await waitFor(() => screen.getByText('Run New Assessment'));
-
-    // Click the Run Assessment button in the modal
-    const runButtons = screen.getAllByText('Run Assessment');
-    const modalRunBtn = runButtons[runButtons.length - 1];
-    await user.click(modalRunBtn);
-
-    await waitFor(() => {
-      expect(mockRunRiskAssessment).toHaveBeenCalled();
     });
   });
 

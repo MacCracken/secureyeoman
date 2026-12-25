@@ -409,3 +409,118 @@ describe('BackupManager — pg_dump failure', () => {
     );
   });
 });
+
+// ── BackupManager — how pg_restore ended ───────────────────────────────────────
+
+describe('BackupManager — pg_restore ending with 1', () => {
+  // As pg_restore 17 writes it
+  const failed = (error: string, command: string) =>
+    `pg_restore: error: could not execute query: ERROR:  ${error}\nCommand was: ${command}\n`;
+  const stays = (what: string, detail: string) =>
+    failed(
+      `cannot drop ${what} because other objects depend on it\nDETAIL:  ${detail}\n` +
+        'HINT:  Use DROP ... CASCADE to drop the dependent objects too.',
+      `DROP ... IF EXISTS;`
+    );
+  const ended = (count: number) => `\n\npg_restore: warning: errors ignored on restore: ${count}\n`;
+  const schema =
+    stays('schema app', 'table app.new depends on schema app') +
+    failed('schema "app" already exists', 'CREATE SCHEMA app;');
+
+  async function restore(stderr: string, code = 1) {
+    const { spawn } = await import('node:child_process');
+    const EventEmitter = (await import('node:events')).default;
+    vi.mocked(spawn).mockReset();
+    vi.mocked(spawn).mockImplementation((..._args: any[]) => {
+      const child = new EventEmitter() as any;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      process.nextTick(() => {
+        child.stderr.emit('data', Buffer.from(stderr));
+        child.emit('close', code);
+      });
+      return child;
+    });
+    const logger = makeLogger();
+    const update = vi.fn(async () => null);
+    const manager = new BackupManager({
+      storage: {
+        getById: async () => ({
+          id: 'b',
+          status: 'completed',
+          filePath: '/tmp/b.pgdump',
+          sizeBytes: 7,
+          completedAt: 1000,
+        }),
+        update,
+      } as any,
+      dataDir: '/tmp/test-data',
+      dbConfig: { host: 'localhost', port: 5432, user: 'postgres', database: 'testdb' },
+      logger,
+    });
+    return { result: manager.restoreBackup('b'), logger, update };
+  }
+
+  it('is a success when a table is newer than the backup', async () => {
+    const { result } = await restore(schema + ended(2));
+    await expect(result).resolves.toEqual([
+      'cannot drop schema app because other objects depend on it',
+      'schema "app" already exists',
+    ]);
+  });
+
+  it('is a success when an extension is in use or belongs to another user', async () => {
+    const extension =
+      stays('extension vector', 'column v of table app.new depends on type public.vector') +
+      failed('must be owner of extension vector', 'COMMENT ON EXTENSION vector;');
+    const { result } = await restore(extension + ended(2));
+    await expect(result).resolves.toHaveLength(2);
+  });
+
+  it.each([
+    [
+      'a table could not be replaced',
+      stays('table app.t', 'constraint new_id_fkey on table app.new depends on table app.t') +
+        schema +
+        failed('relation "t" already exists', 'CREATE TABLE app.t ();') +
+        ended(4),
+    ],
+    [
+      'data could not be copied',
+      schema +
+        'pg_restore: error: COPY failed for table "t": ERROR:  duplicate key value violates unique constraint "t_pkey"\n' +
+        ended(3),
+    ],
+    ['it lost the server on the way', schema + 'pg_restore: error: server closed the connection'],
+    ['it ended early', schema],
+    ['it counts more errors than it wrote', schema + ended(3)],
+    ['it says nothing', ''],
+  ])('is a failure when %s', async (_name, stderr) => {
+    const { result, logger } = await restore(stderr);
+    await expect(result).rejects.toThrow('pg_restore exited with code 1');
+    expect(logger.error).toHaveBeenCalledWith(
+      { id: 'b', error: expect.stringContaining(stderr) },
+      'Restore failed'
+    );
+  });
+
+  // The dump has the record of its backup as it was while that ran
+  it.each([
+    ['succeeded', schema + ended(2)],
+    ['failed', 'pg_restore: error: connection to server failed'],
+  ])('lets the same backup be restored again after one that %s', async (_name, stderr) => {
+    const { result, update } = await restore(stderr);
+    await result.catch(() => undefined);
+    expect(update).toHaveBeenCalledWith('b', {
+      status: 'completed',
+      filePath: '/tmp/b.pgdump',
+      sizeBytes: 7,
+      completedAt: 1000,
+    });
+  });
+
+  it('is a failure with any other code', async () => {
+    const { result } = await restore(schema + ended(2), 2);
+    await expect(result).rejects.toThrow('pg_restore exited with code 2');
+  });
+});

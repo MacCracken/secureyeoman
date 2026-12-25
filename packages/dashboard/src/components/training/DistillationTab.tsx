@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Play, Trash2, Loader2, AlertCircle } from 'lucide-react';
+import { Play, Trash2, Loader2 } from 'lucide-react';
 import {
   fetchDistillationJobs,
   createDistillationJob,
@@ -8,6 +8,7 @@ import {
   runDistillationJob,
   type DistillationJob,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import { StatusChip } from './StatusChip';
 
 function DistillationJobCard({
@@ -86,6 +87,10 @@ function DistillationJobCard({
   );
 }
 
+/** Each job needs a file of its own: one that is taken is refused. */
+const proposedOutput = () =>
+  `distillation-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, '')}.jsonl`;
+
 export function DistillationTab() {
   const queryClient = useQueryClient();
   const [showForm, setShowForm] = useState(false);
@@ -95,7 +100,7 @@ export function DistillationTab() {
     teacherModel: 'claude-opus-4-6',
     exportFormat: 'sharegpt' as 'sharegpt' | 'instruction',
     maxSamples: '500',
-    outputPath: '/tmp/distillation-output.jsonl',
+    outputPath: proposedOutput(),
     priorityMode: 'uniform' as 'failure-first' | 'uniform' | 'success-first',
     curriculumMode: false,
     counterfactualMode: false,
@@ -120,7 +125,7 @@ export function DistillationTab() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['distillation-jobs'] });
       setShowForm(false);
-      setForm((f) => ({ ...f, name: '' }));
+      setForm((f) => ({ ...f, name: '', outputPath: proposedOutput() }));
     },
   });
 
@@ -242,7 +247,9 @@ export function DistillationTab() {
               />
             </div>
             <div className="col-span-2">
-              <label className="text-xs text-muted-foreground">Output Path</label>
+              <label className="text-xs text-muted-foreground">
+                Output file, in the server&apos;s training directory
+              </label>
               <input
                 type="text"
                 value={form.outputPath}
@@ -250,7 +257,7 @@ export function DistillationTab() {
                   setForm((f) => ({ ...f, outputPath: e.target.value }));
                 }}
                 className="w-full mt-1 px-2 py-1 text-sm border rounded-sm bg-background"
-                placeholder="/data/distillation.jsonl"
+                placeholder="distillation-output.jsonl"
               />
             </div>
             <div>
@@ -334,14 +341,15 @@ export function DistillationTab() {
         </div>
       )}
 
+      <ErrorNote error={runMut.error} prefix="Could not run the job" />
+      <ErrorNote error={deleteMut.error} prefix="Could not delete the job" />
+
       {isLoading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading…
         </div>
       ) : error ? (
-        <div className="flex items-center gap-2 text-sm text-destructive">
-          <AlertCircle className="w-4 h-4" /> Could not load jobs
-        </div>
+        <ErrorNote error={error} prefix="Could not load jobs" />
       ) : jobs.length === 0 ? (
         <p className="text-sm text-muted-foreground">No distillation jobs yet.</p>
       ) : (

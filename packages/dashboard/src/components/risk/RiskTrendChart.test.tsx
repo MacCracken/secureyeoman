@@ -125,6 +125,18 @@ describe('RiskTrendChart', () => {
     await waitFor(() => {
       expect(screen.getByText(/Failed to load trend data/)).toBeInTheDocument();
     });
+    expect(screen.queryByText(/No trend data available/)).not.toBeInTheDocument();
+  });
+
+  it('should say when a compared department could not be loaded', async () => {
+    vi.mocked(api.fetchRiskTrend).mockImplementation((id) =>
+      id === 'd1' ? Promise.resolve(mockTrendData as never) : Promise.reject(new Error('Not found'))
+    );
+    renderWithProviders(
+      <RiskTrendChart departmentId="d1" compareDepartments={[{ id: 'd2', name: 'Sales' }]} />
+    );
+    expect(await screen.findByRole('alert')).toHaveTextContent('Not found');
+    expect(screen.getByTestId('line-chart')).toBeInTheDocument();
   });
 
   it('should fetch risk trend data with default 30 days', async () => {

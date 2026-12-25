@@ -327,14 +327,17 @@ describe('McpStorage', () => {
       expect(result.exposeFilesystem).toBe(false);
     });
 
-    it('ignores unknown config keys', async () => {
+    it('loads a configuration with a setting that no longer exists, without it', async () => {
       mockQuery.mockResolvedValueOnce({
-        rows: [{ key: 'unknownKey', value: '"value"' }],
-        rowCount: 1,
+        rows: [
+          { key: 'exposeOrgKnowledgeBase', value: 'true' },
+          { key: 'exposeGit', value: 'true' },
+        ],
+        rowCount: 2,
       });
       const result = await storage.getConfig();
-      // Should not throw; defaults returned
-      expect(result.exposeGit).toBe(false);
+      expect(result.exposeGit).toBe(true);
+      expect(result).not.toHaveProperty('exposeOrgKnowledgeBase');
     });
   });
 

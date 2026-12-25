@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, pathSegment } from './tool-utils.js';
 
 export function registerResponsibleAiTools(
   server: McpServer,
@@ -131,7 +131,7 @@ export function registerResponsibleAiTools(
     },
     wrapToolHandler('rai_provenance_summary', middleware, async (args) => {
       const result = await client.get(
-        `/api/v1/responsible-ai/provenance/summary/${args.datasetId}`
+        `/api/v1/responsible-ai/provenance/summary/${pathSegment(args.datasetId)}`
       );
       return jsonResponse(result);
     })
@@ -147,7 +147,9 @@ export function registerResponsibleAiTools(
       },
     },
     wrapToolHandler('rai_user_provenance', middleware, async (args) => {
-      const result = await client.get(`/api/v1/responsible-ai/provenance/user/${args.userId}`);
+      const result = await client.get(
+        `/api/v1/responsible-ai/provenance/user/${pathSegment(args.userId)}`
+      );
       return jsonResponse(result);
     })
   );
@@ -186,7 +188,9 @@ export function registerResponsibleAiTools(
       },
     },
     wrapToolHandler('rai_model_card_markdown', middleware, async (args) => {
-      const result = await client.get(`/api/v1/responsible-ai/model-cards/${args.id}/markdown`);
+      const result = await client.get(
+        `/api/v1/responsible-ai/model-cards/${pathSegment(args.id)}/markdown`
+      );
       return jsonResponse(result);
     })
   );

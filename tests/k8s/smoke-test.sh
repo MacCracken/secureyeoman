@@ -5,95 +5,110 @@
 #
 # Prerequisites: kind (or k3d), kubectl, helm
 #
-# Usage: bash tests/k8s/smoke-test.sh
+# Usage: bash tests/k8s/smoke-test.sh [helm install arguments]
+#   e.g. bash tests/k8s/smoke-test.sh --set image.core.tag=0.5.5
+#
+# An existing cluster named $CLUSTER_NAME is used and left as it was; otherwise
+# one is created for the test and deleted afterwards. $NAMESPACE must not exist.
 #
 set -euo pipefail
 
 CLUSTER_NAME="${CLUSTER_NAME:-secureyeoman-test}"
 NAMESPACE="${NAMESPACE:-secureyeoman-test}"
-CHART_DIR="deploy/helm/secureyeoman"
+CHART_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/deploy/helm/secureyeoman"
 RELEASE_NAME="secureyeoman-smoke"
-TIMEOUT="120s"
+# The chart uses the release name as prefix because it contains the chart name
+CORE="deployment/${RELEASE_NAME}-core"
+TIMEOUT="${TIMEOUT:-300s}"
+
+CREATED_CLUSTER=false
+CREATED_NAMESPACE=false
+
+# Name the cluster in every call: the current context may be another one.
+kc() { kubectl --context "$CONTEXT" --namespace "$NAMESPACE" "$@"; }
+hm() { helm --kube-context "$CONTEXT" --namespace "$NAMESPACE" "$@"; }
 
 cleanup() {
   echo "Cleaning up..."
-  helm uninstall "$RELEASE_NAME" -n "$NAMESPACE" 2>/dev/null || true
-  kubectl delete namespace "$NAMESPACE" --wait=false 2>/dev/null || true
-  if command -v kind &>/dev/null; then
-    kind delete cluster --name "$CLUSTER_NAME" 2>/dev/null || true
+  if [ "$CREATED_CLUSTER" = "true" ]; then
+    delete_cluster || true
+  elif [ "$CREATED_NAMESPACE" = "true" ]; then
+    hm uninstall "$RELEASE_NAME" 2>/dev/null || true
+    kc delete namespace "$NAMESPACE" --wait=false || true
   fi
 }
 
-trap cleanup EXIT
-
 echo "=== SecureYeoman Kubernetes Smoke Test ==="
 
-# Create cluster if it doesn't exist
+# A failure to list the clusters ends the script: an existing one that was missed
+# would be deleted at the end.
 if command -v kind &>/dev/null; then
-  if ! kind get clusters 2>/dev/null | grep -q "^${CLUSTER_NAME}$"; then
-    echo "Creating kind cluster: $CLUSTER_NAME"
-    kind create cluster --name "$CLUSTER_NAME" --wait 60s
-  fi
-  kubectl cluster-info --context "kind-${CLUSTER_NAME}"
+  CONTEXT="kind-${CLUSTER_NAME}"
+  CLUSTERS="$(kind get clusters)"
+  create_cluster() { kind create cluster --name "$CLUSTER_NAME" --wait 60s; }
+  delete_cluster() { kind delete cluster --name "$CLUSTER_NAME"; }
 elif command -v k3d &>/dev/null; then
-  if ! k3d cluster list 2>/dev/null | grep -q "$CLUSTER_NAME"; then
-    echo "Creating k3d cluster: $CLUSTER_NAME"
-    k3d cluster create "$CLUSTER_NAME" --wait
-  fi
-  kubectl cluster-info
+  CONTEXT="k3d-${CLUSTER_NAME}"
+  CLUSTERS="$(k3d cluster list --no-headers | awk '{ print $1 }')"
+  create_cluster() { k3d cluster create "$CLUSTER_NAME" --wait; }
+  delete_cluster() { k3d cluster delete "$CLUSTER_NAME"; }
 else
   echo "Error: Neither kind nor k3d found. Install one to run smoke tests."
   exit 1
 fi
 
-# Create namespace
-kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+trap cleanup EXIT
+
+# Create cluster if it doesn't exist
+if ! grep -qxF "$CLUSTER_NAME" <<< "$CLUSTERS"; then
+  echo "Creating cluster: $CLUSTER_NAME"
+  CREATED_CLUSTER=true
+  create_cluster
+fi
+kc cluster-info
+
+kc create namespace "$NAMESPACE"
+CREATED_NAMESPACE=true
 
 # Lint the chart
 echo "Linting Helm chart..."
-helm lint "$CHART_DIR"
+hm lint "$CHART_DIR"
 
-# Install chart with dev values (no real DB, just validate pod creation)
+# The chart expects a database from outside; its migrate hook runs before anything else.
+echo "Starting PostgreSQL..."
+kc run smoke-postgres --image=pgvector/pgvector:pg16 --port=5432 --expose \
+  --env=POSTGRES_USER=secureyeoman --env=POSTGRES_PASSWORD=smoketest
+kc wait --for=condition=Ready pod/smoke-postgres --timeout="$TIMEOUT"
+# While it initialises, the image serves the Unix socket only, hence -h
+for _ in $(seq 1 60); do
+  kc exec smoke-postgres -- pg_isready -q -h 127.0.0.1 && break
+  sleep 1
+done
+
 echo "Installing Helm chart..."
-helm install "$RELEASE_NAME" "$CHART_DIR" \
-  --namespace "$NAMESPACE" \
+hm install "$RELEASE_NAME" "$CHART_DIR" \
   --set core.replicaCount=1 \
-  --set mcp.enabled=false \
-  --set dashboard.enabled=false \
   --set ingress.enabled=false \
+  --set database.host=smoke-postgres \
   --set secrets.postgresPassword=smoketest \
+  --set secrets.adminPassword=smoke-test-admin-password \
   --wait \
-  --timeout "$TIMEOUT" || {
+  --timeout "$TIMEOUT" \
+  "$@" || {
     echo "Helm install failed. Pod status:"
-    kubectl get pods -n "$NAMESPACE"
-    kubectl describe pods -n "$NAMESPACE"
+    kc get pods
+    kc describe pods
     exit 1
   }
 
-# Wait for core to be ready
 echo "Waiting for core deployment..."
-kubectl rollout status deployment/"${RELEASE_NAME}-secureyeoman-core" -n "$NAMESPACE" --timeout="$TIMEOUT"
+kc rollout status "$CORE" --timeout="$TIMEOUT"
 
-# Port-forward and test health endpoint
-echo "Testing health endpoint..."
-kubectl port-forward -n "$NAMESPACE" svc/"${RELEASE_NAME}-secureyeoman-core" 18789:18789 &
-PF_PID=$!
-sleep 3
-
-HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:18789/health || echo "000")
-
-kill $PF_PID 2>/dev/null || true
-
-if [ "$HTTP_CODE" = "200" ]; then
-  echo "Health check passed! (HTTP $HTTP_CODE)"
-else
-  echo "Health check failed (HTTP $HTTP_CODE)"
-  kubectl logs -n "$NAMESPACE" -l app.kubernetes.io/component=core --tail=50
-  exit 1
-fi
-
-# Run Helm tests
+# The chart's own test requests /health through the core Service
 echo "Running Helm tests..."
-helm test "$RELEASE_NAME" -n "$NAMESPACE" --timeout "$TIMEOUT" || true
+hm test "$RELEASE_NAME" --logs --timeout "$TIMEOUT" || {
+  kc logs -l app.kubernetes.io/component=core --tail=50
+  exit 1
+}
 
 echo "=== Smoke test passed! ==="

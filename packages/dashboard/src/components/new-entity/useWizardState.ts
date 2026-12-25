@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   fetchModelInfo,
-  createProactiveTrigger,
   registerExtension,
   createUser,
   createWorkspace,
@@ -15,21 +14,10 @@ import type { DialogStep } from './types';
 export function useWizardState(onClose: () => void) {
   const [step, setStep] = useState<DialogStep>('select');
   const [personality, setPersonality] = useState({ name: '', description: '', model: '' });
-  const [task, setTask] = useState({ name: '', type: 'execute', description: '', input: '' });
   const [skill, setSkill] = useState({ name: '', description: '', trigger: '', action: '' });
   const [experiment, setExperiment] = useState({ name: '', description: '' });
-  const [subAgent, setSubAgent] = useState({ name: '', description: '' });
+  const [subAgent, setSubAgent] = useState({ name: '', description: '', systemPrompt: '' });
   const [customRole, setCustomRole] = useState({ name: '', description: '' });
-  const [proactive, setProactive] = useState({
-    name: '',
-    type: 'schedule' as 'schedule' | 'event' | 'pattern' | 'webhook' | 'llm',
-    cron: '0 9 * * 1-5',
-    eventType: '',
-    actionType: 'message' as 'message' | 'remind',
-    actionContent: '',
-    approvalMode: 'suggest' as 'auto' | 'suggest' | 'manual',
-  });
-
   const [extension, setExtension] = useState({
     id: '',
     name: '',
@@ -40,8 +28,6 @@ export function useWizardState(onClose: () => void) {
   const [user, setUser] = useState({
     email: '',
     displayName: '',
-    password: '',
-    isAdmin: false,
     error: '',
   });
   const [workspace, setWorkspace] = useState({ name: '', description: '', error: '' });
@@ -75,22 +61,12 @@ export function useWizardState(onClose: () => void) {
   const reset = () => {
     setStep('select');
     setPersonality({ name: '', description: '', model: '' });
-    setTask({ name: '', type: 'execute', description: '', input: '' });
     setSkill({ name: '', description: '', trigger: '', action: '' });
     setExperiment({ name: '', description: '' });
-    setSubAgent({ name: '', description: '' });
+    setSubAgent({ name: '', description: '', systemPrompt: '' });
     setCustomRole({ name: '', description: '' });
-    setProactive({
-      name: '',
-      type: 'schedule',
-      cron: '0 9 * * 1-5',
-      eventType: '',
-      actionType: 'message',
-      actionContent: '',
-      approvalMode: 'suggest',
-    });
     setExtension({ id: '', name: '', version: '1.0.0', hooksText: '', error: '' });
-    setUser({ email: '', displayName: '', password: '', isAdmin: false, error: '' });
+    setUser({ email: '', displayName: '', error: '' });
     setWorkspace({ name: '', description: '', error: '' });
     setMemory({
       subtype: 'memory',
@@ -128,14 +104,6 @@ export function useWizardState(onClose: () => void) {
   };
 
   const queryClient = useQueryClient();
-  const createTriggerMut = useMutation({
-    mutationFn: createProactiveTrigger,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['proactive-triggers'] });
-      handleClose();
-    },
-  });
-
   const registerExtensionMut = useMutation({
     mutationFn: registerExtension,
     onSuccess: () => {
@@ -234,8 +202,6 @@ export function useWizardState(onClose: () => void) {
     setStep,
     personality,
     setPersonality,
-    task,
-    setTask,
     skill,
     setSkill,
     experiment,
@@ -244,8 +210,6 @@ export function useWizardState(onClose: () => void) {
     setSubAgent,
     customRole,
     setCustomRole,
-    proactive,
-    setProactive,
     extension,
     setExtension,
     user,
@@ -260,7 +224,6 @@ export function useWizardState(onClose: () => void) {
     goBack,
     navigateTo,
     modelsByProvider,
-    createTriggerMut,
     registerExtensionMut,
     createUserMut,
     createWorkspaceMut,

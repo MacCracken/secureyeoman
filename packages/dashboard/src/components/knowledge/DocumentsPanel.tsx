@@ -1,16 +1,14 @@
 import React, { useState, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Upload, Trash2, Loader2, FileText, AlertCircle, CheckCircle, Clock } from 'lucide-react';
-import {
-  uploadDocument,
-  listDocuments,
-  deleteDocument,
-  fetchPersonalities,
-} from '../../api/client';
+import { deleteDocument, fetchPersonalities, ingestText, listDocuments } from '../../api/client';
 import type { KbDocument } from '../../types';
 import { useKbScope } from './KnowledgeBaseContext';
 
 const ALL_PERSONALITIES = '__all__';
+
+/** The server takes text only: it has no upload, and nothing that reads PDF or HTML. */
+const TEXT_FILE = /\.(md|markdown|txt|text)$/i;
 
 function StatusBadge({ status }: { status: KbDocument['status'] }) {
   const cls: Record<string, string> = {
@@ -79,28 +77,40 @@ export function DocumentsPanel() {
       ? undefined
       : selectedPersonalityId;
 
-  const { data: docsData, isLoading } = useQuery({
+  const {
+    data: docsData,
+    isLoading,
+    error: docsError,
+  } = useQuery({
     queryKey: ['kb-documents', kbScope, filterPersonalityId],
     queryFn: () =>
       listDocuments({
         personalityId: filterPersonalityId,
-        scope: isOrg ? 'organization' : undefined,
+        visibility: isOrg ? 'shared' : undefined,
       }),
     staleTime: 5000,
   });
   const documents = docsData?.documents ?? [];
 
   const uploadMutation = useMutation({
-    mutationFn: (file: File) =>
-      uploadDocument(file, {
+    mutationFn: async (file: File) => {
+      if (!TEXT_FILE.test(file.name)) {
+        throw new Error(`${file.name} is not a text or Markdown file`);
+      }
+      const { document } = await ingestText(await file.text(), uploadTitle.trim() || file.name, {
         personalityId: isOrg ? undefined : uploadPersonalityId || undefined,
         visibility: isOrg ? 'shared' : uploadVisibility,
-        title: uploadTitle || undefined,
-        scope: isOrg ? 'organization' : undefined,
-      }),
+      });
+      if (document.status === 'error') {
+        throw new Error(document.errorMessage ?? `${document.title} could not be stored`);
+      }
+      return document;
+    },
     onSuccess: () => {
       setUploadError(null);
       setUploadTitle('');
+    },
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['kb-documents'] });
     },
     onError: (err: Error) => {
@@ -165,12 +175,21 @@ export function DocumentsPanel() {
             <div className="flex items-center justify-center py-8">
               <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
             </div>
+          ) : docsError ? (
+            <p role="alert" className="text-center text-xs text-destructive py-8">
+              The documents could not be loaded: {docsError.message}
+            </p>
           ) : documents.length === 0 ? (
             <p className="text-center text-xs text-muted-foreground py-8">
               No documents ingested yet.
             </p>
           ) : (
             <div className="divide-y divide-border">
+              {deleteMutation.error && (
+                <p role="alert" className="px-4 py-2 text-xs text-destructive">
+                  Not deleted: {deleteMutation.error.message}
+                </p>
+              )}
               {documents.map((doc) => (
                 <div key={doc.id} className="flex items-center gap-3 px-4 py-2.5 hover:bg-muted/30">
                   <div className="flex-1 min-w-0">
@@ -179,7 +198,7 @@ export function DocumentsPanel() {
                       <FormatBadge format={doc.format} />
                       <StatusBadge status={doc.status} />
                       {doc.visibility === 'shared' && (
-                        <span className="text-xs text-muted-foreground bg-blue-50 px-1.5 py-0.5 rounded-sm">
+                        <span className="text-xs text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded-sm">
                           shared
                         </span>
                       )}
@@ -298,7 +317,7 @@ export function DocumentsPanel() {
               <>
                 <Upload className="w-6 h-6 mx-auto mb-2 text-muted-foreground" />
                 <p className="text-sm font-medium">Drop file or click to upload</p>
-                <p className="text-xs text-muted-foreground mt-1">PDF, HTML, MD, TXT (max 20 MB)</p>
+                <p className="text-xs text-muted-foreground mt-1">MD, TXT (max 1 MB)</p>
               </>
             )}
           </div>
@@ -306,18 +325,18 @@ export function DocumentsPanel() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,.html,.htm,.md,.markdown,.txt,.text"
+            accept=".md,.markdown,.txt,.text"
             className="hidden"
             onChange={handleInputChange}
           />
 
           {uploadMutation.isSuccess && (
             <p className="text-xs text-green-600 flex items-center gap-1">
-              <CheckCircle className="w-3 h-3" /> Document uploaded and queued for indexing.
+              <CheckCircle className="w-3 h-3" /> Added: {uploadMutation.data.title}
             </p>
           )}
           {uploadError && (
-            <p className="text-xs text-red-600 flex items-center gap-1">
+            <p role="alert" className="text-xs text-red-600 flex items-center gap-1">
               <AlertCircle className="w-3 h-3" /> {uploadError}
             </p>
           )}

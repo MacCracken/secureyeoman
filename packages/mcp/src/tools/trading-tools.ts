@@ -17,12 +17,14 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
+import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
 import {
   wrapToolHandler,
   jsonResponse,
   registerDisabledStub,
   createHttpClient,
+  pathSegment,
 } from './tool-utils.js';
 
 const DISABLED_MSG =
@@ -71,29 +73,28 @@ async function marketDataFetch(
     );
   }
 
-  const url = new URL(path, provider.baseUrl);
-  if (provider.name === 'alphavantage') {
-    url.searchParams.set('apikey', provider.apiKey);
+  const query = new URLSearchParams(params);
+  if (provider.name === 'alphavantage') query.set('apikey', provider.apiKey);
+  const client = createHttpClient(
+    provider.baseUrl,
+    provider.name === 'finnhub' ? { 'X-Finnhub-Token': provider.apiKey } : {}
+  );
+  const { ok, status, body } = await client.get(`${path}?${query}`);
+  if (!ok) throw new Error(`Market data API error: HTTP ${status}`);
+  if (typeof body !== 'object' || body === null) {
+    throw new Error(`Market data API returned non-JSON response (HTTP ${status})`);
   }
-  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
 
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (provider.name === 'finnhub') headers['X-Finnhub-Token'] = provider.apiKey;
-
-  const res = await fetch(url.toString(), { headers });
-  if (!res.ok) throw new Error(`Market data API error: HTTP ${res.status}`);
-
-  let body: unknown;
-  try {
-    body = await res.json();
-  } catch {
-    throw new Error(`Market data API returned non-JSON response (HTTP ${res.status})`);
-  }
+  // Alpha Vantage refuses a request (unknown symbol, used-up quota) with status 200.
+  const answer = body as Record<string, unknown>;
+  const refusal = answer['Error Message'] ?? answer.Note ?? answer.Information;
+  if (refusal !== undefined) throw new Error(`Market data API error: ${String(refusal)}`);
   return body;
 }
 
 export function registerTradingTools(
   server: McpServer,
+  core: CoreApiClient,
   config: McpServiceConfig,
   middleware: ToolMiddleware
 ): void {
@@ -202,7 +203,7 @@ export function registerTradingTools(
       },
     },
     wrapToolHandler('bullshift_cancel_order', middleware, async (args) => {
-      const result = await bs('delete', `/v1/orders/${args.order_id}`);
+      const result = await bs('delete', `/v1/orders/${pathSegment(args.order_id)}`);
       return jsonResponse(result);
     })
   );
@@ -380,11 +381,15 @@ export function registerTradingTools(
         logged_at: new Date().toISOString(),
       };
 
-      return jsonResponse({
-        status: 'logged',
-        entry,
-        summary: `${entry.result.toUpperCase()}: ${entry.instrument} ${entry.direction} — P&L: $${entry.pnl} (${entry.pnl_percent}%)`,
+      const summary = `${entry.result.toUpperCase()}: ${entry.instrument} ${entry.direction} — P&L: $${entry.pnl} (${entry.pnl_percent}%)`;
+
+      // Throws when core does not store it, and so reports the failure.
+      await core.post('/api/v1/brain/knowledge', {
+        topic: 'trading journal',
+        content: `${summary}\n${JSON.stringify(entry)}`,
+        source: 'trading_journal_log',
       });
+      return jsonResponse({ status: 'logged', entry, summary });
     })
   );
 
@@ -402,7 +407,7 @@ export function registerTradingTools(
       },
     },
     wrapToolHandler('bullshift_market_quote', middleware, async (args) => {
-      const result = await bs('get', `/v1/market/${encodeURIComponent(args.symbol)}`);
+      const result = await bs('get', `/v1/market/${pathSegment(args.symbol)}`);
       return jsonResponse(result);
     })
   );
@@ -501,7 +506,7 @@ export function registerTradingTools(
       },
     },
     wrapToolHandler('bullshift_get_strategy', middleware, async (args) => {
-      const result = await bs('get', `/v1/algo/strategies/${encodeURIComponent(args.strategy_id)}`);
+      const result = await bs('get', `/v1/algo/strategies/${pathSegment(args.strategy_id)}`);
       return jsonResponse(result);
     })
   );
@@ -544,7 +549,7 @@ export function registerTradingTools(
       },
     },
     wrapToolHandler('bullshift_sentiment', middleware, async (args) => {
-      const result = await bs('get', `/v1/sentiment/${encodeURIComponent(args.symbol)}`);
+      const result = await bs('get', `/v1/sentiment/${pathSegment(args.symbol)}`);
       return jsonResponse(result);
     })
   );
@@ -701,7 +706,7 @@ export function registerTradingTools(
       },
     },
     wrapToolHandler('bullshift_delete_alert_rule', middleware, async (args) => {
-      const result = await bs('delete', `/v1/alerts/rules/${encodeURIComponent(args.rule_id)}`);
+      const result = await bs('delete', `/v1/alerts/rules/${pathSegment(args.rule_id)}`);
       return jsonResponse(result);
     })
   );
@@ -739,7 +744,7 @@ export function registerTradingTools(
           .string()
           .min(1)
           .max(100)
-          .describe('Model name, e.g. "gpt-4", "claude-sonnet-4-20250514"'),
+          .describe('Model name, e.g. "gpt-4", "claude-sonnet-4-6"'),
         api_key: z
           .string()
           .optional()
@@ -778,7 +783,7 @@ export function registerTradingTools(
     wrapToolHandler('bullshift_configure_ai_provider', middleware, async (args) => {
       const result = await bs(
         'post',
-        `/v1/ai/providers/${encodeURIComponent(args.provider_id)}/configure`,
+        `/v1/ai/providers/${pathSegment(args.provider_id)}/configure`,
         { api_key: args.api_key }
       );
       return jsonResponse(result);
@@ -795,10 +800,7 @@ export function registerTradingTools(
       },
     },
     wrapToolHandler('bullshift_test_ai_provider', middleware, async (args) => {
-      const result = await bs(
-        'post',
-        `/v1/ai/providers/${encodeURIComponent(args.provider_id)}/test`
-      );
+      const result = await bs('post', `/v1/ai/providers/${pathSegment(args.provider_id)}/test`);
       return jsonResponse(result);
     })
   );

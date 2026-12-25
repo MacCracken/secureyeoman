@@ -29,20 +29,24 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       labels:
-        {{- include "secureyeoman.selectorLabels" (dict "context" . "component" "core") | nindent 8 }}
+        {{- include "secureyeoman.podLabels" (dict "context" . "component" "core") | nindent 8 }}
     spec:
       serviceAccountName: {{ include "secureyeoman.serviceAccountName" . }}
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
-        fsGroup: 1000
+        # The image's own user: the process needs its home directory.
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: core
           image: "{{ .Values.image.core.repository }}:{{ .Values.image.core.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.core.pullPolicy }}
+          # Skips the image's entrypoint, which runs as root to start an embedded
+          # PostgreSQL, the AGNOS services and a TLS proxy next to the server.
+          command: ["/usr/local/bin/secureyeoman", "start"]
           ports:
             - name: http
               containerPort: {{ .Values.core.port }}
@@ -52,13 +56,18 @@ spec:
                 name: {{ include "secureyeoman.fullname" . }}-config
             - secretRef:
                 name: {{ include "secureyeoman.fullname" . }}-secrets
-          {{- with .Values.core.env }}
           env:
-            {{- range $key, $val := . }}
+            # sy-core's name for the token secret; it does not start without one.
+            - name: SECUREYEOMAN_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "secureyeoman.fullname" . }}-secrets
+                  key: SECUREYEOMAN_TOKEN_SECRET
+                  optional: true
+            {{- range $key, $val := .Values.core.env }}
             - name: {{ $key }}
               value: {{ $val | quote }}
             {{- end }}
-          {{- end }}
           readinessProbe:
             httpGet:
               path: /health
@@ -92,7 +101,7 @@ spec:
                 - ALL
           volumeMounts:
             - name: data
-              mountPath: /app/data
+              mountPath: /home/secureyeoman/.secureyeoman
             - name: tmp
               mountPath: /tmp
       volumes:

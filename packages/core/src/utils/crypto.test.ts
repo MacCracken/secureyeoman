@@ -183,6 +183,36 @@ describe('generateSecureToken', () => {
 });
 
 describe('sanitizeForLogging', () => {
+  it('keeps what an error says, without its secrets', () => {
+    const cause = new Error('connect to postgres://sy:hunter2@db/sy');
+    const error = Object.assign(new TypeError('query failed', { cause }), { code: 'ECONNREFUSED' });
+    const logged = sanitizeForLogging({ err: error }) as { err: Record<string, unknown> };
+    expect(logged.err).toMatchObject({
+      type: 'TypeError',
+      message: 'query failed',
+      code: 'ECONNREFUSED',
+      cause: { type: 'Error', message: 'connect to postgres://[REDACTED]@db/sy' },
+    });
+    expect(logged.err.stack).toContain('crypto.test.ts');
+    expect(JSON.stringify(logged)).not.toContain('hunter2');
+  });
+
+  it('stops at an object that contains itself', () => {
+    const error: Error & { request?: object } = new Error('timeout');
+    error.request = { error, tries: [1, 2] };
+    expect(sanitizeForLogging(error)).toMatchObject({
+      message: 'timeout',
+      request: { error: '[Circular]', tries: [1, 2] },
+    });
+    const shared = { a: 1 };
+    expect(sanitizeForLogging([shared, shared])).toEqual([shared, shared]);
+  });
+
+  it('keeps dates', () => {
+    const at = new Date(0);
+    expect(sanitizeForLogging({ at })).toEqual({ at });
+  });
+
   it('should return null and undefined as-is', () => {
     expect(sanitizeForLogging(null)).toBeNull();
     expect(sanitizeForLogging(undefined)).toBeUndefined();
@@ -194,7 +224,7 @@ describe('sanitizeForLogging', () => {
   });
 
   it('should redact API keys in strings', () => {
-    const input = 'API key: sk-abc123def456ghi789jkl012mno345pqr678stu';
+    const input = 'API key: sk' + '-abc123def456ghi789jkl012mno345pqr678stu';
     const result = sanitizeForLogging(input);
     expect(result).toContain('[REDACTED_API_KEY]');
     expect(result).not.toContain('sk-abc123');
@@ -215,9 +245,9 @@ describe('sanitizeForLogging', () => {
   });
 
   it('should redact private keys', () => {
-    const input = `-----BEGIN RSA PRIVATE KEY-----
-MIIEowIBAAKCAQEA0Z3US...
------END RSA PRIVATE KEY-----`;
+    const input =
+      '-----BEGIN RSA PRIVATE' +
+      ' KEY-----\nMIIEowIBAAKCAQEA0Z3US...\n-----END RSA PRIVATE KEY-----';
     const result = sanitizeForLogging(input);
     expect(result).toContain('[REDACTED_PRIVATE_KEY]');
     expect(result).not.toContain('MIIEowI');

@@ -44,14 +44,14 @@ describe('RemoteDelegationTransport.send', () => {
   });
 
   it('returns true when peer responds with ok', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: true } as Response);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 200 }));
     const transport = new RemoteDelegationTransport({ logger: makeLogger() as any });
     const result = await transport.send(PEER, MESSAGE);
     expect(result).toBe(true);
   });
 
   it('sends POST to peer URL /api/v1/a2a/receive', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: true } as Response);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 200 }));
     const transport = new RemoteDelegationTransport({ logger: makeLogger() as any });
     await transport.send(PEER, MESSAGE);
     expect(fetch).toHaveBeenCalledWith(
@@ -61,7 +61,7 @@ describe('RemoteDelegationTransport.send', () => {
   });
 
   it('returns false when peer responds with non-ok status', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: false } as Response);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 500 }));
     const transport = new RemoteDelegationTransport({ logger: makeLogger() as any });
     const result = await transport.send(PEER, MESSAGE);
     expect(result).toBe(false);
@@ -77,7 +77,7 @@ describe('RemoteDelegationTransport.send', () => {
   });
 
   it('sends JSON payload', async () => {
-    vi.mocked(fetch).mockResolvedValueOnce({ ok: true } as Response);
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 200 }));
     const transport = new RemoteDelegationTransport({ logger: makeLogger() as any });
     await transport.send(PEER, MESSAGE);
     const call = vi.mocked(fetch).mock.calls[0]!;

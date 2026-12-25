@@ -337,8 +337,10 @@ export class CouncilStorage extends PgBaseStorage {
     if (updates.length === 0) return null;
     values.push(id);
 
+    // A run ends once: what a cancelled one still does must not change how it ended
+    const open = data.status === undefined ? '' : ` AND status IN ('pending', 'running')`;
     const row = await this.queryOne<CouncilRunRow>(
-      `UPDATE agents.council_runs SET ${updates.join(', ')} WHERE id = $${p} RETURNING *`,
+      `UPDATE agents.council_runs SET ${updates.join(', ')} WHERE id = $${p}${open} RETURNING *`,
       values
     );
     return row ? runFromRow(row) : null;

@@ -10,7 +10,7 @@ The "Markdown for Agents" pattern (popularised by Cloudflare) achieves up to 80%
 by having web servers respond with clean `text/markdown` when they detect an AI agent is the
 consumer. SecureYeoman implements both sides of this pattern:
 
-- **Consumer**: `web_scrape_markdown` and the new `web_fetch_markdown` tool request markdown
+- **Consumer**: the tools `web_scrape_markdown` and `web_fetch_markdown` request markdown
   natively, enforce publisher opt-outs (`Content-Signal: ai-input=no`), surface token counts, and
   parse YAML front matter.
 - **Producer**: `yeoman://personalities/{id}/prompt` and `yeoman://skills/{id}` MCP resources
@@ -21,7 +21,7 @@ consumer. SecureYeoman implements both sides of this pattern:
 
 ## Prerequisites
 
-- SecureYeoman MCP server running (`npm start` in `packages/mcp`)
+- SecureYeoman MCP server running (`secureyeoman mcp-server`, or `npm start` in `packages/mcp`)
 - `MCP_EXPOSE_WEB=true` for the consumer tools
 - No extra dependencies — all helpers are built-in
 
@@ -29,9 +29,9 @@ consumer. SecureYeoman implements both sides of this pattern:
 
 ## Consumer Usage
 
-### `web_scrape_markdown` (enhanced)
+### `web_scrape_markdown`
 
-The existing tool now:
+The tool:
 
 1. Sends `Accept: text/markdown, text/html;q=0.9, */*;q=0.8` — markdown-aware servers respond
    natively; others fall back to HTML which YEOMAN converts.
@@ -42,7 +42,7 @@ The existing tool now:
 4. Appends a token estimate line: `*Token estimate: N*` using the `x-markdown-tokens` header
    value if present, or `Math.ceil(bodyLength / 4)` as a fallback.
 
-### `web_fetch_markdown` (new, tool #7)
+### `web_fetch_markdown`
 
 A lean, single-purpose tool optimised for agent-to-agent content retrieval:
 
@@ -111,6 +111,8 @@ Read a personality's system prompt as markdown:
 yeoman://personalities/{id}/prompt
 ```
 
+This needs `sy-core` as the server behind the MCP service. The TypeScript gateway (released binaries, published image) has no route for a single personality, so the resource cannot be read there.
+
 Example output:
 
 ```markdown
@@ -118,7 +120,6 @@ Example output:
 name: SecureYeoman
 description: Security-focused AI assistant
 isDefault: true
-isArchetype: false
 model: claude-opus-4-6
 tokens: 847
 ---
@@ -145,7 +146,7 @@ Example output:
 ---
 name: Penetration Testing Scoping
 description: Scope and document a pentest engagement
-source: local
+source: user
 status: active
 routing: fuzzy
 useWhen: User wants to scope a penetration test engagement
@@ -166,19 +167,16 @@ Use this to:
 
 ### Example: agent discovery loop
 
-```python
-import mcp
+1. List the skills over the API of the core server:
 
-client = mcp.Client("http://localhost:3001")
+   ```bash
+   curl http://127.0.0.1:18789/api/v1/soul/skills \
+     -H "Authorization: Bearer <token>"
+   ```
 
-# List available skills (via JSON API)
-skills = client.get("/api/v1/soul/skills")["skills"]
+2. Connect your MCP client to `http://127.0.0.1:3001/mcp/v1` with the same token, and read `yeoman://skills/<id>` for each `id` in `skills`.
 
-# Fetch each skill as markdown for a multi-agent catalogue
-for skill in skills:
-    resource = client.read_resource(f"yeoman://skills/{skill['id']}")
-    print(resource.contents[0].text)
-```
+The resources are templates: the MCP server does not list the single skills and personalities.
 
 ---
 
@@ -199,7 +197,6 @@ for skill in skills:
 | `name` | string | Personality name |
 | `description` | string | Short description |
 | `isDefault` | boolean | Whether this is the default personality |
-| `isArchetype` | boolean | Whether this is a built-in archetype |
 | `model` | string | Default model (e.g. `claude-opus-4-6`) or `default` |
 | `tokens` | integer | Estimated token count of the system prompt (`ceil(len/4)`) |
 
@@ -209,9 +206,9 @@ for skill in skills:
 |-------|------|-------------|
 | `name` | string | Skill name |
 | `description` | string | Short description |
-| `source` | string | `local` or `community` |
-| `status` | string | `active` or `inactive` |
-| `routing` | string | `fuzzy`, `exact`, `semantic`, or `disabled` |
+| `source` | string | Where the skill comes from, such as `user`, `ai_proposed`, `ai_learned`, `marketplace` or `community` |
+| `status` | string | `active`, `pending_approval` or `disabled` |
+| `routing` | string | `fuzzy` or `explicit` |
 | `useWhen` | string | Natural-language routing guidance (when to invoke) |
 | `doNotUseWhen` | string | Natural-language anti-routing guidance |
 | `successCriteria` | string | What a successful outcome looks like |
@@ -232,7 +229,7 @@ The target server does not support `Accept: text/markdown` negotiation. YEOMAN f
 
 **`yeoman://skills/{id}` returns "Skill X not found"**
 
-The skill ID does not exist in the active skills list. Verify the ID using
+The skill ID does not exist in the skills list. Verify the ID using
 `GET /api/v1/soul/skills`.
 
 **Token estimate seems wrong**

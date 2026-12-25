@@ -9,27 +9,32 @@ import { Search, Loader2, RefreshCw, Palette } from 'lucide-react';
 import { fetchMarketplaceSkills } from '../../api/client';
 import type { CatalogSkill } from '../../types';
 import { SkillCard, CategoryFilter, CategoryGroupedGrid } from './shared';
+import { FailureNote } from '../personality/shared';
 import type { useCatalogInstall, useCommunitySync } from './hooks';
 
 interface CommunityThemesSectionProps {
-  selectedPersonalityId: string;
   catalog: ReturnType<typeof useCatalogInstall>;
   sync: ReturnType<typeof useCommunitySync>;
   onPreview: (skill: CatalogSkill) => void;
+  onInstall: (skill: CatalogSkill) => void;
+  onUninstall: (skill: CatalogSkill) => void;
 }
 
 export function CommunityThemesSection({
-  selectedPersonalityId,
   catalog,
   sync,
   onPreview,
+  onInstall,
+  onUninstall,
 }: CommunityThemesSectionProps) {
   const [themeQuery, setThemeQuery] = useState('');
   const [selectedThemeCategory, setSelectedThemeCategory] = useState('');
 
-  const canInstall = !!selectedPersonalityId;
-
-  const { data: themesData, isLoading: themesLoading } = useQuery({
+  const {
+    data: themesData,
+    isLoading: themesLoading,
+    error,
+  } = useQuery({
     queryKey: ['marketplace-community-themes', themeQuery],
     queryFn: () =>
       fetchMarketplaceSkills(
@@ -87,6 +92,8 @@ export function CommunityThemesSection({
         <div className="flex justify-center py-12">
           <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
         </div>
+      ) : error ? (
+        <FailureNote errors={[error]} />
       ) : allThemes.length === 0 ? (
         <div className="card p-12 text-center space-y-3">
           <Palette className="w-12 h-12 mx-auto text-muted-foreground" />
@@ -130,16 +137,10 @@ export function CommunityThemesSection({
                   onPreview(skill);
                 }}
                 onInstall={() => {
-                  if (!canInstall) return;
-                  catalog.setInstallingId(skill.id);
-                  catalog.installMut.mutate({ id: skill.id, personalityId: selectedPersonalityId });
+                  onInstall(skill);
                 }}
                 onUninstall={() => {
-                  catalog.setUninstallingId(skill.id);
-                  catalog.uninstallMut.mutate({
-                    id: skill.id,
-                    personalityId: selectedPersonalityId || undefined,
-                  });
+                  onUninstall(skill);
                 }}
               />
             )}

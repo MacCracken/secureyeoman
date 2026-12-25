@@ -45,28 +45,14 @@ where
             let mut resp = inner.call(req).await?;
             let headers = resp.headers_mut();
 
-            set(headers, "x-content-type-options", "nosniff");
-            set(headers, "x-frame-options", "DENY");
-            set(headers, "x-xss-protection", "0");
-            set(
-                headers,
-                "referrer-policy",
-                "strict-origin-when-cross-origin",
-            );
+            set_common(headers);
             set(
                 headers,
                 "permissions-policy",
                 "camera=(), microphone=(), geolocation=()",
             );
-            // HSTS — honored by browsers only over HTTPS (a no-op for plain-HTTP
-            // local runs), so safe to send unconditionally and valuable behind TLS.
-            set(
-                headers,
-                "strict-transport-security",
-                "max-age=31536000; includeSubDomains",
-            );
-            // Restrictive CSP. sy-core serves JSON APIs (the dashboard is a separate
-            // origin), so a deny-by-default policy adds defense without breaking it.
+            // Restrictive CSP: what passes here is API output, never a page (the
+            // dashboard's files carry their own policy, see `dashboard`).
             set(
                 headers,
                 "content-security-policy",
@@ -76,6 +62,25 @@ where
             Ok(resp)
         })
     }
+}
+
+/// The headers every response carries, whatever it is.
+pub fn set_common(headers: &mut axum::http::HeaderMap) {
+    set(headers, "x-content-type-options", "nosniff");
+    set(headers, "x-frame-options", "DENY");
+    set(headers, "x-xss-protection", "0");
+    set(
+        headers,
+        "referrer-policy",
+        "strict-origin-when-cross-origin",
+    );
+    // HSTS — honored by browsers only over HTTPS (a no-op for plain-HTTP
+    // local runs), so safe to send unconditionally and valuable behind TLS.
+    set(
+        headers,
+        "strict-transport-security",
+        "max-age=31536000; includeSubDomains",
+    );
 }
 
 fn set(headers: &mut axum::http::HeaderMap, key: &str, value: &str) {

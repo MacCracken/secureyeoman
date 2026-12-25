@@ -3,6 +3,7 @@
  */
 
 import type { EngagementMetrics } from '../../api/client';
+import { figure } from '../../utils/figure';
 
 interface EngagementMetricsPanelProps {
   data: EngagementMetrics | undefined;
@@ -53,7 +54,7 @@ export function EngagementMetricsPanel({ data, isLoading }: EngagementMetricsPan
       />
       <StatCard
         label="Tool Call Success"
-        value={fmtPct(data.toolCallSuccessRate)}
+        value={figure(data.toolCallSuccessRate, fmtPct)}
         subtitle="Successful tool executions"
       />
     </div>

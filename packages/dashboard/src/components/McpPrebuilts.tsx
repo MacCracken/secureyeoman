@@ -40,7 +40,7 @@ interface PrebuiltServer {
   urlTemplate?: string;
   /** Keys whose values are URLs (rendered as text inputs instead of password inputs) */
   urlKeys?: string[];
-  requiredEnvVars: { key: string; label: string }[];
+  requiredEnvVars: { key: string; label: string; minLength?: number; optional?: boolean }[];
   /** Optional prerequisite note shown in the expanded form (e.g. runtime requirements) */
   note?: string;
 }
@@ -140,6 +140,7 @@ const PREBUILT_SERVERS: PrebuiltServer[] = [
       {
         key: 'QDRANT_API_KEY',
         label: 'API Key (leave blank for local)',
+        optional: true,
       },
       {
         key: 'COLLECTION_NAME',
@@ -255,14 +256,29 @@ const PREBUILT_SERVERS: PrebuiltServer[] = [
       'Kali Linux pen-testing tools as MCP: nmap, sqlmap, nuclei, gobuster, hydra, and more',
     transport: 'stdio',
     command:
-      'docker run --rm -i -e MCP_ALLOWED_TARGETS ghcr.io/secureyeoman/mcp-security-toolkit:latest',
+      'docker run --rm -i -e MCP_ALLOWED_TARGETS -e MCP_CORE_URL -e MCP_CORE_API_KEY ' +
+      '--add-host host.docker.internal:host-gateway security-toolkit',
+    urlKeys: ['MCP_CORE_URL'],
     requiredEnvVars: [
       {
         key: 'MCP_ALLOWED_TARGETS',
         label: 'Scope — Allowed Targets (comma-separated CIDRs/hostnames)',
       },
+      {
+        key: 'MCP_CORE_URL',
+        label:
+          'SecureYeoman URL, as seen from the container (e.g. http://host.docker.internal:18789)',
+      },
+      {
+        key: 'MCP_CORE_API_KEY',
+        label: 'MCP_CORE_API_KEY of the SecureYeoman server',
+        minLength: 32,
+      },
     ],
-    note: 'Requires Docker. Image: ghcr.io/secureyeoman/mcp-security-toolkit:latest. Use the Scope tab in Security settings to manage targets.',
+    note:
+      'Requires Docker and the image, which you build in the SecureYeoman repository: ' +
+      'docker build -f Dockerfile.security-toolkit -t security-toolkit . ' +
+      'It signs in to SecureYeoman with the key that the server has in its environment.',
   },
   {
     icon: <Shield className="w-5 h-5" />,
@@ -287,12 +303,12 @@ const PREBUILT_SERVERS: PrebuiltServer[] = [
       'AI-Native OS: agent lifecycle management, LLM gateway with token accounting, sandboxed execution, persistent memory, cryptographic audit chain',
     transport: 'streamable-http',
     urlTemplate: '{AGNOS_RUNTIME_URL}',
-    urlKeys: ['AGNOS_RUNTIME_URL'],
+    urlKeys: ['AGNOS_RUNTIME_URL', 'AGNOS_GATEWAY_URL'],
     requiredEnvVars: [
       { key: 'AGNOS_RUNTIME_URL', label: 'AGNOS Runtime URL (default: http://127.0.0.1:8090)' },
-      { key: 'AGNOS_RUNTIME_API_KEY', label: 'Runtime API Key (optional)' },
+      { key: 'AGNOS_RUNTIME_API_KEY', label: 'Runtime API Key (optional)', optional: true },
       { key: 'AGNOS_GATEWAY_URL', label: 'LLM Gateway URL (default: http://127.0.0.1:8088)' },
-      { key: 'AGNOS_GATEWAY_API_KEY', label: 'Gateway API Key (optional)' },
+      { key: 'AGNOS_GATEWAY_API_KEY', label: 'Gateway API Key (optional)', optional: true },
     ],
     note:
       'Requires the AGNOS agent runtime and LLM gateway running. ' +
@@ -319,8 +335,14 @@ export function McpPrebuilts() {
       const env: Record<string, string> = {};
       for (const v of server.requiredEnvVars) {
         const val = envValues[`${server.name}:${v.key}`];
-        if (!val?.trim()) throw new Error(`${v.label} is required`);
+        if (!val?.trim()) {
+          if (v.optional) continue;
+          throw new Error(`${v.label} is required`);
+        }
         env[v.key] = val.trim();
+        if (v.minLength && env[v.key].length < v.minLength) {
+          throw new Error(`${v.label} must have at least ${v.minLength} characters`);
+        }
       }
 
       const transport = server.transport ?? 'stdio';
@@ -457,6 +479,12 @@ export function McpPrebuilts() {
             {activeServer.note && (
               <p className="text-xs text-yellow-400/80 bg-yellow-400/5 border border-yellow-400/20 rounded-sm px-2 py-1.5">
                 {activeServer.note}
+              </p>
+            )}
+            {(activeServer.transport ?? 'stdio') === 'stdio' && (
+              <p className="text-xs text-muted-foreground">
+                SecureYeoman saves this entry but does not start servers that run as a command:
+                start it from an MCP client of your own.
               </p>
             )}
             {activeServer.requiredEnvVars.map((v) => {

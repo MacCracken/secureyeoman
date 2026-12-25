@@ -114,6 +114,8 @@ export interface SsoState {
   providerId: string;
   redirectUri: string;
   codeVerifier: string | null;
+  /** What the ID token has to repeat, so that one issued for another sign-in is refused. */
+  nonce: string | null;
   workspaceId: string | null;
   createdAt: number;
   expiresAt: number;
@@ -248,7 +250,8 @@ export class SsoStorage extends PgBaseStorage {
     await this.execute(
       `INSERT INTO auth.identity_mappings (id, idp_id, local_user_id, external_subject, attributes, created_at)
        VALUES ($1,$2,$3,$4,$5::jsonb,$6)
-       ON CONFLICT (idp_id, external_subject) DO UPDATE SET attributes = EXCLUDED.attributes`,
+       ON CONFLICT (idp_id, external_subject) DO UPDATE
+         SET attributes = EXCLUDED.attributes, local_user_id = EXCLUDED.local_user_id`,
       [
         id,
         data.idpId,
@@ -299,9 +302,11 @@ export class SsoStorage extends PgBaseStorage {
 
   async createSsoState(data: Omit<SsoState, 'createdAt'>): Promise<void> {
     const now = Date.now();
+    // Starting a sign-in needs no login: do not let abandoned ones pile up.
+    await this.cleanupExpiredSsoState();
     await this.execute(
-      `INSERT INTO auth.sso_state (state, provider_id, redirect_uri, code_verifier, workspace_id, created_at, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      `INSERT INTO auth.sso_state (state, provider_id, redirect_uri, code_verifier, workspace_id, created_at, expires_at, nonce)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
       [
         data.state,
         data.providerId,
@@ -310,6 +315,7 @@ export class SsoStorage extends PgBaseStorage {
         data.workspaceId,
         now,
         data.expiresAt,
+        data.nonce,
       ]
     );
   }
@@ -320,6 +326,7 @@ export class SsoStorage extends PgBaseStorage {
       provider_id: string;
       redirect_uri: string;
       code_verifier: string | null;
+      nonce: string | null;
       workspace_id: string | null;
       created_at: number;
       expires_at: number;
@@ -334,6 +341,7 @@ export class SsoStorage extends PgBaseStorage {
       providerId: row.provider_id,
       redirectUri: row.redirect_uri,
       codeVerifier: row.code_verifier,
+      nonce: row.nonce,
       workspaceId: row.workspace_id,
       createdAt: row.created_at,
       expiresAt: row.expires_at,
@@ -356,6 +364,7 @@ export class SsoStorage extends PgBaseStorage {
     tokens: { accessToken: string; refreshToken: string; expiresIn: number }
   ): Promise<void> {
     const now = Date.now();
+    await this.cleanupExpiredAuthCodes();
     await this.execute(
       `INSERT INTO auth.sso_auth_codes (code, access_token, refresh_token, expires_in, created_at, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,

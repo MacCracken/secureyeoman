@@ -1,218 +1,150 @@
-//! Simulation routes — scenario management and run execution.
+//! Simulation routes — what the simulation page shows about a personality.
+//!
+//! The TS gateway drove simulations with a tick engine. sy-core has none: what
+//! that engine stored can be read and removed, but nothing makes it move, so
+//! starting, resuming and advancing answer 501.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::Serialize;
+use serde_json::json;
 
 use crate::db::simulation;
+use crate::routes::Page;
+use crate::routes::respond::{db_unavailable, internal_error, not_found, not_implemented};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/simulation/scenarios", get(list_scenarios))
-        .route("/api/v1/simulation/scenarios", post(create_scenario))
-        .route("/api/v1/simulation/scenarios/{id}", get(get_scenario))
-        .route("/api/v1/simulation/scenarios/{id}/run", post(run_scenario))
-        .route("/api/v1/simulation/scenarios/{id}", delete(delete_scenario))
-        .route("/api/v1/simulation/runs", get(list_runs))
-        .route("/api/v1/simulation/runs/{id}", get(get_run))
-        .route("/api/v1/simulation/config", get(simulation_config))
+        .route(
+            "/api/v1/simulation/tick/{personalityId}",
+            get(get_tick).post(no_engine).delete(delete_tick),
+        )
+        .route(
+            "/api/v1/simulation/tick/{personalityId}/pause",
+            post(pause_tick),
+        )
+        .route(
+            "/api/v1/simulation/tick/{personalityId}/resume",
+            post(no_engine),
+        )
+        .route(
+            "/api/v1/simulation/tick/{personalityId}/advance",
+            post(no_engine),
+        )
+        .route(
+            "/api/v1/simulation/spatial/{personalityId}/entities",
+            get(list_entities),
+        )
+        .route(
+            "/api/v1/simulation/spatial/{personalityId}/zones",
+            get(list_zones),
+        )
+        .route(
+            "/api/v1/simulation/relationships/{personalityId}",
+            get(list_relationships),
+        )
+        .route(
+            "/api/v1/simulation/groups/{personalityId}",
+            get(list_groups),
+        )
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
+async fn no_engine() -> Response {
+    not_implemented("sy-core has no simulation tick engine yet")
 }
 
-fn default_limit() -> i64 {
-    20
+/// GET /simulation/tick/{personalityId}. Without an engine a stored simulation
+/// stands still, whatever its row says, so it reads as paused.
+async fn get_tick(State(state): State<AppState>, Path(personality_id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match simulation::get_tick_config(pool, &personality_id).await {
+        Ok(Some(mut config)) => {
+            config.paused = true;
+            Json(config).into_response()
+        }
+        Ok(None) => not_found("Tick config"),
+        Err(e) => internal_error(e),
+    }
 }
 
-async fn list_scenarios(
+async fn pause_tick(State(state): State<AppState>, Path(personality_id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match simulation::pause_tick(pool, &personality_id).await {
+        Ok(Some(config)) => Json(config).into_response(),
+        Ok(None) => not_found("Tick config"),
+        Err(e) => internal_error(e),
+    }
+}
+
+async fn delete_tick(
     State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
+    Path(personality_id): Path<String>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match simulation::list_scenarios(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateScenarioRequest {
-    name: String,
-    description: Option<String>,
-    config: Option<serde_json::Value>,
-}
-
-async fn create_scenario(
-    State(state): State<AppState>,
-    Json(body): Json<CreateScenarioRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let config = body.config.unwrap_or(serde_json::json!({}));
-    match simulation::create_scenario(
-        pool,
-        &id,
-        "default",
-        &body.name,
-        body.description.as_deref(),
-        &config,
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_scenario(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match simulation::get_scenario(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Scenario not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn run_scenario(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let run_id = uuid::Uuid::now_v7().to_string();
-    match simulation::create_run(pool, &run_id, &id, "default").await {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn delete_scenario(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match simulation::delete_scenario(pool, &id).await {
+    match simulation::delete_tick_config(pool, &personality_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Scenario not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(false) => not_found("Tick config"),
+        Err(e) => internal_error(e),
     }
 }
 
-async fn list_runs(State(state): State<AppState>, Query(q): Query<ListQuery>) -> impl IntoResponse {
+async fn list_entities(
+    State(state): State<AppState>,
+    Path(personality_id): Path<String>,
+    Query(page): Query<Page>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match simulation::list_runs(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
+    items(simulation::list_entities(pool, &personality_id, page.limit(100)).await)
 }
 
-async fn get_run(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn list_zones(
+    State(state): State<AppState>,
+    Path(personality_id): Path<String>,
+    Query(page): Query<Page>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match simulation::get_run(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Run not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
+    items(simulation::list_zones(pool, &personality_id, page.limit(100)).await)
 }
 
-async fn simulation_config(State(_s): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "maxConcurrentRuns": 4,
-        "defaultTimeout": 600,
-        "scenarioTypes": ["load", "stress", "chaos", "regression"]
-    }))
-    .into_response()
+async fn list_relationships(
+    State(state): State<AppState>,
+    Path(personality_id): Path<String>,
+    Query(page): Query<Page>,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    items(simulation::list_relationships(pool, &personality_id, page.limit(100)).await)
+}
+
+async fn list_groups(
+    State(state): State<AppState>,
+    Path(personality_id): Path<String>,
+    Query(page): Query<Page>,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    items(simulation::list_groups(pool, &personality_id, page.limit(100)).await)
+}
+
+fn items<T: Serialize>(result: Result<Vec<T>, sqlx::Error>) -> Response {
+    match result {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => internal_error(e),
+    }
 }

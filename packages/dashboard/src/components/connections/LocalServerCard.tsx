@@ -13,6 +13,7 @@ import {
   Info,
   Eye,
   EyeOff,
+  FileText,
   MessageSquare,
   Mail,
   BookOpen,
@@ -23,19 +24,98 @@ import {
   Check,
   Plus,
   Trash2,
-  Monitor,
   Network,
   Database,
   Box,
-  Target,
-  Terminal,
   Zap,
+  Cpu,
+  ListChecks,
+  ListTodo,
+  Mic,
+  Music,
+  Search,
+  TrendingUp,
+  type LucideIcon,
 } from 'lucide-react';
 import { fetchApiKeys, createApiKey, revokeApiKey, updateSecurityPolicy } from '../../api/client';
 import type { McpServerConfig, McpFeatureConfig } from '../../types';
 import type { SecurityPolicy } from '../../api/client';
 import { LOCAL_MCP_NAME } from './platformMetadata';
 import { FeatureLock } from '../FeatureLock';
+import { ErrorNote } from '../common/ErrorNote';
+
+/** Tools for the other AGNOS projects. The MCP service has a switch of its own for each. */
+const ECOSYSTEM_TOOLS: {
+  key: keyof McpFeatureConfig;
+  label: string;
+  icon: LucideIcon;
+  tools: string;
+  serviceSwitch: string;
+}[] = [
+  {
+    key: 'exposeAgnosticTools',
+    label: 'Agnostic QA',
+    icon: ListChecks,
+    tools: 'agnostic_submit_qa, run_crew, session_list',
+    serviceSwitch: 'MCP_EXPOSE_AGNOSTIC_TOOLS',
+  },
+  {
+    key: 'exposeAgnosTools',
+    label: 'AGNOS Runtime',
+    icon: Cpu,
+    tools: 'agnos_status, agents_list, audit_query',
+    serviceSwitch: 'MCP_EXPOSE_AGNOS_TOOLS',
+  },
+  {
+    key: 'exposeBullshiftTools',
+    label: 'BullShift Trading & Market Data',
+    icon: TrendingUp,
+    tools: 'bullshift_get_account, market_quote',
+    serviceSwitch: 'MCP_EXPOSE_BULLSHIFT_TOOLS',
+  },
+  {
+    key: 'exposePhotisnadiTools',
+    label: 'Photisnadi Tasks',
+    icon: ListTodo,
+    tools: 'photisnadi_list_tasks, create_task, sync',
+    serviceSwitch: 'MCP_EXPOSE_PHOTISNADI_TOOLS',
+  },
+  {
+    key: 'exposeIfranTools',
+    label: 'Ifran LLM',
+    icon: Cpu,
+    tools: 'ifran_list_models, pull_model, submit_job',
+    serviceSwitch: 'MCP_EXPOSE_IFRAN_TOOLS',
+  },
+  {
+    key: 'exposeDeltaTools',
+    label: 'Delta Forge',
+    icon: GitMerge,
+    tools: 'delta_list_repos, create_pull, trigger_pipeline',
+    serviceSwitch: 'MCP_EXPOSE_DELTA_TOOLS',
+  },
+  {
+    key: 'exposeEdgeTools',
+    label: 'Edge Fleet',
+    icon: Network,
+    tools: 'edge_list, deploy, update, decommission',
+    serviceSwitch: 'MCP_EXPOSE_EDGE_TOOLS',
+  },
+  {
+    key: 'exposeVoiceTools',
+    label: 'Voice & Speech',
+    icon: Mic,
+    tools: 'voice_status, profile_create, profile_list',
+    serviceSwitch: 'MCP_EXPOSE_VOICE_TOOLS',
+  },
+  {
+    key: 'exposeShrutiTools',
+    label: 'Shruti Audio',
+    icon: Music,
+    tools: 'shruti_session_create, track_add, mix, export',
+    serviceSwitch: 'MCP_EXPOSE_SHRUTI_TOOLS',
+  },
+];
 
 export function LocalServerCard({
   server,
@@ -58,6 +138,7 @@ export function LocalServerCard({
   isDeleting: boolean;
   isRestarting: boolean;
   featureConfig?: McpFeatureConfig;
+  /** Undefined while it is not known. */
   securityPolicy?: SecurityPolicy;
   onFeatureToggle: (data: Partial<McpFeatureConfig>) => void;
   isFeatureToggling: boolean;
@@ -67,7 +148,7 @@ export function LocalServerCard({
     mutationFn: (patch: Parameters<typeof updateSecurityPolicy>[0]) => updateSecurityPolicy(patch),
     onSuccess: () =>
       void Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['securityPolicy'] }),
+        queryClient.invalidateQueries({ queryKey: ['security-policy'] }),
         queryClient.invalidateQueries({ queryKey: ['mcpTools'] }),
         queryClient.invalidateQueries({ queryKey: ['mcpServers'] }),
       ]),
@@ -81,7 +162,11 @@ export function LocalServerCard({
   const [copiedConfig, setCopiedConfig] = useState(false);
   const autoGenRef = useRef(false);
 
-  const { data: keysData, isLoading: mcpKeysLoading } = useQuery({
+  const {
+    data: keysData,
+    isLoading: mcpKeysLoading,
+    error: keysError,
+  } = useQuery({
     queryKey: ['apiKeys'],
     queryFn: fetchApiKeys,
   });
@@ -303,7 +388,7 @@ export function LocalServerCard({
                     <Key className="w-3 h-3 text-muted-foreground shrink-0" />
                     <code className="flex-1 text-[10px] font-mono text-muted-foreground truncate">
                       {k.prefix}
-                      \u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022
+                      {'\u2022'.repeat(12)}
                     </code>
                     <span className="text-[10px] text-muted-foreground shrink-0">
                       {new Date(k.createdAt).toLocaleDateString()}
@@ -323,11 +408,9 @@ export function LocalServerCard({
               </div>
             ) : null}
 
-            {createMcpKeyMut.isError && (
-              <p className="text-[10px] text-destructive mt-1">
-                Failed to generate token — try again.
-              </p>
-            )}
+            <ErrorNote error={keysError} prefix="Could not load the keys" />
+            <ErrorNote error={createMcpKeyMut.error} prefix="Could not generate a key" />
+            <ErrorNote error={revokeMcpKeyMut.error} prefix="Could not revoke the key" />
           </div>
 
           {featureConfig && server.enabled && (
@@ -336,6 +419,11 @@ export function LocalServerCard({
                 <Wrench className="w-3 h-3" />
                 Feature Toggles
               </h4>
+              <ErrorNote
+                error={policyMut.error}
+                prefix="Could not change NetBox Write"
+                className="mb-2"
+              />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <label className="flex items-center gap-2.5 p-2 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors">
                   <GitBranchIcon className="w-4 h-4 text-muted-foreground shrink-0" />
@@ -382,6 +470,41 @@ export function LocalServerCard({
                     className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
                   />
                 </label>
+                {/* Both need Web Tools as well */}
+                {(
+                  [
+                    ['exposeWebScraping', 'Web Scraping', FileText],
+                    ['exposeWebSearch', 'Web Search', Search],
+                  ] as const
+                ).map(([key, label, Icon]) => (
+                  <label
+                    key={key}
+                    className={`flex items-center gap-2.5 p-2 rounded-lg transition-colors ${
+                      featureConfig.exposeWeb
+                        ? 'bg-muted/30 cursor-pointer hover:bg-muted/50'
+                        : 'bg-muted/10 cursor-not-allowed opacity-50'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 text-muted-foreground shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <span className="text-xs font-medium">{label}</span>
+                      {!featureConfig.exposeWeb && (
+                        <p className="text-[10px] text-muted-foreground truncate">
+                          Enable Web Tools first
+                        </p>
+                      )}
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={featureConfig[key]}
+                      onChange={(e) => {
+                        onFeatureToggle({ [key]: e.target.checked });
+                      }}
+                      disabled={isFeatureToggling || !featureConfig.exposeWeb}
+                      className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
+                    />
+                  </label>
+                ))}
                 <label
                   className="flex items-center gap-2.5 p-2 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors"
                   title="Browser automation via Playwright"
@@ -400,38 +523,6 @@ export function LocalServerCard({
                     className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
                   />
                 </label>
-                {/* Desktop Control -- locked if allowDesktopControl=false in security policy (.env gate) */}
-                <label
-                  className={`flex items-center gap-2.5 p-2 rounded-lg transition-colors ${
-                    securityPolicy?.allowDesktopControl
-                      ? 'bg-muted/30 cursor-pointer hover:bg-muted/50'
-                      : 'bg-muted/10 cursor-not-allowed opacity-50'
-                  }`}
-                  title={
-                    securityPolicy?.allowDesktopControl
-                      ? 'Remote desktop control — screen capture, keyboard/mouse, clipboard'
-                      : 'Enable Desktop Control in Security Settings first'
-                  }
-                >
-                  <Monitor className="w-4 h-4 text-muted-foreground shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <span className="text-xs font-medium">Remote Desktop Control</span>
-                    {!securityPolicy?.allowDesktopControl && (
-                      <p className="text-[10px] text-muted-foreground truncate">
-                        Enable in Security Settings first
-                      </p>
-                    )}
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={featureConfig.exposeDesktopControl}
-                    onChange={(e) => {
-                      onFeatureToggle({ exposeDesktopControl: e.target.checked });
-                    }}
-                    disabled={isFeatureToggling || !securityPolicy?.allowDesktopControl}
-                    className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                  />
-                </label>
                 {/* Network Tools -- gated on allowNetworkTools security policy */}
                 <label
                   className={`flex items-center gap-2.5 p-2 rounded-lg transition-colors ${
@@ -440,15 +531,15 @@ export function LocalServerCard({
                       : 'bg-muted/10 cursor-not-allowed opacity-50'
                   }`}
                   title={
-                    securityPolicy?.allowNetworkTools
-                      ? 'SSH automation, topology discovery, security auditing, NetBox, NVD'
-                      : 'Enable Network Tools in Security Settings first'
+                    securityPolicy && !securityPolicy.allowNetworkTools
+                      ? 'Enable Network Tools in Security Settings first'
+                      : 'SSH automation, topology discovery, security auditing, NetBox, NVD'
                   }
                 >
                   <Network className="w-4 h-4 text-muted-foreground shrink-0" />
                   <div className="flex-1 min-w-0">
                     <span className="text-xs font-medium">Network Tools</span>
-                    {!securityPolicy?.allowNetworkTools && (
+                    {securityPolicy && !securityPolicy.allowNetworkTools && (
                       <p className="text-[10px] text-muted-foreground truncate">
                         Enable in Security Settings first
                       </p>
@@ -492,7 +583,9 @@ export function LocalServerCard({
                     onChange={(e) => {
                       policyMut.mutate({ allowNetBoxWrite: e.target.checked });
                     }}
-                    disabled={policyMut.isPending || !featureConfig.exposeNetworkTools}
+                    disabled={
+                      policyMut.isPending || !securityPolicy || !featureConfig.exposeNetworkTools
+                    }
                     className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
                   />
                 </label>
@@ -571,11 +664,10 @@ export function LocalServerCard({
                 </div>
               </div>
 
-              {/* Knowledge Base & Organizational Intent */}
               <div className="mt-3 pt-2 border-t border-border/50">
                 <p className="text-[10px] text-muted-foreground uppercase tracking-wide mb-1.5 flex items-center gap-1">
                   <BookOpen className="w-3 h-3" />
-                  Knowledge &amp; Intent
+                  Knowledge
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <label
@@ -594,27 +686,6 @@ export function LocalServerCard({
                       checked={featureConfig.exposeKnowledgeBase ?? false}
                       onChange={(e) => {
                         onFeatureToggle({ exposeKnowledgeBase: e.target.checked });
-                      }}
-                      disabled={isFeatureToggling}
-                      className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                    />
-                  </label>
-                  <label
-                    className="flex items-center gap-2.5 p-2 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors"
-                    title="Organizational Intent tools (intent_*) — read signals, list/create/update/activate/delete intent documents, query enforcement log."
-                  >
-                    <Target className="w-4 h-4 text-muted-foreground shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <span className="text-xs font-medium">Organizational Intent Access</span>
-                      <p className="text-[10px] text-muted-foreground truncate">
-                        intent_signal_read, list, create, update, activate
-                      </p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={featureConfig.exposeOrgIntentTools ?? false}
-                      onChange={(e) => {
-                        onFeatureToggle({ exposeOrgIntentTools: e.target.checked });
                       }}
                       disabled={isFeatureToggling}
                       className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
@@ -651,28 +722,37 @@ export function LocalServerCard({
                       className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
                     />
                   </label>
-                  {/* Terminal */}
-                  <label
-                    className="flex items-center gap-2.5 p-2 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors"
-                    title="Terminal tools — execute shell commands in workspace directories with security filtering (terminal_execute, terminal_tech_stack). Set MCP_EXPOSE_TERMINAL=true."
-                  >
-                    <Terminal className="w-4 h-4 text-muted-foreground shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <span className="text-xs font-medium">Terminal</span>
-                      <p className="text-[10px] text-muted-foreground truncate">
-                        terminal_execute, terminal_tech_stack
-                      </p>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={featureConfig.exposeTerminal ?? false}
-                      onChange={(e) => {
-                        onFeatureToggle({ exposeTerminal: e.target.checked });
-                      }}
-                      disabled={isFeatureToggling}
-                      className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                    />
-                  </label>
+                </div>
+              </div>
+
+              <div className="mt-3 pt-2 border-t border-border/50">
+                <p className="text-[10px] text-muted-foreground uppercase tracking-wide mb-1.5 flex items-center gap-1">
+                  <Box className="w-3 h-3" />
+                  Ecosystem Tools
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {ECOSYSTEM_TOOLS.map(({ key, label, icon: Icon, tools, serviceSwitch }) => (
+                    <label
+                      key={key}
+                      className="flex items-center gap-2.5 p-2 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors"
+                      title={`Needs ${serviceSwitch} switched on in the environment of the MCP service.`}
+                    >
+                      <Icon className="w-4 h-4 text-muted-foreground shrink-0" />
+                      <div className="flex-1 min-w-0">
+                        <span className="text-xs font-medium">{label}</span>
+                        <p className="text-[10px] text-muted-foreground truncate">{tools}</p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={featureConfig[key] ?? false}
+                        onChange={(e) => {
+                          onFeatureToggle({ [key]: e.target.checked });
+                        }}
+                        disabled={isFeatureToggling}
+                        className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
+                      />
+                    </label>
+                  ))}
                 </div>
               </div>
 
@@ -808,48 +888,11 @@ export function LocalServerCard({
                 </label>
               </div>
 
-              {/* Twingate Remote Access */}
-              <div className="mt-3 pt-2 border-t border-border/50">
-                <p className="text-[10px] text-muted-foreground uppercase tracking-wide mb-1.5 flex items-center gap-1">
-                  <Network className="w-3 h-3" />
-                  Twingate Remote Access
-                </p>
-                <label
-                  className={`flex items-center gap-2.5 p-2 rounded-lg transition-colors ${
-                    securityPolicy?.allowTwingate
-                      ? 'bg-muted/30 cursor-pointer hover:bg-muted/50'
-                      : 'bg-muted/10 cursor-not-allowed opacity-50'
-                  }`}
-                  title={
-                    securityPolicy?.allowTwingate
-                      ? 'Zero-trust tunnel — agents can reach private MCP servers and resources'
-                      : 'Enable Twingate in Security settings first'
-                  }
-                >
-                  <Globe className="w-4 h-4 text-muted-foreground shrink-0" />
-                  <div className="flex-1 min-w-0">
-                    <span className="text-xs font-medium">Twingate Zero-Trust Tunnel</span>
-                    {!securityPolicy?.allowTwingate ? (
-                      <p className="text-[10px] text-muted-foreground truncate">
-                        Enable Twingate in Security settings first
-                      </p>
-                    ) : (
-                      <p className="text-[10px] text-muted-foreground truncate">
-                        Agents can reach private MCP servers and resources via Twingate
-                      </p>
-                    )}
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={featureConfig?.exposeTwingateTools ?? false}
-                    onChange={(e) => {
-                      onFeatureToggle({ exposeTwingateTools: e.target.checked });
-                    }}
-                    disabled={isFeatureToggling || !securityPolicy?.allowTwingate}
-                    className="w-3.5 h-3.5 rounded-sm accent-primary shrink-0"
-                  />
-                </label>
-              </div>
+              {/* WITHHELD_GROUPS in packages/mcp: their switches would do nothing. */}
+              <p className="mt-3 text-[10px] text-muted-foreground">
+                The MCP service does not offer its terminal, desktop control, Twingate and
+                organizational intent tools at present.
+              </p>
             </div>
           )}
 

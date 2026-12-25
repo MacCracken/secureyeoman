@@ -75,7 +75,7 @@ export class AthiManager {
               },
             },
           };
-          alertMgr.evaluate(snapshot as any).catch((e: unknown) => {
+          alertMgr.evaluate(snapshot).catch((e: unknown) => {
             this.logger.debug({ error: String(e) }, 'ATHI alert evaluation failed');
           });
         }

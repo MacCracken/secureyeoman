@@ -99,15 +99,16 @@ describe('DELETE /api/v1/a2a/peers/:id', () => {
 });
 
 describe('PUT /api/v1/a2a/peers/:id/trust', () => {
-  it('updates trust level', async () => {
-    const app = buildApp();
-    const res = await app.inject({
+  it.each(['trustLevel', 'level'])('sets the trust level sent as %s', async (field) => {
+    const updateTrust = vi.fn().mockResolvedValue(PEER);
+    const res = await buildApp({ updateTrust }).inject({
       method: 'PUT',
       url: '/api/v1/a2a/peers/peer-1/trust',
-      payload: { trustLevel: 'trusted' },
+      payload: { [field]: 'trusted' },
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().peer.id).toBe('peer-1');
+    expect(updateTrust).toHaveBeenCalledWith('peer-1', 'trusted');
   });
 
   it('returns 404 when peer not found', async () => {
@@ -187,5 +188,68 @@ describe('GET /api/v1/a2a/config', () => {
     const res = await app.inject({ method: 'GET', url: '/api/v1/a2a/config' });
     expect(res.statusCode).toBe(200);
     expect(res.json().config.enabled).toBe(true);
+  });
+});
+
+describe('POST /api/v1/a2a/peers/local', () => {
+  const register = (url: string, addTrustedLocalPeer = vi.fn().mockResolvedValue(PEER)) =>
+    buildApp({ addTrustedLocalPeer })
+      .inject({
+        method: 'POST',
+        url: '/api/v1/a2a/peers/local',
+        payload: { url, name: 'agent' },
+      })
+      .then(({ statusCode }) => ({ statusCode, calls: addTrustedLocalPeer.mock.calls.length }));
+
+  it.each(['http://localhost:8099', 'http://127.0.0.1:8099', 'http://[::1]:8099'])(
+    'takes %s',
+    async (url) => {
+      expect(await register(url)).toEqual({ statusCode: 201, calls: 1 });
+    }
+  );
+
+  it.each([
+    'http://0.0.0.0:8099',
+    'http://10.0.0.1:8099',
+    'http://sy-agent:8099',
+    'http://localhost.example.com',
+    'http://127.0.0.1@example.com',
+    'nonsense',
+  ])('refuses %s', async (url) => {
+    expect(await register(url)).toEqual({ statusCode: 400, calls: 0 });
+  });
+});
+
+describe('a body that lacks something', () => {
+  it.each([
+    ['POST', '/peers', { name: 'x' }, 'url'],
+    ['POST', '/peers/local', { url: 'http://localhost:1' }, 'name'],
+    ['PUT', '/peers/peer-1/trust', {}, 'trustLevel'],
+    ['PUT', '/peers/peer-1/trust', { trustLevel: 'bogus' }, 'trustLevel'],
+    ['POST', '/delegate', { peerId: 'peer-1' }, 'task'],
+    ['POST', '/receive', undefined, 'body'],
+  ] as const)('%s %s %j is refused with its name', async (method, path, payload, name) => {
+    const response = await buildApp().inject({ method, url: `/api/v1/a2a${path}`, payload });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain(name);
+  });
+});
+
+describe('POST /api/v1/a2a/receive', () => {
+  const receive = (type: string) =>
+    buildApp().inject({
+      method: 'POST',
+      url: '/api/v1/a2a/receive',
+      payload: { ...MESSAGE, type },
+    });
+
+  it('answers a heartbeat', async () => {
+    expect((await receive('a2a:heartbeat')).statusCode).toBe(202);
+  });
+
+  it('does not say that it took on a task that nothing here carries out', async () => {
+    const response = await receive('a2a:delegate');
+    expect(response.statusCode).toBe(501);
+    expect(response.json().message).toContain('does not carry out delegated tasks');
   });
 });

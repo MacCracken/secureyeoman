@@ -95,7 +95,7 @@ export default function AuditScheduleConfig() {
     monthly: '0 5 1 * *',
   });
 
-  const { data } = useQuery({
+  const { data, error } = useQuery({
     queryKey: ['audit-schedules'],
     queryFn: fetchAuditSchedules,
   });
@@ -128,6 +128,25 @@ export default function AuditScheduleConfig() {
     [schedules, mutation]
   );
 
+  // What cannot be loaded cannot be saved either, and the presets are not what is set.
+  if (!data) {
+    return (
+      <div className="card">
+        <div className="card-header flex flex-row items-center gap-2 p-3 sm:p-4!">
+          <Calendar className="w-4 h-4 text-muted-foreground" />
+          <h2 className="card-title text-sm sm:text-base!">Audit Schedules</h2>
+        </div>
+        {error ? (
+          <p role="alert" className="px-3 pb-3 sm:px-4 text-sm text-destructive">
+            The schedules of the memory audits are not available: {error.message}
+          </p>
+        ) : (
+          <Loader2 className="mx-auto mb-4 w-5 h-5 animate-spin text-muted-foreground" />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="card">
       <div className="card-header flex flex-row items-center gap-2 p-3 sm:p-4!">
@@ -135,6 +154,11 @@ export default function AuditScheduleConfig() {
         <h2 className="card-title text-sm sm:text-base!">Audit Schedules</h2>
       </div>
       <div className="card-content space-y-4 p-3 sm:p-4! pt-0 sm:pt-0!">
+        {mutation.error && (
+          <p role="alert" className="text-sm text-destructive">
+            The schedule was not saved: {mutation.error.message}
+          </p>
+        )}
         <ScheduleSection
           scope="daily"
           value={schedules.daily}

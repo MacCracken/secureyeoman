@@ -7,15 +7,16 @@ import { RateLimitError, AuthenticationError, ProviderUnavailableError } from '.
 const mockCreate = vi.fn();
 const mockStream = vi.fn();
 const mockFetch = vi.fn();
+const mockClientOptions = vi.fn();
 
 vi.mock('@anthropic-ai/sdk', () => {
   class APIError extends Error {
     status: number;
-    headers: Record<string, string>;
+    headers: Headers;
     constructor(status: number, message: string, headers: Record<string, string> = {}) {
       super(message);
       this.status = status;
-      this.headers = headers;
+      this.headers = new Headers(headers);
       this.name = 'APIError';
     }
   }
@@ -23,7 +24,9 @@ vi.mock('@anthropic-ai/sdk', () => {
   class MockAnthropic {
     messages = { create: mockCreate, stream: mockStream };
     static APIError = APIError;
-    constructor(_opts?: any) {}
+    constructor(opts?: any) {
+      mockClientOptions(opts);
+    }
   }
 
   return { default: MockAnthropic, APIError };
@@ -61,6 +64,59 @@ describe('AnthropicProvider', () => {
     provider = new AnthropicProvider(makeConfig());
     // Use module-level mock fns directly
     mockClient = { messages: { create: mockCreate, stream: mockStream } };
+  });
+
+  describe('client', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    const headers = () => mockClientOptions.mock.lastCall?.[0].defaultHeaders;
+
+    it('stays on the API version that accepts temperature', () => {
+      expect(headers()['anthropic-version']).toBe('2023-06-01');
+    });
+
+    it('sends the key as X-Api-Key and no bearer token', () => {
+      vi.stubEnv('ANTHROPIC_AUTH_TOKEN', '');
+      new AnthropicProvider(makeConfig());
+      expect(headers()).toMatchObject({ 'X-Api-Key': 'test-key', Authorization: null });
+    });
+
+    it('adds the gateway token when one is set', () => {
+      vi.stubEnv('ANTHROPIC_AUTH_TOKEN', 'gateway-token');
+      new AnthropicProvider(makeConfig());
+      expect(headers()).toMatchObject({
+        'X-Api-Key': 'test-key',
+        Authorization: 'Bearer gateway-token',
+      });
+    });
+
+    it('uses ANTHROPIC_API_KEY when no key is configured', () => {
+      vi.stubEnv('ANTHROPIC_AUTH_TOKEN', '');
+      vi.stubEnv('ANTHROPIC_API_KEY', 'env-key');
+      new AnthropicProvider({ ...makeConfig(), apiKey: undefined });
+      expect(headers()).toMatchObject({ 'X-Api-Key': 'env-key', Authorization: null });
+    });
+
+    it('leaves the credential to the SDK when there is no key at all', () => {
+      vi.stubEnv('ANTHROPIC_API_KEY', '');
+      new AnthropicProvider({ ...makeConfig(), apiKey: undefined });
+      expect(headers()).toEqual({ 'anthropic-version': '2023-06-01' });
+    });
+
+    it('leaves a header alone that ANTHROPIC_CUSTOM_HEADERS sets', () => {
+      vi.stubEnv('ANTHROPIC_AUTH_TOKEN', '');
+      vi.stubEnv('ANTHROPIC_CUSTOM_HEADERS', 'X-Team: a\nauthorization: Bearer custom');
+      new AnthropicProvider(makeConfig());
+      expect(headers()).toEqual({ 'anthropic-version': '2023-06-01', 'X-Api-Key': 'test-key' });
+    });
+
+    it("leaves the SDK's own tracing off", () => {
+      expect(mockClientOptions).toHaveBeenLastCalledWith(
+        expect.objectContaining({ openTelemetry: false })
+      );
+    });
   });
 
   describe('chat', () => {
@@ -150,7 +206,12 @@ describe('AnthropicProvider', () => {
       });
 
       const response = await provider.chat(simpleRequest);
-      expect(response.usage.cachedTokens).toBe(80);
+      expect(response.usage).toMatchObject({
+        inputTokens: 180,
+        cachedTokens: 80,
+        outputTokens: 50,
+        totalTokens: 230,
+      });
     });
 
     it('should map tools to Anthropic format', async () => {
@@ -406,7 +467,10 @@ describe('AnthropicProvider', () => {
       mockClient.messages.create.mockRejectedValue(
         new (APIError as any)(429, 'rate limited', { 'retry-after': '30' })
       );
-      await expect(provider.chat(simpleRequest)).rejects.toThrow(RateLimitError);
+      await expect(provider.chat(simpleRequest)).rejects.toMatchObject({
+        name: 'RateLimitError',
+        retryAfter: 30,
+      });
     });
   });
 

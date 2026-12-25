@@ -14,10 +14,23 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse, errorResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, errorResponse, pathSegment } from './tool-utils.js';
+import type { ToolResult } from './tool-utils.js';
 
 const KB_DISABLED_MSG =
-  'Knowledge Base tools are disabled. Enable Knowledge Base Access in MCP config to use kb_* tools.';
+  'Knowledge Base tools are disabled. Set MCP_EXPOSE_KNOWLEDGE_BASE=true to enable them.';
+
+interface IngestResult {
+  document: { status: string; errorMessage?: string | null };
+}
+
+/** Core records a document that it could not index too, and then says so in its status. */
+export function ingestedResponse(result: IngestResult): ToolResult {
+  if (result.document.status !== 'error') return jsonResponse(result);
+  return errorResponse(
+    `The document was not indexed: ${result.document.errorMessage ?? 'core gives no reason'}`
+  );
+}
 
 export function registerKnowledgeBaseTools(
   server: McpServer,
@@ -79,7 +92,7 @@ export function registerKnowledgeBaseTools(
       middleware,
       async ({ content, title, personalityId, visibility }) => {
         if (!config.exposeKnowledgeBase) return errorResponse(KB_DISABLED_MSG);
-        let result: unknown;
+        let result: IngestResult;
 
         if (content.startsWith('http://') || content.startsWith('https://')) {
           result = await client.post('/api/v1/brain/documents/ingest-url', {
@@ -96,7 +109,7 @@ export function registerKnowledgeBaseTools(
           });
         }
 
-        return jsonResponse(result);
+        return ingestedResponse(result);
       }
     )
   );
@@ -135,7 +148,7 @@ export function registerKnowledgeBaseTools(
     },
     wrapToolHandler('kb_delete_document', middleware, async ({ id }) => {
       if (!config.exposeKnowledgeBase) return errorResponse(KB_DISABLED_MSG);
-      await client.delete(`/api/v1/brain/documents/${id}`);
+      await client.delete(`/api/v1/brain/documents/${pathSegment(id)}`);
       return jsonResponse({ success: true, deleted: id });
     })
   );

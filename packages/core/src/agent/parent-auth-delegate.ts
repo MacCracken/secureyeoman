@@ -1,18 +1,18 @@
 /**
  * Parent Auth Delegate — Validates tokens against a parent SY instance.
  *
- * Agent mode delegates authentication to its parent SY instance. Incoming
- * requests carry a bearer token which is validated via the parent's
- * `POST /api/v1/auth/validate` endpoint. Valid results are cached locally
- * with a 5-minute TTL to avoid per-request latency.
+ * Agent mode delegates authentication to its parent SY instance: a session token
+ * or an API key of the parent is one for the agent too. Valid results are cached
+ * locally with a 5-minute TTL to avoid per-request latency.
  */
 
+import { authHeaders } from '../cli/utils.js';
 import type { SecureLogger } from '../logging/logger.js';
 
 export interface ParentAuthDelegateConfig {
   /** Parent SY instance URL (e.g. http://parent:18789) */
   parentUrl: string;
-  /** Registration token for agent→parent auth (Bearer header) */
+  /** The agent's own API key or session token at the parent */
   registrationToken?: string;
   /** Cache TTL in milliseconds. Default: 300_000 (5 min) */
   cacheTtlMs?: number;
@@ -25,8 +25,8 @@ export interface ParentAuthDelegateConfig {
 export interface ValidatedIdentity {
   userId: string;
   role: string;
-  tenantId?: string;
-  expiresAt: number;
+  /** Scope of the token, as `resource:action,action`; empty when it has all of the role */
+  permissions: string[];
 }
 
 interface CacheEntry {
@@ -46,6 +46,9 @@ export class ParentAuthDelegate {
   private readonly timeoutMs: number;
   private readonly logger?: SecureLogger;
 
+  /** Whether the parent has `/auth/me`, as far as known */
+  private parentTellsMe = true;
+
   /** Token → validated identity cache */
   private readonly cache = new Map<string, CacheEntry>();
 
@@ -61,6 +64,7 @@ export class ParentAuthDelegate {
   /**
    * Validate a bearer token against the parent SY instance.
    * Returns the validated identity or null if invalid/expired.
+   * Throws when the parent gives no verdict.
    */
   async validateToken(token: string): Promise<ValidatedIdentity | null> {
     // Check cache first
@@ -73,64 +77,61 @@ export class ParentAuthDelegate {
       this.cache.delete(token);
     }
 
-    // Validate against parent
-    try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      };
-      // If we have a registration token, add it as a secondary header
-      // so the parent knows this is a trusted agent request
-      if (this.registrationToken) {
-        headers['X-Agent-Token'] = this.registrationToken;
-      }
+    const data = await this.askParent(token);
+    if (!data?.userId) return null;
 
-      const response = await fetch(`${this.parentUrl}/api/v1/auth/validate`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({}),
+    const identity: ValidatedIdentity = {
+      userId: data.userId,
+      role: data.role ?? 'role_viewer',
+      permissions: data.permissions ?? [],
+    };
+    this.cacheIdentity(token, identity);
+    this.logger?.debug(
+      { userId: identity.userId, role: identity.role },
+      'Token validated via parent'
+    );
+    return identity;
+  }
+
+  /** Whose token this is, or null when the parent does not accept it. */
+  private async askParent(token: string): Promise<Partial<ValidatedIdentity> | null> {
+    // sy-core tells everyone who they are.
+    if (this.parentTellsMe) {
+      const me = await fetch(`${this.parentUrl}/api/v1/auth/me`, {
+        headers: authHeaders(token),
         signal: AbortSignal.timeout(this.timeoutMs),
       });
-
-      if (!response.ok) {
-        this.logger?.debug({ status: response.status }, 'Token validation rejected by parent');
-        return null;
+      if (me.ok) return (await me.json()) as Partial<ValidatedIdentity>;
+      if (me.status === 401) return null;
+      // The TypeScript gateway has no such route: 404, or 403 for a user of few permissions.
+      if (me.status !== 404 && me.status !== 403) {
+        throw new Error(`the parent answered ${me.status}`);
       }
-
-      const data = (await response.json()) as {
-        valid?: boolean;
-        userId?: string;
-        role?: string;
-        tenantId?: string;
-        expiresAt?: number;
-      };
-
-      if (!data.valid || !data.userId) {
-        return null;
-      }
-
-      const identity: ValidatedIdentity = {
-        userId: data.userId,
-        role: data.role ?? 'role_viewer',
-        tenantId: data.tenantId,
-        expiresAt: data.expiresAt ?? Date.now() + this.cacheTtlMs,
-      };
-
-      // Cache the result
-      this.cacheIdentity(token, identity);
-
-      this.logger?.debug(
-        { userId: identity.userId, role: identity.role },
-        'Token validated via parent'
-      );
-      return identity;
-    } catch (err) {
-      this.logger?.warn(
-        { error: err instanceof Error ? err.message : String(err) },
-        'Failed to validate token with parent'
-      );
-      return null;
+      // Not asked again, as it takes few requests a minute for its auth routes.
+      this.parentTellsMe = false;
     }
+
+    // It checks a token for those who may read auth.
+    const verify = await fetch(`${this.parentUrl}/api/v1/auth/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(this.registrationToken ?? token),
+      },
+      body: JSON.stringify({ token }),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (verify.status === 401 || verify.status === 403) {
+      // An operator may do this at the gateway but not at sy-core, which may have taken its place.
+      this.parentTellsMe = true;
+      throw new Error(
+        'the parent checks no tokens for this agent. ' +
+          'Set SECUREYEOMAN_AGENT_TOKEN to an API key with the operator role'
+      );
+    }
+    if (!verify.ok) throw new Error(`the parent answered ${verify.status}`);
+    const answer = (await verify.json()) as Partial<ValidatedIdentity> & { valid?: boolean };
+    return answer.valid ? answer : null;
   }
 
   /** Invalidate a cached token (e.g. on logout or error) */

@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import Editor, { loader, type OnMount } from '@monaco-editor/react';
+import type { OnMount } from '@monaco-editor/react';
 import {
   Send,
   Loader2,
@@ -27,7 +27,6 @@ import {
   fetchSecurityPolicy,
   addMemory,
   fetchModelInfo,
-  switchModel,
 } from '../api/client';
 import { useChatStream } from '../hooks/useChat';
 import { useCommandPalette, type CommandItem } from '../hooks/useCommandPalette';
@@ -39,12 +38,12 @@ import { useTheme } from '../hooks/useTheme';
 import { VoiceOverlay } from './VoiceOverlay';
 import type { Personality, ChatMessage, CreationEvent } from '../types';
 import { ChatMarkdown } from './ChatMarkdown';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { AgentWorldWidget } from './AgentWorldWidget';
+import { ConfirmDialog } from './common/ConfirmDialog';
 import { AdvancedEditorPage } from './AdvancedEditor/AdvancedEditorPage';
 import { useKeybindings, matchesShortcut } from '../hooks/useKeybindings';
-import { EntityWidget, type EntityState } from './EntityWidget';
-import { useCollabMonaco } from '../hooks/useCollabMonaco';
+import { EntityWidget } from './EntityWidget';
 import { useInlineCompletion } from '../hooks/useInlineCompletion';
 
 import {
@@ -53,22 +52,42 @@ import {
   type EditorTab,
   detectLanguage,
   createEditorTab,
+  shellQuote,
   RUN_COMMANDS,
   CommandPalette,
   ProjectExplorer,
   GitPanel,
+  CodeEditor,
   EditorToolbar,
   KeybindingsEditor,
   AiPlanPanel,
   type AiPlan,
   type PlanStep,
   SearchPanel,
-  useAnnotationContextMenu,
   MultiTerminal,
+  TerminalGated,
+  useTerminalAvailable,
+  NO_SANDBOX,
   SessionsPanel,
   HistoryPanel,
   ExecutionGated,
+  useAnnotationContextMenu,
 } from './editor';
+
+function showLine(editor: MonacoEditor, line: number): void {
+  editor.revealLineInCenter(line);
+  editor.setPosition({ lineNumber: line, column: 1 });
+  editor.focus();
+}
+
+function downloadFile(name: string, content: string): void {
+  const url = URL.createObjectURL(new Blob([content], { type: 'text/plain' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(url);
+}
 
 // ── Main Component ───────────────────────────────────────────────
 
@@ -78,7 +97,9 @@ export function EditorPage() {
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
   });
-  if (policy?.allowAdvancedEditor) return <AdvancedEditorPage />;
+  // The way back from the advanced editor, while that is the preferred one
+  const [params] = useSearchParams();
+  if (policy?.allowAdvancedEditor && !params.has('basic')) return <AdvancedEditorPage />;
   return <StandardEditorPage />;
 }
 
@@ -122,15 +143,12 @@ function StandardEditorPage() {
   const { bindEditor: completionBindEditor, unbindEditor: _completionUnbindEditor } =
     useInlineCompletion({ enabled: inlineCompletionEnabled, personalityId: selectedPersonalityId });
 
-  // ── Training annotations ──
-  const { registerAction: registerAnnotationAction, PopoverComponent: annotationPopover } =
-    useAnnotationContextMenu(selectedPersonalityId);
-
   // ── Multi-file search ──
   const [showSearch, setShowSearch] = useState(false);
 
   // ── Terminal output ref (feeds watch mode in chat) ──
   const terminalOutputRef = useRef('');
+  const terminalAvailable = useTerminalAvailable();
 
   // ── Memory ──
   const [memoryEnabled, setMemoryEnabled] = useState(
@@ -162,15 +180,6 @@ function StandardEditorPage() {
   const language = activeTab?.language ?? 'typescript';
   const editorContent = activeTab?.content ?? '';
 
-  // ── Collaborative editing ──
-  const collabDocId = activeTab?.path ? `file:${activeTab.path}` : null;
-  const {
-    bindEditor: collabBindEditor,
-    unbindEditor: _collabUnbindEditor,
-    presenceUsers: collabUsers,
-    connected: collabConnected,
-  } = useCollabMonaco(collabDocId);
-
   const updateTabContent = useCallback(
     (content: string) => {
       setTabs((prev) =>
@@ -193,17 +202,25 @@ function StandardEditorPage() {
     [activeTabId, cwd]
   );
 
+  // The page to go to once the user agrees to lose unsaved tabs
+  const [leaveTo, setLeaveTo] = useState<string | null>(null);
+  const hasUnsavedTabs = tabs.some((t) => t.isDirty);
+  const leave = useCallback(
+    (page: string) => {
+      if (hasUnsavedTabs) setLeaveTo(page);
+      else void navigate(page);
+    },
+    [hasUnsavedTabs, navigate]
+  );
+
   const closeTab = useCallback(
     (tabId: string) => {
-      setTabs((prev) => {
-        const newTabs = prev.filter((t) => t.id !== tabId);
-        if (newTabs.length === 0) {
-          return [createEditorTab('untitled.ts', cwd)];
-        }
-        return newTabs;
-      });
+      const index = tabs.findIndex((t) => t.id === tabId);
+      const newTabs = tabs.filter((t) => t.id !== tabId);
+      if (newTabs.length === 0) newTabs.push(createEditorTab('untitled.ts', cwd));
+      setTabs(newTabs);
       if (activeTabId === tabId) {
-        setActiveTabId(tabs[0]?.id ?? tabs[0].id);
+        setActiveTabId(newTabs[Math.min(index, newTabs.length - 1)].id);
       }
     },
     [activeTabId, tabs, cwd]
@@ -231,39 +248,33 @@ function StandardEditorPage() {
   const hasVision = currentPersonality?.body?.capabilities?.includes('vision') ?? false;
   const [watchEnabled, setWatchEnabled] = useState(false);
 
+  // ── Training annotations ──
+  const { registerAction: registerAnnotationAction, PopoverComponent: annotationPopover } =
+    useAnnotationContextMenu(activeTab.path, effectivePersonalityId);
+
   // saveMemory — called by MultiTerminal after each command completes
+  const { mutate: addWorkspaceMemory, error: memoryError } = useMutation({
+    mutationFn: addMemory,
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['workspace-memories'] }),
+  });
   const saveMemory = useCallback(
     (command: string, output: string) => {
       if (!memoryEnabled) return;
-      void addMemory({
+      addWorkspaceMemory({
         type: 'episodic',
         content: `Command: ${command}\nOutput: ${output}`,
         source: 'workspace',
         context: effectivePersonalityId ? { personalityId: effectivePersonalityId } : {},
         importance: 0.5,
-      }).then(() => {
-        void queryClient.invalidateQueries({ queryKey: ['workspace-memories'] });
       });
     },
-    [memoryEnabled, effectivePersonalityId, queryClient]
+    [memoryEnabled, effectivePersonalityId, addWorkspaceMemory]
   );
-
-  // Auto-switch model when personality changes
-  useEffect(() => {
-    if (currentPersonality?.defaultModel) {
-      void switchModel({
-        provider: currentPersonality.defaultModel.provider,
-        model: currentPersonality.defaultModel.model,
-      }).then(() => {
-        void queryClient.invalidateQueries({ queryKey: ['model-info'] });
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectivePersonalityId, queryClient]);
 
   const { messages, sendMessage, isPending, streamingThinking, streamingContent, activeToolCalls } =
     useChatStream({
       personalityId: effectivePersonalityId,
+      memoryEnabled,
       editorContent: watchEnabled ? terminalOutputRef.current || undefined : undefined,
     });
 
@@ -295,14 +306,16 @@ function StandardEditorPage() {
     }
   );
 
-  useEffect(() => {
-    loader.config({ paths: { vs: '/vs' } });
-  }, []);
-
   // Minimal mutation used by the Run Code button (output rendered in MultiTerminal by user)
   const runCodeMutation = useMutation({
-    mutationFn: ({ command, cwd }: { command: string; cwd: string }) =>
-      executeTerminalCommand(command, cwd),
+    mutationFn: async ({ command, cwd }: { command: string; cwd: string }) => {
+      const result = await executeTerminalCommand(command, cwd);
+      // The request succeeds also when the program does not
+      if (result.exitCode !== 0) {
+        throw new Error(result.error || result.output || `Exit code ${result.exitCode}`);
+      }
+      return result;
+    },
     onSuccess: (result) => {
       if (result.cwd) setCwd(result.cwd);
     },
@@ -351,10 +364,16 @@ function StandardEditorPage() {
     }
   }, [isDark]);
 
+  // The line to go to once the editor of the tab that was just opened is there
+  const lineToShowRef = useRef<number | null>(null);
+
   const handleEditorMount: OnMount = (editor, monaco) => {
     editorRef.current = editor;
+    if (lineToShowRef.current !== null) {
+      showLine(editor, lineToShowRef.current);
+      lineToShowRef.current = null;
+    }
     editor.updateOptions({ theme: isDark ? 'vs-dark' : 'vs' });
-    collabBindEditor(editor);
     completionBindEditor(editor, monaco);
     registerAnnotationAction(editor, monaco);
   };
@@ -392,14 +411,13 @@ function StandardEditorPage() {
     const ext = filename.split('.').pop()?.toLowerCase() ?? '';
     const runner = RUN_COMMANDS[ext] || RUN_COMMANDS[language] || 'node';
 
-    const filePath = `${cwd}/${filename}`;
-
     if (!runner) return;
 
-    const writeCommand = `cat << 'FRIDAY_EOF' > "${filePath}"\n${code}\nFRIDAY_EOF`;
-    const runCommand = runner.includes(' ') ? `${runner} ${filePath}` : `${runner} "${filePath}"`;
+    // The end mark of the text has to be a line of its own, so running comes before it
+    const filePath = shellQuote(`${cwd}/${filename}`);
+    const command = `cat << 'FRIDAY_EOF' > ${filePath} && ${runner} ${filePath}\n${code}\nFRIDAY_EOF`;
 
-    runCodeMutation.mutate({ command: `${writeCommand} && ${runCommand}`, cwd });
+    runCodeMutation.mutate({ command, cwd });
   }, [filename, language, cwd, runCodeMutation]);
 
   // Keybindings editor
@@ -412,8 +430,10 @@ function StandardEditorPage() {
       // Keybinding-driven shortcuts
       const actions: Record<string, () => void> = {
         'run-code': handleRunCode,
+        // The server has no place to write the file to. The tab keeps its unsaved mark, because
+        // the text in it is still lost with the page.
         'save-file': () => {
-          setTabs((prev) => prev.map((t) => (t.id === activeTabId ? { ...t, isDirty: false } : t)));
+          downloadFile(filename, editorContent);
         },
         'new-file': createNewTab,
         'toggle-explorer': () => {
@@ -428,6 +448,12 @@ function StandardEditorPage() {
         },
         'toggle-git': () => {
           setActiveBottomTab(activeBottomTab === 'git' ? 'terminal' : 'git');
+        },
+        'toggle-terminal': () => {
+          setActiveBottomTab('terminal');
+        },
+        'go-dashboard': () => {
+          leave('/');
         },
         'toggle-settings': () => {
           setSettingsOpen((v) => !v);
@@ -471,6 +497,8 @@ function StandardEditorPage() {
     };
   }, [
     activeTabId,
+    filename,
+    editorContent,
     handleRunCode,
     createNewTab,
     closeTab,
@@ -478,6 +506,7 @@ function StandardEditorPage() {
     showExplorer,
     showChat,
     activeBottomTab,
+    leave,
   ]);
 
   // Command palette
@@ -572,7 +601,9 @@ function StandardEditorPage() {
         label: 'Go to Dashboard',
         category: 'navigation',
         icon: <Globe className="w-3.5 h-3.5" />,
-        action: () => void navigate('/'),
+        action: () => {
+          leave('/');
+        },
         keywords: ['home'],
       },
       {
@@ -580,7 +611,9 @@ function StandardEditorPage() {
         label: 'Go to Personalities',
         category: 'navigation',
         icon: <Bot className="w-3.5 h-3.5" />,
-        action: () => void navigate('/personality'),
+        action: () => {
+          leave('/personality');
+        },
         keywords: ['souls'],
       },
       {
@@ -588,7 +621,9 @@ function StandardEditorPage() {
         label: 'Go to Security',
         category: 'navigation',
         icon: <Eye className="w-3.5 h-3.5" />,
-        action: () => void navigate('/security'),
+        action: () => {
+          leave('/security');
+        },
         keywords: ['policy'],
       },
     ];
@@ -614,10 +649,13 @@ function StandardEditorPage() {
     showWorld,
     activeBottomTab,
     personalities,
-    navigate,
+    leave,
   ]);
 
-  const palette = useCommandPalette(commands);
+  const palette = useCommandPalette(
+    commands,
+    keybindings.bindings.find((b) => b.id === 'command-palette')?.shortcut
+  );
 
   // AI commit messages
   const aiCommit = useAiCommitMessage(cwd, effectivePersonalityId);
@@ -768,7 +806,7 @@ function StandardEditorPage() {
       <div className="pb-3 border-b mb-3">
         <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Editor</h1>
         <p className="text-sm text-muted-foreground mt-0.5">
-          Write, run, and debug code with AI-assisted execution and sandboxed sessions
+          Write, run, and debug code with the help of AI
         </p>
       </div>
 
@@ -792,7 +830,9 @@ function StandardEditorPage() {
               splitView={splitView}
               memoryEnabled={memoryEnabled}
               modelInfo={modelInfo}
+              ownModelOf={currentPersonality?.defaultModel ? currentPersonality : undefined}
               runDisabled={runCodeMutation.isPending || !editorContent.trim()}
+              runUnavailable={terminalAvailable ? undefined : NO_SANDBOX}
               renamingTabId={renamingTabId}
               renameValue={renameValue}
               onToggleExplorer={() => {
@@ -863,9 +903,17 @@ function StandardEditorPage() {
               onToggleKeybindings={() => {
                 setKeybindingsOpen(true);
               }}
-              collabUsers={collabUsers}
-              collabConnected={collabConnected}
             />
+            {runCodeMutation.error && (
+              <p role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">
+                {runCodeMutation.error.message}
+              </p>
+            )}
+            {memoryError && (
+              <p role="alert" className="border-b px-3 py-1.5 text-xs text-destructive">
+                The command was not saved to memory: {memoryError.message}
+              </p>
+            )}
 
             {/* Settings Panel */}
             {settingsOpen && (
@@ -943,57 +991,61 @@ function StandardEditorPage() {
               {/* Project Explorer sidebar */}
               {showExplorer && (
                 <div className="w-[220px] shrink-0 overflow-hidden">
-                  <ProjectExplorer
-                    cwd={cwd}
-                    onOpenFile={(path, name, content) => {
-                      const existing = tabs.find((t) => t.path === path);
-                      if (existing) {
-                        setActiveTabId(existing.id);
-                      } else {
-                        const newTab = createEditorTab(name, cwd, content);
-                        newTab.path = path;
-                        newTab.language = detectLanguage(name);
-                        setTabs((prev) => [...prev, newTab]);
-                        setActiveTabId(newTab.id);
-                      }
-                    }}
-                    onCwdChange={setCwd}
-                  />
+                  <TerminalGated>
+                    <ProjectExplorer
+                      cwd={cwd}
+                      onOpenFile={(path, name, content) => {
+                        const existing = tabs.find((t) => t.path === path);
+                        if (existing) {
+                          setActiveTabId(existing.id);
+                        } else {
+                          const newTab = createEditorTab(name, cwd, content);
+                          newTab.path = path;
+                          newTab.language = detectLanguage(name);
+                          setTabs((prev) => [...prev, newTab]);
+                          setActiveTabId(newTab.id);
+                        }
+                      }}
+                      onCwdChange={setCwd}
+                    />
+                  </TerminalGated>
                 </div>
               )}
 
               {/* Search Panel sidebar */}
               {showSearch && (
                 <div className="w-[300px] shrink-0 overflow-hidden border-r border-border">
-                  <SearchPanel
-                    cwd={cwd}
-                    onNavigate={(file, line) => {
-                      // Open file and go to line
-                      const existing = tabs.find((t) => t.path === `${cwd}/${file}`);
-                      if (existing) {
-                        setActiveTabId(existing.id);
-                      }
-                      if (editorRef.current) {
-                        editorRef.current.revealLineInCenter(line);
-                        editorRef.current.setPosition({ lineNumber: line, column: 1 });
-                        editorRef.current.focus();
-                      }
-                    }}
-                    onClose={() => {
-                      setShowSearch(false);
-                    }}
-                  />
+                  <TerminalGated>
+                    <SearchPanel
+                      cwd={cwd}
+                      onNavigate={(file, line) => {
+                        // Open file and go to line
+                        const existing = tabs.find((t) => t.path === `${cwd}/${file}`);
+                        if (existing && existing.id !== activeTabId) {
+                          lineToShowRef.current = line;
+                          setActiveTabId(existing.id);
+                        } else if (editorRef.current) {
+                          showLine(editorRef.current, line);
+                        }
+                      }}
+                      onClose={() => {
+                        setShowSearch(false);
+                      }}
+                    />
+                  </TerminalGated>
                 </div>
               )}
 
               {/* Monaco Editor */}
               <div className={`flex-1 min-h-0 ${splitView ? 'flex gap-1' : ''}`}>
-                <Editor
+                {/* A new editor per tab, so that undo cannot bring back the text of another tab */}
+                <CodeEditor
+                  key={activeTabId}
                   height="100%"
                   width={splitView ? '50%' : '100%'}
                   language={language}
                   theme={isDark ? 'vs-dark' : 'vs'}
-                  value={editorContent}
+                  defaultValue={editorContent}
                   onChange={(value) => {
                     updateTabContent(value ?? '');
                   }}
@@ -1011,15 +1063,12 @@ function StandardEditorPage() {
                   }}
                 />
                 {splitView && (
-                  <Editor
+                  <CodeEditor
                     height="100%"
                     width="50%"
                     language={language}
                     theme={isDark ? 'vs-dark' : 'vs'}
                     value={editorContent}
-                    onChange={(value) => {
-                      updateTabContent(value ?? '');
-                    }}
                     options={{
                       minimap: { enabled: editorSettings.minimap },
                       fontSize: editorSettings.fontSize,
@@ -1443,7 +1492,9 @@ function StandardEditorPage() {
             {/* Tab content */}
             {activeBottomTab === 'terminal' && (
               <div className="flex-1 min-h-0 overflow-hidden">
-                <MultiTerminal outputRef={terminalOutputRef} onCommandComplete={saveMemory} />
+                <TerminalGated>
+                  <MultiTerminal outputRef={terminalOutputRef} onCommandComplete={saveMemory} />
+                </TerminalGated>
               </div>
             )}
 
@@ -1461,13 +1512,16 @@ function StandardEditorPage() {
 
             {activeBottomTab === 'git' && (
               <div className="flex-1 min-h-0 overflow-hidden">
-                <GitPanel
-                  cwd={cwd}
-                  commitMessage={aiCommit.message}
-                  onCommitMessageChange={aiCommit.setMessage}
-                  isGeneratingMessage={aiCommit.isGenerating}
-                  onGenerateMessage={() => void aiCommit.generate()}
-                />
+                <TerminalGated>
+                  <GitPanel
+                    cwd={cwd}
+                    commitMessage={aiCommit.message}
+                    onCommitMessageChange={aiCommit.setMessage}
+                    isGeneratingMessage={aiCommit.isGenerating}
+                    generateError={aiCommit.error}
+                    onGenerateMessage={() => void aiCommit.generate()}
+                  />
+                </TerminalGated>
               </div>
             )}
           </div>
@@ -1509,7 +1563,9 @@ function StandardEditorPage() {
                 <AgentWorldWidget
                   maxAgents={8}
                   viewMode={worldViewMode}
-                  onAgentClick={(id) => void navigate(`/soul/personalities?focus=${id}`)}
+                  onAgentClick={(id) => {
+                    leave(`/personality/${encodeURIComponent(id)}/edit`);
+                  }}
                 />
               </div>
             </div>
@@ -1536,7 +1592,22 @@ function StandardEditorPage() {
           setKeybindingsOpen(false);
         }}
       />
+
       {annotationPopover}
+
+      <ConfirmDialog
+        open={leaveTo !== null}
+        title="Leave the editor?"
+        message="Open tabs with unsaved changes will be lost."
+        confirmLabel="Leave"
+        destructive
+        onConfirm={() => {
+          if (leaveTo) void navigate(leaveTo);
+        }}
+        onCancel={() => {
+          setLeaveTo(null);
+        }}
+      />
     </div>
   );
 }

@@ -47,10 +47,9 @@ function getLastTag(): string | null {
 function getCommitsSince(tag: string | null): string[] {
   const range = tag ? `${tag}..HEAD` : 'HEAD';
   try {
-    const raw = execSync(
-      `git log ${range} --pretty=format:"%H||%an||%s" --no-merges`,
-      { encoding: 'utf-8' },
-    ).trim();
+    const raw = execSync(`git log ${range} --pretty=format:"%H||%an||%s" --no-merges`, {
+      encoding: 'utf-8',
+    }).trim();
     return raw ? raw.split('\n') : [];
   } catch {
     return [];
@@ -97,8 +96,8 @@ export function generateMarkdown(commits: ParsedCommit[], tag?: string): string 
   // Order: features first, then bug fixes, then rest
   const order = Object.values(TYPE_LABELS);
   const sortedKeys = [...grouped.keys()].sort(
-    (a, b) => (order.includes(a) ? order.indexOf(a) : 999) -
-              (order.includes(b) ? order.indexOf(b) : 999),
+    (a, b) =>
+      (order.includes(a) ? order.indexOf(a) : 999) - (order.includes(b) ? order.indexOf(b) : 999)
   );
 
   for (const label of sortedKeys) {

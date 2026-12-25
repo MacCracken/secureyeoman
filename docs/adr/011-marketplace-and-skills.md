@@ -38,7 +38,7 @@ Skills are the foundation of SecureYeoman's extensibility. This ADR consolidates
 
 ### Skill Routing & Quality
 
-Seven routing-quality fields: `useWhen`, `doNotUseWhen`, `successCriteria`, `mcpToolsAllowed`, `routing` (`fuzzy`/`explicit`), `linkedWorkflowId`, `invokedCount`. Catalog block in system prompt includes activation boundaries and routing hints. `invokedCount / usageCount` ratio surfaces routing precision.
+Seven routing-quality fields: `useWhen`, `doNotUseWhen`, `successCriteria`, `mcpToolsAllowed`, `routing` (`fuzzy`/`explicit`), `linkedWorkflowId`, `invokedCount`. Catalog block in system prompt includes activation boundaries and routing hints. The `usageCount / invokedCount` ratio surfaces routing precision.
 
 ### Marketplace Shareables
 

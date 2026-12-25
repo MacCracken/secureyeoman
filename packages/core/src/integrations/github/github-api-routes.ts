@@ -628,8 +628,8 @@ export function registerGithubApiRoutes(app: FastifyInstance, opts: GithubApiRou
   });
 
   // POST /api/v1/github/repos/:owner/:repo/sync-fork  (mode: auto only; draft → preview JSON; suggest → 403)
-  // Calls GitHub POST /repos/{owner}/{repo}/merges to merge upstream changes into a fork branch.
-  // GitHub returns 201 when a merge commit is created, 204 when already up-to-date.
+  // GitHub POST /repos/{owner}/{repo}/merge-upstream: takes the same branch of the upstream repository
+  // and words the merge itself. It answers 200 with merge_type "none" when nothing was to be done.
   app.post<{
     Params: { owner: string; repo: string };
     Body: { base: string; head?: string; commit_message?: string };
@@ -645,6 +645,13 @@ export function registerGithubApiRoutes(app: FastifyInstance, opts: GithubApiRou
         `GitHub mode is '${creds.mode}' — syncing a fork is not permitted. The personality may only read repository data.`
       );
     }
+    if (req.body.head !== undefined || req.body.commit_message !== undefined) {
+      return sendError(
+        reply,
+        400,
+        'Syncing a fork takes only `base`: GitHub merges the upstream branch of the same name and does not accept `head` or `commit_message`'
+      );
+    }
     if (creds.mode === 'draft') {
       return reply.send({
         preview: true,
@@ -653,39 +660,27 @@ export function registerGithubApiRoutes(app: FastifyInstance, opts: GithubApiRou
         owner: req.params.owner,
         repo: req.params.repo,
         base: req.body.base,
-        head: req.body.head ?? null,
-        commit_message: req.body.commit_message ?? null,
       });
     }
     const scopeErr = checkWriteScopes(creds.scopes);
     if (scopeErr) return sendError(reply, 403, scopeErr);
 
-    const mergeBody: Record<string, unknown> = { base: req.body.base };
-    if (req.body.head) mergeBody.head = req.body.head;
-    if (req.body.commit_message) mergeBody.commit_message = req.body.commit_message;
-
     const resp = await fetchGithub(
-      `${GITHUB_API}/repos/${req.params.owner}/${req.params.repo}/merges`,
+      `${GITHUB_API}/repos/${req.params.owner}/${req.params.repo}/merge-upstream`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(mergeBody),
+        body: JSON.stringify({ branch: req.body.base }),
       },
       creds.tokenId,
       creds.accessToken,
       oauthTokenService
     );
-
-    // 204 = already up-to-date, no merge commit created
-    if (resp.status === 204) {
-      return reply.code(204).send();
-    }
     if (!resp.ok) {
       const errBody = await resp.text();
       return sendError(reply, resp.status, githubErrorMessage(resp.status, errBody));
     }
-    const data = await resp.json();
-    return reply.code(201).send(data);
+    return reply.send(await resp.json());
   });
 
   // POST /api/v1/github/repos/:owner/:repo/issues/:number/comments  (mode: auto only)

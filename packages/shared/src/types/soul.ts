@@ -10,6 +10,7 @@ import { ToolSchema } from './ai.js';
 import { ContentGuardrailPersonalityConfigSchema } from './content-guardrail.js';
 import { GuardrailPipelinePersonalityConfigSchema } from './guardrail-pipeline.js';
 import { MemoryAuditPolicySchema } from './memory-audit.js';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Personality ──────────────────────────────────────────────
 
@@ -61,7 +62,7 @@ export const CreationConfigSchema = z
     /** Allow this personality to create and manage workflows. Gated by global allowWorkflows policy. */
     workflows: z.boolean().default(false),
   })
-  .default({});
+  .prefault({});
 
 export type CreationConfig = z.infer<typeof CreationConfigSchema>;
 
@@ -133,7 +134,7 @@ export const McpFeaturesSchema = z
     /** Edge/IoT fleet management tools (edge_*). Requires global exposeEdgeTools. */
     exposeEdge: z.boolean().default(false),
   })
-  .default({});
+  .prefault({});
 
 export type McpFeatures = z.infer<typeof McpFeaturesSchema>;
 
@@ -148,7 +149,7 @@ export const ProactivePersonalityConfigSchema = z
         integrationHealthAlert: z.boolean().default(false),
         securityAlertDigest: z.boolean().default(false),
       })
-      .default({}),
+      .prefault({}),
     builtinModes: z
       .object({
         dailyStandup: z.enum(['auto', 'suggest', 'manual']).default('auto'),
@@ -157,15 +158,15 @@ export const ProactivePersonalityConfigSchema = z
         integrationHealthAlert: z.enum(['auto', 'suggest', 'manual']).default('auto'),
         securityAlertDigest: z.enum(['auto', 'suggest', 'manual']).default('suggest'),
       })
-      .default({}),
+      .prefault({}),
     learning: z
       .object({
         enabled: z.boolean().default(true),
         minConfidence: z.number().min(0).max(1).default(0.7),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type ProactivePersonalityConfig = z.infer<typeof ProactivePersonalityConfigSchema>;
 
@@ -176,9 +177,9 @@ export type ProactivePersonalityConfig = z.infer<typeof ProactivePersonalityConf
  */
 export const PersonalityBrainConfigSchema = z
   .object({
-    proactiveConfig: ProactivePersonalityConfigSchema.default({}),
+    proactiveConfig: ProactivePersonalityConfigSchema.prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type PersonalityBrainConfig = z.infer<typeof PersonalityBrainConfigSchema>;
 
@@ -198,7 +199,7 @@ export const PersonalityActiveHoursSchema = z
       .default(['mon', 'tue', 'wed', 'thu', 'fri']),
     timezone: z.string().default('UTC'),
   })
-  .default({});
+  .prefault({});
 
 export type PersonalityActiveHours = z.infer<typeof PersonalityActiveHoursSchema>;
 
@@ -256,7 +257,7 @@ export const ResourcePolicySchema = z
       })
       .optional(),
   })
-  .default({});
+  .prefault({});
 
 export type ResourcePolicy = z.infer<typeof ResourcePolicySchema>;
 
@@ -279,17 +280,18 @@ export const BodyConfigSchema = z
     enabled: z.boolean().default(false),
     capabilities: z.array(BodyCapabilitySchema).default([]),
     heartEnabled: z.boolean().default(true),
-    creationConfig: CreationConfigSchema.default({}),
+    creationConfig: CreationConfigSchema.prefault({}),
     selectedServers: z.array(z.string()).default([]),
     /** @deprecated Use integrationAccess instead. Kept for backward compat with persisted JSONB data. */
     selectedIntegrations: z.array(z.string()).default([]),
     /** Replaces selectedIntegrations — includes both selection and permission mode per integration. */
     integrationAccess: z.array(IntegrationAccessSchema).default([]),
-    mcpFeatures: McpFeaturesSchema.default({}),
-    activeHours: PersonalityActiveHoursSchema.default({}),
+    mcpFeatures: McpFeaturesSchema.prefault({}),
+    activeHours: PersonalityActiveHoursSchema.prefault({}),
     thinkingConfig: ThinkingPersonalityConfigSchema,
     reasoningConfig: ReasoningPersonalityConfigSchema,
-    resourcePolicy: ResourcePolicySchema.optional(),
+    // unwrap(): when the key is absent it stays absent, instead of getting the default
+    resourcePolicy: ResourcePolicySchema.unwrap().optional(),
     /**
      * Per-personality prompt token budget override.
      * When set, replaces the global maxPromptTokens for this soul's system prompt composition.
@@ -367,7 +369,7 @@ export const BodyConfigSchema = z
       .array(z.enum(['workflow_complete', 'job_complete', 'eval_complete']))
       .default([]),
   })
-  .default({});
+  .prefault({});
 
 export type BodyConfig = z.infer<typeof BodyConfigSchema>;
 
@@ -392,8 +394,8 @@ export const PersonalitySchema = z.object({
   isActive: z.boolean().default(false),
   isDefault: z.boolean().default(false),
   isWithinActiveHours: z.boolean().optional(),
-  body: BodyConfigSchema.default({}),
-  brainConfig: PersonalityBrainConfigSchema.default({}),
+  body: BodyConfigSchema.prefault({}),
+  brainConfig: PersonalityBrainConfigSchema.prefault({}),
   routingPolicy: z.enum(['auto', 'local-preferred', 'local-only', 'cloud-only']).optional(),
   /** Optimistic-locking version; incremented on every successful UPDATE. */
   version: z.number().int().positive().default(1),
@@ -412,12 +414,12 @@ export const PersonalityCreateSchema = PersonalitySchema.omit({
   isWithinActiveHours: true,
   version: true,
 }).extend({
-  brainConfig: PersonalityBrainConfigSchema.optional(),
+  brainConfig: PersonalityBrainConfigSchema.unwrap().optional(),
 });
 
 export type PersonalityCreate = z.infer<typeof PersonalityCreateSchema>;
 
-export const PersonalityUpdateSchema = PersonalityCreateSchema.partial();
+export const PersonalityUpdateSchema = partialWithoutDefaults(PersonalityCreateSchema);
 export type PersonalityUpdate = z.infer<typeof PersonalityUpdateSchema>;
 
 // ─── Skill Triggers ─────────────────────────────────────────────
@@ -468,7 +470,7 @@ export const ConditionTriggerSchema = z.object({
       z.object({
         field: z.string(),
         operator: ConditionOperatorSchema,
-        value: z.unknown(),
+        value: z.unknown().optional(),
       })
     )
     .min(1),
@@ -486,7 +488,8 @@ export const SkillTriggerSchema = z.object({
   actionId: z.string().optional(),
   enabled: z.boolean().default(true),
   priority: z.number().int().default(0),
-  cooldownMs: z.number().int().positive().default(0),
+  /** 0: no pause between two runs */
+  cooldownMs: z.number().int().min(0).default(0),
   contextTemplate: z.string().max(2000).optional(),
 });
 
@@ -513,7 +516,7 @@ export const HttpActionSchema = z.object({
   type: z.literal('http'),
   method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH']),
   url: z.string().url().max(2000),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   body: z.string().max(50000).optional(),
   timeoutMs: z.number().int().positive().default(30000),
   retryCount: z.number().int().min(0).max(3).default(0),
@@ -595,7 +598,7 @@ export const BaseSkillSchema = z.object({
   autonomyLevel: AutonomyLevelSchema.default('L1'),
 
   // Structured output schema for validation (Phase 54)
-  outputSchema: z.record(z.unknown()).nullable().optional(),
+  outputSchema: z.record(z.string(), z.unknown()).nullable().optional(),
 
   updatedAt: z.number().int().nonnegative(),
 });
@@ -648,7 +651,7 @@ export const SkillCreateSchema = SkillSchema.omit({
 
 export type SkillCreate = z.infer<typeof SkillCreateSchema>;
 
-export const SkillUpdateSchema = SkillCreateSchema.partial();
+export const SkillUpdateSchema = partialWithoutDefaults(SkillCreateSchema);
 export type SkillUpdate = z.infer<typeof SkillUpdateSchema>;
 
 // ─── Soul Config ──────────────────────────────────────────────
@@ -663,7 +666,7 @@ export const SoulConfigSchema = z
     maxSkills: z.number().int().positive().max(200).default(100),
     maxPromptTokens: z.number().int().positive().max(100000).default(64000),
   })
-  .default({});
+  .prefault({});
 
 export type SoulConfig = z.infer<typeof SoulConfigSchema>;
 
@@ -683,31 +686,31 @@ export const VectorConfigSchema = z
       .object({
         model: z.string().default('all-MiniLM-L6-v2'),
       })
-      .default({}),
+      .prefault({}),
     api: z
       .object({
         provider: z.enum(['openai', 'gemini', 'ollama', 'hoosh']).default('openai'),
         model: z.string().default('text-embedding-3-small'),
         baseUrl: z.string().url().optional(),
       })
-      .default({}),
+      .prefault({}),
     faiss: z
       .object({
         persistDir: z.string().default('~/.secureyeoman/vector/faiss'),
       })
-      .default({}),
+      .prefault({}),
     qdrant: z
       .object({
         url: z.string().default('http://localhost:6333'),
         collection: z.string().default('secureyeoman_memories'),
       })
-      .default({}),
+      .prefault({}),
     chroma: z
       .object({
         url: z.string().default('http://localhost:8000'),
         collection: z.string().default('secureyeoman_memories'),
       })
-      .default({}),
+      .prefault({}),
     agnos: z
       .object({
         /** AGNOS runtime URL. Default: http://127.0.0.1:8090. */
@@ -717,7 +720,7 @@ export const VectorConfigSchema = z
         /** Use RAG pipeline (chunked text) in addition to raw vector ops. */
         enableRag: z.boolean().default(true),
       })
-      .default({}),
+      .prefault({}),
     daimon: z
       .object({
         /** Daimon REST API URL. Default: http://127.0.0.1:8090. */
@@ -727,9 +730,9 @@ export const VectorConfigSchema = z
         /** Use RAG pipeline (chunked text) in addition to raw vector ops. */
         enableRag: z.boolean().default(true),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 export type VectorConfig = z.infer<typeof VectorConfigSchema>;
 
@@ -742,7 +745,7 @@ export const ConsolidationConfigSchema = z
         autoDedupThreshold: z.number().min(0).max(1).default(0.95),
         flagThreshold: z.number().min(0).max(1).default(0.85),
       })
-      .default({}),
+      .prefault({}),
     deepConsolidation: z
       .object({
         replaceThreshold: z.number().min(0).max(1).default(0.9),
@@ -750,10 +753,10 @@ export const ConsolidationConfigSchema = z
         timeoutMs: z.number().int().positive().default(300000),
         dryRun: z.boolean().default(false),
       })
-      .default({}),
+      .prefault({}),
     model: z.string().nullable().default(null),
   })
-  .default({});
+  .prefault({});
 
 export type ConsolidationConfig = z.infer<typeof ConsolidationConfigSchema>;
 
@@ -771,7 +774,7 @@ export const CognitiveMemoryConfigSchema = z
     /** Cap on Hebbian boost contribution to composite score. */
     hebbianBoostCap: z.number().min(0).max(1).default(0.5),
   })
-  .default({});
+  .prefault({});
 
 export type CognitiveMemoryConfig = z.infer<typeof CognitiveMemoryConfigSchema>;
 
@@ -787,7 +790,7 @@ export const ContextRetrievalConfigSchema = z
     /** Minimum messages before context fusion activates. */
     minContextMessages: z.number().int().min(1).max(10).default(2),
   })
-  .default({});
+  .prefault({});
 
 export type ContextRetrievalConfig = z.infer<typeof ContextRetrievalConfigSchema>;
 
@@ -807,7 +810,7 @@ export const WorkingMemoryConfigSchema = z
     /** Min queries before trajectory prediction activates. */
     minQueriesForPrediction: z.number().int().min(1).max(10).default(2),
   })
-  .default({});
+  .prefault({});
 
 export type WorkingMemoryConfig = z.infer<typeof WorkingMemoryConfigSchema>;
 
@@ -829,7 +832,7 @@ export const SalienceConfigSchema = z
     /** Blend factor for salience in composite score [0–1]. */
     compositeBlendWeight: z.number().min(0).max(1).default(0.1),
   })
-  .default({});
+  .prefault({});
 
 export type SalienceConfig = z.infer<typeof SalienceConfigSchema>;
 
@@ -851,7 +854,7 @@ export const BrainConfigSchema = z
     workingMemory: WorkingMemoryConfigSchema,
     salience: SalienceConfigSchema,
   })
-  .default({});
+  .prefault({});
 
 export type BrainConfig = z.infer<typeof BrainConfigSchema>;
 
@@ -864,7 +867,7 @@ export const SpiritConfigSchema = z
     maxInspirations: z.number().int().positive().max(100).default(20),
     maxPains: z.number().int().positive().max(100).default(20),
   })
-  .default({});
+  .prefault({});
 
 export type SpiritConfig = z.infer<typeof SpiritConfigSchema>;
 
@@ -890,7 +893,7 @@ export const PassionCreateSchema = PassionSchema.omit({
 
 export type PassionCreate = z.infer<typeof PassionCreateSchema>;
 
-export const PassionUpdateSchema = PassionCreateSchema.partial();
+export const PassionUpdateSchema = partialWithoutDefaults(PassionCreateSchema);
 export type PassionUpdate = z.infer<typeof PassionUpdateSchema>;
 
 // ─── Inspiration ────────────────────────────────────────────
@@ -915,7 +918,7 @@ export const InspirationCreateSchema = InspirationSchema.omit({
 
 export type InspirationCreate = z.infer<typeof InspirationCreateSchema>;
 
-export const InspirationUpdateSchema = InspirationCreateSchema.partial();
+export const InspirationUpdateSchema = partialWithoutDefaults(InspirationCreateSchema);
 export type InspirationUpdate = z.infer<typeof InspirationUpdateSchema>;
 
 // ─── Pain ───────────────────────────────────────────────────
@@ -940,7 +943,7 @@ export const PainCreateSchema = PainSchema.omit({
 
 export type PainCreate = z.infer<typeof PainCreateSchema>;
 
-export const PainUpdateSchema = PainCreateSchema.partial();
+export const PainUpdateSchema = partialWithoutDefaults(PainCreateSchema);
 export type PainUpdate = z.infer<typeof PainUpdateSchema>;
 
 // ─── User Profile ──────────────────────────────────────────
@@ -969,7 +972,7 @@ export const UserProfileCreateSchema = UserProfileSchema.omit({
 
 export type UserProfileCreate = z.infer<typeof UserProfileCreateSchema>;
 
-export const UserProfileUpdateSchema = UserProfileCreateSchema.partial();
+export const UserProfileUpdateSchema = partialWithoutDefaults(UserProfileCreateSchema);
 export type UserProfileUpdate = z.infer<typeof UserProfileUpdateSchema>;
 
 // ─── Heartbeat ─────────────────────────────────────────────
@@ -1003,7 +1006,7 @@ export type HeartbeatActionType = z.infer<typeof HeartbeatActionTypeSchema>;
 export const WebhookActionConfigSchema = z.object({
   url: z.string().url(),
   method: z.enum(['GET', 'POST', 'PUT']).default('POST'),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   timeoutMs: z.number().int().min(1000).max(60000).default(30000),
   retryCount: z.number().int().min(0).max(5).default(2),
   retryDelayMs: z.number().int().min(100).max(10000).default(1000),
@@ -1013,6 +1016,8 @@ export type WebhookActionConfig = z.infer<typeof WebhookActionConfigSchema>;
 // Notification action configuration
 export const NotifyActionConfigSchema = z.object({
   channel: z.enum(['email', 'slack', 'telegram', 'discord', 'console']),
+  /** Send through this integration only; without it through all of the channel. */
+  integrationId: z.string().optional(),
   recipients: z.array(z.string()).optional(),
   messageTemplate: z.string().optional(),
 });
@@ -1056,9 +1061,9 @@ export const HeartbeatActionTriggerSchema = z.object({
       RememberActionConfigSchema,
       ExecuteActionConfigSchema,
       LLMAnalyzeActionConfigSchema,
-      z.record(z.unknown()),
+      z.record(z.string(), z.unknown()),
     ])
-    .default({}),
+    .prefault({}),
 });
 export type HeartbeatActionTrigger = z.infer<typeof HeartbeatActionTriggerSchema>;
 
@@ -1092,7 +1097,7 @@ export const HeartbeatConfigSchema = z
     enabled: z.boolean().default(true),
     intervalMs: z.number().int().min(5000).max(3_600_000).default(30_000),
     defaultActions: z.array(HeartbeatActionTriggerSchema).default([]), // NEW: Global default actions
-    checks: z.array(HeartbeatCheckSchema).default([
+    checks: z.array(HeartbeatCheckSchema).prefault([
       {
         name: 'system_health',
         type: 'system_health',
@@ -1127,7 +1132,7 @@ export const HeartbeatConfigSchema = z
       },
     ]),
   })
-  .default({});
+  .prefault({});
 
 export type HeartbeatConfig = z.infer<typeof HeartbeatConfigSchema>;
 
@@ -1155,7 +1160,7 @@ export const ExternalBrainConfigSchema = z
     /** Tag prefix for Obsidian tags (e.g. "secureyeoman/" → #secureyeoman/memory) */
     tagPrefix: z.string().max(50).default('secureyeoman/'),
   })
-  .default({});
+  .prefault({});
 
 export type ExternalBrainConfig = z.infer<typeof ExternalBrainConfigSchema>;
 
@@ -1165,7 +1170,7 @@ export const HeartConfigSchema = z
   .object({
     enabled: z.boolean().default(true),
     intervalMs: z.number().int().min(5000).max(3_600_000).default(30_000),
-    checks: z.array(HeartbeatCheckSchema).default([
+    checks: z.array(HeartbeatCheckSchema).prefault([
       {
         name: 'system_health',
         type: 'system_health',
@@ -1196,7 +1201,7 @@ export const HeartConfigSchema = z
       },
     ]),
   })
-  .default({});
+  .prefault({});
 
 export type HeartConfig = z.infer<typeof HeartConfigSchema>;
 
@@ -1219,7 +1224,7 @@ export const CommsConfigSchema = z
     maxPeers: z.number().int().positive().max(100).default(10),
     messageRetentionDays: z.number().int().positive().max(365).default(30),
   })
-  .default({});
+  .prefault({});
 
 export type CommsConfig = z.infer<typeof CommsConfigSchema>;
 
@@ -1262,5 +1267,5 @@ export const ReasoningStrategyCreateSchema = ReasoningStrategySchema.omit({
 });
 export type ReasoningStrategyCreate = z.infer<typeof ReasoningStrategyCreateSchema>;
 
-export const ReasoningStrategyUpdateSchema = ReasoningStrategyCreateSchema.partial();
+export const ReasoningStrategyUpdateSchema = partialWithoutDefaults(ReasoningStrategyCreateSchema);
 export type ReasoningStrategyUpdate = z.infer<typeof ReasoningStrategyUpdateSchema>;

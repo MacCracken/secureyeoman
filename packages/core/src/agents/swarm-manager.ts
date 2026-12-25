@@ -17,8 +17,10 @@ import type {
   SwarmRun,
   SwarmRunParams,
   SwarmMember,
+  DelegationParams,
 } from '@secureyeoman/shared';
 import { errorToString } from '../utils/errors.js';
+import { RunningRuns } from '../utils/running-runs.js';
 import { isEligibleForNative, executeViaNative } from './agnosai-bridge.js';
 import type { AgentProfile } from '@secureyeoman/shared';
 
@@ -41,6 +43,9 @@ export class SwarmManager {
   private readonly modelRouter: ModelRouter | null;
   private readonly allowedModels: string[];
   private readonly activeProvider: string | undefined;
+  private readonly runs = new RunningRuns(
+    async (runId) => (await this.storage.getRun(runId))?.status === 'cancelled'
+  );
 
   constructor(deps: SwarmManagerDeps) {
     this.storage = deps.storage;
@@ -196,11 +201,13 @@ export class SwarmManager {
       throw new Error(`Cannot cancel swarm in status: ${run.status}`);
     }
     await this.storage.updateRun(id, { status: 'cancelled', completedAt: Date.now() });
+    this.runs.cancel(id);
   }
 
   // ── Execution ─────────────────────────────────────────────────
 
-  async executeSwarm(params: SwarmRunParams): Promise<SwarmRun> {
+  /** @param partOf The signal of the workflow run that this swarm is a step of. */
+  async executeSwarm(params: SwarmRunParams, partOf?: AbortSignal): Promise<SwarmRun> {
     const template = await this.storage.getTemplate(params.templateId);
     if (!template) {
       throw new Error(`Swarm template not found: ${params.templateId}`);
@@ -208,6 +215,18 @@ export class SwarmManager {
 
     const run = await this.storage.createRun(params, template);
 
+    await this.runs.supervise(run.id, partOf, (signal) =>
+      this.executeRun(run, template, params, signal)
+    );
+    return (await this.getSwarmRun(run.id))!;
+  }
+
+  private async executeRun(
+    run: SwarmRun,
+    template: SwarmTemplate,
+    params: SwarmRunParams,
+    signal: AbortSignal
+  ): Promise<void> {
     await this.storage.updateRun(run.id, { status: 'running', startedAt: Date.now() });
 
     try {
@@ -244,20 +263,20 @@ export class SwarmManager {
             tokensUsedPrompt: totals.prompt,
             tokensUsedCompletion: totals.completion,
           });
-          return (await this.getSwarmRun(run.id))!;
+          return;
         }
       }
 
       // Fallback: TS orchestration
       switch (template.strategy) {
         case 'sequential':
-          result = await this.runSequential(run, template, params);
+          result = await this.runSequential(run, template, params, signal);
           break;
         case 'parallel':
-          result = await this.runParallel(run, template, params);
+          result = await this.runParallel(run, template, params, signal);
           break;
         case 'dynamic':
-          result = await this.runDynamic(run, template, params);
+          result = await this.runDynamic(run, template, params, signal);
           break;
         default:
           throw new Error(`Unknown swarm strategy: ${String(template.strategy)}`);
@@ -272,6 +291,12 @@ export class SwarmManager {
         tokensUsedCompletion: totals.completion,
       });
     } catch (err) {
+      if (signal.aborted) {
+        // The database says so already, unless it is the workflow that was cancelled
+        await this.storage.updateRun(run.id, { status: 'cancelled', completedAt: Date.now() });
+        this.logger.info({ runId: run.id }, 'Swarm run cancelled');
+        return;
+      }
       const msg = errorToString(err);
       this.logger.error({ runId: run.id, error: msg }, 'Swarm execution failed');
       await this.storage.updateRun(run.id, {
@@ -280,8 +305,41 @@ export class SwarmManager {
         completedAt: Date.now(),
       });
     }
+  }
 
-    return (await this.getSwarmRun(run.id))!;
+  /** The answer of one member, which is recorded; throws when it has none. */
+  private async runMember(
+    member: SwarmMember,
+    params: DelegationParams,
+    signal: AbortSignal
+  ): Promise<string> {
+    await this.storage.updateMember(member.id, { status: 'running', startedAt: Date.now() });
+
+    let delegationId: string | undefined;
+    try {
+      const delegation = await this.subAgentManager.delegate(params, { signal });
+      delegationId = delegation.delegationId;
+      if (delegation.status !== 'completed') {
+        throw new Error(delegation.error ?? `The delegation ended as ${delegation.status}`);
+      }
+      const result = delegation.result ?? '';
+      await this.storage.updateMember(member.id, {
+        status: 'completed',
+        result,
+        delegationId,
+        completedAt: Date.now(),
+      });
+      return result;
+    } catch (err) {
+      await this.storage.updateMember(member.id, {
+        status: signal.aborted ? 'cancelled' : 'failed',
+        result: `Error: ${errorToString(err)}`,
+        delegationId,
+        completedAt: Date.now(),
+      });
+      signal.throwIfAborted();
+      throw err;
+    }
   }
 
   // ── Sequential ────────────────────────────────────────────────
@@ -289,7 +347,8 @@ export class SwarmManager {
   private async runSequential(
     run: SwarmRun,
     template: SwarmTemplate,
-    params: SwarmRunParams
+    params: SwarmRunParams,
+    signal: AbortSignal
   ): Promise<string> {
     const completedMembers: SwarmMember[] = [];
     let lastResult: string | null = null;
@@ -304,8 +363,6 @@ export class SwarmManager {
         seqOrder: i,
       });
 
-      await this.storage.updateMember(member.id, { status: 'running', startedAt: Date.now() });
-
       // Build context: original task + prior member results
       let context = params.context ?? '';
       if (completedMembers.length > 0) {
@@ -315,56 +372,45 @@ export class SwarmManager {
         context = context ? `${context}\n\n${priorResults}` : priorResults;
       }
 
-      try {
-        const perBudget = Math.floor((params.tokenBudget ?? 500000) / template.roles.length);
-        const roleTaskProfile = profileTask(params.task, context || undefined);
-        const modelOverride = this.selectModelForRole(params.task, perBudget, context || undefined);
-        if (modelOverride) {
-          this.logger.debug(
-            {
-              runId: run.id,
-              role: roleConfig.role,
-              model: modelOverride,
-              taskType: roleTaskProfile.taskType,
-              complexity: roleTaskProfile.complexity,
-            },
-            'Cost-aware swarm: selected model for role'
-          );
-        }
-
-        // Inject profile skills into context (Phase 89)
-        const enrichedContext = await this.buildContextWithProfileSkills(
-          roleConfig.profileName,
-          context
+      const perBudget = Math.floor((params.tokenBudget ?? 500000) / template.roles.length);
+      const roleTaskProfile = profileTask(params.task, context || undefined);
+      const modelOverride = this.selectModelForRole(params.task, perBudget, context || undefined);
+      if (modelOverride) {
+        this.logger.debug(
+          {
+            runId: run.id,
+            role: roleConfig.role,
+            model: modelOverride,
+            taskType: roleTaskProfile.taskType,
+            complexity: roleTaskProfile.complexity,
+          },
+          'Cost-aware swarm: selected model for role'
         );
-
-        const delegation = await this.subAgentManager.delegate({
-          profile: roleConfig.profileName,
-          task: params.task,
-          context: enrichedContext || undefined,
-          maxTokenBudget: perBudget,
-          modelOverride: modelOverride ?? undefined,
-        });
-
-        lastResult = delegation.result ?? '';
-        await this.storage.updateMember(member.id, {
-          status: delegation.status === 'completed' ? 'completed' : 'failed',
-          result: lastResult,
-          delegationId: delegation.delegationId,
-          completedAt: Date.now(),
-        });
-
-        completedMembers.push({ ...member, result: lastResult });
-      } catch (err) {
-        const msg = errorToString(err);
-        await this.storage.updateMember(member.id, {
-          status: 'failed',
-          result: `Error: ${msg}`,
-          completedAt: Date.now(),
-        });
-        completedMembers.push({ ...member, result: `Error: ${msg}` });
-        lastResult = `Error: ${msg}`;
       }
+
+      // Inject profile skills into context (Phase 89)
+      const enrichedContext = await this.buildContextWithProfileSkills(
+        roleConfig.profileName,
+        context
+      );
+
+      try {
+        lastResult = await this.runMember(
+          member,
+          {
+            profile: roleConfig.profileName,
+            task: params.task,
+            context: enrichedContext || undefined,
+            maxTokenBudget: perBudget,
+            modelOverride: modelOverride ?? undefined,
+          },
+          signal
+        );
+      } catch (err) {
+        // The ones after it would work on nothing
+        throw new Error(`${roleConfig.role}: ${errorToString(err)}`, { cause: err });
+      }
+      completedMembers.push({ ...member, result: lastResult });
     }
 
     return lastResult ?? '';
@@ -375,7 +421,8 @@ export class SwarmManager {
   private async runParallel(
     run: SwarmRun,
     template: SwarmTemplate,
-    params: SwarmRunParams
+    params: SwarmRunParams,
+    signal: AbortSignal
   ): Promise<string> {
     // Create all member rows
     const members = await Promise.all(
@@ -395,41 +442,35 @@ export class SwarmManager {
         (template.roles.length + (template.coordinatorProfile ? 1 : 0))
     );
 
-    const results = await Promise.all(
-      members.map(async (member, i) => {
-        const roleConfig = template.roles[i]!;
-        await this.storage.updateMember(member.id, { status: 'running', startedAt: Date.now() });
-
-        try {
-          const modelOverride = this.selectModelForRole(params.task, perBudget, params.context);
-          const delegation = await this.subAgentManager.delegate({
-            profile: roleConfig.profileName,
+    const answers = await Promise.allSettled(
+      members.map((member, i) => {
+        const modelOverride = this.selectModelForRole(params.task, perBudget, params.context);
+        return this.runMember(
+          member,
+          {
+            profile: template.roles[i]!.profileName,
             task: params.task,
             context: params.context || undefined,
             maxTokenBudget: perBudget,
             modelOverride: modelOverride ?? undefined,
-          });
-
-          const result = delegation.result ?? '';
-          await this.storage.updateMember(member.id, {
-            status: delegation.status === 'completed' ? 'completed' : 'failed',
-            result,
-            delegationId: delegation.delegationId,
-            completedAt: Date.now(),
-          });
-
-          return { role: roleConfig.role, result };
-        } catch (err) {
-          const msg = errorToString(err);
-          await this.storage.updateMember(member.id, {
-            status: 'failed',
-            result: `Error: ${msg}`,
-            completedAt: Date.now(),
-          });
-          return { role: roleConfig.role, result: `Error: ${msg}` };
-        }
+          },
+          signal
+        );
       })
     );
+    signal.throwIfAborted();
+    const errors = answers.flatMap((a) =>
+      a.status === 'rejected' ? [errorToString(a.reason)] : []
+    );
+    if (errors.length > 0 && errors.length === answers.length) {
+      throw new Error(`every member failed: ${errors.join('; ')}`);
+    }
+    // One that failed is noted in what the others made
+    const results = answers.map((answer, i) => ({
+      role: template.roles[i]!.role,
+      result:
+        answer.status === 'fulfilled' ? answer.value : `Error: ${errorToString(answer.reason)}`,
+    }));
 
     // If coordinator profile is set, synthesize results
     if (template.coordinatorProfile) {
@@ -442,31 +483,20 @@ export class SwarmManager {
         seqOrder: members.length,
       });
 
-      await this.storage.updateMember(coordMember.id, { status: 'running', startedAt: Date.now() });
-
       try {
-        const coordDelegation = await this.subAgentManager.delegate({
-          profile: template.coordinatorProfile,
-          task: params.task,
-          context: synthContext,
-          maxTokenBudget: perBudget,
-        });
-
-        const synthResult = coordDelegation.result ?? '';
-        await this.storage.updateMember(coordMember.id, {
-          status: coordDelegation.status === 'completed' ? 'completed' : 'failed',
-          result: synthResult,
-          delegationId: coordDelegation.delegationId,
-          completedAt: Date.now(),
-        });
-        return synthResult;
-      } catch (err) {
-        const msg = errorToString(err);
-        await this.storage.updateMember(coordMember.id, {
-          status: 'failed',
-          result: `Error: ${msg}`,
-          completedAt: Date.now(),
-        });
+        return await this.runMember(
+          coordMember,
+          {
+            profile: template.coordinatorProfile,
+            task: params.task,
+            context: synthContext,
+            maxTokenBudget: perBudget,
+          },
+          signal
+        );
+      } catch {
+        // Without its synthesis the work of the members is still there
+        signal.throwIfAborted();
       }
     }
 
@@ -479,7 +509,8 @@ export class SwarmManager {
   private async runDynamic(
     run: SwarmRun,
     template: SwarmTemplate,
-    params: SwarmRunParams
+    params: SwarmRunParams,
+    signal: AbortSignal
   ): Promise<string> {
     const coordinatorProfile = template.coordinatorProfile ?? 'researcher';
 
@@ -490,33 +521,16 @@ export class SwarmManager {
       seqOrder: 0,
     });
 
-    await this.storage.updateMember(member.id, { status: 'running', startedAt: Date.now() });
-
-    try {
-      const delegation = await this.subAgentManager.delegate({
+    return this.runMember(
+      member,
+      {
         profile: coordinatorProfile,
         task: params.task,
         context: params.context || undefined,
         maxTokenBudget: params.tokenBudget ?? 500000,
-      });
-
-      const result = delegation.result ?? '';
-      await this.storage.updateMember(member.id, {
-        status: delegation.status === 'completed' ? 'completed' : 'failed',
-        result,
-        delegationId: delegation.delegationId,
-        completedAt: Date.now(),
-      });
-      return result;
-    } catch (err) {
-      const msg = errorToString(err);
-      await this.storage.updateMember(member.id, {
-        status: 'failed',
-        result: `Error: ${msg}`,
-        completedAt: Date.now(),
-      });
-      throw err;
-    }
+      },
+      signal
+    );
   }
 
   // ── Helpers ───────────────────────────────────────────────────

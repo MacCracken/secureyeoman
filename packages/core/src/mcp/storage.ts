@@ -52,8 +52,6 @@ export interface McpFeatureConfig {
   exposeOrgIntentTools: boolean;
   // Knowledge Base tools (Phase 82)
   exposeKnowledgeBase: boolean;
-  // Organization Knowledge Base access
-  exposeOrgKnowledgeBase: boolean;
   // Docker management tools (Phase 74)
   exposeDockerTools: boolean;
   // CI/CD tools (Phase 90)
@@ -109,7 +107,6 @@ const MCP_CONFIG_DEFAULTS: McpFeatureConfig = {
   alwaysSendFullSchemas: false,
   exposeOrgIntentTools: false,
   exposeKnowledgeBase: false,
-  exposeOrgKnowledgeBase: false,
   exposeDockerTools: false,
   // CI/CD tools (Phase 90)
   exposeGithubActions: false,
@@ -432,23 +429,5 @@ export class McpStorage extends PgBaseStorage {
       [serverId, key]
     );
     return rowCount > 0;
-  }
-
-  /**
-   * List all stored credentials across all servers (for bulk re-encryption).
-   */
-  async listAllCredentials(): Promise<{ serverId: string; key: string; encryptedValue: string }[]> {
-    const rows = await this.queryMany<{
-      server_id: string;
-      key: string;
-      encrypted_value: string;
-    }>(
-      'SELECT server_id, key, encrypted_value FROM mcp.server_credentials ORDER BY server_id, key'
-    );
-    return rows.map((r) => ({
-      serverId: r.server_id,
-      key: r.key,
-      encryptedValue: r.encrypted_value,
-    }));
   }
 }

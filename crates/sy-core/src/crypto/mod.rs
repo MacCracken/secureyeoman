@@ -102,7 +102,7 @@ pub fn aes_256_gcm_decrypt(ciphertext: &[u8], key: &[u8], iv: &[u8]) -> Result<V
 
 /// Generate an X25519 keypair. Returns (private_key_32bytes, public_key_32bytes).
 pub fn x25519_keypair() -> (Vec<u8>, Vec<u8>) {
-    let secret = StaticSecret::random_from_rng(rand::thread_rng());
+    let secret = StaticSecret::random_from_rng(&mut rand::rng());
     let public = X25519Public::from(&secret);
     (secret.to_bytes().to_vec(), public.to_bytes().to_vec())
 }
@@ -141,7 +141,7 @@ pub fn x25519_diffie_hellman(private_key: &[u8], public_key: &[u8]) -> Result<Ve
 
 /// Generate an Ed25519 keypair. Returns (private_key_32bytes, public_key_32bytes).
 pub fn ed25519_keypair() -> (Vec<u8>, Vec<u8>) {
-    let signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let signing_key = SigningKey::generate(&mut rand::rng());
     let verifying_key = signing_key.verifying_key();
     (
         signing_key.to_bytes().to_vec(),
@@ -216,7 +216,7 @@ pub fn hkdf_sha256(ikm: &[u8], salt: &[u8], info: &[u8], length: usize) -> Resul
 /// Generate cryptographically secure random bytes.
 pub fn random_bytes(length: usize) -> Vec<u8> {
     let mut buf = vec![0u8; length];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut buf);
+    rand::fill(&mut buf[..]);
     buf
 }
 

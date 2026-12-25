@@ -112,7 +112,10 @@ export async function createTestStack(): Promise<TestStack> {
 
 // ── Test Gateway (Fastify with inject) ─────────────────────────────
 
-export async function createTestGateway(stack: TestStack): Promise<FastifyInstance> {
+export async function createTestGateway(
+  stack: TestStack,
+  registerMore?: (app: FastifyInstance) => void
+): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
 
   const logger = stack.logger;
@@ -171,6 +174,8 @@ export async function createTestGateway(stack: TestStack): Promise<FastifyInstan
   app.post('/api/v1/audit/verify', async () => {
     return stack.auditChain.verify();
   });
+
+  registerMore?.(app);
 
   await app.ready();
   return app;

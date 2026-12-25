@@ -8,7 +8,7 @@
 
 **Payment provider: TBD.** LemonSqueezy rejected our application (2026-03-18) citing chargeback risk concerns for the product category. We are evaluating alternatives.
 
-The licensing architecture is **provider-agnostic by design** — swapping the payment backend requires changing webhook handlers and a few environment variables, not the core license validation flow.
+Signed license keys work without any payment provider. The code for provider-issued keys and for the checkout is written for LemonSqueezy: another provider needs a validator in `packages/core/src/licensing/` and a checkout hook in the dashboard.
 
 ---
 
@@ -55,7 +55,9 @@ The licensing architecture is **provider-agnostic by design** — swapping the p
 
 ---
 
-## Integration Architecture (Provider-Agnostic)
+## Integration Architecture
+
+This is what the TypeScript gateway and the dashboard have today, with LemonSqueezy as the provider. `sy-core` does not accept license keys.
 
 ```
 ┌─────────────┐     checkout overlay      ┌──────────────────┐
@@ -71,19 +73,19 @@ The licensing architecture is **provider-agnostic by design** — swapping the p
 │  SY Core    │                          │ sy-licensing (admin)  │
 │  Instance   │                          │                      │
 │             │──→ Provider API: validate │ • Audit log          │
-│  Cache tier │    (once + periodic)     │ • Purchase records   │
+│  Cache tier │    (when the key is set) │ • Purchase records   │
 │  Gate feats │                          │ • Revenue dashboard  │
 └─────────────┘                          └──────────────────────┘
 ```
 
 ### Key Integration Points
 
-1. **Checkout hook** — React hook that loads provider's checkout widget, receives license key on success, auto-applies to SY instance
-2. **Provider validator** — Validates keys via provider API with local caching (24h TTL, 7-day offline grace period)
-3. **Dual key support** — SY accepts both provider-issued keys (online validation, cached) and Ed25519 keys (offline validation via embedded public key)
-4. **Environment variables** — Checkout URLs per tier, plus optional variant IDs for tier mapping
-5. **License enforcement** — Controlled by `SECUREYEOMAN_LICENSE_ENFORCEMENT` env var (defaults to `false` for community edition)
-6. **`secureyeoman-licensing`** — Admin dashboard and audit log; Ed25519 key minting preserved as fallback
+1. **Checkout hook** — React hook that loads the provider's checkout widget, receives the license key on success and applies it to the SY instance. If the event has no key, it polls the licensing service (`VITE_LICENSING_API_URL`)
+2. **Provider validator** — Validates a key via the provider's API when it is set. The result is stored and used at later starts without another request
+3. **Dual key support** — The gateway accepts both provider-issued keys and Ed25519 keys (offline validation via embedded public key)
+4. **Environment variables** — Checkout URLs per tier, set when the dashboard is built (`VITE_LEMONSQUEEZY_PRO_URL`, `VITE_LEMONSQUEEZY_SOLOPRENEUR_URL`, `VITE_LEMONSQUEEZY_ENTERPRISE_URL`), plus optional variant IDs for tier mapping (`LEMONSQUEEZY_PRO_VARIANT_ID`, `LEMONSQUEEZY_SOLOPRENEUR_VARIANT_ID`, `LEMONSQUEEZY_ENTERPRISE_VARIANT_ID`)
+5. **License enforcement** — Controlled by `SECUREYEOMAN_LICENSE_ENFORCEMENT` env var (defaults to `false`)
+6. **`secureyeoman-licensing`** — Separate repository: admin dashboard and audit log; Ed25519 key minting preserved as fallback
 
 ---
 
@@ -102,9 +104,9 @@ The licensing architecture is **provider-agnostic by design** — swapping the p
 
 | Risk | Mitigation |
 |---|---|
-| **Provider rejection** — MoR platforms may decline based on product category | Architecture is provider-agnostic; Ed25519 CLI key minting always available as offline fallback |
-| **Fee changes** — post-acquisition or policy changes | Swapping providers requires changing webhook handlers and env vars, not core logic |
-| **Provider outage** — blocks purchases | License enforcement defaults to off; existing keys continue working; manual key minting via CLI |
+| **Provider rejection** — MoR platforms may decline based on product category | Ed25519 keys issued with `scripts/generate-license-key.ts` need no provider |
+| **Fee changes** — post-acquisition or policy changes | Another provider needs its own validator and checkout hook; signed keys keep working |
+| **Provider outage** — blocks purchases | License enforcement defaults to off; existing keys continue working; keys can be issued by hand with the script |
 
 ---
 

@@ -3,7 +3,13 @@
  */
 
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, formatTable, apiCall } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  formatTable,
+  apiCall,
+  apiErrorMessage,
+} from '../utils.js';
 
 export const extensionCommand: Command = {
   name: 'extension',
@@ -26,39 +32,36 @@ Subcommands:
   remove <id>       Remove an extension
 
 Options:
-      --url <url>    Server URL (default: http://127.0.0.1:3000)
-      --json         Output raw JSON
-  -h, --help         Show this help
+      --url <url>     Server URL (default: http://127.0.0.1:18789)
+      --token <token> Auth token (default: SECUREYEOMAN_TOKEN)
+      --json          Output raw JSON
+  -h, --help          Show this help
 \n`);
       return 0;
     }
     argv = helpResult.rest;
 
-    const subcommand = argv[0];
-    argv = argv.slice(1);
-
-    const { baseUrl, json: jsonOutput, rest: argvAfterFlags } = extractCommonFlags(argv);
-    argv = argvAfterFlags;
+    const { baseUrl, token, json: jsonOutput, rest } = extractCommonFlags(argv);
+    const [subcommand, id] = rest;
 
     try {
       switch (subcommand) {
         case 'list': {
-          const res = await apiCall(baseUrl, '/api/v1/extensions');
+          const res = await apiCall(baseUrl, '/api/v1/extensions', { token });
           if (!res.ok) {
-            ctx.stderr.write(`Failed to fetch extensions: ${res.status}\n`);
+            ctx.stderr.write(`Failed to fetch extensions: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           const data = res.data as {
-            extensions: { id: string; name: string; version: string; enabled: boolean }[];
+            extensions: { id: string; name: string; version: string }[];
           };
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
           } else {
             const rows = (data.extensions ?? []).map((e) => ({
-              id: e.id.slice(0, 8),
+              id: e.id,
               name: e.name,
               version: e.version,
-              enabled: e.enabled ? 'yes' : 'no',
             }));
             ctx.stdout.write(formatTable(rows) + '\n');
           }
@@ -66,29 +69,29 @@ Options:
         }
 
         case 'hooks': {
-          const res = await apiCall(baseUrl, '/api/v1/extensions/hooks');
+          const res = await apiCall(baseUrl, '/api/v1/extensions/hooks', { token });
           if (!res.ok) {
-            ctx.stderr.write(`Failed to fetch hooks: ${res.status}\n`);
+            ctx.stderr.write(`Failed to fetch hooks: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           const data = res.data as {
             hooks: {
               id: string;
               hookPoint: string;
+              extensionId: string;
               semantics: string;
               priority: number;
-              enabled: boolean;
             }[];
           };
           if (jsonOutput) {
             ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
           } else {
             const rows = (data.hooks ?? []).map((h) => ({
-              id: h.id.slice(0, 8),
+              id: h.id,
               hookPoint: h.hookPoint,
+              extension: h.extensionId,
               semantics: h.semantics,
               priority: String(h.priority),
-              enabled: h.enabled ? 'yes' : 'no',
             }));
             ctx.stdout.write(formatTable(rows) + '\n');
           }
@@ -96,9 +99,9 @@ Options:
         }
 
         case 'webhooks': {
-          const res = await apiCall(baseUrl, '/api/v1/extensions/webhooks');
+          const res = await apiCall(baseUrl, '/api/v1/extensions/webhooks', { token });
           if (!res.ok) {
-            ctx.stderr.write(`Failed to fetch webhooks: ${res.status}\n`);
+            ctx.stderr.write(`Failed to fetch webhooks: ${apiErrorMessage(res)}\n`);
             return 1;
           }
           const data = res.data as {
@@ -108,7 +111,7 @@ Options:
             ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
           } else {
             const rows = (data.webhooks ?? []).map((w) => ({
-              id: w.id.slice(0, 8),
+              id: w.id,
               url: w.url,
               points: (w.hookPoints ?? []).length.toString(),
               enabled: w.enabled ? 'yes' : 'no',
@@ -119,34 +122,48 @@ Options:
         }
 
         case 'discover': {
-          const res = await apiCall(baseUrl, '/api/v1/extensions/discover', { method: 'POST' });
+          const res = await apiCall(baseUrl, '/api/v1/extensions/discover', {
+            method: 'POST',
+            token,
+          });
           if (!res.ok) {
-            ctx.stderr.write(`Discovery failed: ${res.status}\n`);
+            ctx.stderr.write(`Discovery failed: ${apiErrorMessage(res)}\n`);
             return 1;
           }
-          const data = res.data as { extensions: { id: string; name: string }[] };
-          const count = (data.extensions ?? []).length;
-          ctx.stdout.write(`Discovered ${count} extension(s)\n`);
+          const data = res.data as {
+            manifests: { id: string; name: string; version: string }[];
+            count: number;
+          };
+          if (jsonOutput) {
+            ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
+            return 0;
+          }
+          ctx.stdout.write(`Discovered ${data.count} extension(s)\n`);
+          for (const { id, name, version } of data.manifests) {
+            ctx.stdout.write(`  ${name} ${version} (${id})\n`);
+          }
           return 0;
         }
 
         case 'remove': {
-          const id = argv[0];
           if (!id) {
             ctx.stderr.write('Usage: secureyeoman extension remove <id>\n');
             return 1;
           }
-          const res = await apiCall(baseUrl, `/api/v1/extensions/${id}`, { method: 'DELETE' });
+          const res = await apiCall(baseUrl, `/api/v1/extensions/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            token,
+          });
           if (!res.ok) {
-            ctx.stderr.write(`Failed to remove extension: ${res.status}\n`);
+            ctx.stderr.write(`Failed to remove extension: ${apiErrorMessage(res)}\n`);
             return 1;
           }
-          ctx.stdout.write(`Extension ${id} removed\n`);
+          ctx.stdout.write(jsonOutput ? '{ "deleted": true }\n' : `Extension ${id} removed\n`);
           return 0;
         }
 
         default:
-          ctx.stderr.write(`Unknown subcommand: ${subcommand}\n`);
+          ctx.stderr.write(`Unknown subcommand: ${subcommand ?? '(none)'}\n`);
           return 1;
       }
     } catch (err) {

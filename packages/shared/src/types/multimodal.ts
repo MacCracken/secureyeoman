@@ -94,8 +94,8 @@ export const MultimodalJobSchema = z.object({
   id: z.string(),
   type: MultimodalJobTypeSchema,
   status: MultimodalJobStatusSchema,
-  input: z.record(z.unknown()),
-  output: z.record(z.unknown()).nullable(),
+  input: z.record(z.string(), z.unknown()),
+  output: z.record(z.string(), z.unknown()).nullable(),
   error: z.string().nullable(),
   durationMs: z.number().int().nullable(),
   sourcePlatform: z.string().nullable().optional(),
@@ -116,7 +116,7 @@ export const MultimodalConfigSchema = z
         maxImageSizeMb: z.number().positive().max(20).default(10),
         maxImagesPerMessage: z.number().int().positive().max(10).default(4),
       })
-      .default({}),
+      .prefault({}),
     stt: z
       .object({
         enabled: z.boolean().default(true),
@@ -135,7 +135,7 @@ export const MultimodalConfigSchema = z
         maxDurationSeconds: z.number().int().positive().max(600).default(120),
         model: z.string().default('whisper-1'),
       })
-      .default({}),
+      .prefault({}),
     tts: z
       .object({
         enabled: z.boolean().default(true),
@@ -157,7 +157,7 @@ export const MultimodalConfigSchema = z
         voice: z.string().default('alloy'),
         model: z.string().default('tts-1'),
       })
-      .default({}),
+      .prefault({}),
     imageGen: z
       .object({
         enabled: z.boolean().default(true),
@@ -165,15 +165,15 @@ export const MultimodalConfigSchema = z
         model: z.string().default('dall-e-3'),
         maxPerDay: z.number().int().positive().max(1000).default(50),
       })
-      .default({}),
+      .prefault({}),
     haptic: z
       .object({
         enabled: z.boolean().default(true),
         maxPatternDurationMs: z.number().int().positive().max(10_000).default(5_000),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 // ─── Voice Profile ──────────────────────────────────────────────────
 

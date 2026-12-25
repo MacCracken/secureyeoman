@@ -1,0 +1,323 @@
+# The DLP classifier and the redactor (src/privacy.cyr) against sy-core's real Rust code.
+#
+# tests/oracle/privacy.txt is what crates/sy-core/src/privacy answers, printed by
+# tests/oracle/privacy.sh. Its texts are made from the pieces in tests/oracle/privacy.json by the
+# generator below, which is privacy.rs's `Gen`: thousands for every pattern, most of them near
+# misses, with a SHA-256 of all the answers. The named cases are those of the Rust tests.
+
+include "src/httpd.cyr"
+include "src/tee.cyr"
+include "src/crypto.cyr"
+include "src/privacy.cyr"
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+
+fn read_file(path): Str {
+    var buf = alloc(65536);
+    var n = file_read_all(path, buf, 65536);
+    if (n <= 0 || n == 65536) { println("run from yeo-cy-test: tests/oracle/privacy.* not readable"); return 0; }
+    return str_new(buf, n);
+}
+
+# The rest of the oracle's lines that start with `label`.
+var g_oracle: Str = 0;
+fn oracle_all(label): i64 {
+    var lines = str_split(g_oracle, 10);
+    var found = vec_new();
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var line: Str = vec_get(lines, i);
+        if (str_starts_with(line, S(label)) != 0) {
+            vec_push(found, str_sub(line, strlen(label), str_len(line) - strlen(label)));
+        }
+        i = i + 1;
+    }
+    return found;
+}
+fn oracle(label): Str { return vec_get(oracle_all(label), 0); }
+
+# ── the generator ──
+
+var g_noise = 0;
+var g_x = 0;
+
+fn below(n): i64 {
+    g_x = g_x ^ (g_x << 13);
+    g_x = g_x ^ (g_x >> 7);
+    g_x = g_x ^ (g_x << 17);
+    return (g_x >> 33) % n;
+}
+
+fn pick(arr): i64 { return bayan_json_v_arr_get(arr, below(bayan_json_v_arr_len(arr))); }
+
+# A string as it is, or [choices, least, most]: that many picks.
+fn add_piece(sb, piece): i64 {
+    if (bayan_json_v_is_str(piece)) { return str_builder_add(sb, bayan_json_v_str(piece)); }
+    var least = bayan_json_v_int(bayan_json_v_arr_get(piece, 1));
+    var k = least + below(bayan_json_v_int(bayan_json_v_arr_get(piece, 2)) - least + 1);
+    while (k > 0) { add_piece(sb, pick(bayan_json_v_arr_get(piece, 0))); k = k - 1; }
+    return 0;
+}
+
+fn add_template(sb, topic): i64 {
+    var pieces = pick(topic);
+    var i = 0;
+    while (i < bayan_json_v_arr_len(pieces)) {
+        # 0 drops the piece, 1 doubles it, 2 replaces it, 3 puts noise before it.
+        var edit = below(24);
+        if (edit == 1) { add_piece(sb, bayan_json_v_arr_get(pieces, i)); }
+        if (edit == 2 || edit == 3) { add_piece(sb, pick(g_noise)); }
+        if (edit != 0 && edit != 2) { add_piece(sb, bayan_json_v_arr_get(pieces, i)); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn next_text(topic): Str {
+    var sb = str_builder_new();
+    if (below(2) == 0) { add_piece(sb, pick(g_noise)); }
+    add_template(sb, topic);
+    if (below(2) == 0) { add_piece(sb, pick(g_noise)); }
+    if (below(3) == 0) { add_template(sb, topic); }
+    return str_builder_build(sb);
+}
+
+# sensitive|level|rules|redacted
+fn add_answer(sb, text: Str): i64 {
+    var c: *Classification = dlp_classify(text);
+    str_builder_add_int(sb, redact_key_is_sensitive(text));
+    str_builder_putc(sb, '|');
+    str_builder_add_int(sb, c.level);
+    str_builder_putc(sb, '|');
+    str_builder_add(sb, str_join(c.rules, S(",")));
+    str_builder_putc(sb, '|');
+    str_builder_add(sb, redact_string(text));
+    str_builder_putc(sb, 10);
+    return 0;
+}
+
+fn test_generated(input): i64 {
+    test_group("generated texts, as Rust answers them");
+    var count = str_to_int(oracle("texts: "));
+    var topics = bayan_json_v_obj_get_by_cstr(input, "topics");
+    g_noise = bayan_json_v_obj_get_by_cstr(input, "noise");
+    var i = 0;
+    while (i < bayan_json_v_obj_len(topics)) {
+        var name = str_cstr(bayan_json_v_obj_key(topics, i));
+        var sb = str_builder_new();
+        var flagged = 0;
+        var changed = 0;
+        g_x = 88172645463325252;
+        var k = 0;
+        while (k < count) {
+            var text = next_text(bayan_json_v_obj_val(topics, i));
+            var c: *Classification = dlp_classify(text);
+            if (c.level != DLP_INTERNAL) { flagged = flagged + 1; }
+            if (str_eq(redact_string(text), text) == 0) { changed = changed + 1; }
+            add_answer(sb, text);
+            k = k + 1;
+        }
+        var got = str_builder_new();
+        str_builder_add_int(got, flagged); str_builder_putc(got, ' ');
+        str_builder_add_int(got, changed); str_builder_putc(got, ' ');
+        str_builder_add(got, crypto_sha256(str_builder_build(sb)));
+        var label = str_cstr(str_cat(str_cat(S("topic "), S(name)), S(": ")));
+        assert_streq(str_cstr(str_builder_build(got)), str_cstr(oracle(label)), name);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn answer(text: Str): Str {
+    var sb = str_builder_new();
+    add_answer(sb, text);
+    return str_sub(str_builder_build(sb), 0, str_len(str_builder_build(sb)) - 1);
+}
+
+# The oracle's line for one of the input's cases.
+fn oracle_of(kind, name: Str): Str {
+    return oracle(str_cstr(str_cat(str_cat(S(kind), name), S(": "))));
+}
+
+# The answer for part of a text is that for a copy of the part: nothing around it is read.
+fn alone(text: Str): i64 {
+    var i = 0;
+    while (i < str_len(text)) {
+        var head = str_sub(text, 0, i);
+        var tail = str_sub(text, i, str_len(text) - i);
+        if (str_eq(answer(head), answer(str_clone(head))) == 0) { return 0; }
+        if (str_eq(answer(tail), answer(str_clone(tail))) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn test_cases(input): i64 {
+    test_group("one behaviour a text, as Rust answers");
+    var cases = bayan_json_v_obj_get_by_cstr(input, "cases");
+    var i = 0;
+    while (i < bayan_json_v_obj_len(cases)) {
+        var name: Str = bayan_json_v_obj_key(cases, i);
+        var got = answer(bayan_json_v_str(bayan_json_v_obj_val(cases, i)));
+        assert_streq(str_cstr(got), str_cstr(oracle_of("case ", name)), str_cstr(name));
+        assert(alone(bayan_json_v_str(bayan_json_v_obj_val(cases, i))), str_cstr(str_cat(S("cut short: "), name)));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Hundreds of kilobytes made to have every start look at the same stretch again. A pass takes
+# milliseconds and a quadratic one minutes, so the limit holds on a loaded machine too.
+fn test_hostile(input): i64 {
+    test_group("long texts made to be slow");
+    var texts = bayan_json_v_obj_get_by_cstr(input, "hostile");
+    var i = 0;
+    while (i < bayan_json_v_obj_len(texts)) {
+        var name: Str = bayan_json_v_obj_key(texts, i);
+        var t = bayan_json_v_obj_val(texts, i);
+        var sb = str_builder_new();
+        str_builder_add(sb, bayan_json_v_str(bayan_json_v_arr_get(t, 0)));
+        var k = bayan_json_v_int(bayan_json_v_arr_get(t, 2));
+        while (k > 0) { str_builder_add(sb, bayan_json_v_str(bayan_json_v_arr_get(t, 1))); k = k - 1; }
+        str_builder_add(sb, bayan_json_v_str(bayan_json_v_arr_get(t, 3)));
+        var text = str_builder_build(sb);
+        var t0 = clock_now_ns();
+        sb = str_builder_new();
+        add_answer(sb, text);
+        var ms = (clock_now_ns() - t0) / 1000000;
+        var got = str_cstr(crypto_sha256(str_builder_build(sb)));
+        assert_streq(got, str_cstr(oracle_of("hostile ", name)), str_cstr(name));
+        assert_lt(ms, 5000, "milliseconds");
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Every code point the check holds for, as "count sha256" of one decimal per line.
+enum Class { WORD_AFTER; WORD_BEFORE; DIGIT; SPACE; LETTER; }
+
+fn in_class(class, p, w): i64 {
+    if (class == WORD_AFTER) { return _pv_word_at(p, w, 0); }
+    if (class == WORD_BEFORE) { return _pv_word_before(p, w); }
+    if (class == DIGIT) { return _pv_digit(p, w, 0) == w; }
+    if (class == SPACE) { return _pv_space(p, w, 0) == w; }
+    var end, k = _pv_letters(p, w, 0);
+    return k == 1 && end == w;
+}
+
+fn class_is(class, label, name): i64 {
+    var sb = str_builder_new();
+    var count = 0;
+    var buf[8];
+    var cp = 0;
+    while (cp < 0x110000) {
+        if (cp == 0xD800) { cp = 0xE000; }      # surrogates are no characters
+        if (in_class(class, &buf, _uc_emit_utf8(&buf, cp)) != 0) {
+            str_builder_add_int(sb, cp);
+            str_builder_putc(sb, 10);
+            count = count + 1;
+        }
+        cp = cp + 1;
+    }
+    var got = str_cat(str_cat(str_from_int(count), S(" ")), crypto_sha256(str_builder_build(sb)));
+    return assert_streq(str_cstr(got), str_cstr(oracle(label)), name);
+}
+
+fn test_characters(): i64 {
+    test_group("every code point, as the regex crate classes it");
+    class_is(WORD_AFTER, "word: ", "\\w, read forwards");
+    class_is(WORD_BEFORE, "word: ", "\\w, read backwards");
+    class_is(DIGIT, "digit: ", "\\d");
+    class_is(SPACE, "space: ", "\\s");
+    class_is(LETTER, "letter: ", "(?i)[a-z]");
+    # What _pv_has_word relies on. A keyword with a k, or one that ends in i, would need more.
+    assert_streq(str_cstr(oracle("lowercase to ascii: ")), "U+0130 U+212A", "what else has an ASCII lower case");
+    var words = str_cstr(str_cat(S(DLP_RESTRICTED_WORDS), str_cat(S(","), S(DLP_CONFIDENTIAL_WORDS))));
+    assert_eq(strchr(words, 'k'), 0 - 1, "no keyword has a k");
+    assert_eq(strstr(words, "i,"), 0 - 1, "no keyword ends in i");
+    return 0;
+}
+
+fn json_is(v, want: Str, name): i64 {
+    return assert_streq(str_cstr(json_v_build(v)), str_cstr(want), name);
+}
+
+fn test_json(input): i64 {
+    test_group("JSON, as Rust writes it");
+    var docs = bayan_json_v_obj_get_by_cstr(input, "documents");
+    var want = oracle_all("document: ");
+    assert_eq(vec_len(want), bayan_json_v_arr_len(docs), "documents");
+    var i = 0;
+    while (i < vec_len(want)) {
+        json_is(redact_json(bayan_json_v_arr_get(docs, i)), vec_get(want, i), "document");
+        i = i + 1;
+    }
+    var envs = bayan_json_v_obj_get_by_cstr(input, "environments");
+    want = oracle_all("row: ");
+    assert_eq(vec_len(want), bayan_json_v_arr_len(envs) + 1, "environments, and none");
+    i = 0;
+    while (i < vec_len(want)) {
+        var row = json_v_obj_new();
+        json_v_obj_set(row, S("env"), redact_env_json(bayan_json_v_arr_get(envs, i)));
+        var value: Str = 0;
+        if (i % 3 == 0) { value = S("x"); }
+        if (i % 3 == 1) { value = S(""); }
+        json_v_obj_set(row, S("set"), redact_is_set_json(value));
+        json_is(row, vec_get(want, i), "environment and is-set");
+        i = i + 1;
+    }
+    json_is(dlp_json(dlp_classify(S("SSN 123-45-6789, Top Secret"))), oracle("classified: "), "a classification");
+
+    test_group("JSON, as bayan keeps it");
+    # serde_json's map sorts its keys and holds each once. Here they stay in the order given, and a
+    # key set twice is masked twice.
+    var o = json_v_obj_new();
+    json_v_obj_set(o, S("token"), json_v_str_new(S("a")));
+    json_v_obj_set(o, S("b"), json_v_int_new(1));
+    json_v_obj_set(o, S("token"), json_v_str_new(S("c")));
+    json_is(redact_json(o), S("{\"token\":\"[REDACTED]\",\"b\":1,\"token\":\"[REDACTED]\"}"), "a key twice");
+    var v = json_v_parse(S("{\"key\":\"a\",\"note\":\"Bearer x\"}"));
+    redact_json(v);
+    json_is(v, S("{\"key\":\"a\",\"note\":\"Bearer x\"}"), "the value given is not changed");
+    var key = S("not-a-credential");
+    var used = alloc_used();
+    assert_eq(redact_key_is_sensitive(key), 0, "a key that names no credential");
+    assert_eq(alloc_used() - used, 0, "is asked about without taking memory");
+    return 0;
+}
+
+# Rust cannot be asked about these: a &str is UTF-8.
+fn test_malformed(): i64 {
+    test_group("bytes that are not UTF-8");
+    var bad = answer(S("\xFF" + "123-45-6789\x80"));
+    assert_streq(str_cstr(bad), "0|2|pii:ssn|\xFF" + "123-45-6789\x80", "are no word characters");
+    bad = answer(S("\xC5" + "123-45-6789\xE2\x84"));
+    assert_streq(str_cstr(bad), "0|2|pii:ssn|\xC5" + "123-45-6789\xE2\x84", "nor is a character cut short");
+    assert_streq(str_cstr(answer(S("password=\xE3\x80 x"))), "1|1||[REDACTED_PASSWORD] x", "are masked in a value");
+    var part = S("a@b.c\xE2\x84\xAA");
+    assert_eq(dlp_classify(part).level, DLP_CONFIDENTIAL, "a Kelvin sign");
+    assert_eq(dlp_classify(str_sub(part, 0, 7)).level, DLP_INTERNAL, "read no further than the text");
+    var clean = S("nothing here");
+    assert_eq(redact_string(clean), clean, "a clean text is the same Str");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    g_oracle = read_file("tests/oracle/privacy.txt");
+    var text = read_file("tests/oracle/privacy.json");
+    if (g_oracle == 0 || text == 0) { return 1; }
+    var input = json_v_parse(text);
+    if (input == 0) { println("privacy.json does not parse"); return 1; }
+    test_cases(input);
+    test_generated(input);
+    test_characters();
+    test_json(input);
+    test_malformed();
+    test_hostile(input);
+    return assert_summary();
+}
+
+var failed = main();
+if (failed > 255) { failed = 255; }
+sys_exit_group(failed);

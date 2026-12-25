@@ -5,6 +5,7 @@
  * Uses full-text search via tsvector for searchFullText queries.
  */
 
+import type pg from 'pg';
 import { PgBaseStorage } from '../storage/pg-base.js';
 import type { AuditEntry } from '@secureyeoman/shared';
 import type { AuditChainStorage } from './audit-chain.js';
@@ -67,9 +68,24 @@ function rowToEntry(row: AuditRow): AuditEntry {
   };
 }
 
+/** Taken by everybody who appends, sy-core included: "SY-AUDIT". */
+const APPEND_LOCK = 0x5359_2d41_5544_4954n.toString();
+
 export class SQLiteAuditStorage extends PgBaseStorage implements AuditChainStorage {
-  constructor() {
+  /** `transaction` is the connection to work on instead of the pool. */
+  constructor(private readonly transaction?: pg.PoolClient) {
     super();
+  }
+
+  protected override getPool(): pg.Pool {
+    return (this.transaction as pg.Pool | undefined) ?? super.getPool();
+  }
+
+  async exclusively<T>(work: (storage: SQLiteAuditStorage) => Promise<T>): Promise<T> {
+    return this.withTransaction(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [APPEND_LOCK]);
+      return work(new SQLiteAuditStorage(client));
+    });
   }
 
   async append(entry: AuditEntry): Promise<void> {
@@ -101,8 +117,20 @@ export class SQLiteAuditStorage extends PgBaseStorage implements AuditChainStora
   }
 
   async getLast(): Promise<AuditEntry | null> {
+    return (await this.getEnd())?.entry ?? null;
+  }
+
+  async getEnd(): Promise<{ entry: AuditEntry; seq: number } | null> {
     const row = await this.queryOne<AuditRow>(
       'SELECT * FROM audit.entries ORDER BY seq DESC LIMIT 1'
+    );
+
+    return row ? { entry: rowToEntry(row), seq: Number(row.seq) } : null;
+  }
+
+  async getFirst(): Promise<AuditEntry | null> {
+    const row = await this.queryOne<AuditRow>(
+      'SELECT * FROM audit.entries ORDER BY seq ASC LIMIT 1'
     );
 
     return row ? rowToEntry(row) : null;
@@ -243,33 +271,18 @@ export class SQLiteAuditStorage extends PgBaseStorage implements AuditChainStora
   async enforceRetention(opts: { maxAgeDays?: number; maxEntries?: number } = {}): Promise<number> {
     const maxAgeDays = opts.maxAgeDays ?? 90;
     const maxEntries = opts.maxEntries ?? 1_000_000;
-    let totalDeleted = 0;
-
-    // 1. Delete entries older than maxAgeDays
     const cutoff = Date.now() - maxAgeDays * 86_400_000;
-    const ageDeleted = await this.execute('DELETE FROM audit.entries WHERE timestamp < $1', [
-      cutoff,
-    ]);
-    totalDeleted += ageDeleted;
 
-    // 2. If entry count exceeds maxEntries, delete oldest beyond limit
-    const countRow = await this.queryOne<{ cnt: string }>(
-      'SELECT COUNT(*) as cnt FROM audit.entries'
+    // Only ever the start of the chain: an entry written while the clock was wrong has an old
+    // time in the middle of it, and deleting that one would break the link across the gap
+    return await this.execute(
+      `DELETE FROM audit.entries
+       WHERE seq < COALESCE(
+               (SELECT MIN(seq) FROM audit.entries WHERE timestamp >= $1), 9223372036854775807)
+          OR seq <= COALESCE(
+               (SELECT seq FROM audit.entries ORDER BY seq DESC OFFSET $2 LIMIT 1), -1)`,
+      [cutoff, maxEntries]
     );
-    const currentCount = Number(countRow?.cnt ?? 0);
-
-    if (currentCount > maxEntries) {
-      const excess = currentCount - maxEntries;
-      const overflowDeleted = await this.execute(
-        `DELETE FROM audit.entries WHERE id IN (
-          SELECT id FROM audit.entries ORDER BY timestamp ASC LIMIT $1
-        )`,
-        [excess]
-      );
-      totalDeleted += overflowDeleted;
-    }
-
-    return totalDeleted;
   }
 
   async *iterateFiltered(opts: AuditQueryOptions = {}): AsyncIterableIterator<AuditEntry> {

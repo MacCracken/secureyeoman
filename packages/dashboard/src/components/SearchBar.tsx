@@ -1,14 +1,20 @@
 /**
  * Global Search Bar
  *
- * Searches across tasks, security events, and audit logs.
+ * Searches the newest tasks and security events. The server has no text search for them, so
+ * the bar loads a page of each and says how far it looked.
  * Keyboard shortcut: Ctrl+K / Cmd+K to focus.
  */
 
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
 import { Search, X, Clock, Shield, FileText, Loader2 } from 'lucide-react';
 import { fetchTasks, fetchSecurityEvents } from '../api/client';
+
+/** The most tasks the server sends at once. */
+const SEARCHED = 100;
+const MAX_RESULTS = 10;
 
 interface SearchResult {
   id: string;
@@ -21,13 +27,9 @@ interface SearchResult {
 export function SearchBar() {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
-  const [results, setResults] = useState<SearchResult[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [searchError, setSearchError] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>();
   const navigate = useNavigate();
 
   // Ctrl+K / Cmd+K shortcut
@@ -62,82 +64,53 @@ export function SearchBar() {
     };
   }, []);
 
-  // Debounced search
-  const search = useCallback(async (term: string) => {
-    if (!term.trim()) {
-      setResults([]);
-      setLoading(false);
-      return;
-    }
+  const term = query.trim().toLowerCase();
+  const active = open && term !== '';
+  const tasks = useQuery({
+    queryKey: ['search', 'tasks'],
+    queryFn: () => fetchTasks({ limit: SEARCHED }),
+    enabled: active,
+  });
+  const events = useQuery({
+    queryKey: ['search', 'security-events'],
+    queryFn: () => fetchSecurityEvents({ limit: SEARCHED }),
+    enabled: active,
+  });
+  const loading = tasks.isLoading || events.isLoading;
 
-    setLoading(true);
-    setSearchError(false);
-    try {
-      const [tasksData, eventsData] = await Promise.all([
-        fetchTasks({ limit: 5 }),
-        fetchSecurityEvents({ limit: 5 }),
-      ]);
-
-      const lowerTerm = term.toLowerCase();
-      const matched: SearchResult[] = [];
-
-      // Filter tasks by name/description
-      for (const task of tasksData.tasks) {
-        if (
-          task.name.toLowerCase().includes(lowerTerm) ||
-          task.description?.toLowerCase().includes(lowerTerm)
-        ) {
-          matched.push({
+  const has = (text?: string) => !!text?.toLowerCase().includes(term);
+  const matches: SearchResult[] = !active
+    ? []
+    : [
+        ...(tasks.data?.tasks ?? [])
+          .filter((task) => has(task.name) || has(task.description))
+          .map((task) => ({
             id: task.id,
-            category: 'task',
+            category: 'task' as const,
             title: task.name,
             subtitle: `${task.status} - ${task.type}`,
             route: '/tasks',
-          });
-        }
-      }
-
-      // Filter security events by message/type
-      for (const event of eventsData.events) {
-        if (
-          event.message.toLowerCase().includes(lowerTerm) ||
-          event.type.toLowerCase().includes(lowerTerm)
-        ) {
-          matched.push({
+          })),
+        ...(events.data?.events ?? [])
+          .filter((event) => has(event.message) || has(event.type))
+          .map((event) => ({
             id: event.id,
-            category: 'security',
+            category: 'security' as const,
             title: event.type.replace(/_/g, ' '),
             subtitle: event.message,
             route: '/security',
-          });
-        }
-      }
+          })),
+      ];
+  const results = matches.slice(0, MAX_RESULTS);
 
-      setResults(matched.slice(0, 10));
-    } catch {
-      setResults([]);
-      setSearchError(true);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    setSearchError(false);
-    if (!query.trim()) {
-      setResults([]);
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    debounceRef.current = setTimeout(() => {
-      void search(query);
-    }, 300);
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-    };
-  }, [query, search]);
+  const failures = [
+    tasks.error && `The tasks could not be searched: ${tasks.error.message}`,
+    events.error && `The security events could not be searched: ${events.error.message}`,
+  ].filter((text) => text !== null);
+  const partial = [
+    tasks.data && tasks.data.total > SEARCHED && 'tasks',
+    events.data && events.data.total > SEARCHED && 'security events',
+  ].filter(Boolean);
 
   const handleSelect = (result: SearchResult) => {
     void navigate(result.route);
@@ -210,7 +183,6 @@ export function SearchBar() {
           <button
             onClick={() => {
               setQuery('');
-              setResults([]);
             }}
             className="text-muted-foreground hover:text-foreground"
             aria-label="Clear search"
@@ -234,13 +206,13 @@ export function SearchBar() {
             </div>
           )}
 
-          {!loading && searchError && (
-            <div className="px-4 py-3 text-sm text-destructive">
-              Search failed — please try again
+          {failures.map((text) => (
+            <div key={text} role="alert" className="px-4 py-3 text-sm text-destructive">
+              {text}
             </div>
-          )}
+          ))}
 
-          {!loading && !searchError && results.length === 0 && query.trim() && (
+          {!loading && failures.length < 2 && results.length === 0 && (
             <div className="px-4 py-3 text-sm text-muted-foreground">No results found</div>
           )}
 
@@ -276,6 +248,17 @@ export function SearchBar() {
               })}
             </div>
           ))}
+
+          {matches.length > MAX_RESULTS && (
+            <div className="px-3 py-1.5 text-xs text-muted-foreground">
+              The first {MAX_RESULTS} of {matches.length} matches
+            </div>
+          )}
+          {!loading && partial.length > 0 && (
+            <div className="px-3 py-1.5 text-xs text-muted-foreground">
+              Only the {SEARCHED} newest {partial.join(' and ')} were searched.
+            </div>
+          )}
         </div>
       )}
     </div>

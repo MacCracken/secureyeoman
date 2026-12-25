@@ -21,6 +21,7 @@ import {
   deleteWorkflow,
   type WorkflowDefinition,
 } from '../api/client';
+import { ErrorNote } from '../components/common/ErrorNote';
 
 export function WorkflowsPage() {
   const navigate = useNavigate();
@@ -28,7 +29,11 @@ export function WorkflowsPage() {
   const [runningId, setRunningId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: loadError,
+  } = useQuery({
     queryKey: ['workflows'],
     queryFn: () => fetchWorkflows({ limit: 50 }),
   });
@@ -112,19 +117,24 @@ export function WorkflowsPage() {
         </div>
       )}
 
+      <ErrorNote error={loadError} prefix="Could not load the workflows" />
+      <ErrorNote error={deleteMutation.error} prefix="The workflow was not deleted" />
+
       {/* Stat cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="card p-4">
           <p className="text-xs text-muted-foreground uppercase tracking-wide">Total</p>
-          <p className="text-3xl font-bold mt-1">{total}</p>
+          <p className="text-3xl font-bold mt-1">{data ? total : '-'}</p>
         </div>
         <div className="card p-4">
           <p className="text-xs text-muted-foreground uppercase tracking-wide">Enabled</p>
-          <p className="text-3xl font-bold mt-1 text-green-600">{enabled}</p>
+          <p className="text-3xl font-bold mt-1 text-green-600">{data ? enabled : '-'}</p>
         </div>
         <div className="card p-4">
           <p className="text-xs text-muted-foreground uppercase tracking-wide">Disabled</p>
-          <p className="text-3xl font-bold mt-1 text-muted-foreground">{total - enabled}</p>
+          <p className="text-3xl font-bold mt-1 text-muted-foreground">
+            {data ? total - enabled : '-'}
+          </p>
         </div>
       </div>
 
@@ -134,7 +144,7 @@ export function WorkflowsPage() {
           <div className="flex items-center justify-center py-16">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
-        ) : definitions.length === 0 ? (
+        ) : !data ? null : definitions.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-16 text-muted-foreground gap-3">
             <GitMerge className="w-10 h-10 opacity-30" />
             <p className="text-sm">No workflows yet. Create one to get started.</p>

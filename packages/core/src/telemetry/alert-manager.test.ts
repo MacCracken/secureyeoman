@@ -43,7 +43,7 @@ function makeStorage(rules: AlertRule[] = []) {
       const filtered = onlyEnabled ? rules.filter((r) => r.enabled) : rules;
       return { rules: filtered, total: filtered.length };
     }),
-    markFired: vi.fn().mockResolvedValue(undefined),
+    markFired: vi.fn().mockResolvedValue(true),
   };
 }
 
@@ -140,6 +140,24 @@ describe('AlertManager.evaluate', () => {
       expect.objectContaining({ type: 'alert', level: 'error' })
     );
     expect(storage.markFired).toHaveBeenCalled();
+  });
+
+  it('says nothing when another server has fired the rule already', async () => {
+    storage.listRules.mockResolvedValue({ rules: [makeRule({ threshold: 10 })], total: 1 });
+    storage.markFired.mockResolvedValue(false);
+    await manager.evaluate({ security: { rateLimitHitsTotal: 11 } });
+    expect(notif.notify).not.toHaveBeenCalled();
+  });
+
+  it('knows whether the metrics of the server matter to any rule', async () => {
+    storage.listRules.mockResolvedValue({
+      rules: [makeRule({ metricPath: 'jobs.finetune.failed.count' })],
+      total: 1,
+    });
+    expect(await manager.watchesMetrics()).toBe(false);
+    storage.listRules.mockResolvedValue({ rules: [makeRule()], total: 1 });
+    await manager.deleteRule('any'); // forgets the rules it knows
+    expect(await manager.watchesMetrics()).toBe(true);
   });
 
   it('does not fire when threshold not crossed', async () => {

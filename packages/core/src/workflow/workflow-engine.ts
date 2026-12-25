@@ -31,23 +31,32 @@ import type { PipelineLineageStorage } from '../training/pipeline-lineage.js';
 import type { DistillationManager } from '../training/distillation-manager.js';
 import type { FinetuneManager } from '../training/finetune-manager.js';
 import type { WorkflowDefinition, WorkflowRun, WorkflowStep } from '@secureyeoman/shared';
-import { execFileSync } from 'node:child_process';
+import { ApprovalRequiredError, type CodeExecutionManager } from '../execution/manager.js';
+import type { ExecutionResult, RuntimeType } from '../execution/types.js';
+import type { McpClientManager } from '../mcp/client.js';
+import type { BrainManager } from '../brain/manager.js';
+import { actingPersonality, allowedMcpTools, toModelName } from '../ai/mcp-tool-selection.js';
+import { readMcpResult } from '../ai/chat-tools.js';
 import { assertPublicUrl } from '../utils/ssrf-guard.js';
 import type { AlertManager } from '../telemetry/alert-manager.js';
 import type { CouncilManager } from '../agents/council-manager.js';
 import { emitJobCompletion } from '../telemetry/job-completion-events.js';
 import { withSpan } from '../telemetry/instrument.js';
+import { CURATED_DATASETS_DIR, pathInside } from '../training/output-path.js';
 import { errorToString } from '../utils/errors.js';
+import { RunningRuns } from '../utils/running-runs.js';
+import { sleep, untilAborted } from '../utils/sleep.js';
 
 // ── Magic-number constants ───────────────────────────────────────────────────
 const DEFAULT_RETRY_BACKOFF_MS = 1000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
-const MAX_EXEC_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MB
 const WEBHOOK_TIMEOUT_MS = 30_000;
 const MAX_WEBHOOK_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
 const CI_FETCH_TIMEOUT_MS = 30_000;
 const CI_ERROR_BODY_LIMIT = 1000;
 const DEFAULT_CI_POLL_INTERVAL_MS = 10_000;
+const CI_RUN_APPEARS_WITHIN_MS = 60_000;
+const CI_RUN_POLL_INTERVAL_MS = 2_000;
 
 const _outputSchemaValidator = new OutputSchemaValidator();
 
@@ -61,6 +70,12 @@ export class WorkflowCycleError extends Error {
 export interface WorkflowEngineContext {
   steps: Record<string, { output: unknown; status: string }>;
   input: Record<string, unknown>;
+  /** Fires when the run is cancelled. */
+  signal?: AbortSignal;
+  /** How many sub-workflows deep this run is. */
+  depth?: number;
+  /** The steps that a condition did not choose, and those that only follow them. */
+  notTaken?: Set<string>;
 }
 
 /** Agnostic platform config for crew delegation step types. */
@@ -83,6 +98,8 @@ export interface AgnosticEngineConfig {
 export interface CicdEngineConfig {
   /** GitHub token for GitHub Actions steps. */
   githubToken?: string;
+  /** Address of the GitHub API (default: https://api.github.com). */
+  githubApiUrl?: string;
   /** Jenkins server base URL. */
   jenkinsUrl?: string;
   /** Jenkins Basic Auth username. */
@@ -118,48 +135,82 @@ export interface WorkflowEngineDeps {
   councilManager?: CouncilManager | null;
   // Agnostic crew delegation
   agnosticConfig?: AgnosticEngineConfig | null;
+  /** The switches, limits and approval of code execution apply to the code in steps. */
+  executionManager?: CodeExecutionManager | null;
+  mcpClient?: McpClientManager | null;
+  brainManager?: BrainManager | null;
+  securityConfig?: { allowNetBoxWrite?: boolean };
 }
+
+/** What a path like `steps.gather.output.items` stands for. */
+function readPath(path: string, { steps, input }: WorkflowEngineContext): unknown {
+  let value: unknown = { steps, input };
+  for (const part of path.trim().split('.')) {
+    if (value === null || value === undefined) return undefined;
+    value = (value as Record<string, unknown>)[part];
+  }
+  return value;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A value with each text in it, however deep, replaced by what `map` makes of it. */
+function mapTexts(value: unknown, map: (text: string) => unknown): unknown {
+  if (typeof value === 'string') return map(value);
+  if (Array.isArray(value)) return value.map((item) => mapTexts(item, map));
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapTexts(item, map)]));
+}
+
+/** For a request that ends after a time, or with the run. */
+function within(ms: number, { signal }: WorkflowEngineContext): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
+const CODE_RUNTIMES: Record<string, RuntimeType> = {
+  node: 'node',
+  python: 'python',
+  python3: 'python',
+  shell: 'shell',
+  bash: 'shell',
+};
 
 export class WorkflowEngine {
   private readonly storage: WorkflowStorage;
   private readonly subAgentManager: SubAgentManager | null;
   private readonly swarmManager: SwarmManager | null;
   private readonly auditChain: AuditChain | null;
-  private readonly logger: SecureLogger;
+  private readonly runs: RunningRuns;
   // Condition evaluation uses safe-eval (no more compiled function cache)
-  // ML Pipeline managers (Phase 73)
-  private readonly dataCurationManager: DataCurationManager | null;
-  private readonly distillationManager: DistillationManager | null;
-  private readonly finetuneManager: FinetuneManager | null;
-  private readonly evaluationManager: EvaluationManager | null;
-  private readonly approvalManager: PipelineApprovalManager | null;
-  private readonly lineageStorage: PipelineLineageStorage | null;
   // CI/CD config (Phase 90)
   private readonly cicdConfig: CicdEngineConfig | null;
-  // Alert pipeline (Phase 104)
-  private readonly alertManager: AlertManager | null;
+  /** GitHub runs that a ci_trigger step has returned: each belongs to one step only. */
+  private readonly triggeredCiRuns = new Set<number>();
   // Council of AIs
   private readonly councilManager: CouncilManager | null;
   // Agnostic crew delegation
   private readonly agnosticConfig: AgnosticEngineConfig | null;
-  /** Tracks subworkflow nesting depth to prevent infinite recursion. */
-  private subworkflowDepth = 0;
   private static readonly MAX_SUBWORKFLOW_DEPTH = 10;
 
-  constructor(deps: WorkflowEngineDeps) {
+  constructor(
+    private readonly deps: WorkflowEngineDeps,
+    private readonly logger: SecureLogger = deps.logger
+  ) {
     this.storage = deps.storage;
     this.subAgentManager = deps.subAgentManager ?? null;
     this.swarmManager = deps.swarmManager ?? null;
     this.auditChain = deps.auditChain ?? null;
-    this.logger = deps.logger;
-    this.dataCurationManager = deps.dataCurationManager ?? null;
-    this.distillationManager = deps.distillationManager ?? null;
-    this.finetuneManager = deps.finetuneManager ?? null;
-    this.evaluationManager = deps.evaluationManager ?? null;
-    this.approvalManager = deps.approvalManager ?? null;
-    this.lineageStorage = deps.lineageStorage ?? null;
+    this.runs = new RunningRuns(
+      async (runId) => (await this.storage.getRun(runId))?.status === 'cancelled'
+    );
     this.cicdConfig = deps.cicdConfig ?? null;
-    this.alertManager = deps.alertManager ?? null;
     this.councilManager = deps.councilManager ?? null;
     this.agnosticConfig = deps.agnosticConfig ?? null;
     // Validate external URLs at construction time to prevent SSRF
@@ -168,18 +219,67 @@ export class WorkflowEngine {
     }
   }
 
+  // Asked for when a step needs them: the gateway makes these after the workflows
+
+  private get dataCurationManager(): DataCurationManager | null {
+    return this.deps.dataCurationManager ?? null;
+  }
+  private get distillationManager(): DistillationManager | null {
+    return this.deps.distillationManager ?? null;
+  }
+  private get finetuneManager(): FinetuneManager | null {
+    return this.deps.finetuneManager ?? null;
+  }
+  private get evaluationManager(): EvaluationManager | null {
+    return this.deps.evaluationManager ?? null;
+  }
+  private get approvalManager(): PipelineApprovalManager | null {
+    return this.deps.approvalManager ?? null;
+  }
+  private get lineageStorage(): PipelineLineageStorage | null {
+    return this.deps.lineageStorage ?? null;
+  }
+  private get alertManager(): AlertManager | null {
+    return this.deps.alertManager ?? null;
+  }
+
   // ── Public API ────────────────────────────────────────────────
 
-  async execute(run: WorkflowRun, definition: WorkflowDefinition): Promise<void> {
-    this.logger.info({ runId: run.id, workflowId: definition.id }, 'Workflow run started');
+  /** @param partOf The step that runs this one as a sub-workflow. */
+  async execute(
+    run: WorkflowRun,
+    definition: WorkflowDefinition,
+    partOf?: WorkflowEngineContext
+  ): Promise<void> {
+    await this.runs.supervise(run.id, partOf?.signal, (signal) =>
+      this.executeRun(run, definition, {
+        steps: {},
+        input: run.input ?? {},
+        signal,
+        depth: partOf ? (partOf.depth ?? 0) + 1 : 0,
+        notTaken: new Set(),
+      })
+    );
+  }
 
+  /** End the work of a run at once, if it is this gateway that does it. */
+  cancel(runId: string): void {
+    this.runs.cancel(runId);
+  }
+
+  private async executeRun(
+    run: WorkflowRun,
+    definition: WorkflowDefinition,
+    ctx: WorkflowEngineContext
+  ): Promise<void> {
     const startTime = Date.now();
-    await this.storage.updateRun(run.id, { status: 'running', startedAt: startTime });
-
-    const ctx: WorkflowEngineContext = {
-      steps: {},
-      input: run.input ?? {},
-    };
+    // Nothing is updated if the run was cancelled before it began
+    const started = await this.storage.updateRun(run.id, {
+      status: 'running',
+      startedAt: startTime,
+    });
+    if (started === null) return;
+    this.logger.info({ runId: run.id, workflowId: definition.id }, 'Workflow run started');
 
     try {
       const tiers = this.topologicalSort(definition.steps);
@@ -188,6 +288,7 @@ export class WorkflowEngine {
       for (const tier of tiers) {
         // Batch parallel execution to prevent resource exhaustion
         for (let i = 0; i < tier.length; i += MAX_PARALLEL_STEPS) {
+          ctx.signal?.throwIfAborted();
           const batch = tier.slice(i, i + MAX_PARALLEL_STEPS);
           await Promise.all(
             batch.map((stepId) => this.executeStep(stepId, definition, ctx, run.id))
@@ -195,6 +296,7 @@ export class WorkflowEngine {
         }
       }
 
+      ctx.signal?.throwIfAborted();
       const lastOutput = this.buildOutput(ctx);
       await this.storage.updateRun(run.id, {
         status: 'completed',
@@ -216,6 +318,12 @@ export class WorkflowEngine {
         this.logger
       );
     } catch (err) {
+      if (ctx.signal?.aborted) {
+        // The database says so already, unless it is the run around this one that was cancelled
+        await this.storage.updateRun(run.id, { status: 'cancelled', completedAt: Date.now() });
+        this.logger.info({ runId: run.id }, 'Workflow run cancelled');
+        return;
+      }
       const error = errorToString(err);
       await this.storage.updateRun(run.id, {
         status: 'failed',
@@ -267,16 +375,25 @@ export class WorkflowEngine {
     const step = definition.steps.find((s) => s.id === stepId);
     if (!step) return;
 
+    // The way a condition did not choose, up to where another way joins it
+    const { notTaken } = ctx;
+    if (
+      notTaken &&
+      (notTaken.has(stepId) ||
+        (step.dependsOn.length > 0 && step.dependsOn.every((depId) => notTaken.has(depId))))
+    ) {
+      notTaken.add(stepId);
+      await this.skipStep(step, ctx, runId);
+      return;
+    }
+
     // For 'any' trigger mode: skip if no dep completed (all failed/skipped)
     if (step.triggerMode === 'any' && step.dependsOn.length > 0) {
       const anyDepCompleted = step.dependsOn.some(
         (depId) => ctx.steps[depId]?.status === 'completed'
       );
       if (!anyDepCompleted) {
-        ctx.steps[stepId] = { output: null, status: 'skipped' };
-        await this.storage
-          .createStepRun(runId, step.id, step.name, step.type)
-          .then((sr) => this.storage.updateStepRun(sr.id, { status: 'skipped' }));
+        await this.skipStep(step, ctx, runId);
         return;
       }
     }
@@ -286,10 +403,7 @@ export class WorkflowEngine {
       try {
         const condResult = this.evaluateCondition(step.condition, ctx);
         if (!condResult) {
-          ctx.steps[stepId] = { output: null, status: 'skipped' };
-          await this.storage
-            .createStepRun(runId, step.id, step.name, step.type)
-            .then((sr) => this.storage.updateStepRun(sr.id, { status: 'skipped' }));
+          await this.skipStep(step, ctx, runId);
           return;
         }
       } catch {
@@ -371,6 +485,7 @@ export class WorkflowEngine {
         break;
       } catch (err) {
         error = errorToString(err);
+        if (ctx.signal?.aborted) break;
         this.logger.warn(
           {
             stepId: step.id,
@@ -381,7 +496,8 @@ export class WorkflowEngine {
           'Step execution failed'
         );
         if (attempt < maxAttempts - 1) {
-          await new Promise((r) => setTimeout(r, backoffMs * (attempt + 1)));
+          await sleep(backoffMs * (attempt + 1), ctx.signal).catch(() => undefined);
+          if (ctx.signal?.aborted) break;
         }
       }
     }
@@ -390,8 +506,8 @@ export class WorkflowEngine {
     const durationMs = completedAt - startedAt;
 
     if (error !== null) {
-      // Handle onError policy
-      switch (step.onError) {
+      // Handle onError policy; a cancelled run ends whatever the step says
+      switch (ctx.signal?.aborted ? 'fail' : step.onError) {
         case 'continue':
           ctx.steps[stepId] = { output: null, status: 'failed' };
           await this.storage.updateStepRun(stepRun.id, {
@@ -434,6 +550,7 @@ export class WorkflowEngine {
       }
     } else {
       ctx.steps[stepId] = { output, status: 'completed' };
+      if (step.type === 'condition') this.takeBranch(step, output ? 'true' : 'false', ctx);
       const outputRecord =
         output !== null && output !== undefined
           ? { result: typeof output === 'string' ? output : JSON.stringify(output) }
@@ -444,6 +561,31 @@ export class WorkflowEngine {
         completedAt,
         durationMs,
       });
+    }
+  }
+
+  private async skipStep(
+    step: WorkflowStep,
+    ctx: WorkflowEngineContext,
+    runId: string
+  ): Promise<void> {
+    ctx.steps[step.id] = { output: null, status: 'skipped' };
+    if (step.type === 'condition') this.takeBranch(step, null, ctx);
+    const stepRun = await this.storage.createStepRun(runId, step.id, step.name, step.type);
+    await this.storage.updateStepRun(stepRun.id, { status: 'skipped' });
+  }
+
+  /** Leave out the step that a condition does not go on with; both if it was not asked. */
+  private takeBranch(
+    { config }: WorkflowStep,
+    result: 'true' | 'false' | null,
+    ctx: WorkflowEngineContext
+  ): void {
+    const branches = { true: config.trueBranchStepId, false: config.falseBranchStepId };
+    for (const stepId of Object.values(branches)) {
+      if (typeof stepId === 'string' && stepId && (!result || stepId !== branches[result])) {
+        ctx.notTaken?.add(stepId);
+      }
     }
   }
 
@@ -478,14 +620,18 @@ export class WorkflowEngine {
                 `Deterministic command '${parts[0]}' is not in the allowed commands list`
               );
             }
-            const timeoutMs = Number(cfg.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS);
-            const stdout = execFileSync(parts[0]!, parts.slice(1), {
-              timeout: timeoutMs,
-              encoding: 'utf-8',
-              maxBuffer: MAX_EXEC_BUFFER_BYTES,
-            });
+            const { exitCode, stdout, stderr } = await this.runCode(
+              'shell',
+              // In quotes, so that the shell only starts the program
+              parts.map((part) => `'${part.replaceAll("'", `'\\''`)}'`).join(' '),
+              Number(cfg.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS),
+              workflowId,
+              ctx
+            );
+            if (exitCode !== 0) throw new Error(`Exit code ${exitCode}: ${stderr}`);
             return stdout;
           } catch (err) {
+            ctx.signal?.throwIfAborted();
             this.logger.warn(
               {
                 stepId: step.id,
@@ -506,22 +652,23 @@ export class WorkflowEngine {
         const contextStr = cfg.contextTemplate
           ? this.resolveTemplate(String(cfg.contextTemplate), ctx)
           : undefined;
-        const result = await this.subAgentManager.delegate({
-          profile,
-          task,
-          context: contextStr,
-          modelOverride: cfg.modelOverride ? String(cfg.modelOverride) : undefined,
-          maxTokenBudget: cfg.maxTokenBudget ? Number(cfg.maxTokenBudget) : undefined,
-        });
+        const result = await this.subAgentManager.delegate(
+          {
+            profile,
+            task,
+            context: contextStr,
+            modelOverride: cfg.modelOverride ? String(cfg.modelOverride) : undefined,
+            maxTokenBudget: cfg.maxTokenBudget ? Number(cfg.maxTokenBudget) : undefined,
+          },
+          { signal: ctx.signal }
+        );
+        this.assertCompleted(`The agent "${profile}"`, result);
         return result.result ?? null;
       }
 
       case 'tool':
-      case 'mcp': {
-        // Fallback: log that MCP client not wired — return null
-        this.logger.warn({ stepId: step.id }, 'MCP tool step not wired to mcpClientManager');
-        return null;
-      }
+      case 'mcp':
+        return this.callTool(cfg, ctx);
 
       case 'condition': {
         const expr = String(cfg.expression ?? 'false');
@@ -533,28 +680,14 @@ export class WorkflowEngine {
         return this.resolveTemplate(template, ctx);
       }
 
-      case 'resource': {
-        // Log resource write intent — actual BrainManager wiring is optional
-        const resourceType = String(cfg.resourceType ?? 'memory');
-        const data = this.resolveTemplate(String(cfg.dataTemplate ?? ''), ctx);
-        this.logger.info(
-          {
-            resourceType,
-            stepId: step.id,
-            dataLength: data.length,
-          },
-          'Workflow resource step'
-        );
-        return { resourceType, data };
-      }
+      case 'resource':
+        return this.storeResource(step, workflowId, ctx);
 
       case 'webhook': {
         const url = this.resolveTemplate(String(cfg.url ?? ''), ctx);
         assertPublicUrl(url, 'Webhook URL');
         const method = String(cfg.method ?? 'POST').toUpperCase();
-        const body = cfg.bodyTemplate
-          ? this.resolveTemplate(String(cfg.bodyTemplate), ctx)
-          : undefined;
+        const body = cfg.bodyTemplate ? this.resolveText(String(cfg.bodyTemplate), ctx) : undefined;
         // Use null-prototype object to prevent prototype pollution from user-supplied header keys
         const headers: Record<string, string> = Object.create(null) as Record<string, string>;
         headers['Content-Type'] = 'application/json';
@@ -573,7 +706,7 @@ export class WorkflowEngine {
           method,
           headers,
           body: body ?? undefined,
-          signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+          signal: within(WEBHOOK_TIMEOUT_MS, ctx),
         });
         // Cap response to 10 MB to prevent memory exhaustion
         const responseText = await response.text();
@@ -584,7 +717,7 @@ export class WorkflowEngine {
       }
 
       case 'subworkflow': {
-        if (this.subworkflowDepth >= WorkflowEngine.MAX_SUBWORKFLOW_DEPTH) {
+        if ((ctx.depth ?? 0) >= WorkflowEngine.MAX_SUBWORKFLOW_DEPTH) {
           throw new Error(
             `Subworkflow nesting depth exceeds limit (${WorkflowEngine.MAX_SUBWORKFLOW_DEPTH})`
           );
@@ -603,13 +736,11 @@ export class WorkflowEngine {
           subInput,
           'subworkflow'
         );
-        this.subworkflowDepth++;
-        try {
-          await this.execute(subRun, subDefinition);
-        } finally {
-          this.subworkflowDepth--;
-        }
+        await this.execute(subRun, subDefinition, ctx);
         const updatedSubRun = await this.storage.getRun(subRun.id);
+        if (updatedSubRun) {
+          this.assertCompleted(`The sub-workflow "${subDefinition.name}"`, updatedSubRun);
+        }
         return updatedSubRun?.output ?? null;
       }
 
@@ -623,13 +754,17 @@ export class WorkflowEngine {
           ? this.resolveTemplate(String(cfg.contextTemplate), ctx)
           : undefined;
         const tokenBudget = cfg.tokenBudget ? Number(cfg.tokenBudget) : undefined;
-        const swarmResult = await this.swarmManager.executeSwarm({
-          templateId,
-          task,
-          context,
-          tokenBudget,
-          initiatedBy: 'workflow',
-        });
+        const swarmResult = await this.swarmManager.executeSwarm(
+          {
+            templateId,
+            task,
+            context,
+            tokenBudget,
+            initiatedBy: 'workflow',
+          },
+          ctx.signal
+        );
+        this.assertCompleted('The swarm', swarmResult);
         return swarmResult.result ?? null;
       }
 
@@ -644,13 +779,20 @@ export class WorkflowEngine {
           : undefined;
         const councilBudget = cfg.tokenBudget ? Number(cfg.tokenBudget) : undefined;
         const councilMaxRounds = cfg.maxRounds ? Number(cfg.maxRounds) : undefined;
-        const councilResult = await this.councilManager.convene({
-          templateId: councilTemplateId,
-          topic: councilTopic,
-          context: councilContext,
-          tokenBudget: councilBudget,
-          maxRounds: councilMaxRounds,
-          initiatedBy: 'workflow',
+        const councilResult = await this.councilManager.convene(
+          {
+            templateId: councilTemplateId,
+            topic: councilTopic,
+            context: councilContext,
+            tokenBudget: councilBudget,
+            maxRounds: councilMaxRounds,
+            initiatedBy: 'workflow',
+          },
+          ctx.signal
+        );
+        this.assertCompleted('The council', {
+          status: councilResult.status,
+          error: councilResult.decision,
         });
         return councilResult.decision ?? null;
       }
@@ -662,15 +804,10 @@ export class WorkflowEngine {
           throw new Error('DataCurationManager not available for data_curation step');
         }
         const rawOutputDir = this.resolveTemplate(
-          String(cfg.outputDir ?? '/tmp/secureyeoman-datasets'),
+          String(cfg.outputDir ?? CURATED_DATASETS_DIR),
           ctx
         );
-        const { resolve, normalize } = await import('node:path');
-        const safeBase = resolve('/tmp/secureyeoman-datasets');
-        const outputDir = resolve(safeBase, normalize(rawOutputDir));
-        if (!outputDir.startsWith(safeBase)) {
-          throw new Error('data_curation: outputDir path traversal detected');
-        }
+        const outputDir = pathInside(CURATED_DATASETS_DIR, rawOutputDir);
         const personalityIdsRaw = cfg.personalityIds;
         const personalityIds = Array.isArray(personalityIdsRaw)
           ? (personalityIdsRaw as string[])
@@ -710,15 +847,21 @@ export class WorkflowEngine {
           }
           const job = await this.finetuneManager.getJob(jobId);
           if (!job) throw new Error(`Finetune job not found: ${jobId}`);
-          if (job.status === 'pending') {
+          const started = job.status === 'pending';
+          if (started) {
             await this.finetuneManager.startJob(jobId);
           }
           const finalJob = await this.pollUntilDone(
             () => this.finetuneManager!.getJob(jobId).then((j) => j?.status ?? 'failed'),
             ['complete', 'failed', 'cancelled'],
             timeoutMs,
-            pollIntervalMs
-          );
+            pollIntervalMs,
+            ctx.signal
+          ).catch(async (err: unknown) => {
+            // Nobody but this run wants the training that it started
+            if (started && ctx.signal?.aborted) await this.finetuneManager!.cancelJob(jobId);
+            throw err;
+          });
           const finalStatus = await this.finetuneManager.getJob(jobId);
           if (finalJob === 'failed' || finalJob === 'cancelled') {
             throw new Error(
@@ -752,7 +895,8 @@ export class WorkflowEngine {
             () => this.distillationManager!.getJob(jobId).then((j) => j?.status ?? 'failed'),
             ['complete', 'failed', 'cancelled'],
             timeoutMs,
-            pollIntervalMs
+            pollIntervalMs,
+            ctx.signal
           );
           if (finalStatus === 'failed' || finalStatus === 'cancelled') {
             const j = await this.distillationManager.getJob(jobId);
@@ -805,17 +949,20 @@ export class WorkflowEngine {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ prompt }),
-            signal: AbortSignal.timeout(60_000),
+            signal: within(60_000, ctx),
           });
           const json = (await response.json()) as { response?: string; text?: string };
           return json.response ?? json.text ?? '';
         };
-        const result = await this.evaluationManager.runEvaluation({
-          samples,
-          datasetPath,
-          maxSamples,
-          modelFn,
-        });
+        const result = await untilAborted(
+          this.evaluationManager.runEvaluation({
+            samples,
+            datasetPath,
+            maxSamples,
+            modelFn,
+          }),
+          ctx.signal
+        );
         if (this.lineageStorage) {
           // Filter out undefined optional metrics before storing (Record<string, number> contract)
           const definedMetrics: Record<string, number> = {};
@@ -923,7 +1070,7 @@ export class WorkflowEngine {
           'human_approval: approval request created, waiting for decision'
         );
         // Block until approved/rejected/timed-out
-        await this.approvalManager.waitForDecision(request.id);
+        await this.approvalManager.waitForDecision(request.id, ctx.signal);
         return { approved: true, requestId: request.id };
       }
 
@@ -957,31 +1104,45 @@ export class WorkflowEngine {
         );
 
         if (provider === 'github-actions') {
-          const token = this.cicdConfig?.githubToken;
-          const headers: Record<string, string> = {
-            Accept: 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-            'Content-Type': 'application/json',
-          };
-          if (token) headers.Authorization = `Bearer ${token}`;
-          const res = await fetch(
-            `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowId)}/dispatches`,
-            {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ ref, inputs }),
-              signal: AbortSignal.timeout(CI_FETCH_TIMEOUT_MS),
+          const base = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(workflowId)}`;
+          // GitHub answers with no run id, so the job is the first new run after the last one
+          const listRuns = async (): Promise<{ id: number; html_url: string }[]> => {
+            const branch = encodeURIComponent(ref.replace(/^refs\/(heads|tags)\//, ''));
+            const list = await this.githubFetch(
+              `${base}/runs?event=workflow_dispatch&branch=${branch}&per_page=30`,
+              ctx
+            );
+            if (!list.ok) {
+              const errBody = (await list.text()).slice(0, CI_ERROR_BODY_LIMIT);
+              throw new Error(`GitHub Actions runs cannot be read (${list.status}): ${errBody}`);
             }
-          );
-          if (!res.ok && res.status !== 204) {
+            return ((await list.json()) as { workflow_runs?: never[] }).workflow_runs ?? [];
+          };
+          const lastId = Math.max(0, ...(await listRuns()).map(({ id }) => id));
+          const res = await this.githubFetch(`${base}/dispatches`, ctx, { ref, inputs });
+          if (!res.ok) {
             const errBody = (await res.text()).slice(0, CI_ERROR_BODY_LIMIT);
             throw new Error(`GitHub Actions dispatch failed (${res.status}): ${errBody}`);
           }
-          // GHA dispatch returns 204 — no run ID is synchronously available.
-          // Return a sentinel so ci_wait can poll by listing runs.
+          const deadline = Date.now() + CI_RUN_APPEARS_WITHIN_MS;
+          let run: { id: number; html_url: string } | undefined;
+          while (!run && Date.now() < deadline) {
+            await sleep(CI_RUN_POLL_INTERVAL_MS, ctx.signal);
+            // The job has started: a list that cannot be read must not make a retry start another
+            const runs = await listRuns().catch(() => []);
+            run = runs
+              .filter(({ id }) => id > lastId && !this.triggeredCiRuns.has(id))
+              .sort((a, b) => a.id - b.id)[0];
+          }
+          if (run) this.triggeredCiRuns.add(run.id);
+          if (!run) {
+            this.logger.warn({ stepId: step.id }, 'ci_trigger: GitHub shows no run of the job');
+          }
           return {
-            runId: 'dispatched',
-            url: `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions`,
+            runId: run ? String(run.id) : null,
+            url:
+              run?.html_url ??
+              `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions`,
             status: 'queued',
             provider,
             owner,
@@ -1005,7 +1166,7 @@ export class WorkflowEngine {
               method: 'POST',
               headers,
               body: JSON.stringify({ ref, variables: variableList }),
-              signal: AbortSignal.timeout(CI_FETCH_TIMEOUT_MS),
+              signal: within(CI_FETCH_TIMEOUT_MS, ctx),
             }
           );
           if (!res.ok) {
@@ -1035,26 +1196,29 @@ export class WorkflowEngine {
         const pollMs = Number(cfg.pollIntervalMs ?? DEFAULT_CI_POLL_INTERVAL_MS);
         const timeoutMs = Number(cfg.timeoutMs ?? 1_800_000); // 30 min default
 
+        if (!runId) throw new Error('ci_wait: runId is empty, so there is no CI run to wait for');
+
         this.logger.info({ provider, runId, pollMs, timeoutMs }, 'ci_wait: polling CI run');
 
         const deadline = Date.now() + timeoutMs;
         const startedAt = Date.now();
+        // No use to wait for a run that is not there, or that the token may not see
+        const assertReadable = (res: Response): void => {
+          if ([400, 401, 404].includes(res.status)) {
+            throw new Error(`ci_wait: ${provider} run ${runId} cannot be read (${res.status})`);
+          }
+        };
 
         if (provider === 'github-actions') {
           const owner = this.resolveTemplate(String(cfg.owner ?? ''), ctx);
           const repo = this.resolveTemplate(String(cfg.repo ?? ''), ctx);
-          const token = this.cicdConfig?.githubToken;
-          const headers: Record<string, string> = {
-            Accept: 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-          };
-          if (token) headers.Authorization = `Bearer ${token}`;
           const terminalStatuses = new Set(['completed']);
           while (Date.now() < deadline) {
-            const res = await fetch(
-              `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}`,
-              { headers, signal: AbortSignal.timeout(15_000) }
+            const res = await this.githubFetch(
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}`,
+              ctx
             );
+            assertReadable(res);
             if (res.ok) {
               const data = (await res.json()) as {
                 status: string;
@@ -1064,6 +1228,7 @@ export class WorkflowEngine {
               };
               if (terminalStatuses.has(data.status)) {
                 return {
+                  runId,
                   status: data.status,
                   conclusion: data.conclusion,
                   logs_url: data.logs_url ?? data.html_url,
@@ -1071,7 +1236,7 @@ export class WorkflowEngine {
                 };
               }
             }
-            await new Promise((r) => setTimeout(r, pollMs));
+            await sleep(pollMs, ctx.signal);
           }
           throw new Error(
             `ci_wait: GitHub Actions run ${runId} did not complete within ${timeoutMs}ms`
@@ -1088,12 +1253,14 @@ export class WorkflowEngine {
           while (Date.now() < deadline) {
             const res = await fetch(
               `${gitlabUrl}/api/v4/projects/${encodeURIComponent(projectId)}/pipelines/${encodeURIComponent(runId)}`,
-              { headers, signal: AbortSignal.timeout(15_000) }
+              { headers, signal: within(CI_FETCH_TIMEOUT_MS, ctx) }
             );
+            assertReadable(res);
             if (res.ok) {
               const data = (await res.json()) as { status: string; web_url: string };
               if (terminalStatuses.has(data.status)) {
                 return {
+                  runId,
                   status: data.status,
                   conclusion: data.status,
                   logs_url: data.web_url,
@@ -1101,7 +1268,7 @@ export class WorkflowEngine {
                 };
               }
             }
-            await new Promise((r) => setTimeout(r, pollMs));
+            await sleep(pollMs, ctx.signal);
           }
           throw new Error(
             `ci_wait: GitLab pipeline ${runId} did not complete within ${timeoutMs}ms`
@@ -1275,7 +1442,8 @@ export class WorkflowEngine {
           },
           ['completed', 'failed', 'cancelled'],
           timeoutMs,
-          pollIntervalMs
+          pollIntervalMs,
+          ctx.signal
         );
 
         // Fetch final results
@@ -1306,6 +1474,9 @@ export class WorkflowEngine {
         let iterations = 0;
 
         for (let i = 0; i < maxIterations; i++) {
+          // Steps that wait for nothing would leave the gateway no time, not even for the cancel
+          await sleep(0, ctx.signal);
+
           // Check break condition before each iteration (if provided)
           if (conditionExpr && i > 0) {
             const shouldStop = this.evaluateCondition(conditionExpr, ctx);
@@ -1357,12 +1528,7 @@ export class WorkflowEngine {
         const maxConcurrency = Number(cfg.maxConcurrency ?? 5);
 
         // Resolve the input list from context
-        const parts = inputListPath.trim().split('.');
-        let listValue: unknown = { steps: ctx.steps, input: ctx.input };
-        for (const part of parts) {
-          if (listValue === null || listValue === undefined) break;
-          listValue = (listValue as Record<string, unknown>)[part];
-        }
+        const listValue = readPath(inputListPath, ctx);
 
         if (!Array.isArray(listValue)) {
           throw new Error(
@@ -1410,47 +1576,30 @@ export class WorkflowEngine {
           throw new Error(`code_execution: code exceeds ${MAX_CODE_SIZE} character limit`);
         }
 
-        const RUNTIME_MAP: Record<string, string> = {
-          node: 'node',
-          python: 'python3',
-          python3: 'python3',
-          shell: 'bash',
-          bash: 'bash',
-        };
-
-        const cmd = RUNTIME_MAP[runtime];
-        if (!cmd) {
+        const known = CODE_RUNTIMES[runtime];
+        if (!known) {
           throw new Error(
-            `code_execution: unsupported runtime '${runtime}'. Supported: node, python3, bash`
+            `code_execution: unsupported runtime '${runtime}'. Supported: node, python, shell`
           );
         }
 
-        try {
-          const stdout = execFileSync(cmd, ['-e', code], {
-            timeout: timeoutMs,
-            encoding: 'utf-8',
-            maxBuffer: MAX_EXEC_BUFFER_BYTES,
-          });
-          return { stdout: stdout.trim(), stderr: '', exitCode: 0 };
-        } catch (err: unknown) {
-          const execErr = err as { stdout?: string; stderr?: string; status?: number };
-          return {
-            stdout: execErr.stdout ?? '',
-            stderr: execErr.stderr ?? errorToString(err),
-            exitCode: execErr.status ?? 1,
-          };
-        }
+        const result = await this.runCode(known, code, timeoutMs, workflowId, ctx);
+        return {
+          stdout: result.stdout.trim(),
+          stderr: result.stderr,
+          exitCode: result.exitCode,
+        };
       }
 
       case 'delay': {
-        const durationMs = cfg.durationMs ? Number(cfg.durationMs) : undefined;
-        const untilTimestamp = cfg.untilTimestamp ? Number(cfg.untilTimestamp) : undefined;
+        const durationMs = this.resolveNumber(cfg.durationMs, 'delay: durationMs', ctx);
+        const untilTimestamp = this.resolveNumber(cfg.untilTimestamp, 'delay: untilTimestamp', ctx);
 
         let delayedMs: number;
         if (untilTimestamp) {
           delayedMs = Math.max(0, untilTimestamp - Date.now());
         } else {
-          delayedMs = Math.max(0, durationMs ?? 0);
+          delayedMs = Math.max(0, durationMs);
         }
 
         // Cap delay at 1 hour to prevent runaway workflows
@@ -1458,7 +1607,7 @@ export class WorkflowEngine {
         delayedMs = Math.min(delayedMs, MAX_DELAY_MS);
 
         if (delayedMs > 0) {
-          await new Promise((r) => setTimeout(r, delayedMs));
+          await sleep(delayedMs, ctx.signal);
         }
 
         return { delayedMs };
@@ -1479,7 +1628,7 @@ export class WorkflowEngine {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ message, recipients, source: 'secureyeoman-workflow' }),
-            signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+            signal: within(WEBHOOK_TIMEOUT_MS, ctx),
           });
           return { channel, sent: res.ok, status: res.status };
         }
@@ -1500,13 +1649,7 @@ export class WorkflowEngine {
         // Resolve the data to validate from context
         let data: unknown;
         if (dataPath) {
-          const pathParts = dataPath.trim().split('.');
-          let val: unknown = { steps: ctx.steps, input: ctx.input };
-          for (const p of pathParts) {
-            if (val === null || val === undefined) break;
-            val = (val as Record<string, unknown>)[p];
-          }
-          data = val;
+          data = readPath(dataPath, ctx);
         } else {
           // Default: validate the previous step's output
           const depIds = step.dependsOn;
@@ -1551,37 +1694,12 @@ export class WorkflowEngine {
         return { hit: false, value: null, cacheKey };
       }
 
-      case 'a2a_delegate': {
-        const peerId = this.resolveTemplate(String(cfg.peerId ?? ''), ctx);
-        const taskTemplate = String(cfg.taskTemplate ?? '');
-        const task = this.resolveTemplate(taskTemplate, ctx);
-        const contextTemplate = cfg.contextTemplate
-          ? this.resolveTemplate(String(cfg.contextTemplate), ctx)
-          : undefined;
-        const timeoutMs = Number(cfg.timeoutMs ?? 120_000);
-
-        if (!peerId) throw new Error('a2a_delegate: peerId is required');
-        if (!task) throw new Error('a2a_delegate: taskTemplate is required');
-
-        // A2A delegation via HTTP to peer SY instance
-        assertPublicUrl(peerId, 'A2A peer URL');
-        const a2aUrl = `${peerId.replace(/\/+$/, '')}/api/v1/a2a/tasks`;
-
-        const res = await fetch(a2aUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ task, context: contextTemplate }),
-          signal: AbortSignal.timeout(timeoutMs),
-        });
-
-        if (!res.ok) {
-          const errBody = await res.text().catch(() => '');
-          throw new Error(`a2a_delegate: peer returned ${res.status}: ${errBody.slice(0, 500)}`);
-        }
-
-        const result = (await res.json()) as Record<string, unknown>;
-        return { taskId: result.taskId ?? result.id, result: result.result ?? result };
-      }
+      case 'a2a_delegate':
+        // Peers refuse delegated tasks (see POST /api/v1/a2a/receive), so there is nobody to ask
+        throw new Error(
+          'a2a_delegate: no SecureYeoman server carries out the tasks of another one. ' +
+            'Use a webhook step to call a service of your own.'
+        );
 
       default:
         throw new Error(`Unknown step type: ${step.type}`);
@@ -1598,15 +1716,36 @@ export class WorkflowEngine {
     getStatus: () => Promise<string>,
     terminalStatuses: string[],
     timeoutMs: number,
-    pollIntervalMs: number
+    pollIntervalMs: number,
+    signal?: AbortSignal
   ): Promise<string> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const status = await getStatus();
       if (terminalStatuses.includes(status)) return status;
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
+      await sleep(pollIntervalMs, signal);
     }
     throw new Error(`Job did not complete within ${timeoutMs}ms timeout`);
+  }
+
+  /** A request to the GitHub API: a POST with a body, a GET without. */
+  private githubFetch(
+    path: string,
+    ctx: WorkflowEngineContext,
+    body?: Record<string, unknown>
+  ): Promise<Response> {
+    const { githubToken, githubApiUrl = 'https://api.github.com' } = this.cicdConfig ?? {};
+    return fetch(`${githubApiUrl}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        ...(body && { 'Content-Type': 'application/json' }),
+        ...(githubToken && { Authorization: `Bearer ${githubToken}` }),
+      },
+      ...(body && { body: JSON.stringify(body) }),
+      signal: within(CI_FETCH_TIMEOUT_MS, ctx),
+    });
   }
 
   // ── Agnostic Auth ────────────────────────────────────────────
@@ -1648,17 +1787,136 @@ export class WorkflowEngine {
     return this.agnosticToken ? { Authorization: `Bearer ${this.agnosticToken}` } : {};
   }
 
-  /** Parse a numeric config value, throwing on NaN. */
-  private resolveNumber(raw: unknown, fallback: number, label: string): number {
-    const n = Number(raw ?? fallback);
+  /** A number of the config or from a template, 0 if there is none; throws on anything else. */
+  private resolveNumber(raw: unknown, label: string, ctx: WorkflowEngineContext): number {
+    const n = Number((typeof raw === 'string' ? this.resolveTemplate(raw, ctx) : raw) ?? 0);
     if (isNaN(n)) throw new Error(`${label}: expected number, got '${raw}'`);
     return n;
+  }
+
+  // ── Work of other parts of the gateway ───────────────────────
+
+  /** What the step asked for has ended, but not well: then the step has failed too. */
+  private assertCompleted(what: string, { status, error }: { status: string; error?: unknown }) {
+    if (['failed', 'timeout', 'cancelled'].includes(status)) {
+      throw new Error(`${what} ended as ${status}${error ? `: ${errorToString(error)}` : ''}`);
+    }
+  }
+
+  private async runCode(
+    runtime: RuntimeType,
+    code: string,
+    timeout: number,
+    workflowId: string,
+    { signal }: WorkflowEngineContext
+  ): Promise<ExecutionResult> {
+    const manager = this.deps.executionManager;
+    if (!manager) {
+      throw new Error('Code execution is switched off in the configuration (execution.enabled)');
+    }
+    try {
+      const result = await manager.execute({
+        runtime,
+        code,
+        timeout,
+        // Who started a run is not known for each of them, so the approvals are per workflow
+        userId: `workflow:${workflowId}`,
+        signal,
+        oneOff: true,
+      });
+      signal?.throwIfAborted();
+      return result;
+    } catch (err) {
+      if (!(err instanceof ApprovalRequiredError)) throw err;
+      throw new Error(
+        `${err.message}. Approve the request ${err.approvalId}, then run the workflow again.`,
+        { cause: err }
+      );
+    }
+  }
+
+  /** Under the switches of the operator, and those of the personality that started the workflow. */
+  private async callTool(
+    cfg: Record<string, unknown>,
+    ctx: WorkflowEngineContext
+  ): Promise<unknown> {
+    const { mcpClient, securityConfig } = this.deps;
+    if (!mcpClient) throw new Error('MCP is switched off, so no tool can be called');
+    const name = String(cfg.toolName ?? '').trim();
+    if (!name) throw new Error('toolName is required');
+
+    const tool = allowedMcpTools(
+      mcpClient.getAllTools(),
+      {
+        ...(await mcpClient.getSwitches()),
+        allowNetBoxWrite: securityConfig?.allowNetBoxWrite ?? true,
+      },
+      actingPersonality.getStore()
+    ).get(toModelName(name));
+    if (!tool) {
+      const forWhom = actingPersonality.getStore() ? ' for the personality' : '';
+      throw new Error(`There is no MCP tool "${name}", or it is switched off${forWhom}`);
+    }
+
+    // A text that is a single placeholder becomes what it stands for: a list stays a list
+    const args = mapTexts(cfg.toolArgs ?? {}, (text) => {
+      const path = /^\{\{([^{}]+)\}\}$/.exec(text.trim())?.[1];
+      return path ? readPath(path, ctx) : this.resolveTemplate(text, ctx);
+    }) as Record<string, unknown>;
+    const result = await untilAborted(
+      mcpClient.callTool(tool.serverId, tool.name, args),
+      ctx.signal
+    );
+    const text = readMcpResult(result);
+    if ((result as { isError?: boolean } | null)?.isError) {
+      throw new Error(`The tool "${name}" failed: ${text}`);
+    }
+    // Read, so that later steps can name its fields
+    return parseJson(text) ?? text;
+  }
+
+  private async storeResource(
+    step: WorkflowStep,
+    workflowId: string,
+    ctx: WorkflowEngineContext
+  ): Promise<unknown> {
+    const brain = this.deps.brainManager;
+    if (!brain) throw new Error('The brain is switched off, so nothing can be stored');
+    const resourceType = String(step.config.resourceType ?? 'memory');
+    const template = String(step.config.dataTemplate ?? '');
+    // `{ "title": …, "content": … }` or just a text
+    const entry = parseJson(template) as { title?: unknown; content?: unknown } | null | undefined;
+    const isEntry = typeof entry?.content === 'string';
+    const data = this.resolveTemplate(isEntry ? String(entry.content) : template, ctx);
+    const title = isEntry && entry.title ? this.resolveTemplate(String(entry.title), ctx) : '';
+    if (!data.trim()) throw new Error('There is nothing to store: dataTemplate gives no text');
+
+    const source = `workflow:${workflowId}`;
+    const personalityId = actingPersonality.getStore()?.id;
+    if (resourceType === 'memory') {
+      const memory = title ? `${title}\n\n${data}` : data;
+      const { id } = await brain.remember('semantic', memory, source, {}, undefined, personalityId);
+      return { resourceType, id, data };
+    }
+    if (resourceType === 'knowledge') {
+      const topic = title || step.name;
+      const { id } = await brain.learn(topic, data, source, undefined, personalityId);
+      return { resourceType, id, data };
+    }
+    throw new Error(`Unknown resourceType "${resourceType}". Supported: memory, knowledge`);
   }
 
   // ── Template Resolution ───────────────────────────────────────
 
   resolveTemplate(template: string, ctx: WorkflowEngineContext): string {
     return szal.resolveTemplate(template, { steps: ctx.steps, input: ctx.input });
+  }
+
+  /** The same for a text that can be JSON: then what is filled in may hold any character. */
+  private resolveText(template: string, ctx: WorkflowEngineContext): string {
+    const json = parseJson(template);
+    if (json === undefined) return this.resolveTemplate(template, ctx);
+    return JSON.stringify(mapTexts(json, (text) => this.resolveTemplate(text, ctx)));
   }
 
   // ── Condition Validation ─────────────────────────────────────

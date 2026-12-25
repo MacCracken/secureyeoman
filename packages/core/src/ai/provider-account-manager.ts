@@ -20,6 +20,17 @@ export interface ProviderAccountManagerDeps {
   getAlertManager?: () => AlertManager | null;
 }
 
+export interface ResolvedAccount {
+  apiKey: string;
+  accountId: string;
+  baseUrl?: string;
+  envVar?: string;
+}
+
+/** Whether an account stands for the key in the provider's environment variable. */
+const isEnvAccount = ({ provider, secretName }: ProviderAccount) =>
+  secretName === PROVIDER_KEY_ENV[provider];
+
 export class ProviderAccountManager {
   private readonly storage: ProviderAccountStorage;
   private readonly secretsManager: SecretsManager;
@@ -84,13 +95,15 @@ export class ProviderAccountManager {
     const account = await this.storage.getAccount(id);
     if (!account) return false;
 
-    // Remove the stored secret
-    await this.secretsManager.delete(account.secretName).catch((err: unknown) => {
-      getLogger().warn(
-        { err, secretName: account.secretName },
-        'Failed to delete provider account secret'
-      );
-    });
+    // Remove the stored secret, unless it is the key that the server had without the account
+    if (!isEnvAccount(account)) {
+      await this.secretsManager.delete(account.secretName).catch((err: unknown) => {
+        getLogger().warn(
+          { err, secretName: account.secretName },
+          'Failed to delete provider account secret'
+        );
+      });
+    }
 
     const deleted = await this.storage.deleteAccount(id);
     if (deleted) {
@@ -120,38 +133,46 @@ export class ProviderAccountManager {
   // ─── Key Resolution ──────────────────────────────────────────
 
   /**
-   * Resolve the API key for a provider, following the resolution chain:
-   * explicit accountId → provider default → sole account → null
+   * The account that pays for a request to a provider: the one asked for, else the provider's
+   * default, else its only one. Null without such an account, or without its key.
+   *
+   * `envVar` is set for an account that stands for the key in the environment.
    */
   async resolveApiKey(
     provider: string,
     accountId?: string,
     tenantId?: string
-  ): Promise<{ apiKey: string; accountId: string } | null> {
-    let account: ProviderAccount | null = null;
-
-    if (accountId) {
-      account = await this.storage.getAccount(accountId);
-    }
-
-    if (!account) {
-      account = await this.storage.getDefaultAccount(provider, tenantId);
-    }
-
-    if (!account) {
-      // Check if there's a sole account for this provider
-      const accounts = await this.storage.getAccountsByProvider(provider, tenantId);
-      if (accounts.length === 1) {
-        account = accounts[0]!;
-      }
-    }
-
+  ): Promise<ResolvedAccount | null> {
+    const accounts = (await this.storage.getAccountsByProvider(provider, tenantId)).filter(
+      ({ status }) => status !== 'disabled'
+    );
+    const account =
+      accounts.find(({ id }) => id === accountId) ??
+      accounts.find(({ isDefault }) => isDefault) ??
+      (accounts.length === 1 ? accounts[0] : undefined);
     if (!account) return null;
 
-    const apiKey = await this.secretsManager.get(account.secretName);
-    if (!apiKey) return null;
+    const apiKey = await this.keyOf(account);
+    if (!apiKey) {
+      getLogger().warn(
+        { accountId: account.id, provider, label: account.label },
+        'The key of a provider account is missing, using the key of the environment'
+      );
+      return null;
+    }
 
-    return { apiKey, accountId: account.id };
+    return {
+      apiKey,
+      accountId: account.id,
+      baseUrl: account.baseUrl ?? undefined,
+      envVar: isEnvAccount(account) ? account.secretName : undefined,
+    };
+  }
+
+  private async keyOf(account: ProviderAccount): Promise<string | undefined> {
+    const stored = await this.secretsManager.get(account.secretName);
+    // Vault does not look into the environment
+    return stored ?? (isEnvAccount(account) ? process.env[account.secretName] : undefined);
   }
 
   // ─── Environment Import ──────────────────────────────────────
@@ -165,20 +186,27 @@ export class ProviderAccountManager {
 
     for (const [provider, envVar] of Object.entries(PROVIDER_KEY_ENV)) {
       if (!envVar) continue;
-      const envValue = process.env[envVar];
-      if (!envValue) continue;
+      const label = `${provider} (imported from env)`;
 
       // Check if this provider already has accounts
       const existing = await this.storage.getAccountsByProvider(provider, tenantId);
-      if (existing.length > 0) continue;
+      // Earlier versions made a copy of the key, which stayed the same when the key was changed
+      const copy = existing.find((a) => a.label === label && !isEnvAccount(a));
+      if (copy) {
+        await this.storage.updateAccount(copy.id, { secretName: envVar });
+        await this.secretsManager.delete(copy.secretName);
+      }
+      if (existing.length > 0 || !process.env[envVar]) continue;
 
-      await this.createAccount({
+      // It refers to the variable itself, so that a new key in the environment is the one used
+      const account = await this.storage.createAccount({
         provider,
-        label: `${provider} (imported from env)`,
-        apiKey: envValue,
+        label,
+        secretName: envVar,
         isDefault: true,
         tenantId,
       });
+      await this.audit('provider_account_created', { accountId: account.id, provider, label });
       imported++;
     }
 
@@ -191,7 +219,7 @@ export class ProviderAccountManager {
     const account = await this.storage.getAccount(id);
     if (!account) return null;
 
-    const apiKey = await this.secretsManager.get(account.secretName);
+    const apiKey = await this.keyOf(account);
     if (!apiKey) {
       await this.storage.updateValidation(id, 'invalid', { error: 'Secret not found' });
       return this.storage.getAccount(id);
@@ -304,7 +332,7 @@ export class ProviderAccountManager {
         },
       },
     };
-    alertManager.evaluate(snapshot as never).catch(() => {
+    alertManager.evaluate(snapshot).catch(() => {
       /* fire-and-forget alert evaluation; non-critical */
     });
   }

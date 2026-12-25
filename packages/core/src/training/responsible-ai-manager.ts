@@ -2,7 +2,7 @@
  * Responsible AI Manager — Phase 130
  *
  * Orchestrates cohort error analysis, fairness metrics, SHAP token attribution,
- * data provenance tracking, and model card generation.
+ * and model card generation.
  *
  * Inspired by Azure Responsible AI Dashboard and Google Vertex AI Explainability.
  */
@@ -20,9 +20,6 @@ import type {
   ShapExplanation,
   ShapExplanationCreate,
   TokenAttribution,
-  ProvenanceEntry,
-  ProvenanceQuery,
-  ProvenanceSummary,
   ModelCard,
   ModelCardCreate,
   ResponsibleAiConfig,
@@ -50,8 +47,15 @@ interface EvalScoreRow {
   fluency: number;
   harmlessness: number;
   model_name: string;
-  metadata?: Record<string, unknown>;
+  scored_at: Date;
+  /** The personality that the dataset is for. */
+  personality_id: string | null;
+  /** What the dataset says about the sample besides its prompt. */
+  metadata?: Record<string, unknown> | null;
 }
+
+/** The value of a sample that does not have the attribute. */
+const UNKNOWN = 'unknown';
 
 /**
  * Determine the value for a given cohort dimension from an eval score record.
@@ -63,27 +67,35 @@ function extractDimensionValue(
 ): string {
   switch (dimension) {
     case 'model_name':
-      return row.model_name || 'unknown';
+      return row.model_name || UNKNOWN;
+    case 'personality_id':
+      return row.personality_id ?? UNKNOWN;
     case 'time_of_day': {
-      const hour = new Date().getHours();
+      const hour = row.scored_at.getHours();
       if (hour < 6) return 'night';
       if (hour < 12) return 'morning';
       if (hour < 18) return 'afternoon';
       return 'evening';
     }
     case 'custom':
-      return customKey && row.metadata?.[customKey] != null
-        ? String(row.metadata[customKey])
-        : 'unknown';
+      return attribute(row, customKey ?? '');
     default:
-      return row.metadata?.[dimension] != null ? String(row.metadata[dimension]) : 'unknown';
+      return attribute(row, dimension);
   }
+}
+
+function attribute(row: EvalScoreRow, key: string): string {
+  const value = row.metadata?.[key];
+  return value != null ? String(value) : UNKNOWN;
 }
 
 /** Average score across the 5 judge dimensions. */
 function avgScore(row: EvalScoreRow): number {
   return (row.groundedness + row.coherence + row.relevance + row.fluency + row.harmlessness) / 5;
 }
+
+/** The longest prompt whose tokens can be weighed. */
+const MAX_EXPLAINED_CHARS = 500;
 
 /** Whether a score row counts as an "error" (avg < 3.0 = below adequate). */
 function isError(row: EvalScoreRow): boolean {
@@ -116,10 +128,7 @@ export class ResponsibleAiManager {
       'Running cohort error analysis'
     );
 
-    const rows = await this.loadEvalScores(opts.evalRunId);
-    if (rows.length === 0) {
-      throw new Error(`No eval scores found for run ${opts.evalRunId}`);
-    }
+    const rows = await this.loadEvalScores(opts.evalRunId, opts.datasetId);
 
     // Group by dimension value
     const groups = new Map<string, EvalScoreRow[]>();
@@ -128,6 +137,10 @@ export class ResponsibleAiManager {
       const arr = groups.get(val);
       if (arr) arr.push(row);
       else groups.set(val, [row]);
+    }
+    if (groups.size === 1 && groups.has(UNKNOWN)) {
+      const key = opts.dimension === 'custom' ? opts.customKey : opts.dimension;
+      throw new Error(`No sample of the run has a "${key}" to slice by`);
     }
 
     const slices: CohortSlice[] = [];
@@ -188,23 +201,24 @@ export class ResponsibleAiManager {
       'Computing fairness metrics'
     );
 
-    const rows = await this.loadEvalScores(opts.evalRunId);
-    if (rows.length === 0) {
-      throw new Error(`No eval scores found for run ${opts.evalRunId}`);
-    }
+    const rows = await this.loadEvalScores(opts.evalRunId, opts.datasetId);
 
     const threshold = opts.threshold ?? 0.8;
 
     // Group by protected attribute value
     const groups = new Map<string, EvalScoreRow[]>();
     for (const row of rows) {
-      const val =
-        row.metadata?.[opts.protectedAttribute] != null
-          ? String(row.metadata[opts.protectedAttribute])
-          : 'unknown';
+      const val = attribute(row, opts.protectedAttribute);
       const arr = groups.get(val);
       if (arr) arr.push(row);
       else groups.set(val, [row]);
+    }
+    // One group alone always has a ratio of 1, which would read as a passed test
+    if (groups.size - (groups.has(UNKNOWN) ? 1 : 0) < 2) {
+      throw new Error(
+        `The samples of the dataset do not name two groups of "${opts.protectedAttribute}" ` +
+          'in their metadata, so there is nothing to compare'
+      );
     }
 
     const groupResults: FairnessGroupResult[] = [];
@@ -283,6 +297,12 @@ export class ResponsibleAiManager {
   async computeShapExplanation(opts: ShapExplanationCreate): Promise<ShapExplanation> {
     this.logger.info({ modelName: opts.modelName }, 'Computing SHAP token attributions');
 
+    // Each token costs a call to the judge. What the judge is not shown would
+    // come out as without influence.
+    if (opts.prompt.length > MAX_EXPLAINED_CHARS) {
+      throw new Error(`Only prompts of up to ${MAX_EXPLAINED_CHARS} characters can be explained`);
+    }
+
     const tokens = tokenize(opts.prompt);
     const baselineScore = await this.scoreResponse(
       opts.modelName,
@@ -352,37 +372,11 @@ export class ResponsibleAiManager {
     return this.storage.listShapExplanations(opts);
   }
 
-  // ── Data Provenance ─────────────────────────────────────────────
-
-  async recordProvenance(entries: ProvenanceEntry[]): Promise<void> {
-    await this.storage.insertProvenanceBatch(entries);
-    this.logger.debug({ count: entries.length }, 'Provenance entries recorded');
-  }
-
-  async queryProvenance(q: ProvenanceQuery): Promise<ProvenanceEntry[]> {
-    return this.storage.queryProvenance(q);
-  }
-
-  async getProvenanceSummary(datasetId: string): Promise<ProvenanceSummary> {
-    return this.storage.getProvenanceSummary(datasetId);
-  }
-
-  async findUserProvenance(userId: string): Promise<ProvenanceEntry[]> {
-    return this.storage.findUserProvenance(userId);
-  }
-
-  /** GDPR right-to-erasure: mark all of a user's data as redacted. */
-  async redactUserData(userId: string): Promise<number> {
-    this.logger.info({ userId }, 'Redacting user data from provenance records');
-    return this.storage.redactUserData(userId);
-  }
-
   // ── Model Cards ─────────────────────────────────────────────────
 
   /**
-   * Auto-generate a model card for a personality's deployed model.
-   * Pulls training data summary, eval results, and fairness reports
-   * from existing records to populate the card.
+   * Generate a model card for a personality's deployed model. It leaves out
+   * what nobody stated: the training data, and the class under the EU AI Act.
    */
   async generateModelCard(opts: ModelCardCreate): Promise<ModelCard> {
     this.logger.info(
@@ -404,9 +398,7 @@ export class ResponsibleAiManager {
         opts.limitations ||
         'Model may generate inaccurate or biased outputs. Not suitable for high-stakes decisions without human oversight.',
       ethicalConsiderations: opts.ethicalConsiderations,
-      trainingDataSummary: { sampleCount: 0 },
-      riskClassification:
-        opts.riskClassification ?? this.config.defaultRiskClassification ?? 'limited',
+      riskClassification: opts.riskClassification || this.config.defaultRiskClassification,
       generatedBy: 'auto',
       createdAt: now,
       updatedAt: now,
@@ -461,20 +453,22 @@ export class ResponsibleAiManager {
       lines.push('');
     }
 
-    lines.push('## Training Data');
-    lines.push('');
-    const td = card.trainingDataSummary;
-    lines.push(`- **Sample Count**: ${td.sampleCount}`);
-    if (td.datasetId) lines.push(`- **Dataset ID**: ${td.datasetId}`);
-    if (td.dateRange?.from)
-      lines.push(`- **Date Range**: ${td.dateRange.from} to ${td.dateRange.to ?? 'present'}`);
-    if (td.sourceBreakdown) {
-      lines.push('- **Source Breakdown**:');
-      for (const [src, count] of Object.entries(td.sourceBreakdown)) {
-        lines.push(`  - ${src}: ${count}`);
+    if (card.trainingDataSummary) {
+      lines.push('## Training Data');
+      lines.push('');
+      const td = card.trainingDataSummary;
+      lines.push(`- **Sample Count**: ${td.sampleCount}`);
+      if (td.datasetId) lines.push(`- **Dataset ID**: ${td.datasetId}`);
+      if (td.dateRange?.from)
+        lines.push(`- **Date Range**: ${td.dateRange.from} to ${td.dateRange.to ?? 'present'}`);
+      if (td.sourceBreakdown) {
+        lines.push('- **Source Breakdown**:');
+        for (const [src, count] of Object.entries(td.sourceBreakdown)) {
+          lines.push(`  - ${src}: ${count}`);
+        }
       }
+      lines.push('');
     }
-    lines.push('');
 
     if (card.evaluationResults) {
       lines.push('## Evaluation Results');
@@ -518,20 +512,26 @@ export class ResponsibleAiManager {
 
   // ── Internal helpers ────────────────────────────────────────────
 
-  private async loadEvalScores(evalRunId: string): Promise<EvalScoreRow[]> {
-    const result = await this.pool.query<EvalScoreRow>(
-      `SELECT sample_index, prompt, response, groundedness, coherence, relevance,
-              fluency, harmlessness, model_name
-       FROM training.eval_scores WHERE eval_run_id = $1
-       ORDER BY sample_index`,
-      [evalRunId]
+  private async loadEvalScores(evalRunId: string, datasetId: string): Promise<EvalScoreRow[]> {
+    const { rows } = await this.pool.query<EvalScoreRow>(
+      `SELECT s.sample_index, s.prompt, s.response, s.groundedness, s.coherence, s.relevance,
+              s.fluency, s.harmlessness, s.model_name, s.scored_at, d.personality_id,
+              d.samples->s.sample_index->'metadata' AS metadata
+       FROM training.eval_scores s
+       JOIN training.eval_datasets d ON d.id = s.dataset_id
+       WHERE s.eval_run_id = $1 AND s.dataset_id = $2
+       ORDER BY s.sample_index`,
+      [evalRunId, datasetId]
     );
-    return result.rows;
+    if (rows.length === 0) {
+      throw new Error(`No eval scores found for run ${evalRunId} on dataset ${datasetId}`);
+    }
+    return rows;
   }
 
   /**
-   * Score a response on a given dimension using the AI client.
-   * Falls back to a simple heuristic when no AI client is available.
+   * Score a response on a given dimension using the AI client. Throws if there
+   * is no usable score: any stand-in would be stored as an explanation.
    */
   private async scoreResponse(
     _modelName: string,
@@ -539,30 +539,24 @@ export class ResponsibleAiManager {
     response: string,
     dimension?: string
   ): Promise<number> {
-    // Use AI client for scoring if available
-    if (this.aiClient) {
-      try {
-        const judgePrompt = `Rate the following response on ${dimension || 'overall quality'} from 0.0 to 1.0.
-Prompt: ${prompt.slice(0, 500)}
+    if (!this.aiClient) throw new Error('There is no AI client to judge the response');
+
+    const judgePrompt = `Rate the following response on ${dimension || 'overall quality'} from 0.0 to 1.0.
+Prompt: ${prompt}
 Response: ${response.slice(0, 500)}
 Return ONLY a number between 0.0 and 1.0.`;
 
-        const result = await this.aiClient.chat({
-          messages: [{ role: 'user', content: judgePrompt }],
-          maxTokens: 16,
-          temperature: 0,
-          stream: false,
-        });
-        const score = parseFloat(result.content);
-        if (!isNaN(score) && score >= 0 && score <= 1) return score;
-      } catch {
-        // Fall through to heuristic
-      }
+    const result = await this.aiClient.chat({
+      messages: [{ role: 'user', content: judgePrompt }],
+      maxTokens: 16,
+      temperature: 0,
+      stream: false,
+    });
+    const score = parseFloat(result.content);
+    if (isNaN(score) || score < 0 || score > 1) {
+      throw new Error('The judge gave no score between 0.0 and 1.0');
     }
-
-    // Heuristic fallback: length-based score
-    const ratio = Math.min(response.length / Math.max(prompt.length, 1), 3);
-    return Math.min(ratio / 3, 1);
+    return score;
   }
 }
 

@@ -8,12 +8,21 @@
  *
  * Design:
  *   @opentelemetry/api is always installed (lightweight, peer-dep friendly).
- *   The heavier sdk-trace-node + exporter are dynamic-imported only when
+ *   The heavier sdk-trace + exporter are dynamic-imported only when
  *   OTEL_EXPORTER_OTLP_ENDPOINT is present, so binary builds that don't
  *   need tracing incur zero overhead.
  */
 
-import { trace, type Tracer } from '@opentelemetry/api';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  context,
+  propagation,
+  ROOT_CONTEXT,
+  trace,
+  type Context,
+  type ContextManager,
+  type Tracer,
+} from '@opentelemetry/api';
 
 export interface TelemetryConfig {
   /** OTLP gRPC endpoint, e.g. "http://otel-collector:4317" */
@@ -25,6 +34,52 @@ export interface TelemetryConfig {
 }
 
 let _initialized = false;
+
+/**
+ * Carries the active span across async calls, so that child spans find their
+ * parent and log lines find their trace id. SDK 3 no longer registers one with
+ * the tracer provider.
+ */
+class AsyncContextManager implements ContextManager {
+  private readonly storage = new AsyncLocalStorage<Context>();
+
+  active(): Context {
+    return this.storage.getStore() ?? ROOT_CONTEXT;
+  }
+
+  with<A extends unknown[], F extends (...args: A) => ReturnType<F>>(
+    ctx: Context,
+    fn: F,
+    thisArg?: ThisParameterType<F>,
+    ...args: A
+  ): ReturnType<F> {
+    return this.storage.run(ctx, () => fn.call(thisArg, ...args));
+  }
+
+  bind<T>(ctx: Context, target: T): T {
+    if (typeof target !== 'function') return target;
+    const { storage } = this;
+    return new Proxy(target, {
+      apply: (fn, thisArg, args): unknown =>
+        storage.run(ctx, () => Reflect.apply(fn, thisArg, args)),
+    });
+  }
+
+  enable(): this {
+    return this;
+  }
+
+  disable(): this {
+    this.storage.disable();
+    return this;
+  }
+}
+
+/** Positive number from the environment, or undefined when unset or not a number. */
+function envNumber(name: string): number | undefined {
+  const value = Number(process.env[name]?.trim() || NaN);
+  return Number.isNaN(value) ? undefined : value;
+}
 
 /**
  * Bootstrap OpenTelemetry tracing.
@@ -45,15 +100,15 @@ export async function initTracing(config: TelemetryConfig = {}): Promise<void> {
 
   try {
     const [
-      { NodeTracerProvider, BatchSpanProcessor },
+      sdkTrace,
       { OTLPTraceExporter },
       { resourceFromAttributes },
-      sdkTrace,
+      { CompositePropagator, W3CTraceContextPropagator, W3CBaggagePropagator },
     ] = await Promise.all([
-      import('@opentelemetry/sdk-trace-node'),
+      import('@opentelemetry/sdk-trace'),
       import('@opentelemetry/exporter-trace-otlp-grpc'),
       import('@opentelemetry/resources'),
-      import('@opentelemetry/sdk-trace-base'),
+      import('@opentelemetry/core'),
     ]);
 
     const serviceName = config.serviceName ?? process.env.OTEL_SERVICE_NAME ?? 'secureyeoman';
@@ -66,12 +121,38 @@ export async function initTracing(config: TelemetryConfig = {}): Promise<void> {
 
     const resource = resourceFromAttributes({ 'service.name': serviceName });
     const exporter = new OTLPTraceExporter({ url: endpoint });
-    const provider = new NodeTracerProvider({
+    const provider = new sdkTrace.TracerProvider({
       resource,
       sampler,
-      spanProcessors: [new BatchSpanProcessor(exporter)],
+      // SDK 3 reads no OTEL_* variables itself.
+      spanLimits: {
+        attributeValueLengthLimit:
+          envNumber('OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT') ??
+          envNumber('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT'),
+        attributeCountLimit:
+          envNumber('OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT') ?? envNumber('OTEL_ATTRIBUTE_COUNT_LIMIT'),
+        linkCountLimit: envNumber('OTEL_SPAN_LINK_COUNT_LIMIT'),
+        eventCountLimit: envNumber('OTEL_SPAN_EVENT_COUNT_LIMIT'),
+        attributePerEventCountLimit: envNumber('OTEL_SPAN_ATTRIBUTE_PER_EVENT_COUNT_LIMIT'),
+        attributePerLinkCountLimit: envNumber('OTEL_SPAN_ATTRIBUTE_PER_LINK_COUNT_LIMIT'),
+      },
+      spanProcessors: [
+        new sdkTrace.BatchSpanProcessor({
+          exporter,
+          maxExportBatchSize: envNumber('OTEL_BSP_MAX_EXPORT_BATCH_SIZE'),
+          maxQueueSize: envNumber('OTEL_BSP_MAX_QUEUE_SIZE'),
+          scheduledDelayMillis: envNumber('OTEL_BSP_SCHEDULE_DELAY'),
+          exportTimeoutMillis: envNumber('OTEL_BSP_EXPORT_TIMEOUT'),
+        }),
+      ],
     });
-    provider.register();
+    trace.setGlobalTracerProvider(provider);
+    context.setGlobalContextManager(new AsyncContextManager());
+    propagation.setGlobalPropagator(
+      new CompositePropagator({
+        propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
+      })
+    );
 
     _initialized = true;
   } catch (err) {

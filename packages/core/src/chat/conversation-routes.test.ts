@@ -33,21 +33,9 @@ function makeMockStorage(overrides?: Partial<ConversationStorage>): Conversation
   } as unknown as ConversationStorage;
 }
 
-function makeMockCompressor(overrides?: Record<string, unknown>) {
-  return {
-    getHistory: vi.fn().mockResolvedValue([]),
-    sealCurrentTopic: vi.fn().mockResolvedValue(undefined),
-    getContext: vi.fn().mockResolvedValue({ context: '', tokens: 0 }),
-    ...overrides,
-  };
-}
-
-function buildApp(storageOverrides?: Partial<ConversationStorage>, withCompressor = true) {
+function buildApp(storageOverrides?: Partial<ConversationStorage>) {
   const app = Fastify();
-  registerConversationRoutes(app, {
-    conversationStorage: makeMockStorage(storageOverrides),
-    historyCompressor: withCompressor ? (makeMockCompressor() as any) : undefined,
-  });
+  registerConversationRoutes(app, { conversationStorage: makeMockStorage(storageOverrides) });
   return app;
 }
 
@@ -186,85 +174,14 @@ describe('DELETE /api/v1/conversations/:id', () => {
   });
 });
 
-describe('compression routes — without compressor', () => {
-  it('GET /history returns 503 when compressor not configured', async () => {
-    const app = buildApp(undefined, false);
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/conversations/conv-1/history',
-    });
-    expect(res.statusCode).toBe(503);
-  });
-
-  it('POST /seal-topic returns 503 when compressor not configured', async () => {
-    const app = buildApp(undefined, false);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/conversations/conv-1/seal-topic',
-    });
-    expect(res.statusCode).toBe(503);
-  });
-
-  it('GET /compressed-context returns 503 when compressor not configured', async () => {
-    const app = buildApp(undefined, false);
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/conversations/conv-1/compressed-context',
-    });
-    expect(res.statusCode).toBe(503);
-  });
-});
-
-describe('compression routes — with compressor', () => {
-  it('GET /history returns entries', async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/conversations/conv-1/history',
-    });
-    expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.entries).toBeDefined();
-  });
-
-  it('GET /history filters by tier query param', async () => {
-    const compressor = makeMockCompressor({
-      getHistory: vi.fn().mockResolvedValue([
-        { tier: 'message', content: 'a' },
-        { tier: 'topic', content: 'b' },
-      ]),
-    });
-    const app = Fastify();
-    registerConversationRoutes(app, {
-      conversationStorage: makeMockStorage(),
-      historyCompressor: compressor as any,
-    });
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/conversations/conv-1/history?tier=message',
-    });
-    expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.entries).toHaveLength(1);
-    expect(body.entries[0].tier).toBe('message');
-  });
-
-  it('POST /seal-topic seals topic and returns message', async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/conversations/conv-1/seal-topic',
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().message).toContain('sealed');
-  });
-
-  it('GET /compressed-context returns context', async () => {
-    const app = buildApp();
-    const res = await app.inject({
-      method: 'GET',
-      url: '/api/v1/conversations/conv-1/compressed-context?maxTokens=2000',
-    });
-    expect(res.statusCode).toBe(200);
+describe('compression routes', () => {
+  it.each([
+    ['GET', 'history'],
+    ['POST', 'seal-topic'],
+    ['GET', 'compressed-context'],
+  ] as const)('%s /%s says that conversations are not compressed', async (method, path) => {
+    const res = await buildApp().inject({ method, url: `/api/v1/conversations/conv-1/${path}` });
+    expect(res.statusCode).toBe(501);
+    expect(res.json().message).toContain('does not compress');
   });
 });

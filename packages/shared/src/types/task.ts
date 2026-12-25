@@ -8,6 +8,7 @@
  */
 
 import { z } from 'zod';
+import { IpAddressSchema } from './ip-address.js';
 
 // Task status enum - strict set of allowed values
 export const TaskStatus = {
@@ -86,7 +87,7 @@ export const SecurityContextSchema = z.object({
   userId: z.string(),
   role: z.string(),
   permissionsUsed: z.array(z.string()),
-  ipAddress: z.string().ip().optional(),
+  ipAddress: IpAddressSchema.optional(),
   userAgent: z.string().max(512).optional(),
   personalityId: z.string().optional(),
   personalityName: z.string().optional(),
@@ -97,9 +98,9 @@ export type SecurityContext = z.infer<typeof SecurityContextSchema>;
 // Main task schema
 export const TaskSchema = z.object({
   // Identification
-  id: z.string().uuid(),
-  correlationId: z.string().uuid().optional(),
-  parentTaskId: z.string().uuid().optional(),
+  id: z.guid(),
+  correlationId: z.guid().optional(),
+  parentTaskId: z.guid().optional(),
 
   // Task definition
   type: TaskTypeSchema,
@@ -144,10 +145,10 @@ export const TaskCreateSchema = z.object({
   type: TaskTypeSchema,
   name: z.string().min(1).max(256),
   description: z.string().max(4096).optional(),
-  input: z.unknown(), // Will be validated and hashed
+  input: z.unknown().optional(), // Will be validated and hashed
   timeoutMs: z.number().int().positive().max(3600000).optional(), // Max 1 hour
-  correlationId: z.string().uuid().optional(),
-  parentTaskId: z.string().uuid().optional(),
+  correlationId: z.guid().optional(),
+  parentTaskId: z.guid().optional(),
 });
 
 export type TaskCreate = z.infer<typeof TaskCreateSchema>;

@@ -1,22 +1,24 @@
 # Agent-to-Agent (A2A) Delegation
 
-SecureYeoman supports two delegation patterns: **sub-agent delegation** (one agent spinning up another on the same instance) and **A2A networking** (two separate SecureYeoman instances communicating as peers). This guide covers both.
+This guide covers two things: **sub-agent delegation** (one agent handing a task to another on the same instance) and **A2A networking** (a list of other agents, called peers, and messages to them).
+
+Sub-agent delegation works. With A2A, instances can be registered with each other, but **no SecureYeoman server carries out a task that a peer sends it**.
 
 ---
 
 ## Sub-Agent Delegation
 
-A personality can delegate a subtask to a lightweight **agent profile** — a focused agent with its own system prompt and skills. The delegating personality waits for the result and incorporates it into its own response.
+A subtask is handed to a lightweight **agent profile** — a focused agent with its own system prompt, model and token budget. On the TypeScript gateway, a personality can do this during a chat: it waits for the result and incorporates it into its own response. On `sy-core`, the Rust server, delegations are started through the API, crews and workflows; the profile answers with one model call and has no tools.
 
 ### Prerequisites
 
-`allowSubAgents: true` in **Settings → Security → Security Policy**.
+Sub-agent delegation switched on in **Administration → Security**, card **Sub-Agent Delegation** (`allowSubAgents` in the security policy; off by default). On the gateway, a personality delegates only if it is allowed to as well: in its editor under **Body - Endowments → Resources → Orchestration**, switch on **Sub-Agent Delegation**. `sy-core` sends delegations to the model gateway at `HOOSH_URL` or `AGNOS_GATEWAY_URL` (default `http://127.0.0.1:8088`).
 
 ### Creating an Agent Profile
 
 Profiles are the "workers" — they define what a sub-agent can do.
 
-**Dashboard:** Agents → Sub-Agents → Profiles → New Profile
+**Dashboard:** Agents → Swarm → Profiles → New Profile
 
 **API:**
 ```bash
@@ -27,35 +29,39 @@ curl -X POST https://your-instance/api/v1/agents/profiles \
     "name": "data-analyst",
     "description": "Specializes in interpreting numerical data and trends",
     "systemPrompt": "You are a data analyst. Given data or results, produce clear insights.",
-    "skills": []
+    "maxTokenBudget": 50000
   }'
 ```
 
-Built-in profiles: `researcher`, `coder`, `reviewer`, `analyst`, `summarizer`.
+Optional fields: `allowedTools` (MCP tools the profile may use; empty means all; used by the gateway only) and `defaultModel`. Skills are added with `POST /api/v1/agents/profiles/<id>/skills`. `sy-core` adds them to the prompt of every delegation, the gateway only to those of swarms.
+
+Built-in profiles: `researcher`, `coder`, `analyst`, `summarizer`, `vision-analyst`, `intent-engineer`, `context-engineer`, `prompt-crafter`, `spec-engineer`, `Reviewer`.
 
 ### Triggering Delegation
 
-The AI automatically triggers delegation when the task matches a delegatable pattern, or you can ask explicitly:
+On the TypeScript gateway the personality has a `delegate_task` tool and decides when to use it. You can ask explicitly:
 
 ```
-"Delegate the code review to the reviewer agent, then summarize the findings"
+"Delegate the research to the researcher agent, then summarize the findings"
 ```
 
-Programmatic delegation via API:
+Delegation via API, on both servers:
 
 ```bash
 curl -X POST https://your-instance/api/v1/agents/delegate \
   -H "Authorization: Bearer <jwt>" \
   -H "Content-Type: application/json" \
   -d '{
-    "profileName": "researcher",
+    "profile": "researcher",
     "task": "Find all public APIs for getting current BTC price",
-    "personalityId": "optional-parent-personality-id",
-    "conversationId": "optional-conversation-id"
+    "context": "optional text the agent should know",
+    "maxTokenBudget": 20000
   }'
 ```
 
-Returns `{ delegation: { id, status, profileName, task, createdAt } }`.
+`profile` is the name or the id of a profile. `timeout` (milliseconds) and `maxDepth` (1–10, default 3) are optional.
+
+The request waits until the agent is done and returns `{ delegationId, profile, status, result, error, tokenUsage, durationMs, subDelegations }`.
 
 ### Monitoring Delegations
 
@@ -81,12 +87,15 @@ curl -X POST -H "Authorization: Bearer <jwt>" \
   https://your-instance/api/v1/agents/delegations/<id>/cancel
 ```
 
-### Dashboard — Sub-Agents Tab
+### Dashboard — Swarm Tab
 
-**Agents → Sub-Agents** shows:
-- Active delegations as live cards (with agent "face" animation)
-- Delegation history with status badges and result previews
-- Profile management
+**Agents → Swarm** shows:
+- **Active** — running delegations as live cards
+- **History** — past delegations with status badges and result previews
+- **Profiles** — profile management
+- **Swarms** — when agent swarms are allowed, see [Swarms](../platform-features/swarms.md)
+
+The button **Delegate Task** starts a delegation.
 
 Active delegations also appear in the **Agent World** widget as animated sub-agent cards.
 
@@ -94,17 +103,25 @@ Active delegations also appear in the **Agent World** widget as animated sub-age
 
 ## A2A (Agent-to-Agent) Networking
 
-A2A enables two separate SecureYeoman instances to collaborate: one instance's personality can dispatch tasks to a personality on a peer instance and receive results.
+A2A is a list of other agents with their address, status, capabilities and trust level, plus a message history.
+
+What works, and what does not:
+
+| | TypeScript gateway | `sy-core` |
+|---|---|---|
+| Register, list and remove peers, set the trust level | Yes | Yes |
+| Send a task to a peer | The message is sent without credentials. Another gateway refuses it, and no SecureYeoman runtime carries it out | No, answers 501 |
+| Carry out a task from a peer | No, answers 501 | No, does not accept A2A messages |
+| Find peers | Only addresses from the configuration | No, answers 501 |
 
 ### Prerequisites
 
-1. `allowA2A: true` in **Settings → Security → Security Policy** on both instances
-2. Both instances must be running and reachable over HTTPS
-3. A2A peers configured in **Connections → A2A Network** (or via API)
+- On the gateway, `a2a.enabled: true` in `secureyeoman.yaml`. Without it the A2A endpoints do not exist. `sy-core` always has them.
+- **A2A Networks** switched on in **Administration → Security**, card **Sub-Agent Delegation** (`allowA2A` in the security policy). The switch appears once **Sub-Agent Delegation** is on. It shows the **A2A Network** tab in the dashboard. On the gateway it also lets personalities use the `a2a_connect` and `a2a_send` tools, if **A2A Networks** is on in their editor too. It does not close the API.
 
 ### Registering a Peer
 
-**Dashboard:** Connections → A2A Network → Add Peer
+**Dashboard:** Agents → A2A Network → Add Peer
 
 **API:**
 ```bash
@@ -113,45 +130,39 @@ curl -X POST https://your-instance/api/v1/a2a/peers \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://peer-instance.example.com",
-    "name": "Research Node",
-    "trustLevel": "full"
+    "name": "Research Node"
   }'
 ```
 
-Trust levels:
-- `full` — peer can send tasks and receive results; federated knowledge search allowed
-- `limited` — peer can send tasks but results are sandboxed
+The server asks the address for `/.well-known/a2a-agent` to learn its id and capabilities. If nothing answers there, the peer is stored with the status `unknown`. A full SecureYeoman server does not describe itself at that address; the agent and edge runtimes do.
 
-### Delegating to a Peer
+A peer that you add is `untrusted` at first. The trust levels are `untrusted`, `verified` and `trusted`. They are labels for you: nothing is allowed or refused because of them.
+
+### Sending a Task to a Peer (TypeScript Gateway)
 
 ```bash
 curl -X POST https://your-instance/api/v1/a2a/delegate \
   -H "Authorization: Bearer <jwt>" \
   -H "Content-Type: application/json" \
   -d '{
-    "peerId": "<peer-uuid>",
-    "task": "Summarize the latest changes to our internal API docs",
-    "personalityName": "FRIDAY"
+    "peerId": "<peer-id>",
+    "task": "Summarize the latest changes to our internal API docs"
   }'
 ```
 
-The AI can also delegate to peers during conversation using the `delegate_a2a_task` MCP tool:
+The gateway posts the message to `<peer url>/api/v1/a2a/receive`. It is useful only for a peer of your own that takes the message without a login and acts on it. If the peer refuses it or does not answer within 10 seconds, the request ends with 404, "Peer not found or unreachable". A success means that the peer took the message; there is no result.
 
-```
-"Ask the research node to summarize the API changelog"
-```
+To use the capabilities of another SecureYeoman instance, see [Federation](federation.md).
 
 ### A2A Capabilities
 
-Each instance advertises its available personalities as "capabilities" to peers.
-
 ```bash
-# List capabilities published by a peer
+# List the capabilities of this instance
 curl -H "Authorization: Bearer <jwt>" \
-  https://your-instance/api/v1/a2a/capabilities?peerId=<peer-id>
+  https://your-instance/api/v1/a2a/capabilities
 ```
 
-Peers only see personality names — not system prompts or private configuration.
+The gateway answers with a fixed list, `sy-core` with an empty one. The capabilities of a peer are part of its entry in `GET /api/v1/a2a/peers`.
 
 ### Monitoring A2A Messages
 
@@ -165,26 +176,28 @@ curl -H "Authorization: Bearer <jwt>" \
 
 ```bash
 # Update trust level for an existing peer
-curl -X PATCH https://your-instance/api/v1/a2a/peers/<id>/trust \
+curl -X PUT https://your-instance/api/v1/a2a/peers/<id>/trust \
   -H "Authorization: Bearer <jwt>" \
   -H "Content-Type: application/json" \
-  -d '{ "trustLevel": "limited" }'
+  -d '{ "trustLevel": "verified" }'
 
 # Remove a peer
 curl -X DELETE -H "Authorization: Bearer <jwt>" \
   https://your-instance/api/v1/a2a/peers/<id>
 ```
 
-### Auto-Discovery
-
-Peers on the same local network can be discovered automatically:
+### Discovery (TypeScript Gateway)
 
 ```bash
 curl -X POST https://your-instance/api/v1/a2a/discover \
   -H "Authorization: Bearer <jwt>"
 ```
 
-Returns a list of discovered SecureYeoman instances. You still need to add them manually with `POST /api/v1/a2a/peers`.
+This asks the addresses in `a2a.trustedPeers` in `secureyeoman.yaml` to describe themselves and registers those that answer. Peers on the local network are not found by themselves: the discovery method `mdns` finds nothing.
+
+### Command Line
+
+`secureyeoman a2a` lists, adds and removes peers, sets the trust level and shows the messages. Run it with `--help` for the options.
 
 ---
 
@@ -197,7 +210,7 @@ Returns a list of discovered SecureYeoman instances. You still need to add them 
 | `GET` | `/api/v1/agents/profiles` | List agent profiles |
 | `POST` | `/api/v1/agents/profiles` | Create profile |
 | `GET` | `/api/v1/agents/profiles/:id` | Get profile |
-| `PATCH` | `/api/v1/agents/profiles/:id` | Update profile |
+| `PUT` | `/api/v1/agents/profiles/:id` | Update profile |
 | `DELETE` | `/api/v1/agents/profiles/:id` | Delete profile |
 | `POST` | `/api/v1/agents/delegate` | Start a delegation |
 | `GET` | `/api/v1/agents/delegations` | List delegations |
@@ -213,17 +226,17 @@ Returns a list of discovered SecureYeoman instances. You still need to add them 
 | `GET` | `/api/v1/a2a/peers` | List peers |
 | `POST` | `/api/v1/a2a/peers` | Add peer |
 | `DELETE` | `/api/v1/a2a/peers/:id` | Remove peer |
-| `PATCH` | `/api/v1/a2a/peers/:id/trust` | Update trust level |
-| `POST` | `/api/v1/a2a/discover` | Auto-discover local peers |
-| `GET` | `/api/v1/a2a/capabilities` | List peer capabilities |
-| `POST` | `/api/v1/a2a/delegate` | Delegate task to peer |
+| `PUT` | `/api/v1/a2a/peers/:id/trust` | Update trust level |
+| `POST` | `/api/v1/a2a/discover` | Ask the configured peers (gateway only) |
+| `GET` | `/api/v1/a2a/capabilities` | List capabilities of this instance |
+| `POST` | `/api/v1/a2a/delegate` | Send a task to a peer (gateway only) |
 | `GET` | `/api/v1/a2a/messages` | A2A message history |
 
 ---
 
 ## Security Considerations
 
-- **Sub-agent delegation**: all sub-agents run with the same API key as the parent personality. Skills and memory scoping are respected per-personality.
-- **A2A trust levels**: use `limited` trust for external or untrusted peers. `full` trust grants the peer access to federated knowledge search and capability advertisements.
-- **Policy enforcement**: `allowSubAgents` and `allowA2A` are enforced server-side regardless of what the AI model requests. Setting them to `false` in the security policy disables the features even if the MCP tools are still registered.
-- **SSRF protection**: A2A peer URLs are validated against SSRF blocklists (private/loopback addresses are rejected) — peers must be public HTTPS endpoints.
+- **Sub-agent delegation**: sub-agents use the AI provider keys of the server. On the gateway, a profile with an empty `allowedTools` list may use every MCP tool. List the tools to limit it.
+- **Policy enforcement**: `allowSubAgents` is enforced by the server, whatever the AI model requests. `allowA2A` only controls the tools and the dashboard tab, see above.
+- **A2A messages** are neither signed nor encrypted by SecureYeoman. Use HTTPS addresses.
+- **SSRF protection**: A2A peer URLs with private or loopback addresses are rejected. The endpoint `POST /api/v1/a2a/peers/local` is the exception: on the gateway it registers an agent on `localhost`, and on `sy-core` edge nodes announce themselves there.

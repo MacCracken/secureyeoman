@@ -150,6 +150,12 @@ describe('TaskExecutor', () => {
       ).rejects.toThrow('Permission denied');
     });
 
+    it('refuses a task without input like one with input', async () => {
+      await expect(
+        executor.submit({ type: TaskType.NETWORK, name: 'No handler' }, defaultContext)
+      ).rejects.toMatchObject({ status: 501 });
+    });
+
     it('should throw for unregistered task type', async () => {
       await expect(
         executor.submit(
@@ -321,6 +327,28 @@ describe('TaskExecutor', () => {
       );
       expect(task.status).toBe('completed');
       expect(mockSandbox.run).toHaveBeenCalledOnce();
+      rl.stop();
+    });
+
+    it("runs the gateway's own handlers in the gateway and returns their output", async () => {
+      const run = vi.fn();
+      const { exec, rl } = await createSandboxExecutor({ run });
+      exec.registerHandler({
+        type: TaskType.QUERY,
+        requiredPermissions: [],
+        inGateway: true,
+        execute: async (_task, _context, input) => ({ echo: input }),
+      });
+
+      const task = await exec.submit(
+        { type: TaskType.QUERY, name: 'Question', input: { message: 'Hi' } },
+        defaultContext
+      );
+      expect(run).not.toHaveBeenCalled();
+      expect(task).toMatchObject({
+        status: 'completed',
+        output: { echo: { message: 'Hi' } },
+      });
       rl.stop();
     });
 

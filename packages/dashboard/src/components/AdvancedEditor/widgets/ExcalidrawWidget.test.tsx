@@ -1,11 +1,13 @@
+import { useLayoutEffect, useState } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { ExcalidrawWidget } from './ExcalidrawWidget';
 
 // ── Mocks ────────────────────────────────────────────────────────────
 
 const mockUpdateScene = vi.fn();
+
+const loaded = vi.hoisted(() => ({ assetPath: undefined as unknown }));
 
 vi.mock('@excalidraw/excalidraw', () => ({
   Excalidraw: function MockExcalidraw(props: Record<string, unknown>) {
@@ -14,9 +16,35 @@ vi.mock('@excalidraw/excalidraw', () => ({
     if (apiRef) {
       apiRef({ updateScene: mockUpdateScene, getSceneElements: () => [] });
     }
-    return <div data-testid="excalidraw-editor" />;
+    // Like the real editor: reads initialData when it mounts, and reports a change each time it
+    // renders.
+    const [elements, setElements] = useState(
+      (props.initialData as { elements: { id: string }[] } | undefined)?.elements ?? []
+    );
+    const onChange = props.onChange as (elements: unknown[], appState: unknown) => void;
+    useLayoutEffect(() => {
+      onChange(elements, {});
+    });
+    return (
+      <div data-testid="excalidraw-editor">
+        <span data-testid="drawn">{elements.map((e) => e.id).join(' ')}</span>
+        <button
+          onClick={() => {
+            setElements((prev) => [...prev, { id: `stroke-${prev.length + 1}` }]);
+          }}
+        >
+          Add stroke
+        </button>
+      </div>
+    );
   },
 }));
+
+// The real one reads the path once, while it is loaded.
+vi.mock('@excalidraw/excalidraw/index.css', () => {
+  loaded.assetPath = window.EXCALIDRAW_ASSET_PATH;
+  return {};
+});
 
 const mockSubscribe = vi.fn();
 let mockLastMessage: unknown = null;
@@ -32,28 +60,18 @@ vi.mock('../../../hooks/useWebSocket', () => ({
   }),
 }));
 
-// The widget's KB calls go through the authenticated API client.
-vi.mock('../../../api/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../api/client')>();
-  return {
-    ...actual,
-    listDocuments: vi.fn(),
-    fetchDocument: vi.fn(),
-    ingestExcalidraw: vi.fn(),
-  };
-});
-
-import * as api from '../../../api/client';
-
-const mockListDocuments = vi.mocked(api.listDocuments);
-const mockFetchDocument = vi.mocked(api.fetchDocument);
-const mockIngestExcalidraw = vi.mocked(api.ingestExcalidraw);
+const mockListDocuments = vi.hoisted(() => vi.fn());
+vi.mock('../../../api/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../api/client')>()),
+  listDocuments: mockListDocuments,
+}));
 
 beforeEach(() => {
   mockListDocuments.mockReset();
-  mockListDocuments.mockResolvedValue({ documents: [], total: 0 });
-  mockFetchDocument.mockReset();
-  mockIngestExcalidraw.mockReset();
+  mockListDocuments.mockResolvedValue({
+    documents: [{ id: 'doc-1', title: 'Test', format: 'excalidraw' }],
+    total: 1,
+  });
   mockUpdateScene.mockReset();
   mockSubscribe.mockReset();
   mockLastMessage = null;
@@ -77,6 +95,12 @@ describe('ExcalidrawWidget', () => {
     // Draw button should be active
     const drawBtn = screen.getByText('Draw');
     expect(drawBtn).toBeInTheDocument();
+  });
+
+  it('loads the stylesheet, and takes the fonts from our own origin', async () => {
+    render(<ExcalidrawWidget />);
+    await screen.findByTestId('excalidraw-editor');
+    expect(loaded.assetPath).toBe('/excalidraw/');
   });
 
   it('toggles between Draw, JSON, and SVG modes', async () => {
@@ -119,53 +143,13 @@ describe('ExcalidrawWidget', () => {
     vi.useRealTimers();
   });
 
-  it('Save to KB triggers POST', async () => {
-    mockIngestExcalidraw.mockResolvedValue({ document: { id: 'doc-1' } } as any);
-
+  it('offers neither to save to the knowledge base nor to load from it', async () => {
     render(<ExcalidrawWidget sceneJson={SAMPLE_SCENE} />);
-
-    // Switch to JSON mode so scene parses from jsonText
-    fireEvent.click(screen.getByText('JSON'));
-
-    const user = userEvent.setup();
-    const saveBtn = screen.getByText('Save to KB');
-    await user.click(saveBtn);
-
-    // Should have called ingest-excalidraw (through the authenticated client)
-    expect(mockIngestExcalidraw).toHaveBeenCalledTimes(1);
-    expect(mockIngestExcalidraw.mock.calls[0][0]).toEqual(
-      expect.objectContaining({ elements: expect.any(Array) })
-    );
-  });
-
-  it('Load from KB calls updateScene', async () => {
-    const scenePayload = { elements: [{ type: 'rectangle', x: 0, y: 0, width: 50, height: 50 }] };
-    mockListDocuments.mockResolvedValue({
-      documents: [
-        { id: 'doc-1', title: 'Test', format: 'excalidraw' },
-        // Not a scene: the server ignores format filters, the widget must not list it.
-        { id: 'doc-2', title: 'Manual', format: 'pdf' },
-      ],
-      total: 2,
-    } as any);
-    mockFetchDocument.mockResolvedValue({
-      document: { id: 'doc-1', title: 'Test', metadata: { excalidrawScene: scenePayload } },
-    } as any);
-
-    render(<ExcalidrawWidget />);
-
-    // Wait for KB docs to load
-    const select = await screen.findByDisplayValue('Load from KB...');
-    expect(screen.getByRole('option', { name: 'Test' })).toBeInTheDocument();
-    expect(screen.queryByRole('option', { name: 'Manual' })).not.toBeInTheDocument();
-    fireEvent.change(select, { target: { value: 'doc-1' } });
-
-    // Wait for the load to complete
-    await vi.waitFor(() => {
-      expect(mockUpdateScene).toHaveBeenCalledWith({
-        elements: scenePayload.elements,
-      });
-    });
+    await screen.findByTestId('excalidraw-editor');
+    expect(screen.queryByText('Save to KB')).not.toBeInTheDocument();
+    expect(screen.queryByText('Auto')).not.toBeInTheDocument();
+    expect(screen.queryByText('Load from KB...')).not.toBeInTheDocument();
+    expect(mockListDocuments).not.toHaveBeenCalled();
   });
 
   it('WebSocket excalidraw message updates editor', async () => {
@@ -199,17 +183,48 @@ describe('ExcalidrawWidget', () => {
     expect(mockSubscribe).toHaveBeenCalledWith(['excalidraw']);
   });
 
-  it('has auto-sync checkbox', () => {
-    render(<ExcalidrawWidget />);
-    const checkbox = screen.getByRole('checkbox');
-    expect(checkbox).toBeInTheDocument();
-    expect(screen.getByText('Auto')).toBeInTheDocument();
-  });
-
   it('renders SVG when valid scene JSON is provided in SVG mode', () => {
     const { container } = render(<ExcalidrawWidget sceneJson={SAMPLE_SCENE} />);
     fireEvent.click(screen.getByText('SVG'));
     const svg = container.querySelector('svg');
     expect(svg).toBeInTheDocument();
+  });
+
+  it('keeps the drawing when the view is switched and back', async () => {
+    const stored = vi.fn();
+    render(<ExcalidrawWidget onConfigChange={stored} />);
+    fireEvent.click(await screen.findByText('Add stroke'));
+
+    fireEvent.click(screen.getByText('SVG'));
+    fireEvent.click(screen.getByText('Draw'));
+    expect(await screen.findByTestId('drawn')).toHaveTextContent('stroke-1');
+
+    // The remounted editor reports its scene half a second later.
+    await new Promise((r) => setTimeout(r, 600));
+    fireEvent.click(screen.getByText('JSON'));
+    expect(screen.getByRole<HTMLTextAreaElement>('textbox').value).toContain('stroke-1');
+    const last = stored.mock.lastCall![0] as { excalidrawSceneJson: string };
+    expect(last.excalidrawSceneJson).toContain('stroke-1');
+  });
+
+  it('draws what was edited as JSON', async () => {
+    render(<ExcalidrawWidget />);
+    fireEvent.click(await screen.findByText('Add stroke'));
+    fireEvent.click(screen.getByText('JSON'));
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: '{"elements":[{"id":"typed"}]}' },
+    });
+    fireEvent.click(screen.getByText('Draw'));
+    expect(await screen.findByTestId('drawn')).toHaveTextContent(/^typed$/);
+  });
+
+  it('stays in JSON mode, and says why, while the JSON is not valid', async () => {
+    render(<ExcalidrawWidget />);
+    fireEvent.click(await screen.findByText('JSON'));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '{"elements":[' } });
+    fireEvent.click(screen.getByText('Draw'));
+
+    expect(screen.getByText('The JSON is not a valid scene')).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('{"elements":[');
   });
 });

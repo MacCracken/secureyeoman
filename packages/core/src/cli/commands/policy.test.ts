@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { gatewayError, runCommand } from '../__tests__/run-command.js';
 import { policyCommand } from './policy.js';
 
 function createStreams() {
@@ -159,10 +160,14 @@ describe('policy command', () => {
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          id: 'p1',
-          body: {
-            creationConfig: { allowDynamicTools: false, subAgents: false },
-          },
+          personalities: [
+            {
+              id: 'p1',
+              name: 'Friday',
+              body: { creationConfig: { allowDynamicTools: false, subAgents: false } },
+            },
+          ],
+          total: 1,
         }),
       })
       // Second call: PUT personality
@@ -171,9 +176,9 @@ describe('policy command', () => {
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          id: 'p1',
-          body: {
-            creationConfig: { allowDynamicTools: true, subAgents: false },
+          personality: {
+            id: 'p1',
+            body: { creationConfig: { allowDynamicTools: true, subAgents: false } },
           },
         }),
       });
@@ -391,8 +396,7 @@ describe('policy command', () => {
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          id: 'p1',
-          body: { creationConfig: { allowDynamicTools: true } },
+          personality: { id: 'p1', body: { creationConfig: { allowDynamicTools: true } } },
         }),
       })
     );
@@ -414,8 +418,7 @@ describe('policy command', () => {
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          id: 'p1',
-          body: { creationConfig: { allowDynamicTools: false } },
+          personality: { id: 'p1', body: { creationConfig: { allowDynamicTools: false } } },
         }),
       })
     );
@@ -447,7 +450,7 @@ describe('policy command', () => {
       stderr,
     });
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Failed to resolve personality');
+    expect(getStderr()).toContain('Failed to fetch the active personality: Not found');
   });
 
   it('dynamic-tools personality invalid action returns 1', async () => {
@@ -457,7 +460,7 @@ describe('policy command', () => {
         ok: true,
         status: 200,
         headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', body: {} }),
+        json: async () => ({ personality: { id: 'p1', body: {} } }),
       })
     );
     const { stdout, stderr, getStderr } = createStreams();
@@ -478,8 +481,7 @@ describe('policy command', () => {
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          id: 'p1',
-          body: { creationConfig: { allowDynamicTools: true } },
+          personality: { id: 'p1', body: { creationConfig: { allowDynamicTools: true } } },
         }),
       })
       .mockResolvedValueOnce({
@@ -487,8 +489,7 @@ describe('policy command', () => {
         status: 200,
         headers: { get: () => 'application/json' },
         json: async () => ({
-          id: 'p1',
-          body: { creationConfig: { allowDynamicTools: false } },
+          personality: { id: 'p1', body: { creationConfig: { allowDynamicTools: false } } },
         }),
       });
     vi.stubGlobal('fetch', fetchSpy);
@@ -501,6 +502,7 @@ describe('policy command', () => {
     expect(code).toBe(0);
     expect(getStdout()).toContain('disabled');
     const putCall = fetchSpy.mock.calls[1] as [string, RequestInit];
+    expect(putCall[0]).toContain('/api/v1/soul/personalities/p1');
     const body = JSON.parse(putCall[1].body as string) as {
       body: { creationConfig: { allowDynamicTools: boolean } };
     };
@@ -514,7 +516,7 @@ describe('policy command', () => {
         ok: true,
         status: 200,
         headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', body: {} }),
+        json: async () => ({ personality: { id: 'p1', body: {} } }),
       })
       .mockResolvedValueOnce({
         ok: false,
@@ -561,13 +563,17 @@ describe('policy command', () => {
         ok: true,
         status: 200,
         headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', body: { creationConfig: { allowDynamicTools: true } } }),
+        json: async () => ({
+          personality: { id: 'p1', body: { creationConfig: { allowDynamicTools: true } } },
+        }),
       })
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
         headers: { get: () => 'application/json' },
-        json: async () => ({ id: 'p1', body: { creationConfig: { allowDynamicTools: false } } }),
+        json: async () => ({
+          personality: { id: 'p1', body: { creationConfig: { allowDynamicTools: false } } },
+        }),
       });
     vi.stubGlobal('fetch', fetchSpy);
     const { stdout, stderr, getStdout } = createStreams();
@@ -578,7 +584,57 @@ describe('policy command', () => {
     });
     expect(code).toBe(0);
     const parsed = JSON.parse(getStdout());
-    expect(parsed.id).toBe('p1');
+    expect(parsed.personality.id).toBe('p1');
+  });
+
+  it('get also shows the settings that are no flags', async () => {
+    const { out } = await runCommand(policyCommand, ['get'], () => ({
+      ...MOCK_POLICY,
+      allowDesktopControl: true,
+      promptGuardMode: 'warn',
+      contentGuardrailsBlockList: [],
+    }));
+    expect(out).toMatch(/^allowDesktopControl +enabled$/m);
+    expect(out).toMatch(/^promptGuardMode +warn$/m);
+    expect(out).toMatch(/^contentGuardrailsBlockList +\(none\)$/m);
+  });
+
+  it.each(['allowKnowledgeBase', 'allowSimulation'])('set knows the flag %s', async (flag) => {
+    const { code, requests } = await runCommand(
+      policyCommand,
+      ['set', flag, 'false'],
+      () => MOCK_POLICY
+    );
+    expect(code).toBe(0);
+    expect(requests).toMatchObject([
+      { method: 'PATCH', path: '/api/v1/security/policy', body: { [flag]: false } },
+    ]);
+  });
+
+  it.each([
+    [['get']],
+    [['set', 'allowSubAgents', 'true']],
+    [['dynamic-tools', 'get']],
+    [['dynamic-tools', 'enable']],
+    [['dynamic-tools', 'sandbox', 'enable']],
+    [['dynamic-tools', 'personality', 'get']],
+    [['dynamic-tools', 'personality', 'get', '--personality-id', 'p1']],
+  ])('prints why the server refused %j', async (argv) => {
+    const { code, err } = await runCommand(policyCommand, argv, () =>
+      gatewayError(403, 'Forbidden', 'Missing permission')
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('Missing permission (HTTP 403)');
+  });
+
+  it('dynamic-tools personality says that none is active', async () => {
+    const { code, err } = await runCommand(
+      policyCommand,
+      ['dynamic-tools', 'personality', 'enable'],
+      () => ({ personality: null })
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('No personality is active');
   });
 
   it('get shows "unknown" for undefined policy fields', async () => {

@@ -497,6 +497,17 @@ describe('ContentGuardrail', () => {
   });
 
   describe('scan() combined', () => {
+    it('does not send blocked topics to the embedding model, whose answer it cannot use', async () => {
+      const mockSearch = vi.fn().mockResolvedValue([]);
+      const { guardrail } = makeGuardrail(
+        { blockedTopics: ['weapons'], topicThreshold: 0.5 },
+        { brainManager: { semanticSearch: mockSearch } }
+      );
+      expect((await guardrail.scan('weapons', ctx)).passed).toBe(false);
+      expect((await guardrail.scan('A recipe for soup', ctx)).passed).toBe(true);
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
     it('sync failure short-circuits async', async () => {
       const mockSearch = vi.fn();
       const { guardrail } = makeGuardrail(

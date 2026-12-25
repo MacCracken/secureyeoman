@@ -2,23 +2,23 @@
 
 ## Providers & Inference
 
-- [AI Providers](ai-providers.md) — 13 providers: Anthropic, OpenAI, Gemini, Ollama, DeepSeek, Mistral, Grok, and more
-- [Inference Optimization](inference-optimization.md) — Cost tracking, fallback chains, model selection
-- [Ollama Embeddings](ollama-embeddings.md) — Local embedding models via Ollama
+- [AI Providers](ai-providers.md) — Anthropic, OpenAI, Gemini, Ollama, DeepSeek, Mistral, Grok, and more; keys, local models, reasoning and cost controls
+- [Inference Optimization](inference-optimization.md) — Response cache, and what is not available yet
+- [Ollama Embeddings](ollama-embeddings.md) — Semantic search with local embedding models via Ollama
 
 ## Knowledge & Memory
 
-- [Knowledge & Memory](knowledge-memory.md) — RAG, document ingestion, citations, cognitive memory
+- [Knowledge & Memory](knowledge-memory.md) — Document ingestion, citations, memory per personality, conversation branches
 - [Markdown for Agents](markdown-for-agents.md) — Content-Signal protocol compliance
 
 ## Training & Evaluation
 
 - [Training & ML](training-ml.md) — Distillation, LoRA fine-tuning, dataset curation
-- [Pre-Training from Scratch](pretrain-from-scratch.md) — Full model pre-training pipeline
-- [Continual Learning](continual-learning.md) — Incremental learning and model updates
-- [Federated Learning](federated-learning.md) — Privacy-preserving distributed training
+- [Pre-Training from Scratch](pretrain-from-scratch.md) — Not available yet
+- [Continual Learning](continual-learning.md) — Dataset refresh, drift detection, online updates
+- [Federated Learning](federated-learning.md) — Not available yet
 
 ## Agent Tooling
 
-- [Agent Evaluation Harness](agent-eval-harness.md) — LLM-as-Judge, multi-metric eval
-- [Agent Replay](agent-replay.md) — Trace debugging and conversation replay
+- [Agent Evaluation Harness](agent-eval-harness.md) — Test suites for agents; no server runs them yet
+- [Agent Replay](agent-replay.md) — Execution traces; no server records them yet

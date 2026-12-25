@@ -14,14 +14,23 @@ const CATEGORY_ORDER = ['file', 'editor', 'panel', 'terminal', 'navigation'];
 
 interface KeyCaptureProps {
   binding: KeyBinding;
+  /** The keys pressed so far, '' for none. */
+  captured: string;
+  onPress: (shortcut: string) => void;
   onCapture: (shortcut: string) => void;
   onCancel: () => void;
+  /** What the keys already do: it would go on, and this binding would do nothing. */
   conflict: string | null;
 }
 
-function KeyCapture({ binding, onCapture, onCancel, conflict }: KeyCaptureProps) {
-  const [captured, setCaptured] = useState('');
-
+function KeyCapture({
+  binding,
+  captured,
+  onPress,
+  onCapture,
+  onCancel,
+  conflict,
+}: KeyCaptureProps) {
   return (
     <div className="flex items-center gap-2">
       {}
@@ -39,14 +48,14 @@ function KeyCapture({ binding, onCapture, onCancel, conflict }: KeyCaptureProps)
           e.preventDefault();
           e.stopPropagation();
           const shortcut = eventToShortcut(e);
-          if (shortcut) setCaptured(shortcut);
+          if (shortcut) onPress(shortcut);
         }}
         data-testid={`keycapture-${binding.id}`}
       />
       {conflict && (
         <span className="flex items-center gap-1 text-[10px] text-yellow-600">
           <AlertTriangle className="w-3 h-3" />
-          Conflicts
+          Conflicts with {conflict}
         </span>
       )}
       <button
@@ -150,6 +159,8 @@ export function KeybindingsEditor({ open, onClose }: KeybindingsEditorProps) {
                     {editingId === binding.id ? (
                       <KeyCapture
                         binding={binding}
+                        captured={pendingShortcut}
+                        onPress={setPendingShortcut}
                         conflict={conflictLabel}
                         onCapture={(shortcut) => {
                           setBinding(binding.id, shortcut);

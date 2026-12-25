@@ -651,6 +651,42 @@ describe('AutomationsSecurityTab', () => {
     });
   });
 
+  it('shows why the workflows or their runs could not be loaded', async () => {
+    mockFetchWorkflows.mockRejectedValueOnce(new Error('Database not available'));
+    const first = renderTab({ allowWorkflows: true });
+    await userEvent.click(screen.getByText('Workflows'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load the workflows: Database not available'
+    );
+    expect(screen.queryByText('No workflows found')).not.toBeInTheDocument();
+    expect(screen.queryByText('0 workflows')).not.toBeInTheDocument();
+    first.unmount();
+
+    mockFetchWorkflows.mockResolvedValue({
+      definitions: [{ id: 'w1', name: 'Nightly', steps: [], isEnabled: true }],
+      total: 1,
+    } as any);
+    mockFetchWorkflowRuns.mockRejectedValue(new Error('Internal server error'));
+    renderTab({ allowWorkflows: true });
+    await userEvent.click(screen.getByText('Workflows'));
+    await userEvent.click(await screen.findByText('Nightly'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load the runs: Internal server error'
+    );
+    expect(screen.queryByText('No runs recorded')).not.toBeInTheDocument();
+  });
+
+  it('shows why the tasks could not be loaded, and no count of them', async () => {
+    mockFetchTasks.mockRejectedValue(new Error('Database not available'));
+    renderTab();
+    await userEvent.click(screen.getByText('Tasks'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not load the tasks: Database not available'
+    );
+    expect(screen.queryByText('No tasks found')).not.toBeInTheDocument();
+    expect(screen.queryByText('0 tasks')).not.toBeInTheDocument();
+  });
+
   it('shows No workflows found when empty', async () => {
     mockFetchWorkflows.mockResolvedValue({ definitions: [] } as any);
     const user = userEvent.setup();

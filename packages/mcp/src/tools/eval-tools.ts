@@ -6,15 +6,27 @@
 
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { registerApiProxyTool } from './tool-utils.js';
+import { registerApiProxyTool, registerDisabledStub, pathSegment } from './tool-utils.js';
 
 export function registerEvalTools(
   server: McpServer,
   client: CoreApiClient,
+  config: McpServiceConfig,
   middleware: ToolMiddleware
 ): void {
+  if (!config.exposeEval) {
+    registerDisabledStub(
+      server,
+      middleware,
+      'eval_list_scenarios',
+      'Eval tools are disabled. Set MCP_EXPOSE_EVAL=true to enable them.'
+    );
+    return;
+  }
+
   registerApiProxyTool(server, client, middleware, {
     name: 'eval_list_scenarios',
     description: 'List eval scenarios with optional category filter',
@@ -77,8 +89,7 @@ export function registerEvalTools(
     inputSchema: {
       scenarioId: z.string().describe('Scenario ID to run'),
     },
-    buildPath: (args) =>
-      `/api/v1/eval/scenarios/${encodeURIComponent(String(args.scenarioId))}/run`,
+    buildPath: (args) => `/api/v1/eval/scenarios/${pathSegment(args.scenarioId)}/run`,
     buildBody: () => ({}),
   });
 
@@ -116,7 +127,7 @@ export function registerEvalTools(
     inputSchema: {
       suiteId: z.string().describe('Suite ID to run'),
     },
-    buildPath: (args) => `/api/v1/eval/suites/${encodeURIComponent(String(args.suiteId))}/run`,
+    buildPath: (args) => `/api/v1/eval/suites/${pathSegment(args.suiteId)}/run`,
     buildBody: () => ({}),
   });
 
@@ -139,6 +150,6 @@ export function registerEvalTools(
     inputSchema: {
       runId: z.string().describe('Suite run ID'),
     },
-    buildPath: (args) => `/api/v1/eval/runs/${encodeURIComponent(String(args.runId))}`,
+    buildPath: (args) => `/api/v1/eval/runs/${pathSegment(args.runId)}`,
   });
 }

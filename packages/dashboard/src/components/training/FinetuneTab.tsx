@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Layers, Trash2, Loader2, AlertCircle, CheckCircle2, Cpu } from 'lucide-react';
+import { Layers, Trash2, Loader2, CheckCircle2, Cpu } from 'lucide-react';
 import {
   fetchFinetuneJobs,
   createFinetuneJob,
@@ -8,6 +8,7 @@ import {
   registerFinetuneAdapter,
   type FinetuneJob,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import { StatusChip } from './StatusChip';
 
 function FinetuneJobCard({
@@ -298,14 +299,14 @@ export function FinetuneTab() {
         </div>
       )}
 
+      <ErrorNote error={deleteMut.error} prefix="Could not delete the job" />
+
       {isLoading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading…
         </div>
       ) : error ? (
-        <div className="flex items-center gap-2 text-sm text-destructive">
-          <AlertCircle className="w-4 h-4" /> Could not load jobs
-        </div>
+        <ErrorNote error={error} prefix="Could not load jobs" />
       ) : jobs.length === 0 ? (
         <p className="text-sm text-muted-foreground">No fine-tuning jobs yet.</p>
       ) : (

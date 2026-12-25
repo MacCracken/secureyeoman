@@ -19,6 +19,7 @@ STATS_DIR="$ROOT/stats"
 STAT_FILES=(
   "$ROOT/README.md"
   "$ROOT/CONTRIBUTING.md"
+  "$ROOT/site/index.html"
   "$ROOT/site/index.html.md"
   "$ROOT/docs/features.md"
   "$ROOT/docs/development/functional-audit.md"
@@ -71,12 +72,8 @@ replace_in_files() {
 # ── auto-detect from source code ──────────────────────────────────────────────
 
 detect_mcp_tools() {
-  local manifest="$ROOT/packages/mcp/src/tools/manifest.ts"
-  if [ -f "$manifest" ]; then
-    grep -c "name: '" "$manifest" 2>/dev/null || echo "0"
-  else
-    echo "0"
-  fi
+  # Needs the installed npm packages. No number is better than a wrong one.
+  (cd "$ROOT" && npx tsx --conditions=source scripts/count-mcp-tools.ts 2>/dev/null) || true
 }
 
 detect_test_files() {
@@ -92,7 +89,7 @@ cmd_get() {
   echo "  test_count = $(read_stat test-count)"
   echo ""
   echo "Auto-detected from source:"
-  echo "  mcp tools (manifest.ts) = $(detect_mcp_tools)"
+  echo "  mcp tools                = $(detect_mcp_tools)"
   echo "  test files               = $(detect_test_files)"
 }
 
@@ -134,6 +131,10 @@ cmd_sync() {
   local old_mcp new_mcp
   old_mcp="$(read_stat mcp-tools)"
   new_mcp="$(detect_mcp_tools)"
+  if [[ ! "$new_mcp" =~ ^[1-9][0-9]*$ ]]; then
+    echo "The MCP tools could not be counted. Run npm ci first." >&2
+    exit 1
+  fi
   write_stat mcp-tools "$new_mcp"
   if [ "$old_mcp" != "$new_mcp" ]; then
     echo "mcp_tools: $old_mcp -> $new_mcp"

@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { buildQueryFromArgs, registerApiProxyTool } from './tool-utils.js';
+import { buildQueryFromArgs, registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerTodoistTools(
   server: McpServer,
@@ -39,7 +39,7 @@ export function registerTodoistTools(
     inputSchema: {
       taskId: z.string().describe('Todoist task ID'),
     },
-    buildPath: (args) => `/api/v1/integrations/todoist/tasks/${args.taskId}`,
+    buildPath: (args) => `/api/v1/integrations/todoist/tasks/${pathSegment(args.taskId)}`,
   });
 
   // ── todoist_create_task ────────────────────────────────────
@@ -92,7 +92,7 @@ export function registerTodoistTools(
         .describe('New priority from 1 (normal) to 4 (urgent)'),
     },
     method: 'put',
-    buildPath: (args) => `/api/v1/integrations/todoist/tasks/${args.taskId}`,
+    buildPath: (args) => `/api/v1/integrations/todoist/tasks/${pathSegment(args.taskId)}`,
     buildBody: (args) => ({
       taskId: args.taskId,
       content: args.content,
@@ -111,7 +111,7 @@ export function registerTodoistTools(
       taskId: z.string().describe('Todoist task ID to complete'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/integrations/todoist/tasks/${args.taskId}/close`,
+    buildPath: (args) => `/api/v1/integrations/todoist/tasks/${pathSegment(args.taskId)}/close`,
     buildBody: () => ({}),
   });
 

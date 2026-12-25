@@ -6,10 +6,6 @@ import * as os from 'node:os';
 // ── cert-gen tests ──────────────────────────────────────────────────
 
 describe('cert-gen', () => {
-  const { _isOpenSSLAvailable } = vi.hoisted(() => {
-    return { isOpenSSLAvailable: vi.fn() };
-  });
-
   // We import the real module, but skip tests if openssl unavailable
   let certGen: typeof import('../security/cert-gen.js');
 

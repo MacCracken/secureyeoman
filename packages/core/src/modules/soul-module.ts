@@ -31,7 +31,8 @@ import type { DepartmentRiskManager } from '../risk-assessment/department-risk-m
 
 export interface SoulCoreInitDeps {
   auditChain: AuditChain | null;
-  brainManager: BrainManager;
+  /** Null in a runtime without a brain, such as the agent */
+  brainManager: BrainManager | null;
 }
 
 // ------------------------------------------------------------------
@@ -106,7 +107,7 @@ export class SoulModule implements AppModule {
         logger: this.logger.child({ component: 'SoulManager' }),
         securityConfig: this.config.security,
       },
-      deps.brainManager,
+      deps.brainManager ?? undefined,
       this.spiritManager
     );
     await this.soulManager.loadConfigOverrides();
@@ -125,7 +126,7 @@ export class SoulModule implements AppModule {
 
     // Seed per-personality base knowledge
     const allResult = await this.soulManager.listPersonalities({ limit: 200 });
-    await deps.brainManager.seedBaseKnowledge(
+    await deps.brainManager?.seedBaseKnowledge(
       allResult.personalities.map((p) => ({ id: p.id, name: p.name }))
     );
     this.logger.debug('Soul manager initialized');

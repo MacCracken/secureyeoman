@@ -1,27 +1,57 @@
 # Backup & Disaster Recovery
 
-SecureYeoman includes a built-in backup system (Phase 61) that uses `pg_dump`/`pg_restore` to create and restore full database backups. Backup files are stored on disk alongside the core service.
+SecureYeoman keeps its data in PostgreSQL. There are two ways to back it up:
+
+- **`pg_dump`** works with every installation. With `sy-core`, the Rust server, it is the only way: `sy-core` cannot take, restore or download backups and answers 501 to those requests.
+- **The backup API of the TypeScript gateway** runs `pg_dump` and `pg_restore` for you and keeps a list of the backups.
 
 ---
 
-## Prerequisites
+## Backup with pg_dump
 
-- `pg_dump` and `pg_restore` must be available in the core container's `PATH` (included in the official Docker image)
-- The core service must have write access to the backup storage directory
-- Admin JWT required for all backup operations
+The combined container image has the database and its tools inside. Run the dump in the container, from outside:
+
+```bash
+docker exec -u postgres <container> pg_dump -Fc secureyeoman > secureyeoman-$(date +%Y%m%d).dump
+```
+
+If the server uses an external database, run it against that host:
+
+```bash
+pg_dump -Fc -h <db-host> -U secureyeoman secureyeoman > secureyeoman-$(date +%Y%m%d).dump
+```
+
+A dump holds the database only. Keep a copy of these as well:
+
+- The environment file of the server. It has the JWT secret and `SECUREYEOMAN_SIGNING_KEY`. Without `SECUREYEOMAN_SIGNING_KEY`, `sy-core` derives the key of the audit chain from the JWT secret, so older audit entries verify only while that secret stays the same. The gateway keeps its token secret, signing key and encryption key in the database, so they are in the dump. If you set `SECUREYEOMAN_TOKEN_ENCRYPTION_KEY`, keep that too: stored OAuth tokens and SSO client secrets cannot be read without it.
+- The volume mounted at `/home/secureyeoman/.secureyeoman`. If you set no JWT secret, database password or MCP key, the container generated them there.
+
+### Restoring
+
+> **Warning**: A restore replaces the tables in the dump. All data written to them after the backup will be lost.
+
+```bash
+docker exec -i -u postgres <container> pg_restore --clean --if-exists -d secureyeoman < secureyeoman-20261225.dump
+docker restart <container>
+```
+
+Tables that were created after the backup are not in the dump and stay. `pg_restore` then reports that it cannot drop their schema or an extension they use, ignores that and ends with an error code, although the data of the dump was restored.
+
+It is different when something newer than the backup hangs on a table of the dump, such as a table with a foreign key to it or a view. `pg_restore` can then not drop that table, and its data is **not** restored: the new data stays, or both are in the table. Look for `cannot drop table` in the messages. Restore into a new, empty database to avoid all this.
 
 ---
 
-## Creating a Backup
+## Built-in Backups (TypeScript Gateway)
 
-### Dashboard
+### Prerequisites
 
-1. Go to **Settings → Backup**
-2. Enter an optional label (e.g. `pre-migration`, `weekly-2026-03-01`)
-3. Click **Create Backup**
-4. The backup runs asynchronously — status shows `running` then `completed` or `failed`
+- `pg_dump` and `pg_restore` must be available in the server's `PATH`. The published container image has them.
+- The server must have write access to its data directory. The files are written to `backups/` in it (`~/.secureyeoman/data/backups/` by default).
+- All backup operations need the admin role.
 
-### API
+The dashboard has no button to take or restore a backup. **Administration → Backup** lists the recorded backups and can delete them.
+
+### Creating a Backup
 
 ```bash
 curl -X POST https://your-instance/api/v1/admin/backups \
@@ -30,46 +60,37 @@ curl -X POST https://your-instance/api/v1/admin/backups \
   -d '{ "label": "pre-migration" }'
 ```
 
-Response:
+Response (202):
+
 ```json
 {
-  "id": "bkp_abc123",
-  "label": "pre-migration",
-  "status": "running",
-  "createdAt": 1709123456789,
-  "filePath": null
+  "backup": {
+    "id": "01936f3c-…",
+    "label": "pre-migration",
+    "status": "running",
+    "sizeBytes": null,
+    "filePath": null,
+    "error": null,
+    "pgDumpVersion": null,
+    "createdBy": "admin",
+    "createdAt": 1709123456789,
+    "completedAt": null
+  }
 }
 ```
 
-Poll `GET /api/v1/admin/backups/<id>` until `status` is `completed`.
+The backup runs in the background. Poll `GET /api/v1/admin/backups/<id>` until `status` is `completed`. If it is `failed`, `error` says why.
 
----
-
-## Listing Backups
+### Listing Backups
 
 ```bash
 curl -H "Authorization: Bearer <admin-jwt>" \
-  https://your-instance/api/v1/admin/backups
+  "https://your-instance/api/v1/admin/backups?limit=50&offset=0"
 ```
 
-Returns an array of backup records sorted newest-first:
+Returns `{ backups, total, limit, offset }`, newest first. `limit` is 50 by default and at most 200.
 
-```json
-[
-  {
-    "id": "bkp_abc123",
-    "label": "pre-migration",
-    "status": "completed",
-    "fileSizeBytes": 15728640,
-    "createdAt": 1709123456789,
-    "filePath": "/var/backups/secureyeoman/bkp_abc123.pgdump"
-  }
-]
-```
-
----
-
-## Downloading a Backup
+### Downloading a Backup
 
 ```bash
 curl -H "Authorization: Bearer <admin-jwt>" \
@@ -79,20 +100,9 @@ curl -H "Authorization: Bearer <admin-jwt>" \
 
 The file streams as a binary `application/octet-stream`. Store it in a safe off-instance location (S3, GCS, NFS, etc.) for true disaster recovery.
 
----
+### Restoring a Backup
 
-## Restoring a Backup
-
-> **Warning**: Restore is destructive. It drops and recreates the entire database from the backup file. All data created after the backup was taken will be lost.
-
-### Dashboard
-
-1. Go to **Settings → Backup**
-2. Find the backup you want to restore
-3. Click **Restore** — a confirmation modal appears
-4. Type `RESTORE` in the confirmation field and click **Confirm**
-
-### API
+> **Warning**: Restore is destructive. It replaces the tables in the backup file. All data written to them after the backup was taken will be lost.
 
 ```bash
 curl -X POST https://your-instance/api/v1/admin/backups/<id>/restore \
@@ -101,55 +111,60 @@ curl -X POST https://your-instance/api/v1/admin/backups/<id>/restore \
   -d '{ "confirm": "RESTORE" }'
 ```
 
-The `confirm: "RESTORE"` field is required to prevent accidental restores. The restore runs synchronously and returns `204 No Content` on success.
+The `confirm: "RESTORE"` field is required to prevent accidental restores. The restore runs synchronously and returns `{ "message": "Restore completed successfully" }`. If schemas or extensions stayed because something newer than the backup uses them, the answer has their messages in `kept`.
 
-After a successful restore, restart the core service to reinitialize in-memory state:
+If a table could not be replaced, or `pg_restore` failed in another way, the answer is a 500 and the messages of `pg_restore` are in the log of the server. The database can then be a mixture of old and new data: restore the file into an empty database, as described [above](#restoring).
 
-```bash
-docker compose restart core
-```
+The API restores only backups that are in its list. The list is in the database as well: backups that are newer than the restored one disappear from it, although their files stay in `backups/` below `core.dataDir`. Use `pg_restore` for a file from another installation.
 
----
+After a successful restore, restart the server to reinitialize in-memory state.
 
-## Deleting a Backup
+### Deleting a Backup
 
-Removes both the database record and the on-disk `.pgdump` file.
+Removes both the database record and the `.pgdump` file. `sy-core` can do this too.
 
 ```bash
 curl -X DELETE -H "Authorization: Bearer <admin-jwt>" \
   https://your-instance/api/v1/admin/backups/<id>
 ```
 
----
+### API Reference
 
-## API Reference
-
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/api/v1/admin/backups` | Trigger a new backup |
-| `GET` | `/api/v1/admin/backups` | List all backups |
-| `GET` | `/api/v1/admin/backups/:id` | Get single backup (status, size) |
-| `GET` | `/api/v1/admin/backups/:id/download` | Stream backup file |
-| `POST` | `/api/v1/admin/backups/:id/restore` | Restore (requires `confirm: "RESTORE"`) |
-| `DELETE` | `/api/v1/admin/backups/:id` | Delete backup record + file |
+| Method   | Path                                 | Description                             | `sy-core` |
+| -------- | ------------------------------------ | --------------------------------------- | --------- |
+| `POST`   | `/api/v1/admin/backups`              | Trigger a new backup                    | 501       |
+| `GET`    | `/api/v1/admin/backups`              | List all backups                        | Yes       |
+| `GET`    | `/api/v1/admin/backups/:id`          | Get single backup (status, size)        | Yes       |
+| `GET`    | `/api/v1/admin/backups/:id/download` | Stream backup file                      | 501       |
+| `POST`   | `/api/v1/admin/backups/:id/restore`  | Restore (requires `confirm: "RESTORE"`) | 501       |
+| `DELETE` | `/api/v1/admin/backups/:id`          | Delete backup record + file             | Yes       |
 
 ---
 
 ## Recommended Backup Schedule
 
-SecureYeoman does not include an automated backup scheduler — use an external mechanism appropriate for your deployment:
+SecureYeoman does not include an automated backup scheduler — use an external mechanism appropriate for your deployment.
 
-### Cron (bare metal / VM)
+### Cron with pg_dump
+
+```bash
+# /etc/cron.d/secureyeoman-backup — one line; cron needs \% for %
+0 2 * * * root docker exec -u postgres <container> pg_dump -Fc secureyeoman > /var/backups/secureyeoman-$(date +\%Y\%m\%d).dump
+```
+
+### Cron with the backup API
+
+A login token expires after an hour, so use an API key with the admin role (`POST /api/v1/auth/api-keys`) for scheduled requests:
 
 ```bash
 # /etc/cron.d/secureyeoman-backup
-0 2 * * * root curl -sf -X POST https://localhost/api/v1/admin/backups \
-  -H "Authorization: Bearer ${SECUREYEOMAN_BACKUP_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{"label":"nightly"}' >/dev/null
+SECUREYEOMAN_API_KEY=<api-key>
+0 2 * * * root curl -sf -X POST https://localhost/api/v1/admin/backups -H "X-API-Key: ${SECUREYEOMAN_API_KEY}" -H "Content-Type: application/json" -d '{"label":"nightly"}' >/dev/null
 ```
 
 ### Kubernetes CronJob
+
+The Helm chart uses an external database, so the job can dump it directly:
 
 ```yaml
 apiVersion: batch/v1
@@ -157,49 +172,57 @@ kind: CronJob
 metadata:
   name: secureyeoman-backup
 spec:
-  schedule: "0 2 * * *"
+  schedule: '0 2 * * *'
   jobTemplate:
     spec:
       template:
         spec:
           containers:
-          - name: backup
-            image: curlimages/curl
-            env:
-            - name: ADMIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: secureyeoman-secrets
-                  key: admin-token
-            command:
-            - curl
-            - -X POST
-            - https://secureyeoman-core/api/v1/admin/backups
-            - -H
-            - "Authorization: Bearer $(ADMIN_TOKEN)"
-            - -d
-            - '{"label":"k8s-nightly"}'
+            - name: backup
+              image: pgvector/pgvector:pg17
+              env:
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: <release secret>
+                      key: POSTGRES_PASSWORD
+              command: ['sh', '-c']
+              args:
+                - pg_dump -Fc -h <db-host> -U secureyeoman secureyeoman > /backup/secureyeoman-$(date +%Y%m%d).dump
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
           restartPolicy: OnFailure
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: <your backup volume>
 ```
+
+`pg_dump` must not be older than the database server.
 
 ### Off-Instance Sync
 
-After creating a backup, download and upload it to durable storage:
+After creating a backup with the API, download and upload it to durable storage:
 
 ```bash
 #!/usr/bin/env bash
-ID=$(curl -sf -X POST .../api/v1/admin/backups \
-  -H "Authorization: Bearer $TOKEN" \
-  -d '{}' | jq -r '.id')
+set -euo pipefail
+BASE=https://your-instance/api/v1/admin/backups
+AUTH="X-API-Key: $SECUREYEOMAN_API_KEY"
+
+ID=$(curl -sf -X POST "$BASE" -H "$AUTH" \
+  -H "Content-Type: application/json" -d '{}' | jq -r '.backup.id')
 
 # Wait for completion
-while [ "$(curl -sf .../api/v1/admin/backups/$ID | jq -r '.status')" = "running" ]; do
+while STATUS=$(curl -sf -H "$AUTH" "$BASE/$ID" | jq -r '.backup.status'); [ "$STATUS" = "running" ]; do
   sleep 2
 done
+[ "$STATUS" = "completed" ]
 
-curl -sf .../api/v1/admin/backups/$ID/download -o backup-$ID.pgdump
-aws s3 cp backup-$ID.pgdump s3://my-backups/secureyeoman/
-rm backup-$ID.pgdump
+curl -sf -H "$AUTH" "$BASE/$ID/download" -o "backup-$ID.pgdump"
+aws s3 cp "backup-$ID.pgdump" s3://my-backups/secureyeoman/
+rm "backup-$ID.pgdump"
 ```
 
 ---
@@ -209,16 +232,16 @@ rm backup-$ID.pgdump
 Test your DR procedure regularly — at minimum quarterly:
 
 1. **Create a test backup** on production
-2. **Stand up a staging instance** with the same PostgreSQL version
-3. **Restore the backup** to staging via the API
+2. **Stand up a staging instance** with the same PostgreSQL version and the same server version
+3. **Restore the backup** to staging with `pg_restore`
 4. **Verify data integrity**: spot-check personalities, audit entries, and recent memories
-5. **Confirm service health**: `GET /api/v1/health/deep` should return all green
+5. **Confirm service health**: `GET /health/ready` on `sy-core`, `GET /health/deep` on the gateway
 6. **Document RTO/RPO**: note how long the restore took and how much data was lost relative to the backup age
 
 ---
 
 ## Security Considerations
 
-- Backup files contain the full database in plaintext — store them encrypted at rest (use S3 server-side encryption, disk encryption, or `gpg -e` before uploading)
-- The restore confirmation string (`RESTORE`) prevents accidental API misuse but is not a substitute for role-based access control — restrict backup route access to admins only via the RBAC config
-- Consider rotating the admin JWT used for automated backups independently from the main admin token
+- Backup files are not encrypted. They contain conversations and memories in plaintext, and secrets of the server. Store them encrypted at rest (use S3 server-side encryption, disk encryption, or `gpg -e` before uploading). See [Encryption at Rest](../security/security-model.md#encryption-at-rest) for what is encrypted in the database
+- The restore confirmation string (`RESTORE`) prevents accidental API misuse but is not a substitute for access control: every administrator can restore
+- Use an API key of its own for automated backups, so that you can revoke it independently from the admin's

@@ -2,8 +2,9 @@
  * Knowledge Resources — secureyeoman://knowledge/all, secureyeoman://knowledge/{id}
  */
 
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { ResourceTemplate, type McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
+import { idSegment } from './id-segment.js';
 
 export function registerKnowledgeResources(server: McpServer, client: CoreApiClient): void {
   server.resource(
@@ -26,11 +27,10 @@ export function registerKnowledgeResources(server: McpServer, client: CoreApiCli
 
   server.resource(
     'knowledge-entry',
-    'secureyeoman://knowledge/{id}',
+    new ResourceTemplate('secureyeoman://knowledge/{id}', { list: undefined }),
     { description: 'A specific knowledge entry', mimeType: 'application/json' },
-    async (uri: URL) => {
-      const id = uri.pathname.split('/').pop() ?? '';
-      const result = await client.get(`/api/v1/brain/knowledge/${id}`);
+    async (uri, variables) => {
+      const result = await client.get(`/api/v1/brain/knowledge/${idSegment(variables)}`);
       return {
         contents: [
           {

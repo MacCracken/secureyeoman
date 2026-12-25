@@ -32,25 +32,14 @@
 import { generateKeyPairSync, createPrivateKey, sign } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import {
+  ALL_LICENSED_FEATURES,
+  type LicensedFeature,
+} from '../packages/core/src/licensing/license-manager.js';
 
 const PRIVATE_KEY_PATH = '.license-private.pem';
 
-type LicensedFeature =
-  | 'adaptive_learning'
-  | 'sso_saml'
-  | 'multi_tenancy'
-  | 'cicd_integration'
-  | 'advanced_observability';
-
 const VALID_TIERS = ['community', 'pro', 'enterprise'] as const;
-
-const VALID_FEATURES: LicensedFeature[] = [
-  'adaptive_learning',
-  'sso_saml',
-  'multi_tenancy',
-  'cicd_integration',
-  'advanced_observability',
-];
 
 function b64url(buf: Buffer): string {
   return buf.toString('base64url');
@@ -89,7 +78,9 @@ function initKeypair(): void {
 
   console.log('\n✅ Ed25519 keypair generated.\n');
   console.log(`Private key saved to: ${PRIVATE_KEY_PATH}  (keep secret, never commit)\n`);
-  console.log('Public key (embed in packages/core/src/licensing/license-manager.ts → PUBLIC_KEY_PEM):\n');
+  console.log(
+    'Public key (embed in packages/core/src/licensing/license-manager.ts → PUBLIC_KEY_PEM):\n'
+  );
   console.log(publicKey);
   console.log('\nDone. Now update PUBLIC_KEY_PEM in license-manager.ts with the key above.\n');
 }
@@ -120,10 +111,10 @@ function issueKey(args: Record<string, string>): void {
     ? featuresRaw.split(',').map((f) => f.trim() as LicensedFeature)
     : [];
 
-  const invalidFeatures = features.filter((f) => !VALID_FEATURES.includes(f));
+  const invalidFeatures = features.filter((f) => !ALL_LICENSED_FEATURES.includes(f));
   if (invalidFeatures.length > 0) {
     console.error(`\n❌ Unknown features: ${invalidFeatures.join(', ')}`);
-    console.error(`Valid features: ${VALID_FEATURES.join(', ')}\n`);
+    console.error(`Valid features: ${ALL_LICENSED_FEATURES.join(', ')}\n`);
     process.exit(1);
   }
 
@@ -187,8 +178,7 @@ Options:
   --tier <tier>        License tier: community | pro | enterprise (default: enterprise)
   --seats <n>          Seat count (default: 1)
   --features <list>    Comma-separated features to enable:
-                         adaptive_learning, sso_saml, multi_tenancy,
-                         cicd_integration, advanced_observability
+                         ${ALL_LICENSED_FEATURES.join(', ')}
   --expires <days>     Expiry in days from now (omit for perpetual)
 `);
 }

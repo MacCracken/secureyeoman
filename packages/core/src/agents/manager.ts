@@ -12,10 +12,21 @@ import type { SecureLogger } from '../logging/logger.js';
 import type { BrainManager } from '../brain/manager.js';
 import type { ExtensionManager } from '../extensions/manager.js';
 import { uuidv7 } from '../utils/crypto.js';
+import { errorToString } from '../utils/errors.js';
+import { RunCancelledError } from '../utils/running-runs.js';
+import { untilAborted } from '../utils/sleep.js';
 import { spawn } from 'node:child_process';
 import { SubAgentStorage, type DelegationRecord } from './storage.js';
 import { getDelegationTools } from './tools.js';
 import { ModelRouter } from '../ai/model-router.js';
+import { runMcpTool } from '../ai/chat-tools.js';
+import { isMalformedCall, MALFORMED_CALL } from '../ai/providers/oai-compat.js';
+import {
+  actingPersonality,
+  allowedMcpTools,
+  fitTools,
+  selectForContext,
+} from '../ai/mcp-tool-selection.js';
 import type { CostCalculator } from '../ai/cost-calculator.js';
 import type {
   AgentProfile,
@@ -27,7 +38,7 @@ import type {
   SubAgentInfo,
   SecurityConfig,
   AIMessage,
-  Tool,
+  McpToolDef,
 } from '@secureyeoman/shared';
 
 /**
@@ -36,6 +47,7 @@ import type {
  * Pattern rules (evaluated in order):
  *   []          — empty list means all tools are allowed (backwards-compatible default)
  *   '*'         — wildcard: allow everything
+ *                 (of both, a request offers only those that the task is about)
  *   'prefix_*'  — allow any tool whose name starts with 'prefix_'
  *   'exact'     — exact name match
  *
@@ -116,8 +128,15 @@ export class SubAgentManager {
 
   async delegate(
     params: DelegationParams,
-    parentContext?: { delegationId?: string; depth?: number; remainingBudget?: number }
+    parentContext?: {
+      delegationId?: string;
+      depth?: number;
+      remainingBudget?: number;
+      /** Ends the work with that of whoever asked for it. */
+      signal?: AbortSignal;
+    }
   ): Promise<DelegationResult> {
+    parentContext?.signal?.throwIfAborted();
     // Top-level security kill-switch — the single system-level gate.
     // SecurityConfig.allowSubAgents is the authoritative enable/disable for the feature;
     // the internal config.enabled flag is superseded by the security policy.
@@ -184,6 +203,9 @@ export class SubAgentManager {
 
     // Create abort controller and start execution
     const abortController = new AbortController();
+    const signal = parentContext?.signal
+      ? AbortSignal.any([abortController.signal, parentContext.signal])
+      : abortController.signal;
     const promise = this.executeDelegation(
       delegationId,
       profile,
@@ -192,7 +214,7 @@ export class SubAgentManager {
       maxDepth,
       tokenBudget,
       timeoutMs,
-      abortController.signal,
+      signal,
       parentContext?.delegationId
     );
 
@@ -221,7 +243,7 @@ export class SubAgentManager {
         promise,
         new Promise<never>((_, reject) => {
           hardTimeoutHandle = setTimeout(() => {
-            abortController.abort();
+            abortController.abort(new DelegationTimeoutError(timeoutMs));
             reject(new Error(`Delegation hard timeout after ${hardTimeoutMs}ms`));
           }, hardTimeoutMs);
           hardTimeoutHandle.unref();
@@ -281,7 +303,7 @@ export class SubAgentManager {
   async cancel(delegationId: string): Promise<void> {
     const active = this.activeDelegations.get(delegationId);
     if (active) {
-      active.abortController.abort();
+      active.abortController.abort(new RunCancelledError());
       await this.storage.updateDelegation(delegationId, {
         status: 'cancelled',
         completedAt: Date.now(),
@@ -368,6 +390,23 @@ export class SubAgentManager {
     return this.deps.securityConfig?.allowSubAgents !== false;
   }
 
+  /**
+   * The MCP tools that match the patterns and are switched on: by the operator, and for
+   * the personality that delegates. By the name that the model gets.
+   */
+  private async usableMcpTools(patterns: string[]): Promise<Map<string, McpToolDef>> {
+    const { mcpClient, securityConfig } = this.deps;
+    if (!mcpClient) return new Map();
+    return allowedMcpTools(
+      mcpClient.getAllTools().filter((t) => toolMatchesProfile(t.name, patterns)),
+      {
+        ...(await mcpClient.getSwitches()),
+        allowNetBoxWrite: securityConfig?.allowNetBoxWrite ?? true,
+      },
+      actingPersonality.getStore()
+    );
+  }
+
   // ── Execution engine ────────────────────────────────────────────
 
   private async executeDelegation(
@@ -395,7 +434,7 @@ export class SubAgentManager {
     const timeoutId = setTimeout(() => {
       const active = this.activeDelegations.get(delegationId);
       if (active) {
-        active.abortController.abort();
+        active.abortController.abort(new DelegationTimeoutError(timeoutMs));
       }
     }, timeoutMs);
 
@@ -468,24 +507,27 @@ export class SubAgentManager {
       const aiClient = new AIClient(aiConfig, this.deps.aiClientDeps);
 
       // Build tools: delegation tools (depth-filtered) + MCP tools
-      const delegationTools = getDelegationTools(depth, maxDepth);
+      // A swarm is started by a personality; nothing here could run one
+      const delegationTools = getDelegationTools(depth, maxDepth).filter(
+        ({ name }) => name !== 'create_swarm'
+      );
       // Fix: wire MCP tools to the LLM sub-agent (ADR 069)
-      const mcpTools: Tool[] = this.deps.mcpClient
-        ? this.deps.mcpClient
-            .getAllTools()
-            .filter((t) => toolMatchesProfile(t.name, profile.allowedTools))
-            .map((t) => {
-              // Ensure the schema always has type:'object' — the Anthropic API
-              // rejects tool input_schemas that are missing the type property,
-              // which happens when inputSchema is registered as an empty {} object.
-              const raw = t.inputSchema ?? {};
-              const parameters: Tool['parameters'] = raw.type
-                ? (raw as Tool['parameters'])
-                : { type: 'object', properties: {}, ...(raw as object) };
-              return { name: t.name, description: t.description || undefined, parameters };
-            })
-        : [];
-      const tools: Tool[] = [...delegationTools, ...mcpTools];
+      const mcpTools = await this.usableMcpTools(profile.allowedTools);
+      const context = {
+        message: params.context ? `${params.task}\n${params.context}` : params.task,
+        personalityPrompt: profile.systemPrompt,
+      };
+      // A profile that names its tools gets their schemas, one that names none only those
+      // that the task is about: all of them together fill the budget before the work begins
+      const namesItsTools = profile.allowedTools.length > 0 && !profile.allowedTools.includes('*');
+      const { schemasToSend } = selectForContext(mcpTools, namesItsTools, context);
+      const tools = fitTools(
+        [...delegationTools, ...schemasToSend],
+        aiClient.getToolLimit(),
+        context,
+        (name) => !mcpTools.has(name),
+        this.deps.logger
+      );
 
       // Compose messages
       const messages: AIMessage[] = [
@@ -502,15 +544,14 @@ export class SubAgentManager {
 
       // Agentic loop
       while (tokensUsedPrompt + tokensUsedCompletion < tokenBudget) {
-        if (signal.aborted) {
-          throw new DelegationAbortedError('Delegation was cancelled or timed out');
-        }
-
-        const response = await aiClient.chat({
-          messages,
-          tools: tools.length > 0 ? tools : undefined,
-          stream: false,
-        });
+        const response = await untilAborted(
+          aiClient.chat({
+            messages,
+            tools: tools.length > 0 ? tools : undefined,
+            stream: false,
+          }),
+          signal
+        );
 
         // Track token usage
         tokensUsedPrompt += response.usage.inputTokens;
@@ -585,14 +626,20 @@ export class SubAgentManager {
             role: 'assistant',
             content: response.content || '',
             toolCalls: response.toolCalls,
+            // Without them Anthropic refuses the next request of a model that thinks
+            thinkingBlocks: response.thinkingBlocks,
           });
 
           for (const toolCall of response.toolCalls) {
+            signal.throwIfAborted();
             let toolContent: string;
             let isError = false;
 
             try {
-              if (toolCall.name === 'delegate_task') {
+              if (isMalformedCall(toolCall)) {
+                toolContent = JSON.stringify({ error: MALFORMED_CALL });
+                isError = true;
+              } else if (toolCall.name === 'delegate_task') {
                 const subResult = await this.delegate(
                   {
                     profile: toolCall.arguments.profile as string,
@@ -604,12 +651,15 @@ export class SubAgentManager {
                     delegationId,
                     depth: depth + 1,
                     remainingBudget: tokenBudget - (tokensUsedPrompt + tokensUsedCompletion),
+                    signal,
                   }
                 );
                 subDelegations.push(subResult);
+                isError = subResult.status !== 'completed';
                 toolContent = JSON.stringify({
                   status: subResult.status,
                   result: subResult.result,
+                  ...(subResult.error ? { error: subResult.error } : {}),
                   tokenUsage: subResult.tokenUsage,
                   durationMs: subResult.durationMs,
                 });
@@ -621,25 +671,15 @@ export class SubAgentManager {
                 toolContent = result
                   ? JSON.stringify(result)
                   : JSON.stringify({ error: 'Delegation not found' });
-              } else if (this.deps.mcpClient) {
-                // Attempt to dispatch to MCP tool
-                try {
-                  const mcpToolDef = this.deps.mcpClient
-                    .getAllTools()
-                    .find((t) => t.name === toolCall.name);
-                  const mcpResult = await this.deps.mcpClient.callTool(
-                    mcpToolDef?.serverId ?? '',
-                    toolCall.name,
-                    toolCall.arguments ?? {}
-                  );
-                  toolContent =
-                    typeof mcpResult === 'string' ? mcpResult : JSON.stringify(mcpResult);
-                } catch (mcpErr) {
-                  toolContent = JSON.stringify({
-                    error: `MCP tool error: ${mcpErr instanceof Error ? mcpErr.message : String(mcpErr)}`,
-                  });
-                  isError = true;
-                }
+              } else if (mcpTools.has(toolCall.name)) {
+                ({ content: toolContent, isError } = await untilAborted(
+                  runMcpTool(
+                    this.deps.mcpClient!,
+                    mcpTools.get(toolCall.name)!,
+                    toolCall.arguments
+                  ),
+                  signal
+                ));
               } else {
                 // Unknown tool — return error
                 toolContent = JSON.stringify({ error: `Unknown tool: ${toolCall.name}` });
@@ -689,9 +729,12 @@ export class SubAgentManager {
         subDelegations,
       };
     } catch (err) {
-      const isAbort = err instanceof DelegationAbortedError || signal.aborted;
-      const status = isAbort ? (signal.aborted ? 'timeout' : 'cancelled') : 'failed';
-      const errorMsg = err instanceof Error ? err.message : 'Unknown error';
+      const status = !signal.aborted
+        ? 'failed'
+        : signal.reason instanceof DelegationTimeoutError
+          ? 'timeout'
+          : 'cancelled';
+      const errorMsg = errorToString(signal.aborted ? signal.reason : err);
 
       await this.storage.updateDelegation(delegationId, {
         status: status,
@@ -978,13 +1021,14 @@ export class SubAgentManager {
     }
 
     const p = profile as any;
-    const mcpTool: string = p.mcpTool;
+    const mcpTool: string = p.mcpTool ?? '';
     const templateStr: string = p.mcpToolInput ?? '{"task":"{{task}}","context":"{{context}}"}';
 
     // Simple Mustache-style template interpolation
+    const insideQuotes = (text: string) => JSON.stringify(text).slice(1, -1);
     const interpolated = templateStr
-      .replace(/\{\{task\}\}/g, params.task.replace(/"/g, '\\"'))
-      .replace(/\{\{context\}\}/g, (params.context ?? '').replace(/"/g, '\\"'));
+      .replace(/\{\{task\}\}/g, () => insideQuotes(params.task))
+      .replace(/\{\{context\}\}/g, () => insideQuotes(params.context ?? ''));
 
     let toolInput: Record<string, unknown>;
     try {
@@ -1022,11 +1066,12 @@ export class SubAgentManager {
       };
     }
 
-    const mcpBridgeToolDef = this.deps.mcpClient.getAllTools().find((t) => t.name === mcpTool);
+    const mcpBridgeToolDef = [...(await this.usableMcpTools([mcpTool])).values()][0];
     if (!mcpBridgeToolDef) {
       const err =
-        `MCP tool "${mcpTool}" not found in any connected server — ` +
-        `ensure the MCP server is running and the tool name is correct`;
+        `MCP tool "${mcpTool}" not found in any connected server, or switched off — ` +
+        `ensure the MCP server is running, the tool name is correct, and the tool is ` +
+        `enabled in the MCP settings and for the personality`;
       await this.storage.updateDelegation(delegationId, {
         status: 'failed',
         error: err,
@@ -1072,6 +1117,9 @@ export class SubAgentManager {
     ]);
 
     const result = typeof mcpResultRaw === 'string' ? mcpResultRaw : JSON.stringify(mcpResultRaw);
+    if ((mcpResultRaw as { isError?: boolean } | null)?.isError) {
+      throw new Error(`MCP tool error: ${result}`);
+    }
 
     await this.deps.extensionManager?.emit('agent:mcp-bridge-after-execute', {
       event: 'agent:mcp-bridge-after-execute',
@@ -1172,9 +1220,9 @@ export class SubAgentManager {
   }
 }
 
-class DelegationAbortedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'DelegationAbortedError';
+class DelegationTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Delegation timed out after ${timeoutMs}ms`);
+    this.name = 'DelegationTimeoutError';
   }
 }

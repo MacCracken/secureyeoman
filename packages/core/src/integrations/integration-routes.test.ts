@@ -4,7 +4,14 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import Fastify from 'fastify';
+import { createHmac } from 'node:crypto';
 import { registerIntegrationRoutes } from './integration-routes.js';
+import { GitHubIntegration } from './github/adapter.js';
+import { GitLabIntegration } from './gitlab/adapter.js';
+import { JiraIntegration } from './jira/adapter.js';
+import { AzureDevOpsIntegration } from './azure/adapter.js';
+import { GenericWebhookIntegration } from './webhook/adapter.js';
+import type { IntegrationDeps } from './types.js';
 import type { IntegrationConfig } from '@secureyeoman/shared';
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -118,6 +125,25 @@ describe('integration-routes credential masking', () => {
     const body = res.json();
     expect(body.integration.config.botToken).toBe('[REDACTED]');
     expect(body.integration.config.chatId).toBe('chat-123');
+  });
+
+  it('PUT /api/v1/integrations/:id keeps the credentials that a client sends back masked', async () => {
+    const { app, manager } = await buildApp();
+    const read = await app.inject({ method: 'GET', url: '/api/v1/integrations/intg-1' });
+    const { config } = read.json().integration;
+    const put = (config: object) =>
+      app.inject({ method: 'PUT', url: '/api/v1/integrations/intg-1', payload: { config } });
+
+    await put({ ...config, chatId: 'chat-456', botToken: 'new-token' });
+    expect(manager.updateIntegration).toHaveBeenLastCalledWith('intg-1', {
+      config: { botToken: 'new-token', webhookSecret: 'webhook-secret-abc', chatId: 'chat-456' },
+    });
+
+    // Not to a server that the credentials were not entered for
+    manager.updateIntegration.mockClear();
+    const res = await put({ ...config, webhookUrl: 'https://elsewhere.example' });
+    expect(res.statusCode).toBe(400);
+    expect(manager.updateIntegration).not.toHaveBeenCalled();
   });
 
   it('GET /api/v1/integrations returns 404 when not found', async () => {
@@ -462,170 +488,218 @@ describe('message endpoints', () => {
 
 // ── Webhook endpoints ─────────────────────────────────────────────────────────
 
-describe('webhook endpoints', () => {
-  it('POST /api/v1/webhooks/github/:id returns 404 for wrong platform', async () => {
-    const { app } = await buildApp(); // BASE_INTEGRATION.platform = 'telegram'
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/github/intg-1',
-      payload: {},
-    });
-    expect(res.statusCode).toBe(404);
-    expect(res.json().message).toContain('GitHub integration not found');
-  });
+const WEBHOOK_SECRET = 'a-secret-of-this-integration';
+const sign = (body: string, secret = WEBHOOK_SECRET) =>
+  `sha256=${createHmac('sha256', secret).update(body).digest('hex')}`;
 
-  it('POST /api/v1/webhooks/github/:id returns 400 when headers missing', async () => {
-    const manager = buildMockManager({
-      ...BASE_INTEGRATION,
-      platform: 'github',
-    } as any);
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'github' });
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/github/intg-1',
-      payload: {},
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('Missing webhook headers');
-  });
+/** What the platforms send: the bytes as they send them, not as JSON.stringify writes them. */
+const DELIVERIES = [
+  {
+    path: 'github',
+    platform: 'github',
+    config: { personalAccessToken: 'ghp_x' },
+    secretKey: 'webhookSecret',
+    body: `{ "ref": "refs/heads/main",  "sender": {"login": "ada"}, "commits": [{"message": "caf\\u00e9"}],
+      "repository": {"name": "repo", "owner": {"login": "org"}} }`,
+    proofHeader: 'x-hub-signature-256',
+    proof: sign,
+    headers: { 'x-github-event': 'push', 'x-github-delivery': 'd-1' },
+    text: 'Push to refs/heads/main: caf\u00e9',
+  },
+  {
+    path: 'gitlab',
+    platform: 'gitlab',
+    config: { personalAccessToken: 'glpat-x' },
+    secretKey: 'webhookSecret',
+    body: `{"object_kind": "push", "ref": "refs/heads/main", "user_username": "ada", "user_name": "Ada",
+      "project": {"path_with_namespace": "org/repo"}, "commits": [{"message": "one"}], "total_commits_count": 1}`,
+    proofHeader: 'x-gitlab-token',
+    proof: () => WEBHOOK_SECRET,
+    headers: { 'x-gitlab-event': 'Push Hook' },
+    text: 'one',
+  },
+  {
+    path: 'jira',
+    platform: 'jira',
+    config: { instanceUrl: 'https://org.atlassian.net', email: 'a@b.c', apiToken: 't' },
+    secretKey: 'webhookSecret',
+    body: `{"webhookEvent": "jira:issue_created", "user": {"displayName": "Ada", "accountId": "1"},
+      "issue": {"key": "SY-1", "fields": {"summary": "Broken", "status": {"name": "Open"}, "issuetype": {"name": "Bug"}}}}`,
+    proofHeader: 'x-webhook-secret',
+    proof: () => WEBHOOK_SECRET,
+    headers: {},
+    text: 'Broken',
+  },
+  {
+    path: 'azure',
+    platform: 'azure',
+    config: { organizationUrl: 'https://dev.azure.com/o', personalAccessToken: 't', project: 'p' },
+    secretKey: 'webhookSecret',
+    body: `{"eventType": "workitem.created", "resource": {"id": 7, "fields": {"System.Title": "Broken",
+      "System.State": "New", "System.WorkItemType": "Bug", "System.ChangedBy": "Ada"}}}`,
+    proofHeader: 'x-webhook-secret',
+    proof: () => WEBHOOK_SECRET,
+    headers: {},
+    text: 'Broken',
+  },
+  {
+    path: 'custom',
+    platform: 'webhook',
+    config: {},
+    secretKey: 'secret',
+    body: '{ "id": "m-1", "text": "Build #42 passed" }',
+    proofHeader: 'x-webhook-signature',
+    proof: sign,
+    headers: {},
+    text: 'Build #42 passed',
+  },
+] as const;
 
-  it('POST /api/v1/webhooks/github/:id succeeds with correct headers', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'github' });
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
+const ADAPTERS = {
+  github: GitHubIntegration,
+  gitlab: GitLabIntegration,
+  jira: JiraIntegration,
+  azure: AzureDevOpsIntegration,
+  webhook: GenericWebhookIntegration,
+};
+
+function memoryDeliveries() {
+  const known = new Set<string>();
+  return {
+    claim: vi.fn(async (id: string) => !known.has(id) && !!known.add(id)),
+    release: vi.fn(async (id: string) => void known.delete(id)),
+  };
+}
+
+/** The routes with the real adapter of the platform, running. */
+async function receiving(
+  delivery: (typeof DELIVERIES)[number],
+  config: Record<string, unknown> = { [delivery.secretKey]: WEBHOOK_SECRET }
+) {
+  const integration = {
+    ...BASE_INTEGRATION,
+    platform: delivery.platform,
+    config: { ...delivery.config, ...config },
+  } as IntegrationConfig;
+  const onMessage = vi.fn().mockResolvedValue(undefined);
+  const adapter = new ADAPTERS[delivery.platform]();
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  await adapter
+    .init(integration, { onMessage, logger } as unknown as IntegrationDeps)
+    .catch(() => undefined);
+  const manager = buildMockManager(integration);
+  manager.getAdapter = vi.fn().mockReturnValue(adapter);
+  const app = Fastify({ logger: false });
+  registerIntegrationRoutes(app, {
+    integrationManager: manager,
+    integrationStorage: {} as any,
+    webhookDeliveries: memoryDeliveries(),
+  });
+  const send = (proof?: string, body: string = delivery.body, headers = {}) =>
+    app.inject({
       method: 'POST',
-      url: '/api/v1/webhooks/github/intg-1',
+      url: `/api/v1/webhooks/${delivery.path}/intg-1`,
       headers: {
-        'x-hub-signature-256': 'sha256=abc123',
-        'x-github-event': 'push',
+        'content-type': 'application/json',
+        ...delivery.headers,
+        ...headers,
+        ...(proof !== undefined && { [delivery.proofHeader]: proof }),
       },
-      payload: { ref: 'refs/heads/main' },
+      payload: body,
     });
-    // Returns 200 with received: true (dynamic import of GitHubIntegration but doesn't use it)
-    expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.received).toBe(true);
-    expect(body.event).toBe('push');
-  });
+  return { app, manager, onMessage, send };
+}
 
-  it('POST /api/v1/webhooks/gitlab/:id returns 404 for wrong platform', async () => {
-    const { app } = await buildApp();
-    const res = await app.inject({ method: 'POST', url: '/api/v1/webhooks/gitlab/intg-1' });
-    expect(res.statusCode).toBe(404);
-    expect(res.json().message).toContain('GitLab integration not found');
-  });
-
-  it('POST /api/v1/webhooks/gitlab/:id returns 400 when headers missing', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'gitlab' });
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/gitlab/intg-1',
-      payload: {},
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('Missing GitLab webhook headers');
-  });
-
-  it('POST /api/v1/webhooks/gitlab/:id returns 400 when adapter not running', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'gitlab' });
-    manager.getAdapter = vi.fn().mockReturnValue(null);
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/gitlab/intg-1',
-      headers: { 'x-gitlab-token': 'secret', 'x-gitlab-event': 'Push Hook' },
-      payload: {},
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('GitLab integration is not running');
-  });
-
-  it('POST /api/v1/webhooks/jira/:id returns 404 for wrong platform', async () => {
-    const { app } = await buildApp();
-    const res = await app.inject({ method: 'POST', url: '/api/v1/webhooks/jira/intg-1' });
-    expect(res.statusCode).toBe(404);
-    expect(res.json().message).toContain('Jira integration not found');
-  });
-
-  it('POST /api/v1/webhooks/jira/:id returns 400 when adapter not running', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'jira' });
-    manager.getAdapter = vi.fn().mockReturnValue(null);
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/jira/intg-1',
-      payload: {},
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('Jira integration is not running');
-  });
-
-  it('POST /api/v1/webhooks/azure/:id returns 404 for wrong platform', async () => {
-    const { app } = await buildApp();
-    const res = await app.inject({ method: 'POST', url: '/api/v1/webhooks/azure/intg-1' });
-    expect(res.statusCode).toBe(404);
-    expect(res.json().message).toContain('Azure DevOps integration not found');
-  });
-
-  it('POST /api/v1/webhooks/azure/:id returns 400 when adapter not running', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'azure' });
-    manager.getAdapter = vi.fn().mockReturnValue(null);
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/azure/intg-1',
-      payload: { eventType: 'git.push' },
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('Azure DevOps integration is not running');
-  });
-
-  it('POST /api/v1/webhooks/custom/:id returns 404 for wrong platform', async () => {
-    const { app } = await buildApp();
-    const res = await app.inject({ method: 'POST', url: '/api/v1/webhooks/custom/intg-1' });
-    expect(res.statusCode).toBe(404);
-    expect(res.json().message).toContain('Webhook integration not found');
-  });
-
-  it('POST /api/v1/webhooks/custom/:id returns 400 when adapter not running', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi
-      .fn()
-      .mockResolvedValue({ ...BASE_INTEGRATION, platform: 'webhook' });
-    manager.getAdapter = vi.fn().mockReturnValue(null);
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/custom/intg-1',
-      payload: { data: 'test' },
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('Webhook integration is not running');
-  });
-
-  it('POST /api/v1/webhooks/github/:id stringifies object body', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'github' });
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/github/intg-1',
-      headers: {
-        'x-hub-signature-256': 'sha256=abc',
-        'x-github-event': 'ping',
-      },
-      payload: { zen: 'Keep it simple.' },
-    });
-    // body is an object → JSON.stringify branch → returns received: true
-    expect(res.statusCode).toBe(200);
+describe.each(DELIVERIES)('POST /api/v1/webhooks/$path/:id', (delivery) => {
+  it('takes in a genuine event', async () => {
+    const { send, onMessage } = await receiving(delivery);
+    const res = await send(delivery.proof(delivery.body));
+    expect(res.statusCode, res.body).toBe(200);
     expect(res.json().received).toBe(true);
+    await vi.waitFor(() => {
+      expect(onMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ text: expect.stringContaining(delivery.text) })
+      );
+    });
+  });
+
+  it('refuses an event without a proof or with a wrong one', async () => {
+    const { send, onMessage } = await receiving(delivery);
+    for (const proof of [undefined, '', 'sha256=', 'wrong', sign(delivery.body, 'other secret')]) {
+      expect((await send(proof)).statusCode).toBe(401);
+    }
+    expect(onMessage).not.toHaveBeenCalled();
+  });
+
+  it('refuses every event while the integration has no secret', async () => {
+    for (const config of [{}, { [delivery.secretKey]: '' }]) {
+      const { send, onMessage } = await receiving(delivery, config);
+      for (const proof of [undefined, '', 'undefined', sign(delivery.body, '')]) {
+        const res = await send(proof);
+        expect(res.statusCode).toBe(503);
+        expect(res.json().message).toContain('no webhook secret');
+      }
+      expect(onMessage).not.toHaveBeenCalled();
+    }
+  });
+
+  it('processes a delivery that comes twice only once', async () => {
+    const { send, onMessage } = await receiving(delivery);
+    const proof = delivery.proof(delivery.body);
+    await send(proof);
+    // The id is not part of what is signed, so another one does not make the event new
+    const res = await send(proof, delivery.body, { 'x-github-delivery': 'd-2' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ received: true, duplicate: true });
+    expect(onMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 404 for an integration of another platform, and 503 when it is stopped', async () => {
+    const { send, manager } = await receiving(delivery);
+    manager.getAdapter = vi.fn().mockReturnValue(null);
+    expect((await send(delivery.proof(delivery.body))).statusCode).toBe(503);
+    manager.getIntegration = vi.fn().mockResolvedValue(BASE_INTEGRATION);
+    expect((await send(delivery.proof(delivery.body))).statusCode).toBe(404);
+  });
+
+  it('refuses a body that is too large or not JSON', async () => {
+    const { send } = await receiving(delivery);
+    const large = JSON.stringify({ text: 'x'.repeat(1024 * 1024) });
+    expect((await send(delivery.proof(large), large)).statusCode).toBe(413);
+    for (const body of ['{', 'null', '[]', '']) {
+      expect((await send(delivery.proof(body), body)).statusCode).toBe(400);
+    }
+  });
+});
+
+describe('a signed webhook', () => {
+  const [github] = DELIVERIES;
+  const custom = DELIVERIES[4];
+
+  it('is refused when one byte of the body differs', async () => {
+    for (const delivery of [github, custom]) {
+      const { send } = await receiving(delivery);
+      const proof = delivery.proof(delivery.body);
+      expect((await send(proof, delivery.body.replace('  ', ' ') + ' ')).statusCode).toBe(401);
+    }
+  });
+
+  it('may be sent again when it could not be processed', async () => {
+    const { send, onMessage } = await receiving(custom);
+    onMessage.mockRejectedValueOnce(new Error('Processing failed'));
+    const proof = custom.proof(custom.body);
+    const failed = await send(proof);
+    expect(failed.statusCode).toBe(400);
+    expect(failed.json().message).toContain('Processing failed');
+    expect((await send(proof)).json()).toEqual({ received: true });
+  });
+
+  it('with a text and no id may come again: a script sends the same words every day', async () => {
+    const { send, onMessage } = await receiving(custom);
+    const body = '{"text":"Backup done"}';
+    await send(custom.proof(body), body);
+    await send(custom.proof(body), body);
+    expect(onMessage).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -772,7 +846,12 @@ describe('webhook-transform routes', () => {
 // ── Outbound Webhook routes ───────────────────────────────────────────────────
 
 function buildOutboundStorage() {
-  const HOOK = { id: 'ow-1', url: 'https://example.com/hook', enabled: true };
+  const HOOK = {
+    id: 'ow-1',
+    url: 'https://example.com/hook',
+    enabled: true,
+    secret: 'signing-secret',
+  };
   return {
     listWebhooks: vi.fn().mockResolvedValue([HOOK]),
     getWebhook: vi.fn().mockResolvedValue(HOOK),
@@ -803,6 +882,31 @@ describe('outbound-webhook routes', () => {
     const res = await app.inject({ method: 'GET', url: '/api/v1/outbound-webhooks' });
     expect(res.statusCode).toBe(200);
     expect(res.json().webhooks).toHaveLength(1);
+  });
+
+  it('never answers with the secret, only whether there is one', async () => {
+    const { app } = await buildAppWithOutbound();
+    for (const [method, url, payload] of [
+      ['GET', '/api/v1/outbound-webhooks', undefined],
+      ['GET', '/api/v1/outbound-webhooks/ow-1', undefined],
+      ['POST', '/api/v1/outbound-webhooks', { url: 'https://example.com/hook', secret: 'x' }],
+      ['PUT', '/api/v1/outbound-webhooks/ow-1', { secret: 'signing-secret' }],
+    ] as const) {
+      const res = await app.inject({ method, url, payload });
+      expect(res.body).not.toContain('signing-secret');
+      expect(res.body).toContain('"hasSecret":true');
+    }
+  });
+
+  it('PUT /api/v1/outbound-webhooks/:id returns 400 for a private URL', async () => {
+    const { app, obs } = await buildAppWithOutbound();
+    const res = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/outbound-webhooks/ow-1',
+      payload: { url: 'http://127.0.0.1/hook' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(obs.updateWebhook).not.toHaveBeenCalled();
   });
 
   it('GET /api/v1/outbound-webhooks passes enabled filter', async () => {
@@ -908,39 +1012,6 @@ describe('POST /api/v1/integrations/:id/test — error path', () => {
 // ── Custom webhook with transformer and signature verification ──────────────
 
 describe('POST /api/v1/webhooks/custom/:id — advanced paths', () => {
-  it('returns 401 when webhook signature is invalid', async () => {
-    // We need a mock adapter that returns false for verifyWebhook
-    const { GenericWebhookIntegration } = await import('./webhook/adapter.js').catch(() => ({
-      GenericWebhookIntegration: class {
-        verifyWebhook() {
-          return false;
-        }
-        handleInbound() {
-          return Promise.resolve();
-        }
-      },
-    }));
-
-    const manager = buildMockManager();
-    manager.getIntegration = vi
-      .fn()
-      .mockResolvedValue({ ...BASE_INTEGRATION, platform: 'webhook' });
-    const mockAdapter = Object.create(GenericWebhookIntegration.prototype);
-    mockAdapter.verifyWebhook = vi.fn().mockReturnValue(false);
-    mockAdapter.handleInbound = vi.fn().mockResolvedValue(undefined);
-    manager.getAdapter = vi.fn().mockReturnValue(mockAdapter);
-
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/custom/intg-1',
-      headers: { 'x-webhook-signature': 'bad-sig' },
-      payload: { data: 'test' },
-    });
-    expect(res.statusCode).toBe(401);
-    expect(res.json().message).toContain('Invalid webhook signature');
-  });
-
   it('handles custom webhook with valid signature and transformer', async () => {
     const { GenericWebhookIntegration } = await import('./webhook/adapter.js').catch(() => ({
       GenericWebhookIntegration: class {
@@ -956,7 +1027,7 @@ describe('POST /api/v1/webhooks/custom/:id — advanced paths', () => {
     const manager = buildMockManager();
     manager.getIntegration = vi
       .fn()
-      .mockResolvedValue({ ...BASE_INTEGRATION, platform: 'webhook' });
+      .mockResolvedValue({ ...BASE_INTEGRATION, platform: 'webhook', config: { secret: 's' } });
     const mockAdapter = Object.create(GenericWebhookIntegration.prototype);
     mockAdapter.verifyWebhook = vi.fn().mockReturnValue(true);
     mockAdapter.handleInbound = vi.fn().mockResolvedValue(undefined);
@@ -992,38 +1063,6 @@ describe('POST /api/v1/webhooks/custom/:id — advanced paths', () => {
     expect(res.statusCode).toBe(200);
     expect(res.json().received).toBe(true);
   });
-
-  it('handles custom webhook error gracefully', async () => {
-    const { GenericWebhookIntegration } = await import('./webhook/adapter.js').catch(() => ({
-      GenericWebhookIntegration: class {
-        verifyWebhook() {
-          return true;
-        }
-        handleInbound() {
-          return Promise.reject(new Error('Processing failed'));
-        }
-      },
-    }));
-
-    const manager = buildMockManager();
-    manager.getIntegration = vi
-      .fn()
-      .mockResolvedValue({ ...BASE_INTEGRATION, platform: 'webhook' });
-    const mockAdapter = Object.create(GenericWebhookIntegration.prototype);
-    mockAdapter.verifyWebhook = vi.fn().mockReturnValue(true);
-    mockAdapter.handleInbound = vi.fn().mockRejectedValue(new Error('Processing failed'));
-    manager.getAdapter = vi.fn().mockReturnValue(mockAdapter);
-
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/custom/intg-1',
-      headers: { 'x-webhook-signature': 'valid' },
-      payload: { data: 'test' },
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('Processing failed');
-  });
 });
 
 // ── Plugin hasConfigSchema branch ─────────────────────────────────────────────
@@ -1053,44 +1092,5 @@ describe('plugin endpoints — hasConfigSchema', () => {
     expect(res.statusCode).toBe(200);
     const body = res.json();
     expect(body.plugins[0].hasConfigSchema).toBe(false);
-  });
-});
-
-// ── GitHub webhook with string body ─────────────────────────────────────────
-
-describe('webhook body string handling', () => {
-  it('POST /api/v1/webhooks/github/:id handles string body', async () => {
-    const manager = buildMockManager();
-    manager.getIntegration = vi.fn().mockResolvedValue({ ...BASE_INTEGRATION, platform: 'github' });
-    const { app } = await buildApp(manager);
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/webhooks/github/intg-1',
-      headers: {
-        'x-hub-signature-256': 'sha256=abc',
-        'x-github-event': 'issues',
-        'content-type': 'text/plain',
-      },
-      payload: '{"action":"opened"}',
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().received).toBe(true);
-  });
-});
-
-// ── Outbound webhook — createWebhook error path ────────────────────────────
-
-describe('outbound-webhook error paths', () => {
-  it('POST /api/v1/outbound-webhooks returns 400 on createWebhook error', async () => {
-    const { app } = await buildAppWithOutbound({
-      createWebhook: vi.fn().mockRejectedValue(new Error('duplicate')),
-    });
-    const res = await app.inject({
-      method: 'POST',
-      url: '/api/v1/outbound-webhooks',
-      payload: { url: 'https://example.com/hook', events: ['message'] },
-    });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().message).toContain('duplicate');
   });
 });

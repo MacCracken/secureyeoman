@@ -18,7 +18,7 @@ export const ScheduleConditionSchema = z.object({
 export const EventConditionSchema = z.object({
   type: z.literal('event'),
   eventType: z.string().min(1).max(256),
-  filter: z.record(z.unknown()).optional(),
+  filter: z.record(z.string(), z.unknown()).optional(),
 });
 
 export const PatternConditionSchema = z.object({
@@ -62,7 +62,7 @@ export const WebhookActionSchema = z.object({
   type: z.literal('webhook'),
   url: z.string().url(),
   method: z.enum(['GET', 'POST', 'PUT', 'DELETE']).default('POST'),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   body: z.string().optional(),
   timeoutMs: z.number().int().positive().max(30000).default(5000),
 });
@@ -77,7 +77,7 @@ export const RemindActionSchema = z.object({
 export const ExecuteActionSchema = z.object({
   type: z.literal('execute'),
   taskName: z.string().min(1).max(256),
-  taskInput: z.record(z.unknown()).optional(),
+  taskInput: z.record(z.string(), z.unknown()).optional(),
   agentProfile: z.string().optional(),
 });
 
@@ -137,7 +137,7 @@ export const SuggestionSchema = z.object({
   triggerId: z.string(),
   triggerName: z.string(),
   action: ProactiveActionSchema,
-  context: z.record(z.unknown()).default({}),
+  context: z.record(z.string(), z.unknown()).default({}),
   confidence: z.number().min(0).max(1).default(1),
   suggestedAt: z.string().or(z.date()),
   status: SuggestionStatusSchema.default('pending'),
@@ -145,7 +145,7 @@ export const SuggestionSchema = z.object({
   approvedAt: z.string().or(z.date()).optional(),
   executedAt: z.string().or(z.date()).optional(),
   dismissedAt: z.string().or(z.date()).optional(),
-  result: z.record(z.unknown()).optional(),
+  result: z.record(z.string(), z.unknown()).optional(),
 });
 
 // ─── Config Schema ──────────────────────────────────────────────────
@@ -161,14 +161,14 @@ export const ProactiveConfigSchema = z
         maxTriggers: z.number().int().positive().max(500).default(100),
         actionsPerDay: z.number().int().positive().max(10000).default(1000),
       })
-      .default({}),
+      .prefault({}),
     learning: z
       .object({
         enabled: z.boolean().default(true),
         minConfidence: z.number().min(0).max(1).default(0.7),
         lookbackDays: z.number().int().positive().max(90).default(30),
       })
-      .default({}),
+      .prefault({}),
     builtins: z
       .object({
         dailyStandup: z.boolean().default(false),
@@ -177,9 +177,9 @@ export const ProactiveConfigSchema = z
         integrationHealthAlert: z.boolean().default(false),
         securityAlertDigest: z.boolean().default(false),
       })
-      .default({}),
+      .prefault({}),
   })
-  .default({});
+  .prefault({});
 
 // ─── Inferred Types ─────────────────────────────────────────────────
 

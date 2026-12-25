@@ -164,9 +164,19 @@ describe('toolMatchesProfile', () => {
     expect(toolMatchesProfile('web_scrape_markdown', 'sensor')).toBe(false);
   });
 
-  it('unknown tools match no profiles', () => {
-    expect(toolMatchesProfile('unknown_tool', 'full')).toBe(false);
-    expect(toolMatchesProfile('random_thing', 'sensor')).toBe(false);
+  it('tools outside every category match full only', () => {
+    for (const tool of ['agnostic_submit_qa', 'bullshift_get_positions', 'fs_read']) {
+      expect(toolMatchesProfile(tool, 'full')).toBe(true);
+      expect(toolMatchesProfile(tool, 'sensor')).toBe(false);
+      expect(toolMatchesProfile(tool, 'devops')).toBe(false);
+    }
+  });
+
+  it('the AGNOS tools match no profile', () => {
+    for (const profile of AgnosBridgeProfileSchema.options) {
+      expect(toolMatchesProfile('agnos_bridge_call', profile)).toBe(false);
+      expect(toolMatchesProfile('agnos_exec', profile)).toBe(false);
+    }
   });
 });
 

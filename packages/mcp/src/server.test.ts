@@ -1,6 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { McpServiceServer } from './server.js';
 import { CoreApiClient } from './core-client.js';
+import { encryptSshKey } from './utils/ssh-crypto.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 
 function makeConfig(overrides?: Partial<McpServiceConfig>): McpServiceConfig {
@@ -63,6 +67,49 @@ describe('McpServiceServer', () => {
     await expect(server.start()).rejects.toThrow('Core service unreachable');
   });
 
+  describe('the GitHub SSH key', () => {
+    let home: string;
+    let keyPath: string;
+
+    beforeEach(async () => {
+      home = await mkdtemp(join(tmpdir(), 'mcp-home-'));
+      vi.stubEnv('HOME', home);
+      vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      keyPath = join(home, '.ssh/yeoman_github_ed25519');
+      await mkdir(join(home, '.ssh'));
+      await writeFile(keyPath, 'local key', { mode: 0o644 });
+    });
+
+    afterEach(async () => {
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      await rm(home, { recursive: true, force: true });
+    });
+
+    it.each([
+      ['has no route for stored keys', () => Promise.reject(new Error('Core API error 404'))],
+      ['has stored none', () => Promise.resolve({ keys: [] })],
+    ])('stays on disk when core %s', async (_name, answer) => {
+      vi.spyOn(client, 'get').mockImplementation(answer);
+      server = new McpServiceServer({ config: makeConfig(), coreClient: client });
+      await server.start();
+      await server.stop();
+      expect(await readFile(keyPath, 'utf8')).toBe('local key');
+    });
+
+    it('is replaced by the stored copy, for its owner only, until the service stops', async () => {
+      const config = makeConfig();
+      const ciphertext = encryptSshKey('stored key', config.tokenSecret!);
+      vi.spyOn(client, 'get').mockResolvedValue({ keys: [{ name: 'GITHUB_SSH_X', ciphertext }] });
+      server = new McpServiceServer({ config, coreClient: client });
+      await server.start();
+      expect(await readFile(keyPath, 'utf8')).toBe('stored key');
+      expect((await stat(keyPath)).mode & 0o777).toBe(0o600);
+      await server.stop();
+      await expect(stat(keyPath)).rejects.toThrow('ENOENT');
+    });
+  });
+
   it('should warn when auto-registration fails but still start', async () => {
     vi.spyOn(client, 'post').mockRejectedValue(new Error('Registration failed'));
     const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -95,17 +142,6 @@ describe('McpServiceServer', () => {
 
     // POST /mcp/v1 without auth should return 401
     const res = await server.getApp().inject({ method: 'POST', url: '/mcp/v1', payload: {} });
-    expect(res.statusCode).toBe(401);
-
-    await server.stop();
-  });
-
-  it('should register dashboard routes', async () => {
-    server = new McpServiceServer({ config: makeConfig(), coreClient: client });
-    await server.start();
-
-    // GET /dashboard without auth should return 401
-    const res = await server.getApp().inject({ method: 'GET', url: '/dashboard' });
     expect(res.statusCode).toBe(401);
 
     await server.stop();

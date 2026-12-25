@@ -155,6 +155,15 @@ describe('StorybookPage', () => {
     });
   });
 
+  it('only links to Storybook when the core serves the page, which may not frame it', async () => {
+    vi.stubEnv('DEV', false);
+    mockFetchSecurityPolicy.mockResolvedValue({ ...BASE_POLICY, allowStorybook: true });
+    renderComponent();
+    expect(await screen.findByRole('link', { name: /open in browser/i })).toBeInTheDocument();
+    expect(document.querySelector('iframe')).toBeNull();
+    vi.unstubAllEnvs();
+  });
+
   it('uses VITE_STORYBOOK_URL env var for link href when set', async () => {
     vi.stubEnv('VITE_STORYBOOK_URL', 'https://localhost:6006');
     mockFetchSecurityPolicy.mockResolvedValue({ ...BASE_POLICY, allowStorybook: true });

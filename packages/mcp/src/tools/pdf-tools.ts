@@ -22,6 +22,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
+import { ingestedResponse } from './knowledge-base-tools.js';
 import { wrapToolHandler, jsonResponse, errorResponse } from './tool-utils.js';
 
 // Response shapes from core PDF extraction endpoints
@@ -88,17 +89,14 @@ export function registerPdfTools(
       middleware,
       async ({ pdfBase64, filename, personalityId, visibility, title }) => {
         if (!config.exposePdf) return disabled();
-        // The upload endpoint expects multipart, but from MCP we use base64 via ingest-text
-        // Actually, we POST a synthetic buffer through the extract → ingest flow
-        const result = await client.post('/api/v1/brain/documents/ingest-text', {
-          text: `[PDF Upload] ${filename}`,
-          title: title ?? filename,
-          personalityId: personalityId ?? null,
-          visibility: visibility ?? 'private',
-          format: 'pdf',
-          pdfBase64,
-        });
-        return jsonResponse(result);
+        const form = new FormData();
+        if (personalityId) form.set('personalityId', personalityId);
+        form.set('visibility', visibility ?? 'private');
+        form.set('title', title ?? filename);
+        // Core tells the format by the extension.
+        const name = /\.pdf$/i.test(filename) ? filename : `${filename}.pdf`;
+        form.set('file', new File([Buffer.from(pdfBase64, 'base64')], name));
+        return ingestedResponse(await client.post('/api/v1/brain/documents/upload', form));
       }
     )
   );
@@ -159,7 +157,6 @@ export function registerPdfTools(
 
       const text = extracted.text;
       const searchQuery = caseSensitive ? query : query.toLowerCase();
-      const _searchText = caseSensitive ? text : text.toLowerCase();
 
       // Split into "pages" by form feed or roughly by line count
       const pageTexts = text.split(/\f/);
@@ -260,12 +257,18 @@ export function registerPdfTools(
     },
     wrapToolHandler('pdf_list', middleware, async ({ personalityId, status }) => {
       if (!config.exposePdf) return disabled();
-      const params: Record<string, string> = { format: 'pdf' };
+      const params: Record<string, string> = {};
       if (personalityId) params.personalityId = personalityId;
-      if (status) params.status = status;
 
-      const result = await client.get('/api/v1/brain/documents', params);
-      return jsonResponse(result);
+      const all = await client.get<{ documents: { format: string; status: string }[] }>(
+        '/api/v1/brain/documents',
+        params
+      );
+      // Core filters by neither.
+      const documents = all.documents.filter(
+        (doc) => doc.format === 'pdf' && (!status || doc.status === status)
+      );
+      return jsonResponse({ documents, total: documents.length });
     })
   );
 

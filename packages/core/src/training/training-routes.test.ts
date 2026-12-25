@@ -126,6 +126,7 @@ function buildMockSecureYeoman(
     getConversationStorage: vi.fn(() => opts.conversationStorage ?? buildMockConversationStorage()),
     getBrainManager: vi.fn(() => opts.brainManager ?? buildMockBrainManager()),
     getLicenseManager: vi.fn(() => new LicenseManager()),
+    getConfig: vi.fn(() => ({ security: { allowTrainingExport: true } })),
   } as any;
 }
 
@@ -178,6 +179,20 @@ describe('GET /api/v1/training/stats', () => {
 // ── Export endpoint ──────────────────────────────────────────
 
 describe('POST /api/v1/training/export', () => {
+  it.each(['/api/v1/training/export', '/api/v1/training/preferences/export'])(
+    '%s answers 403 while the security policy forbids it',
+    async (url) => {
+      const secureYeoman = buildMockSecureYeoman();
+      secureYeoman.getConfig = vi.fn(() => ({ security: { allowTrainingExport: false } }));
+      const app = await buildApp(secureYeoman);
+      const res = await app.inject({ method: 'POST', url, payload: {} });
+      expect(res.statusCode).toBe(403);
+      expect(res.json().message).toContain('allowTrainingExport');
+      expect(secureYeoman.getConversationStorage).not.toHaveBeenCalled();
+      await app.close();
+    }
+  );
+
   let storage: ReturnType<typeof buildMockConversationStorage>;
   let app: Awaited<ReturnType<typeof buildApp>>;
 
@@ -195,6 +210,7 @@ describe('POST /api/v1/training/export', () => {
       getConversationStorage: vi.fn(() => null),
       getBrainManager: vi.fn(),
       getLicenseManager: vi.fn(() => new LicenseManager()),
+      getConfig: vi.fn(() => ({ security: { allowTrainingExport: true } })),
     } as any;
     const localApp = await buildApp(sy);
     const res = await localApp.inject({
@@ -311,6 +327,32 @@ describe('POST /api/v1/training/export', () => {
     expect(JSON.parse(lines[0]!).id).toBe('conv-1');
   });
 
+  it('exports every page of each personality', async () => {
+    const counts: Record<string, number> = { p1: 120, p2: 60 };
+    storage.listConversations = vi.fn(async ({ personalityId, limit, offset }: any) => {
+      const ids = Array.from({ length: counts[personalityId]! }, (_, i) => `${personalityId}-${i}`);
+      return {
+        conversations: ids
+          .slice(offset, offset + limit)
+          .map((id) => ({ ...MOCK_CONVERSATIONS[0]!, id, personalityId })),
+        total: ids.length,
+      };
+    });
+    storage.getMessages = vi.fn(async () => MOCK_MESSAGES_CONV1);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/training/export',
+      payload: { personalityIds: ['p1', 'p2', 'p1'] },
+    });
+    const ids = res.payload
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line).id as string);
+    expect(ids.length).toBe(180);
+    expect(new Set(ids).size).toBe(180);
+  });
+
   it('skips single-message conversations', async () => {
     storage.getMessages = vi.fn(async (id: string) => {
       if (id === 'conv-1') return [MOCK_MESSAGES_CONV1[0]!]; // only 1 message
@@ -388,6 +430,7 @@ async function buildMLApp(overrides: Record<string, unknown> = {}) {
     getPipelineApprovalManager: vi.fn(() => buildMockApprovalManager()),
     getPipelineLineageStorage: vi.fn(() => buildMockLineageStorage()),
     getLicenseManager: vi.fn(() => new LicenseManager()),
+    getConfig: vi.fn(() => ({ security: { allowTrainingExport: true } })),
     ...overrides,
   };
   registerTrainingRoutes(app, { secureYeoman });
@@ -1726,6 +1769,7 @@ async function buildPhase98App(overrides: Record<string, unknown> = {}) {
     getModelVersionManager: vi.fn(() => null),
     getAbTestManager: vi.fn(() => null),
     getLicenseManager: vi.fn(() => new LicenseManager()),
+    getConfig: vi.fn(() => ({ security: { allowTrainingExport: true } })),
     ...overrides,
   };
   registerTrainingRoutes(app, { secureYeoman });
@@ -2254,7 +2298,7 @@ function buildMockHyperparamSearchManager(overrides: Record<string, unknown> = {
 function buildMockPreferenceManagerFull(overrides: Record<string, unknown> = {}) {
   return {
     ...buildMockPreferenceManager(),
-    exportAsJsonlFile: vi.fn().mockResolvedValue(42),
+    exportAsJsonlFile: vi.fn(async (path: string) => ({ path, count: 42 })),
     ...overrides,
   };
 }
@@ -2516,12 +2560,12 @@ describe('DELETE /api/v1/training/hyperparam/searches/:id (Phase 131)', () => {
 describe('POST /api/v1/training/export — stream error in main export', () => {
   it('writes error marker when listConversations throws mid-stream', async () => {
     const storage = buildMockConversationStorage();
-    // First call succeeds, second call (the check) throws
+    // The first page is full, so a second one is asked for, which throws
     let callCount = 0;
     storage.listConversations = vi.fn(async () => {
       callCount++;
       if (callCount > 1) throw new Error('db connection lost');
-      return { conversations: MOCK_CONVERSATIONS.slice(0, 1), total: 1 };
+      return { conversations: Array(50).fill(MOCK_CONVERSATIONS[0]), total: 51 };
     });
     const app = await buildApp(buildMockSecureYeoman({ conversationStorage: storage }));
     const res = await app.inject({

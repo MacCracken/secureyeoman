@@ -1,0 +1,256 @@
+# sandbox.cyr — what this kernel could confine a process with: seccomp, Landlock, cgroup v2 and
+# user namespaces, and the syscalls sy-core's policy names.
+#
+# Port of crates/sy-core/src/sandbox/ (mod, cgroup, landlock, seccomp). As there, this reads /proc
+# and /sys and describes; nothing here confines anything. tests/oracle/sandbox.sh runs the Rust.
+#
+# Not built on kavach (3.14.9), whose functions answer other questions. On a cgroup v2 host with
+# Linux 7.3, run as a user, security_landlock_abi_version is 11, the kernel's own answer, where the
+# Rust's is 1, and cgroup_supported is 0, for "may this process create cgroups"; spawn_seccomp_available
+# and spawn_namespaces_available fork a child to try. Its seccomp lists are other lists too.
+#
+# Two of the Rust's answers say less than their names, and are kept:
+#   - landlock_abi_version is 1 on every kernel from 5.13 on: the file it asks first,
+#     /proc/sys/kernel/landlock_restrict_self, does not exist on Linux 7.3.
+#   - cgroup_memory_* read the top of /sys/fs/cgroup, not this process's own cgroup, so outside a
+#     container they find no file.
+#
+# Every detection reads its files again and leaves their text on the heap, 33 KB on that host: a
+# server should detect once and keep the answer.
+
+include "lib/unicode/utf8.cyr"
+
+# The Rust's 93 names. Its comment calls them seccomp.ts's 87, but that list has 63 and nine of
+# them are not here: openat, newfstatat, unlinkat, readlinkat, getrandom, epoll_create1,
+# memfd_create, set_robust_list and get_robust_list.
+var ALLOWED_SYSCALLS = "read write open close stat fstat lstat poll lseek mmap mprotect munmap brk " +
+    "ioctl access pipe select sched_yield mremap msync mincore madvise dup dup2 pause nanosleep getpid " +
+    "sendfile socket connect accept sendto recvfrom sendmsg recvmsg shutdown bind listen getsockname getpeername " +
+    "setsockopt getsockopt clone fork vfork execve exit wait4 uname fcntl flock fsync fdatasync " +
+    "truncate ftruncate getdents getcwd chdir rename mkdir rmdir link unlink symlink readlink chmod " +
+    "chown umask gettimeofday getrlimit getrusage sysinfo times getuid getgid geteuid getegid getppid " +
+    "getpgrp setsid setpgid sigaltstack rt_sigaction rt_sigprocmask rt_sigreturn clock_gettime " +
+    "clock_nanosleep exit_group epoll_create epoll_ctl epoll_wait futex set_tid_address";
+
+var BLOCKED_SYSCALLS = "ptrace mount umount2 reboot kexec_load init_module delete_module pivot_root " +
+    "swapon swapoff acct settimeofday sethostname setdomainname";
+
+# The largest u32 and u64 without their last digit, which is 5 in both.
+var U32_TENTH = 429496729;
+var U64_TENTH = 1844674407370955161;
+
+struct SandboxCapabilities {
+    seccomp_available;
+    seccomp_mode: Str;      # "disabled", "strict", "filter", "unknown" or "unsupported"
+    landlock_available;
+    landlock_abi;           # 0 when there is none
+    cgroup_v2;
+    namespaces_available;
+}
+
+# The file's text, or 0 when it cannot be read or is not UTF-8, as Rust's fs::read_to_string.
+fn _sandbox_read(path): Str {
+    var n = 0;
+    var p = file_read_whole(path, &n);
+    if (p == 0) { return 0; }
+    if (unicode_utf8_valid(p, n) == 0) { return 0; }
+    return str_new(p, n);
+}
+
+fn _sandbox_exists(path): i64 {
+    var st[144];
+    return sys_stat(path, &st) >= 0;
+}
+
+# Is the character White_Space? What Rust's str::trim removes; str_trim knows four of them, and
+# lib/unicode/properties.cyr knows all but brings 27 KB of tables into the build.
+fn _sandbox_is_space(cp): i64 {
+    if ((cp == 32) || ((cp >= 9) && (cp <= 13))) { return 1; }
+    return (cp == 0x85) || (cp == 0xA0) || (cp == 0x1680) || ((cp >= 0x2000) && (cp <= 0x200A)) ||
+    (cp == 0x2028) || (cp == 0x2029) || (cp == 0x202F) || (cp == 0x205F) || (cp == 0x3000);
+}
+
+fn _sandbox_trim(s: Str): Str {
+    var p = str_data(s);
+    var from = 0;
+    var to = str_len(s);
+    var cp = 0;
+    while (from < to) {
+        var n = unicode_decode_utf8(p, from, to, &cp);
+        if (_sandbox_is_space(cp) == 0) { break; }
+        from = from + n;
+    }
+    while (to > from) {
+        var at = to - 1;
+        while ((at > from) && ((load8(p + at) & 0xC0) == 0x80)) { at = at - 1; }
+        unicode_decode_utf8(p, at, to, &cp);
+        if (_sandbox_is_space(cp) == 0) { break; }
+        to = at;
+    }
+    return str_sub(s, from, to - from);
+}
+
+# Rust's parse() to a u32 or u64 (`tenth` says which): one `+` at most, then only digits, within
+# the type's range. (1, value) or (0, 0); a u64 from 2^63 on comes back as its 64 bits.
+fn _sandbox_parse_uint(s: Str, tenth): (i64, i64) {
+    var p = str_data(s);
+    var n = str_len(s);
+    var i = 0;
+    if ((n > 0) && (load8(p) == '+')) { i = 1; }
+    if (i == n) { return (0, 0); }
+    var v = 0;
+    while (i < n) {
+        var d = load8(p + i) - '0';
+        if ((d < 0) || (d > 9)) { return (0, 0); }
+        if ((v < 0) || (v > tenth) || ((v == tenth) && (d > 5))) { return (0, 0); }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    return (1, v);
+}
+
+# The seccomp mode in the text of /proc/<pid>/status; "unsupported" when it has no such line.
+fn seccomp_parse_mode(status: Str): Str {
+    var lines = str_split(status, 10);
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var line: Str = vec_get(lines, i);
+        if (str_starts_with(line, str_lit("Seccomp:")) == 1) {
+            var value = _sandbox_trim(str_sub(line, 8, str_len(line) - 8));
+            if (str_eq_cstr(value, "0") == 1) { return str_lit("disabled"); }
+            if (str_eq_cstr(value, "1") == 1) { return str_lit("strict"); }
+            if (str_eq_cstr(value, "2") == 1) { return str_lit("filter"); }
+            return str_lit("unknown");
+        }
+        i = i + 1;
+    }
+    return str_lit("unsupported");
+}
+
+# This process's seccomp mode.
+fn seccomp_current_mode(): Str {
+    var status = _sandbox_read("/proc/self/status");
+    if (status == 0) { return str_lit("unsupported"); }
+    return seccomp_parse_mode(status);
+}
+
+fn seccomp_is_available(): i64 {
+    return str_eq_cstr(seccomp_current_mode(), "unsupported") == 0;
+}
+
+# The policy's syscall names, each list a vec of Str.
+fn seccomp_allowed_syscalls(): i64 { return str_split(str_lit(ALLOWED_SYSCALLS), ' '); }
+fn seccomp_blocked_syscalls(): i64 { return str_split(str_lit(BLOCKED_SYSCALLS), ' '); }
+
+fn seccomp_is_syscall_allowed(name: Str): i64 {
+    var p = ALLOWED_SYSCALLS;
+    var end = p + strlen(p);
+    while (p < end) {
+        var n = 0;
+        while ((p + n < end) && (load8(p + n) != ' ')) { n = n + 1; }
+        if ((n == str_len(name)) && (memeq(p, str_data(name), n) == 1)) { return 1; }
+        p = p + n + 1;
+    }
+    return 0;
+}
+
+# The version in the text of landlock_restrict_self, or 0 when it gives none above 0.
+fn landlock_parse_abi(text: Str): i64 {
+    var ok, abi = _sandbox_parse_uint(_sandbox_trim(text), U32_TENTH);
+    return abi;
+}
+
+# A part of a kernel release, up to its first `-`, as a number.
+fn _landlock_release_number(part: Str): (i64, i64) {
+    var dash = str_index_of(part, '-');
+    if (dash >= 0) { part = str_sub(part, 0, dash); }
+    return _sandbox_parse_uint(part, U32_TENTH);
+}
+
+# Is this kernel release ("6.12.71-1-lts") 5.13 or later? One it cannot read is not.
+fn landlock_kernel_version_supported(release: Str): i64 {
+    var parts = str_split(_sandbox_trim(release), '.');
+    if (vec_len(parts) < 2) { return 0; }
+    var major_ok, major = _landlock_release_number(vec_get(parts, 0));
+    var minor_ok, minor = _landlock_release_number(vec_get(parts, 1));
+    if ((major_ok == 0) || (minor_ok == 0)) { return 0; }
+    return (major > 5) || ((major == 5) && (minor >= 13));
+}
+
+fn _landlock_kernel_supports(): i64 {
+    var release = _sandbox_read("/proc/sys/kernel/osrelease");
+    if (release == 0) { return 0; }
+    return landlock_kernel_version_supported(release);
+}
+
+fn landlock_is_available(): i64 {
+    if (_sandbox_exists("/proc/sys/kernel/landlock_restrict_self") == 1) { return 1; }
+    return _landlock_kernel_supports();
+}
+
+# The Landlock ABI version: what the file says, else 1 for a kernel that has Landlock, else 0.
+fn landlock_abi_version(): i64 {
+    var text = _sandbox_read("/proc/sys/kernel/landlock_restrict_self");
+    if (text != 0) {
+        var abi = landlock_parse_abi(text);
+        if (abi > 0) { return abi; }
+    }
+    return _landlock_kernel_supports();
+}
+
+# Does the text of /proc/mounts show cgroup v2 at (or below) /sys/fs/cgroup?
+fn cgroup_parse_mounts(mounts: Str): i64 {
+    var lines = str_split(mounts, 10);
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var line: Str = vec_get(lines, i);
+        if ((str_contains_cstr(line, "cgroup2") == 1) && (str_contains_cstr(line, "/sys/fs/cgroup") == 1)) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cgroup_is_v2(): i64 {
+    var mounts = _sandbox_read("/proc/mounts");
+    if (mounts != 0) { return cgroup_parse_mounts(mounts); }
+    return _sandbox_exists("/sys/fs/cgroup/cgroup.controllers");
+}
+
+# The text of memory.max or memory.current: (1, bytes), or (0, 0) for "max", which is no limit,
+# and for anything that is no u64.
+fn cgroup_parse_memory(text: Str): (i64, i64) {
+    return _sandbox_parse_uint(_sandbox_trim(text), U64_TENTH);
+}
+
+fn _cgroup_read_memory(path): (i64, i64) {
+    var text = _sandbox_read(path);
+    if (text == 0) { return (0, 0); }
+    return cgroup_parse_memory(text);
+}
+
+# The memory limit and use at the top of /sys/fs/cgroup: (1, bytes), or (0, 0) for none.
+fn cgroup_memory_limit(): (i64, i64) { return _cgroup_read_memory("/sys/fs/cgroup/memory.max"); }
+fn cgroup_memory_current(): (i64, i64) { return _cgroup_read_memory("/sys/fs/cgroup/memory.current"); }
+
+fn sandbox_detect_capabilities(): *SandboxCapabilities {
+    var c: SandboxCapabilities = alloc(sizeof(SandboxCapabilities));
+    c.seccomp_mode = seccomp_current_mode();
+    c.seccomp_available = str_eq_cstr(c.seccomp_mode, "unsupported") == 0;
+    c.landlock_available = landlock_is_available();
+    c.landlock_abi = landlock_abi_version();
+    c.cgroup_v2 = cgroup_is_v2();
+    c.namespaces_available = _sandbox_exists("/proc/self/ns/user");
+    return c;
+}
+
+# The JSON serde writes for it.
+fn sandbox_capabilities_json(c: *SandboxCapabilities): Str {
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("seccomp_available"), json_v_bool_new(c.seccomp_available));
+    json_v_obj_set(o, str_lit("seccomp_mode"), json_v_str_new(c.seccomp_mode));
+    json_v_obj_set(o, str_lit("landlock_available"), json_v_bool_new(c.landlock_available));
+    json_v_obj_set(o, str_lit("landlock_abi"), json_v_int_new(c.landlock_abi));
+    json_v_obj_set(o, str_lit("cgroup_v2"), json_v_bool_new(c.cgroup_v2));
+    json_v_obj_set(o, str_lit("namespaces_available"), json_v_bool_new(c.namespaces_available));
+    return json_v_build(o);
+}

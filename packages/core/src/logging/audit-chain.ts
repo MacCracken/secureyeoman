@@ -17,6 +17,8 @@ import { getCorrelationId } from '../utils/correlation-context.js';
 
 const GENESIS_HASH = '0'.repeat(64); // Genesis block previous hash
 const CHAIN_VERSION = '1.0.0';
+/** The event that says where the chain starts once its oldest entries are deleted. */
+const RETENTION_EVENT = 'audit_retention_applied';
 
 export interface AuditChainStorage {
   /** Append an entry to storage */
@@ -34,6 +36,20 @@ export interface AuditChainStorage {
    * Used exclusively by AuditChain.repair() to re-sign after a hash-function change.
    */
   updateIntegrity(id: string, signature: string, previousEntryHash: string): Promise<void>;
+  /**
+   * For a storage that several processes append to: runs `work` with a storage that nobody
+   * else can append to meanwhile. All that it changes is stored, or nothing.
+   */
+  exclusively?<T>(work: (storage: AuditChainStorage) => Promise<T>): Promise<T>;
+  /** The last entry, with a number that is higher for each entry than for those before. */
+  getEnd?(): Promise<{ entry: AuditEntry; seq: number } | null>;
+}
+
+/** The keys as they are now, after another process rotated them. */
+export interface AuditSigningKeys {
+  current: string;
+  /** Keys that signed earlier entries, oldest first. */
+  previous: string[];
 }
 
 export interface AuditChainConfig {
@@ -41,6 +57,10 @@ export interface AuditChainConfig {
   storage: AuditChainStorage;
   /** Signing key for HMAC (from environment) */
   signingKey: string;
+  /** Keys that signed earlier entries, oldest first. */
+  previousSigningKeys?: readonly string[];
+  /** Asked when an entry of another process has a signature that these keys do not explain. */
+  loadKeys?: () => Promise<AuditSigningKeys | null>;
   /**
    * When true, a signature mismatch on the last entry during initialize()
    * triggers an automatic repair pass instead of throwing.  Safe to enable
@@ -114,15 +134,29 @@ function computeSignature(entryHash: string, previousHash: string, signingKey: s
   return hmacSha256(dataToSign, signingKey);
 }
 
+type RecordParams = Omit<AuditEntry, 'id' | 'timestamp' | 'integrity'>;
+
+/** An entry that was written, and the end of the chain after it. */
+interface Appended {
+  entry: AuditEntry;
+  hash: string;
+  before: number;
+}
+
 export class AuditChain {
   private readonly storage: AuditChainStorage;
   private signingKey: string;
   private readonly repairOnInit: boolean;
   private readonly cryptoPool: CryptoPool | null;
   private lastHash: string = GENESIS_HASH;
+  /** What getEnd() counted before the last entry of this process. */
+  private seqBefore = 0;
   private initialized = false;
   private logger: SecureLogger | null = null;
-  private signingKeyHistory: { fromEntryId: string; key: string }[] = [];
+  /** Keys that signed earlier entries, oldest first. */
+  private previousKeys: string[];
+  private readonly loadKeys: AuditChainConfig['loadKeys'];
+  private onEntry: ((entry: AuditEntry) => void) | null = null;
 
   /**
    * Promise queue that serializes all record() calls.
@@ -136,6 +170,8 @@ export class AuditChain {
   constructor(config: AuditChainConfig) {
     this.storage = config.storage;
     this.signingKey = config.signingKey;
+    this.previousKeys = [...(config.previousSigningKeys ?? [])];
+    this.loadKeys = config.loadKeys;
     this.repairOnInit = config.repairOnInit ?? false;
     this.cryptoPool = config.cryptoPool ?? null;
 
@@ -179,35 +215,28 @@ export class AuditChain {
   }
 
   /**
-   * Update the signing key for rotation. Records the rotation point
-   * so that verify() can switch keys at the right entry.
+   * Update the signing key for rotation. The entry that says so is the last one with the
+   * old key, which verify() goes on accepting for what it signed.
    */
   async updateSigningKey(newKey: string): Promise<void> {
     if (newKey.length < 32) {
       throw new Error('Signing key must be at least 32 characters');
     }
 
-    // Record the current key with the ID of the NEXT entry that will use the new key
-    // We'll use a sentinel that means "from the next entry onwards"
-    const rotationEntry = await this.record({
-      event: 'signing_key_rotated',
-      level: 'info',
-      message: 'Audit chain signing key rotated',
+    // One step of the queue: an entry recorded meanwhile must not slip in between, signed
+    // with the old key after the change
+    await this.enqueue(async () => {
+      const isKnown = () => newKey === this.signingKey || this.previousKeys.includes(newKey);
+      if (isKnown()) return;
+      await this._doRecord({
+        event: 'signing_key_rotated',
+        level: 'info',
+        message: 'Audit chain signing key rotated',
+      });
+      if (isKnown()) return; // from another process, see followEnd()
+      this.previousKeys.push(this.signingKey);
+      this.signingKey = newKey;
     });
-
-    this.signingKeyHistory.push({
-      fromEntryId: rotationEntry.id,
-      key: this.signingKey,
-    });
-
-    // Cap history to prevent unbounded growth — oldest keys beyond 20 are
-    // only needed for historical chain verification which can fall back to DB.
-    const MAX_KEY_HISTORY = 20;
-    if (this.signingKeyHistory.length > MAX_KEY_HISTORY) {
-      this.signingKeyHistory.splice(0, this.signingKeyHistory.length - MAX_KEY_HISTORY);
-    }
-
-    this.signingKey = newKey;
   }
 
   /**
@@ -238,10 +267,12 @@ export class AuditChain {
       // Logger not yet initialized, that's ok
     }
 
-    const lastEntry = await this.storage.getLast();
+    const end = await this.storage.getEnd?.();
+    const lastEntry = end ? end.entry : await this.storage.getLast();
 
     if (lastEntry) {
       this.lastHash = computeEntryHash(lastEntry);
+      this.seqBefore = end?.seq ?? 0;
 
       if (this.repairOnInit) {
         // Full chain verification — a single-entry signature check is not sufficient
@@ -265,12 +296,13 @@ export class AuditChain {
         return;
       } else {
         // Fast path: only verify the last entry's signature before accepting the chain.
-        const expectedSig = computeSignature(
-          this.lastHash,
-          lastEntry.integrity.previousEntryHash,
-          this.signingKey
+        const isSigned = [this.signingKey, ...this.previousKeys].some((key) =>
+          secureCompare(
+            lastEntry.integrity.signature,
+            computeSignature(this.lastHash, lastEntry.integrity.previousEntryHash, key)
+          )
         );
-        if (!secureCompare(lastEntry.integrity.signature, expectedSig)) {
+        if (!isSigned) {
           throw new Error('Audit chain integrity compromised: last entry signature invalid');
         }
         this.initialized = true;
@@ -296,36 +328,95 @@ export class AuditChain {
    * concurrent callers (including fire-and-forget `void record(...)` sites)
    * never read a stale this.lastHash and corrupt the hash chain.
    */
-  record(params: {
-    event: string;
-    level: AuditEntry['level'];
-    message: string;
-    userId?: string;
-    taskId?: string;
-    correlationId?: string;
-    metadata?: Record<string, unknown>;
-  }): Promise<AuditEntry> {
-    // Chain the new work onto the queue.  Errors from a previous enqueued
-    // call must not prevent subsequent records from running, so we catch and
-    // discard failures before attaching the next item.
-    const next = this._recordQueue.then(() => this._doRecord(params));
+  record(params: RecordParams): Promise<AuditEntry> {
+    return this.enqueue(() => this._doRecord(params));
+  }
+
+  /** Run something that changes the chain, after everything that was asked for before. */
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    // Errors from a previous enqueued call must not prevent subsequent ones from
+    // running, so we catch and discard failures before attaching the next item.
+    const next = this._recordQueue.then(work);
     this._recordQueue = next.catch(() => undefined);
     return next;
   }
 
+  /**
+   * Delete the oldest entries, and record where the chain starts now, so that verify() can
+   * tell this from somebody deleting history. Returns the number of deleted entries.
+   */
+  applyRetention(
+    purge: (storage: AuditChainStorage) => Promise<{ deleted: number; first: AuditEntry | null }>,
+    policy: { maxAgeDays?: number; maxEntries?: number; appliedBy?: string }
+  ): Promise<number> {
+    return this.enqueue(async () => {
+      // The entry that shows a break may be among those that go
+      const before = await this.verify();
+      const applied = await this.exclusively(async (storage) => {
+        const { deleted, first } = await purge(storage);
+        if (deleted === 0) return null;
+
+        const record: RecordParams = {
+          event: RETENTION_EVENT,
+          level: before.valid ? 'info' : 'error',
+          message: before.valid
+            ? `Audit retention removed ${deleted} entries`
+            : `Audit retention removed ${deleted} entries of a chain that did not verify`,
+          userId: policy.appliedBy,
+          metadata: {
+            deleted,
+            ...(policy.maxAgeDays !== undefined && { maxAgeDays: policy.maxAgeDays }),
+            ...(policy.maxEntries !== undefined && { maxEntries: policy.maxEntries }),
+            firstRetainedId: first?.id ?? null,
+            firstRetainedPreviousHash: first?.integrity.previousEntryHash ?? null,
+            chainValid: before.valid,
+            ...(!before.valid && { brokenAt: before.brokenAt, chainError: before.error }),
+          },
+        };
+        const lastHash = first ? this.lastHash : GENESIS_HASH;
+        return { deleted, appended: await this.append(storage, record, lastHash) };
+      });
+      if (!applied) return 0;
+      this.goOnAfter(applied.appended);
+      return applied.deleted;
+    });
+  }
+
+  private exclusively<T>(work: (storage: AuditChainStorage) => Promise<T>): Promise<T> {
+    return this.storage.exclusively ? this.storage.exclusively(work) : work(this.storage);
+  }
+
+  /** Called with each entry that was recorded. */
+  setListener(listener: (entry: AuditEntry) => void): void {
+    this.onEntry = listener;
+  }
+
   /** Internal implementation — called exclusively through record(). */
-  private async _doRecord(params: {
-    event: string;
-    level: AuditEntry['level'];
-    message: string;
-    userId?: string;
-    taskId?: string;
-    correlationId?: string;
-    metadata?: Record<string, unknown>;
-  }): Promise<AuditEntry> {
+  private async _doRecord(params: RecordParams): Promise<AuditEntry> {
     if (!this.initialized) {
       await this.initialize();
     }
+    return this.goOnAfter(
+      await this.exclusively((storage) => this.append(storage, params, this.lastHash))
+    );
+  }
+
+  /** Takes over the new end of the chain, once it is stored. */
+  private goOnAfter({ entry, hash, before }: Appended): AuditEntry {
+    this.lastHash = hash;
+    this.seqBefore = before;
+    this.onEntry?.(entry);
+    return entry;
+  }
+
+  /** Write an entry behind the one with `lastHash`, or behind what others wrote since. */
+  private async append(
+    storage: AuditChainStorage,
+    params: RecordParams,
+    lastHash: string
+  ): Promise<Appended> {
+    const end = await storage.getEnd?.();
+    const previousEntryHash = end ? await this.followEnd(end, lastHash) : lastHash;
 
     // Auto-enrich correlationId from AsyncLocalStorage if caller did not supply one
     const correlationId = params.correlationId ?? getCorrelationId();
@@ -343,15 +434,15 @@ export class AuditChain {
       integrity: {
         version: CHAIN_VERSION,
         signature: '', // Will be computed
-        previousEntryHash: this.lastHash,
+        previousEntryHash,
       },
     };
 
     // Compute hash and signature (async when pool is available)
-    const entryHash = await this.computeEntryHashAsync(entry);
+    const hash = await this.computeEntryHashAsync(entry);
     entry.integrity.signature = await this.computeSignatureAsync(
-      entryHash,
-      this.lastHash,
+      hash,
+      previousEntryHash,
       this.signingKey
     );
 
@@ -362,17 +453,45 @@ export class AuditChain {
     }
 
     // Persist
-    await this.storage.append(entry);
+    await storage.append(entry);
 
-    // Update chain state
-    this.lastHash = entryHash;
+    return { entry, hash, before: end?.seq ?? this.seqBefore };
+  }
 
-    return entry;
+  /**
+   * The hash that the next entry refers to: that of the last entry, which may be from another
+   * process. If entries of this one are gone from the end, it is still the hash of the last
+   * of those, so that verify() finds the gap.
+   */
+  private async followEnd(
+    { entry, seq }: { entry: AuditEntry; seq: number },
+    lastHash: string
+  ): Promise<string> {
+    if (seq <= this.seqBefore) return lastHash;
+    const hash = await this.computeEntryHashAsync(entry);
+    if (hash === lastHash) return hash;
+
+    const { previousEntryHash, signature } = entry.integrity;
+    const expected = await this.computeSignatureAsync(hash, previousEntryHash, this.signingKey);
+    // An entry with the old key behind one with the new key would not verify
+    if (!secureCompare(signature, expected)) await this.takeRotatedKey();
+    return hash;
+  }
+
+  /** Goes on with the key that another process rotated to. False if it did not do that. */
+  private async takeRotatedKey(): Promise<boolean> {
+    const keys = await this.loadKeys?.();
+    if (!keys?.previous.includes(this.signingKey)) return false;
+    this.previousKeys = keys.previous;
+    this.signingKey = keys.current;
+    return true;
   }
 
   /**
    * Verify the entire audit chain integrity.
-   * Uses key history to switch signing keys at rotation points.
+   *
+   * Entries may be signed with an earlier key, as long as it is not older than that of the
+   * entry before: whoever got hold of a retired key can not append with it.
    */
   async verify(): Promise<VerificationResult> {
     if (!this.initialized) {
@@ -380,31 +499,23 @@ export class AuditChain {
     }
 
     let entriesChecked = 0;
-    let expectedPreviousHash = GENESIS_HASH;
+    let previous: string | null = null;
+    let keys = [...this.previousKeys, this.signingKey];
+    let keyIndex = 0;
 
-    // Build ordered key schedule: oldest key first, current key last
-    // Each entry in signingKeyHistory records the OLD key and the entry ID
-    // where the rotation event was recorded (still signed with old key).
-    // After that entry, the next key in the schedule is used.
-    const keySchedule = this.buildKeySchedule();
-    let scheduleIndex = 0;
-    let activeKey = keySchedule[0] ?? this.signingKey;
+    // Where the chain starts, and where the latest signed record of retention says it does
+    let start: { id: unknown; previousHash: unknown } | null = null;
+    let retained: { id: unknown; previousHash: unknown } | null = null;
 
     try {
       for await (const entry of this.storage.iterate()) {
         entriesChecked++;
-
-        // Advance key schedule when we pass a rotation boundary
-        if (scheduleIndex < keySchedule.length - 1) {
-          const historyEntry = this.signingKeyHistory[scheduleIndex];
-          if (entry.id === historyEntry?.fromEntryId) {
-            // This entry (the rotation event) was signed with the OLD key
-            // After this entry, advance to next key
-          }
-        }
+        const { previousEntryHash, signature } = entry.integrity;
 
         // Check previous hash matches
-        if (entry.integrity.previousEntryHash !== expectedPreviousHash) {
+        if (previous === null) {
+          start = { id: entry.id, previousHash: previousEntryHash };
+        } else if (previousEntryHash !== previous) {
           return {
             valid: false,
             entriesChecked,
@@ -413,16 +524,24 @@ export class AuditChain {
           };
         }
 
-        // Compute expected hash and signature
-        const entryHash = await this.computeEntryHashAsync(entry);
-        const expectedSig = await this.computeSignatureAsync(
-          entryHash,
-          entry.integrity.previousEntryHash,
-          activeKey
-        );
-
         // Verify signature
-        if (!secureCompare(entry.integrity.signature, expectedSig)) {
+        const entryHash = await this.computeEntryHashAsync(entry);
+        const isSignedWith = async (key: string): Promise<boolean> =>
+          secureCompare(
+            signature,
+            await this.computeSignatureAsync(entryHash, previousEntryHash, key)
+          );
+        const findKey = async (): Promise<boolean> => {
+          while (keyIndex < keys.length && !(await isSignedWith(keys[keyIndex]!))) keyIndex++;
+          return keyIndex < keys.length;
+        };
+        let isSigned = await findKey();
+        if (!isSigned && (await this.takeRotatedKey())) {
+          // Those from before are the first of these, too
+          keys = [...this.previousKeys, this.signingKey];
+          isSigned = await findKey();
+        }
+        if (!isSigned) {
           return {
             valid: false,
             entriesChecked,
@@ -431,17 +550,28 @@ export class AuditChain {
           };
         }
 
-        // Move to next
-        expectedPreviousHash = entryHash;
-
-        // Advance key after verifying the rotation entry with old key
-        if (scheduleIndex < keySchedule.length - 1) {
-          const historyEntry = this.signingKeyHistory[scheduleIndex];
-          if (entry.id === historyEntry?.fromEntryId) {
-            scheduleIndex++;
-            activeKey = keySchedule[scheduleIndex] ?? this.signingKey;
-          }
+        if (entry.event === RETENTION_EVENT) {
+          retained = {
+            id: entry.metadata?.firstRetainedId,
+            previousHash: entry.metadata?.firstRetainedPreviousHash,
+          };
         }
+
+        // Move to next
+        previous = entryHash;
+      }
+
+      if (
+        start &&
+        start.previousHash !== GENESIS_HASH &&
+        !(retained && retained.id === start.id && retained.previousHash === start.previousHash)
+      ) {
+        return {
+          valid: false,
+          entriesChecked,
+          brokenAt: String(start.id),
+          error: 'Chain link broken: previous hash mismatch',
+        };
       }
 
       return {
@@ -455,18 +585,6 @@ export class AuditChain {
         error: error instanceof Error ? error.message : 'Unknown error',
       };
     }
-  }
-
-  /**
-   * Build the ordered key schedule from history + current key.
-   */
-  private buildKeySchedule(): string[] {
-    if (this.signingKeyHistory.length === 0) {
-      return [this.signingKey];
-    }
-    const keys = this.signingKeyHistory.map((h) => h.key);
-    keys.push(this.signingKey);
-    return keys;
   }
 
   /**
@@ -508,10 +626,7 @@ export class AuditChain {
    * chain hash.
    */
   repair(): Promise<{ repairedCount: number; entriesTotal: number }> {
-    const next = this._recordQueue.then(() => this._doRepair());
-    // Errors must not poison the queue for future record() calls
-    this._recordQueue = next.catch(() => undefined);
-    return next;
+    return this.enqueue(() => this._doRepair());
   }
 
   /** Internal repair implementation — called exclusively through repair(). */

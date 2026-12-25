@@ -30,14 +30,33 @@ describe('audit-logger', () => {
     });
   });
 
-  it('should not throw on log failure', async () => {
+  it('says so when core does not take a record, without the arguments', async () => {
     const client = mockClient();
-    (client.post as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('Network error'));
-    const logger = createAuditLogger(client);
+    vi.mocked(client.post).mockRejectedValue(new Error('Core API error 403: Forbidden'));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      const logger = createAuditLogger(client);
+      await expect(logger.wrap('git_push', { note: 'private text' }, async () => 42)).resolves.toBe(
+        42
+      );
+      const written = stderr.mock.calls.map(([line]) => String(line)).join('');
+      expect(written).toContain('NOT stored');
+      expect(written).toContain('git_push');
+      expect(written).toContain('403');
+      expect(written).not.toContain('private text');
+    } finally {
+      stderr.mockRestore();
+    }
+  });
 
-    await expect(
-      logger.log({ event: 'test', level: 'info', message: 'fail' })
-    ).resolves.not.toThrow();
+  it('records a tool that reports an error in its result as failed', async () => {
+    const client = mockClient();
+    const failed = { content: [{ type: 'text', text: 'no such file' }], isError: true };
+    await createAuditLogger(client).wrap('fs_read', {}, async () => failed);
+    expect(vi.mocked(client.post).mock.calls[0]![1]).toMatchObject({
+      level: 'error',
+      metadata: { toolName: 'fs_read', success: false },
+    });
   });
 
   it('wrap should execute function and log success', async () => {

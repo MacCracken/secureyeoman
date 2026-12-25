@@ -227,4 +227,75 @@ describe('ScopeManifestTab', () => {
       expect(args.alwaysSendFullSchemas).toBe(false);
     });
   });
+
+  it('offers no editing when the stored list could not be loaded', async () => {
+    mockFetchMcpConfig.mockRejectedValue(new Error('HTTP 503'));
+    renderComponent();
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 503');
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+    expect(screen.queryByText('No targets configured.')).not.toBeInTheDocument();
+  });
+
+  it('says so when a target was not saved, and keeps what was typed', async () => {
+    mockPatchMcpConfig.mockRejectedValue(new Error('HTTP 500'));
+    renderComponent();
+    const input = await screen.findByPlaceholderText(/10\.10\.10\.0/);
+    await userEvent.type(input, 'ctf.example.com{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent('HTTP 500');
+    expect(input).toHaveValue('ctf.example.com');
+  });
+
+  it('keeps a target that was just added when the next one is added', async () => {
+    let stored = defaultConfig() as { allowedTargets: string[] };
+    mockFetchMcpConfig
+      .mockResolvedValueOnce(stored as any)
+      // The reload after a change takes longer than the next change.
+      .mockReturnValue(new Promise(() => {}));
+    mockPatchMcpConfig.mockImplementation((change) => {
+      stored = { ...stored, ...change } as typeof stored;
+      return Promise.resolve(stored as any);
+    });
+    renderComponent();
+    const input = await screen.findByPlaceholderText(/10\.10\.10\.0/);
+    for (const target of ['a.example.com', 'b.example.com']) {
+      await userEvent.type(input, `${target}{Enter}`);
+      await waitFor(() => {
+        expect(input).toHaveValue('');
+      });
+    }
+    expect(stored.allowedTargets).toEqual(['a.example.com', 'b.example.com']);
+    expect(screen.getByLabelText('Remove a.example.com')).toBeInTheDocument();
+    expect(screen.getByLabelText('Remove b.example.com')).toBeInTheDocument();
+  });
+
+  it('warns of the wildcard among other targets, where it allows everything too', async () => {
+    mockFetchMcpConfig.mockResolvedValue({
+      ...defaultConfig(),
+      exposeSecurityTools: true,
+      allowedTargets: ['ctf.example.com', '*'],
+    } as any);
+    renderComponent();
+    expect(await screen.findByText(/Wildcard mode/)).toBeInTheDocument();
+  });
+
+  it('keeps the next target that is typed while one is being saved', async () => {
+    const saved = { ...defaultConfig(), allowedTargets: ['a.example.com'] } as any;
+    mockFetchMcpConfig.mockResolvedValueOnce(defaultConfig() as any).mockResolvedValue(saved);
+    let answer = () => {};
+    mockPatchMcpConfig.mockReturnValue(
+      new Promise((resolve) => {
+        answer = () => {
+          resolve(saved);
+        };
+      })
+    );
+    renderComponent();
+    const input = await screen.findByPlaceholderText(/10\.10\.10\.0/);
+    await userEvent.type(input, 'a.example.com{Enter}');
+    await userEvent.clear(input);
+    await userEvent.type(input, 'b.exam');
+    answer();
+    expect(await screen.findByLabelText('Remove a.example.com')).toBeInTheDocument();
+    expect(input).toHaveValue('b.exam');
+  });
 });

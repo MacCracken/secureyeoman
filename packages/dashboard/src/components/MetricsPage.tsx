@@ -10,7 +10,7 @@
 
 import { useState, useEffect, useRef, lazy, Suspense, useCallback } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { Loader2, Sliders } from 'lucide-react';
 import {
   fetchHeartbeatStatus,
@@ -24,6 +24,7 @@ import type { McpServerConfig, Personality, MetricsSnapshot, HealthStatus } from
 import { MissionControlTab, CostsTab, FullMetricsTab } from './metrics';
 import type { HistoryPoint, Tab } from './metrics';
 import { MAX_HISTORY } from './metrics';
+import { useTabParam } from '../hooks/useTabParam';
 
 const AnalyticsTab = lazy(() => import('./analytics/AnalyticsTab.js'));
 
@@ -35,26 +36,15 @@ interface MetricsPageProps {
 }
 
 export function MetricsPage({ metrics, health }: MetricsPageProps) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const initialTab = (['control', 'costs', 'full', 'analytics'] as Tab[]).includes(
-    searchParams.get('tab') as Tab
-  )
-    ? (searchParams.get('tab') as Tab)
-    : 'control';
-  const [activeTab, setActiveTabState] = useState<Tab>(initialTab);
-  const setActiveTab = (tab: Tab) => {
-    setActiveTabState(tab);
-    if (tab === 'control') {
-      setSearchParams({}, { replace: true });
-    } else {
-      setSearchParams({ tab }, { replace: true });
-    }
-  };
+  const [activeTab, setActiveTab] = useTabParam<Tab>(
+    ['control', 'costs', 'full', 'analytics'],
+    'control'
+  );
   const [editMode, setEditMode] = useState(false);
   const [catalogueOpen, setCatalogueOpen] = useState(false);
   const navigate = useNavigate();
 
-  const { data: heartbeatStatus } = useQuery({
+  const { data: lastHeartbeatStatus, isError: heartbeatFailed } = useQuery({
     queryKey: ['heartbeatStatus'],
     queryFn: fetchHeartbeatStatus,
     refetchInterval: 10_000,
@@ -64,7 +54,7 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
     staleTime: 0,
   });
 
-  const { data: mcpData } = useQuery({
+  const { data: mcpData, error: mcpError } = useQuery({
     queryKey: ['mcpServers'],
     queryFn: fetchMcpServers,
     refetchInterval: 30_000,
@@ -76,7 +66,7 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
     refetchInterval: 10_000,
   });
 
-  const { data: personalitiesData } = useQuery({
+  const { data: personalitiesData, error: personalitiesError } = useQuery({
     queryKey: ['personalities'],
     queryFn: fetchPersonalities,
     refetchInterval: 30_000,
@@ -105,17 +95,20 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [metrics?.resources?.cpuPercent, metrics?.resources?.memoryUsedMb]);
 
+  // What was so before a failure may not be so any more.
+  const heartbeatStatus = heartbeatFailed ? undefined : lastHeartbeatStatus;
   const heartbeatTasks = heartbeatStatus?.tasks ?? [];
-  const mcpServers: McpServerConfig[] = mcpData?.servers ?? [];
-  const enabledMcp = mcpServers.filter((s) => s.enabled).length;
+  // Not an empty list when they could not be loaded: that would say that there are none.
+  const mcpServers: McpServerConfig[] | undefined = mcpData?.servers;
+  const enabledMcp = mcpServers?.filter((s) => s.enabled).length ?? 0;
   // Use server-computed totals (personality-aware) when available, fall back to base counts
   const totalHbTasks = heartbeatStatus?.totalTasks ?? heartbeatTasks.length;
   const enabledHb =
     heartbeatStatus?.enabledTasks ??
     heartbeatTasks.filter((t: { enabled: boolean }) => t.enabled).length;
-  const personalities = personalitiesData?.personalities ?? [];
-  const activePersonalities = personalities.filter((p: Personality) => p.isActive);
-  const defaultPersonality = personalities.find((p: Personality) => p.isDefault);
+  const personalities = personalitiesData?.personalities;
+  const activePersonalities = personalities?.filter((p: Personality) => p.isActive);
+  const defaultPersonality = personalities?.find((p: Personality) => p.isDefault);
 
   const handleViewCosts = useCallback(() => {
     setActiveTab('costs');
@@ -139,7 +132,7 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
             Command center — live status, tasks, costs, and security health
           </p>
         </div>
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 max-w-full self-start sm:self-auto">
           {activeTab === 'control' && (
             <button
               onClick={() => {
@@ -157,7 +150,7 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
             </button>
           )}
           <div
-            className="flex items-center gap-1 bg-muted/50 border rounded-lg p-1"
+            className="flex items-center gap-1 bg-muted/50 border rounded-lg p-1 max-w-full overflow-x-auto scrollbar-hide"
             role="tablist"
             aria-label="Mission Control views"
           >
@@ -169,7 +162,7 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
                 onClick={() => {
                   setActiveTab(tab);
                 }}
-                className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all ${
+                className={`px-4 py-1.5 rounded-md text-sm font-medium transition-all whitespace-nowrap shrink-0 ${
                   activeTab === tab
                     ? 'bg-card shadow-xs text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
@@ -189,12 +182,14 @@ export function MetricsPage({ metrics, health }: MetricsPageProps) {
           history={history}
           heartbeatStatus={heartbeatStatus}
           mcpServers={mcpServers}
+          mcpError={mcpError}
           enabledMcp={enabledMcp}
           enabledHb={enabledHb}
           totalHbTasks={totalHbTasks}
           activeDelegations={activeDelegations}
           personalities={personalities}
           activePersonalities={activePersonalities}
+          personalitiesError={personalitiesError}
           defaultPersonality={defaultPersonality}
           navigate={navigate}
           onViewCosts={handleViewCosts}

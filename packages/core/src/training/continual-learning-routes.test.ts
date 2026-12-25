@@ -61,7 +61,7 @@ function makeDatasetRefreshManager(overrides: Record<string, unknown> = {}) {
     list: vi.fn(async () => [MOCK_REFRESH_JOB]),
     get: vi.fn(async (id: string) => (id === 'refresh-1' ? MOCK_REFRESH_JOB : null)),
     delete: vi.fn(async (id: string) => id === 'refresh-1'),
-    runRefresh: vi.fn(async () => undefined),
+    runRefresh: vi.fn(async (id: string) => (id === 'refresh-1' ? { samplesAdded: 3 } : null)),
     startCron: vi.fn(),
     stopCron: vi.fn(),
     stopAll: vi.fn(),
@@ -178,7 +178,16 @@ describe('Continual Learning Routes', () => {
       });
 
       expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ samplesAdded: 3 });
       expect(drm.runRefresh).toHaveBeenCalledWith('refresh-1');
+    });
+
+    it('POST /training/dataset-refresh/jobs/:id/run tells a missing job from a failure', async () => {
+      const run = (id: string) =>
+        app.inject({ method: 'POST', url: `/api/v1/training/dataset-refresh/jobs/${id}/run` });
+      expect((await run('refresh-2')).statusCode).toBe(404);
+      drm.runRefresh.mockRejectedValueOnce(new Error('connection lost'));
+      expect((await run('refresh-1')).statusCode).toBe(500);
     });
 
     it('DELETE /training/dataset-refresh/jobs/:id deletes job', async () => {
@@ -218,6 +227,16 @@ describe('Continual Learning Routes', () => {
       const body = JSON.parse(res.payload);
       expect(body.id).toBe('baseline-1');
       expect(ddm.computeBaseline).toHaveBeenCalledOnce();
+    });
+
+    it('POST /training/drift/baselines refuses while nothing is scored', async () => {
+      ddm.computeBaseline.mockResolvedValueOnce(null as never);
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/v1/training/drift/baselines',
+        payload: { personalityId: 'p-1' },
+      });
+      expect(res.statusCode).toBe(409);
     });
 
     it('POST /training/drift/baselines requires personalityId', async () => {

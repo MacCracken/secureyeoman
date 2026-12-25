@@ -69,6 +69,8 @@ export function registerBreakGlassRoutes(
 
   app.post(
     '/api/v1/auth/break-glass',
+    // Emergency access: the recovery key in the body is the credential
+    { config: { access: 'public' } },
     async (request: FastifyRequest<{ Body: { recoveryKey?: string } }>, reply: FastifyReply) => {
       const ip = request.ip ?? 'unknown';
 

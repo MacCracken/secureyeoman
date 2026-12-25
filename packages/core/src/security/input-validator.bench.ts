@@ -9,7 +9,7 @@
  *       cd packages/core && npx vitest bench
  */
 
-import { bench, describe } from 'vitest';
+import { test } from 'vitest';
 import { InputValidator } from './input-validator.js';
 
 // ── Config fixture (mirrors production defaults) ──────────────────────────────
@@ -52,58 +52,57 @@ const XSS_PAYLOAD = '<script>alert("xss")</script> and <img onerror="steal()"/>'
 
 // ── Benchmarks ────────────────────────────────────────────────────────────────
 
-describe('InputValidator.validate — clean inputs', () => {
-  bench('short clean (33 chars)', () => {
-    validator.validate(SHORT_CLEAN);
-  });
-
-  bench('medium clean (280 chars)', () => {
-    validator.validate(MEDIUM_CLEAN);
-  });
-
-  bench('long clean (4200 chars)', () => {
-    validator.validate(LONG_CLEAN);
-  });
-
-  bench('very long clean (8000 chars)', () => {
-    validator.validate(VERY_LONG_CLEAN);
-  });
+test('InputValidator.validate — clean inputs', async ({ bench }) => {
+  await bench.compare(
+    bench('short clean (33 chars)', () => {
+      validator.validate(SHORT_CLEAN);
+    }),
+    bench('medium clean (280 chars)', () => {
+      validator.validate(MEDIUM_CLEAN);
+    }),
+    bench('long clean (4200 chars)', () => {
+      validator.validate(LONG_CLEAN);
+    }),
+    bench('very long clean (8000 chars)', () => {
+      validator.validate(VERY_LONG_CLEAN);
+    })
+  );
 });
 
-describe('InputValidator.validate — attack vectors', () => {
-  bench('suspicious template injection (220 chars)', () => {
-    validator.validate(SUSPICIOUS_TEMPLATE);
-  });
-
-  bench('prompt injection — blocked (55 chars)', () => {
-    validator.validate(INJECTION_BLOCKED);
-  });
-
-  bench('unicode bidi attack (50 chars)', () => {
-    validator.validate(UNICODE_ATTACK);
-  });
-
-  bench('XSS payload (57 chars)', () => {
-    validator.validate(XSS_PAYLOAD);
-  });
+test('InputValidator.validate — attack vectors', async ({ bench }) => {
+  await bench.compare(
+    bench('suspicious template injection (220 chars)', () => {
+      validator.validate(SUSPICIOUS_TEMPLATE);
+    }),
+    bench('prompt injection — blocked (55 chars)', () => {
+      validator.validate(INJECTION_BLOCKED);
+    }),
+    bench('unicode bidi attack (50 chars)', () => {
+      validator.validate(UNICODE_ATTACK);
+    }),
+    bench('XSS payload (57 chars)', () => {
+      validator.validate(XSS_PAYLOAD);
+    })
+  );
 });
 
-describe('InputValidator.validate — size limit fast-path', () => {
+test('InputValidator.validate — size limit fast-path', async ({ bench }) => {
   const OVER_LIMIT = 'X'.repeat(10_001);
 
-  bench('over-limit immediate reject', () => {
+  await bench('over-limit immediate reject', () => {
     validator.validate(OVER_LIMIT);
-  });
+  }).run();
 });
 
-describe('InputValidator — detection disabled vs enabled', () => {
+test('InputValidator — detection disabled vs enabled', async ({ bench }) => {
   const noDetection = new InputValidator({ ...CONFIG, enableInjectionDetection: false });
 
-  bench('medium clean — detection disabled', () => {
-    noDetection.validate(MEDIUM_CLEAN);
-  });
-
-  bench('medium clean — detection enabled', () => {
-    validator.validate(MEDIUM_CLEAN);
-  });
+  await bench.compare(
+    bench('medium clean — detection disabled', () => {
+      noDetection.validate(MEDIUM_CLEAN);
+    }),
+    bench('medium clean — detection enabled', () => {
+      validator.validate(MEDIUM_CLEAN);
+    })
+  );
 });

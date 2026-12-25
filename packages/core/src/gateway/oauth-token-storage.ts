@@ -181,4 +181,13 @@ export class OAuthTokenStorage extends PgBaseStorage {
     const result = await pool.query('DELETE FROM oauth_tokens WHERE id = $1 RETURNING id', [id]);
     return result.rowCount !== null && result.rowCount > 0;
   }
+
+  /** Delete every token of the given providers. Returns how many there were. */
+  async deleteByProvider(providers: string[]): Promise<number> {
+    const pool = this.getPool();
+    const result = await pool.query('DELETE FROM oauth_tokens WHERE provider = ANY($1)', [
+      providers,
+    ]);
+    return result.rowCount ?? 0;
+  }
 }

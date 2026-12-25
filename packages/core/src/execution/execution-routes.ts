@@ -1,9 +1,13 @@
 /**
- * Execution Routes — REST API for sandboxed code execution.
+ * Execution Routes — REST API for code execution.
  */
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { CodeExecutionManager, ApprovalRequiredError } from './manager.js';
+import {
+  CodeExecutionManager,
+  ApprovalRequiredError,
+  ExecutionNotAllowedError,
+} from './manager.js';
 import type { RuntimeType } from './types.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
@@ -50,6 +54,7 @@ export function registerExecutionRoutes(
           code: request.body.code,
           sessionId: request.body.sessionId,
           timeout: request.body.timeout,
+          userId: request.authUser?.userId,
         });
         return reply.code(202).send(result);
       } catch (err) {
@@ -60,7 +65,8 @@ export function registerExecutionRoutes(
             status: 'pending_approval',
           });
         }
-        return sendError(reply, 400, toErrorMessage(err));
+        const status = err instanceof ExecutionNotAllowedError ? 403 : 400;
+        return sendError(reply, status, toErrorMessage(err));
       }
     }
   );

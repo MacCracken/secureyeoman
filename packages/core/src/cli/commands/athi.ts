@@ -15,7 +15,9 @@ import {
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
 } from '../utils.js';
 
 const USAGE = `
@@ -24,13 +26,20 @@ Usage: secureyeoman athi <subcommand> [options]
 Subcommands:
   list              List threat scenarios (--actor, --status)
   show <id>         Show scenario details
-  create            Create scenario (--title, --actor, --techniques, --harms, --impacts, --likelihood, --severity)
+  create            Create scenario (--title, --actor, and the options below)
   matrix            Display actor×technique risk matrix
   summary           Executive threat governance summary
 
+Options for create (lists are comma-separated):
+  --techniques <list>   Techniques (default: prompt_injection)
+  --harms <list>        Harms (default: data_breach)
+  --impacts <list>      Impacts (default: regulatory_penalty)
+  --likelihood <1-5>    Likelihood (default: 3)
+  --severity <1-5>      Severity (default: 3)
+
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
@@ -70,9 +79,12 @@ export const athiCommand: Command = {
           return await runMatrix(ctx, baseUrl, token, jsonOutput);
         case 'summary':
           return await runSummary(ctx, baseUrl, token, jsonOutput);
-        default:
+        case undefined:
           ctx.stdout.write(USAGE + '\n');
-          return sub ? 1 : 0;
+          return 0;
+        default:
+          ctx.stderr.write(`Unknown subcommand: ${sub}\n${USAGE}\n`);
+          return 1;
       }
     } catch (err: any) {
       ctx.stderr.write(`Error: ${err.message ?? err}\n`);
@@ -80,6 +92,14 @@ export const athiCommand: Command = {
     }
   },
 };
+
+/** The parts of a comma-separated option, or `fallback` without it. */
+function parseList(value: string | undefined, fallback: string): string[] {
+  return (value || fallback)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 // ─── List ────────────────────────────────────────────────────────────────────
 
@@ -93,17 +113,17 @@ async function runList(
   const actorResult = extractFlag(argv, 'actor');
   const statusResult = extractFlag(actorResult.rest, 'status');
 
-  const params = new URLSearchParams();
+  // The largest page that the server sends.
+  const params = new URLSearchParams({ limit: '100' });
   if (actorResult.value) params.set('actor', actorResult.value);
   if (statusResult.value) params.set('status', statusResult.value);
-  const qs = params.toString();
 
-  const res = await apiCall(baseUrl, `/api/v1/security/athi/scenarios${qs ? `?${qs}` : ''}`, {
+  const res = await apiCall(baseUrl, `/api/v1/security/athi/scenarios?${params.toString()}`, {
     token,
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch scenarios\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch scenarios: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -114,7 +134,9 @@ async function runList(
 
   const { items = [], total = 0 } = res.data as any;
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('ATHI Threat Scenarios')} (${total} total)\n\n`);
+  ctx.stdout.write(
+    `\n  ${c.bold('ATHI Threat Scenarios')} (${formatCount(items.length, total)})\n\n`
+  );
 
   if (items.length === 0) {
     ctx.stdout.write('  No scenarios found.\n');
@@ -129,8 +151,7 @@ async function runList(
           ? c.yellow(`[${s.riskScore}]`)
           : c.green(`[${s.riskScore}]`);
     ctx.stdout.write(
-      `  ${c.dim(s.id.slice(0, 8))}  ${scoreStr}  ` +
-        `${s.title}  ${c.dim(`(${s.actor}, ${s.status})`)}\n`
+      `  ${c.dim(s.id)}  ${scoreStr}  ` + `${s.title}  ${c.dim(`(${s.actor}, ${s.status})`)}\n`
     );
   }
   return 0;
@@ -155,8 +176,8 @@ async function runShow(
     token,
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write('Scenario not found\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch scenario: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -220,9 +241,9 @@ async function runCreate(
   const body = {
     title: titleResult.value,
     actor: actorResult.value,
-    techniques: techniquesResult.value ? techniquesResult.value.split(',') : ['prompt_injection'],
-    harms: harmsResult.value ? harmsResult.value.split(',') : ['data_breach'],
-    impacts: impactsResult.value ? impactsResult.value.split(',') : ['regulatory_penalty'],
+    techniques: parseList(techniquesResult.value, 'prompt_injection'),
+    harms: parseList(harmsResult.value, 'data_breach'),
+    impacts: parseList(impactsResult.value, 'regulatory_penalty'),
     likelihood: likelihoodResult.value ? Number(likelihoodResult.value) : 3,
     severity: severityResult.value ? Number(severityResult.value) : 3,
   };
@@ -233,8 +254,8 @@ async function runCreate(
     body,
   });
 
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to create scenario\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to create scenario: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -258,8 +279,8 @@ async function runMatrix(
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/athi/matrix', { token });
 
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch matrix\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch matrix: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -303,8 +324,8 @@ async function runSummary(
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/athi/summary', { token });
 
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch summary\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch summary: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 

@@ -1,17 +1,17 @@
 /**
  * Migration Runner — Applies numbered SQL migrations in order.
  *
- * All migrations (001_community, 002_pro, 003_enterprise) are always
- * applied regardless of tier. The full schema must be present because
- * application code references tables across all tiers during startup
- * (RBAC, risk, telemetry, etc.). Feature gating is handled at the
- * route/API level by `requiresLicense()`, not at the schema level.
+ * All migrations are always applied regardless of tier. The full schema must
+ * be present because application code references tables across all tiers
+ * during startup (RBAC, risk, telemetry, etc.). Feature gating is handled at
+ * the route/API level by `requiresLicense()`, not at the schema level.
  *
  * Tracks applied migrations in a `schema_migrations` table.
  *
  * Existing databases that have legacy migration IDs (from before the
  * tier-split consolidation) are handled by a compatibility shim that
- * marks the current IDs as applied without re-running DDL.
+ * marks the three baselines as applied without re-running their DDL; later
+ * files are applied as on any other database.
  */
 
 import { getPool } from '../pg-pool.js';
@@ -56,8 +56,8 @@ const LEGACY_MIGRATION_IDS = [
   '005_delegation_self_ref',
 ];
 
-/** Current consolidated migration IDs. */
-const CURRENT_IDS = ['001_community', '002_pro', '003_enterprise'];
+/** The baselines the legacy migrations were folded into. */
+const BASELINE_IDS = ['001_community', '002_pro', '003_enterprise'];
 
 export async function runMigrations(_tier: LicenseTier = 'enterprise'): Promise<void> {
   const pool = getPool();
@@ -106,20 +106,19 @@ export async function runMigrations(_tier: LicenseTier = 'enterprise'): Promise<
       }
 
       // Legacy compatibility: if old migration IDs exist, mark the current
-      // consolidated IDs as applied (the old DDL already covers everything).
+      // baselines as applied (the old DDL already covers them).
       const legacyCheck = await client.query<{ id: string }>(
         `SELECT id FROM schema_migrations WHERE id = ANY($1)`,
         [LEGACY_MIGRATION_IDS]
       );
       if (legacyCheck.rows.length > 0) {
         const now = Date.now();
-        for (const currentId of CURRENT_IDS) {
+        for (const currentId of BASELINE_IDS) {
           await client.query(
             `INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`,
             [currentId, now]
           );
         }
-        return;
       }
 
       for (const { id, sql } of migrations) {

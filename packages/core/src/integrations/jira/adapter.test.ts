@@ -30,6 +30,7 @@ function makeConfig(overrides: Record<string, unknown> = {}): IntegrationConfig 
       email: 'user@example.com',
       apiToken: 'tok_abc123',
       projectKey: 'PROJ',
+      webhookSecret: 'sec',
       ...overrides,
     },
   } as IntegrationConfig;
@@ -223,9 +224,10 @@ describe('JiraIntegration', () => {
   });
 
   describe('verifyWebhook()', () => {
-    it('returns true when no secret is configured', async () => {
+    it('returns false when no secret is configured', async () => {
       await adapter.init(makeConfig({ webhookSecret: undefined }), makeDeps());
-      expect(adapter.verifyWebhook('payload', 'any-token')).toBe(true);
+      expect(adapter.verifyWebhook('payload', 'any-token')).toBe(false);
+      expect(adapter.verifyWebhook('payload', '')).toBe(false);
     });
 
     it('returns true when signature matches secret', async () => {
@@ -250,7 +252,7 @@ describe('JiraIntegration', () => {
     it('dispatches issue_created event', async () => {
       const onMessage = vi.fn().mockResolvedValue(undefined);
       await adapter.init(makeConfig(), makeDeps(onMessage));
-      await adapter.handleWebhook('jira:issue_created', makeIssuePayload(), '');
+      await adapter.handleWebhook('jira:issue_created', makeIssuePayload(), 'sec');
       expect(onMessage).toHaveBeenCalledOnce();
       const msg = onMessage.mock.calls[0][0];
       expect(msg.platform).toBe('jira');
@@ -262,7 +264,11 @@ describe('JiraIntegration', () => {
     it('dispatches issue_updated event with changelog', async () => {
       const onMessage = vi.fn().mockResolvedValue(undefined);
       await adapter.init(makeConfig(), makeDeps(onMessage));
-      await adapter.handleWebhook('jira:issue_updated', makeIssuePayload('jira:issue_updated'), '');
+      await adapter.handleWebhook(
+        'jira:issue_updated',
+        makeIssuePayload('jira:issue_updated'),
+        'sec'
+      );
       const msg = onMessage.mock.calls[0][0];
       expect(msg.text).toContain('updated');
       expect(msg.text).toContain('status');
@@ -271,7 +277,7 @@ describe('JiraIntegration', () => {
     it('dispatches comment_created event', async () => {
       const onMessage = vi.fn().mockResolvedValue(undefined);
       await adapter.init(makeConfig(), makeDeps(onMessage));
-      await adapter.handleWebhook('comment_created', makeCommentPayload(), '');
+      await adapter.handleWebhook('comment_created', makeCommentPayload(), 'sec');
       expect(onMessage).toHaveBeenCalledOnce();
       const msg = onMessage.mock.calls[0][0];
       expect(msg.text).toContain('Great work!');
@@ -281,7 +287,7 @@ describe('JiraIntegration', () => {
     it('dispatches comment_updated event', async () => {
       const onMessage = vi.fn().mockResolvedValue(undefined);
       await adapter.init(makeConfig(), makeDeps(onMessage));
-      await adapter.handleWebhook('comment_updated', makeCommentPayload('comment_updated'), '');
+      await adapter.handleWebhook('comment_updated', makeCommentPayload('comment_updated'), 'sec');
       expect(onMessage).toHaveBeenCalledOnce();
     });
 
@@ -289,7 +295,7 @@ describe('JiraIntegration', () => {
       const onMessage = vi.fn().mockResolvedValue(undefined);
       await adapter.init(makeConfig(), makeDeps(onMessage));
       const unknown = JSON.stringify({ webhookEvent: 'sprint:created', data: {} });
-      await adapter.handleWebhook('sprint:created', unknown, '');
+      await adapter.handleWebhook('sprint:created', unknown, 'sec');
       expect(onMessage).not.toHaveBeenCalled();
     });
 

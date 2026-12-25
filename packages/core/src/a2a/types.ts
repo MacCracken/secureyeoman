@@ -40,3 +40,6 @@ export interface A2AMessage {
   payload: unknown;
   timestamp: number;
 }
+
+/** The answer to `a2a:delegate`, which no runtime of this package carries out. */
+export const TASKS_NOT_ACCEPTED = 'This instance does not carry out delegated tasks';

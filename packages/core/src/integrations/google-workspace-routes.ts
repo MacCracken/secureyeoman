@@ -2,11 +2,11 @@
  * Google Workspace Routes — Drive, Sheets, and Docs API proxies.
  *
  * All routes require a valid Google OAuth token stored via the OAuth flow.
- * Token resolution prefers 'gdrive' provider, falling back to 'google'.
+ * Token resolution prefers an account connected for Google Drive, falling back to 'google'.
  */
 
 import type { FastifyInstance } from 'fastify';
-import type { OAuthTokenService } from '../gateway/oauth-token-service.js';
+import { GOOGLE_DRIVE_PROVIDERS, type OAuthTokenService } from '../gateway/oauth-token-service.js';
 import { sendError } from '../utils/errors.js';
 import { fetchWithOAuthRetry, createApiErrorFormatter } from './oauth-fetch.js';
 
@@ -34,7 +34,8 @@ async function resolveGoogleAccess(
 ): Promise<{ accessToken: string; tokenId: string } | null> {
   const tokens = await oauthTokenService.listTokens();
   const token =
-    tokens.find((t) => t.provider === 'gdrive') ?? tokens.find((t) => t.provider === 'google');
+    tokens.find((t) => GOOGLE_DRIVE_PROVIDERS.includes(t.provider)) ??
+    tokens.find((t) => t.provider === 'google');
   if (!token) return null;
   const accessToken = await oauthTokenService.getValidToken(token.provider, token.email);
   if (!accessToken) return null;

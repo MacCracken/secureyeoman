@@ -9,6 +9,12 @@ vi.mock('openid-client', () => ({
     .fn()
     .mockReturnValue(new URL('https://idp.example.com/authorize?state=abc')),
   authorizationCodeGrant: vi.fn(),
+  randomNonce: vi.fn().mockReturnValue('test-nonce'),
+  ClientSecretBasic: vi.fn(),
+  ClientSecretPost: vi.fn(),
+  None: vi.fn(),
+  enableNonRepudiationChecks: vi.fn(),
+  allowInsecureRequests: vi.fn(),
 }));
 
 // Mock saml-adapter so tests work without node-saml installed
@@ -59,6 +65,7 @@ function makeMockStorage(overrides?: Partial<SsoStorage>): SsoStorage {
       providerId: 'idp-1',
       redirectUri: 'https://app.example.com/callback',
       codeVerifier: 'test-verifier',
+      nonce: 'test-nonce',
       workspaceId: null,
       createdAt: Date.now(),
       expiresAt: Date.now() + 60000,
@@ -81,6 +88,7 @@ function makeMockStorage(overrides?: Partial<SsoStorage>): SsoStorage {
 
 function makeMockAuth(overrides?: Partial<AuthService>): AuthService {
   return {
+    getUserById: vi.fn(async (id: string) => ({ id })),
     getUserByEmail: vi.fn().mockResolvedValue({
       id: 'u1',
       email: 'user@example.com',
@@ -177,6 +185,8 @@ describe('SsoManager', () => {
         expect.objectContaining({
           providerId: 'idp-1',
           redirectUri: 'https://app/callback',
+          codeVerifier: 'test-verifier',
+          nonce: 'test-nonce',
           workspaceId: 'ws-1',
         })
       );
@@ -235,17 +245,81 @@ describe('SsoManager', () => {
 
     it('provisions existing user and creates session', async () => {
       vi.mocked(oidc.authorizationCodeGrant).mockResolvedValue({
-        claims: () => ({ sub: 'sub1', email: 'user@example.com', name: 'User' }),
+        claims: () => ({
+          sub: 'sub1',
+          email: 'user@example.com',
+          email_verified: true,
+          name: 'User',
+        }),
       } as never);
 
       const authMock = makeMockAuth();
       const manager = new SsoManager({ ...makeDeps(), authService: authMock });
       const url = new URL('https://app/callback?state=abc123&code=xyz');
-      const { result, redirectUri } = await manager.handleCallback('idp-1', url);
+      const tokens = await manager.handleCallback('idp-1', url);
 
-      expect(result.accessToken).toBe('tok-a');
-      expect(redirectUri).toBe('https://app.example.com/callback');
-      expect(authMock.createUserSession).toHaveBeenCalled();
+      expect(tokens.accessToken).toBe('tok-a');
+      expect(authMock.createUser).not.toHaveBeenCalled();
+      expect(authMock.createUserSession).toHaveBeenCalledWith('u1', 'viewer', 'oidc');
+      // The provider compares the address with the one it was given at the start
+      expect(oidc.authorizationCodeGrant).toHaveBeenLastCalledWith(
+        expect.anything(),
+        new URL('https://app.example.com/callback?state=abc123&code=xyz'),
+        {
+          pkceCodeVerifier: 'test-verifier',
+          expectedState: 'abc123',
+          expectedNonce: 'test-nonce',
+          idTokenExpected: true,
+        }
+      );
+    });
+
+    it('does not link an account by an address that the provider does not vouch for', async () => {
+      vi.mocked(oidc.authorizationCodeGrant).mockResolvedValue({
+        claims: () => ({ sub: 'sub1', email: 'user@example.com', name: 'User' }),
+      } as never);
+
+      const authMock = makeMockAuth();
+      const manager = new SsoManager({ ...makeDeps(), authService: authMock });
+      await manager.handleCallback('idp-1', new URL('https://app/callback?state=abc123&code=x'));
+
+      expect(authMock.createUserSession).toHaveBeenCalledWith('u-new', 'viewer', 'oidc');
+      expect(authMock.createUser).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: expect.stringMatching(/@sso\.invalid$/),
+          isAdmin: false,
+        })
+      );
+    });
+
+    it('does not sign anybody in as the administrator', async () => {
+      vi.mocked(oidc.authorizationCodeGrant).mockResolvedValue({
+        claims: () => ({ sub: 'sub1', email: 'admin@example.com', email_verified: true }),
+      } as never);
+
+      const authMock = makeMockAuth({
+        getUserByEmail: vi.fn().mockResolvedValue({ id: 'admin' }),
+      });
+      const manager = new SsoManager({ ...makeDeps(), authService: authMock });
+      await expect(
+        manager.handleCallback('idp-1', new URL('https://app/callback?state=abc123&code=x'))
+      ).rejects.toThrow('administrator');
+      expect(authMock.createUserSession).not.toHaveBeenCalled();
+    });
+
+    it('takes a default role of admin for a viewer', async () => {
+      vi.mocked(oidc.authorizationCodeGrant).mockResolvedValue({
+        claims: () => ({ sub: 'sub1' }),
+      } as never);
+      const authMock = makeMockAuth();
+      const manager = new SsoManager({
+        ...makeDeps({
+          getIdentityProvider: vi.fn().mockResolvedValue({ ...PROVIDER, defaultRole: 'admin' }),
+        }),
+        authService: authMock,
+      });
+      await manager.handleCallback('idp-1', new URL('https://app/callback?state=abc123&code=x'));
+      expect(authMock.createUserSession).toHaveBeenCalledWith('u-new', 'viewer', 'oidc');
     });
 
     it('returns existing mapping when user previously linked', async () => {
@@ -274,12 +348,17 @@ describe('SsoManager', () => {
       await manager.handleCallback('idp-1', url);
 
       expect(storageMock.updateMappingLastLogin).toHaveBeenCalled();
-      expect(authMock.createUserSession).toHaveBeenCalledWith('existing-user', expect.anything());
+      expect(authMock.createUserSession).toHaveBeenCalledWith('existing-user', 'viewer', 'oidc');
     });
 
     it('auto-provisions new user when autoProvision is true', async () => {
       vi.mocked(oidc.authorizationCodeGrant).mockResolvedValue({
-        claims: () => ({ sub: 'new-sub', email: 'new@example.com', name: 'New User' }),
+        claims: () => ({
+          sub: 'new-sub',
+          email: 'new@example.com',
+          email_verified: true,
+          name: 'New User',
+        }),
       } as never);
 
       const authMock = makeMockAuth({

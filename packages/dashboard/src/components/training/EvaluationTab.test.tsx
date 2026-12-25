@@ -72,7 +72,6 @@ describe('EvaluationTab', () => {
     expect(screen.getByText('Eval Datasets')).toBeInTheDocument();
     expect(screen.getByText('Pointwise Evaluation')).toBeInTheDocument();
     expect(screen.getByText('Pairwise Comparison')).toBeInTheDocument();
-    expect(screen.getByText('Auto-Eval Configuration')).toBeInTheDocument();
   });
 
   it('shows empty state when no datasets', async () => {
@@ -155,20 +154,6 @@ describe('EvaluationTab', () => {
       expect(screen.getByText('3W')).toBeInTheDocument();
       expect(screen.getByText('1T')).toBeInTheDocument();
     });
-  });
-
-  it('shows auto-eval threshold inputs', () => {
-    wrap(<EvaluationTab />);
-    const inputs = screen.getAllByRole('spinbutton');
-    const thresholdInputs = inputs.filter(
-      (el) => el.getAttribute('min') === '1' && el.getAttribute('max') === '5'
-    );
-    expect(thresholdInputs).toHaveLength(2);
-  });
-
-  it('displays the auto-eval gate explanation', () => {
-    wrap(<EvaluationTab />);
-    expect(screen.getByText(/pass the auto-eval gate/)).toBeInTheDocument();
   });
 
   // --- New tests for better coverage ---
@@ -435,36 +420,6 @@ describe('EvaluationTab', () => {
     wrap(<EvaluationTab />);
     await waitFor(() => {
       expect(screen.getByText('10 samples')).toBeInTheDocument();
-    });
-  });
-
-  it('updates auto-eval thresholds when changed', async () => {
-    const user = userEvent.setup();
-    wrap(<EvaluationTab />);
-
-    const thresholdInputs = screen
-      .getAllByRole('spinbutton')
-      .filter((el) => el.getAttribute('min') === '1' && el.getAttribute('max') === '5');
-
-    await user.clear(thresholdInputs[0]);
-    await user.type(thresholdInputs[0], '4.0');
-
-    expect(thresholdInputs[0]).toHaveValue(4.0);
-  });
-
-  it('shows updated threshold values in explanation text', async () => {
-    const user = userEvent.setup();
-    wrap(<EvaluationTab />);
-
-    const thresholdInputs = screen
-      .getAllByRole('spinbutton')
-      .filter((el) => el.getAttribute('min') === '1' && el.getAttribute('max') === '5');
-
-    await user.clear(thresholdInputs[0]);
-    await user.type(thresholdInputs[0], '4.5');
-
-    await waitFor(() => {
-      expect(screen.getByText(/4\.5 on groundedness/)).toBeInTheDocument();
     });
   });
 

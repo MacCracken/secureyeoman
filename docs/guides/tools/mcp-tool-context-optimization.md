@@ -1,88 +1,106 @@
 # MCP Tool Context Optimization
 
-SecureYeoman uses **Smart Schema Delivery** (Phase 72) to reduce the number of tool tokens sent on each AI request. Instead of sending all enabled MCP tool JSON schemas on every turn (~4–10K tokens), only the schemas relevant to the current conversation are included.
+The gateway uses **Smart Schema Delivery** to reduce the number of tool tokens sent on each AI request. Instead of sending the JSON schemas of all enabled MCP tools with every message, it sends only the schemas that matter for the current conversation.
+
+> This guide describes the chat of the gateway, which the released binaries and the published container image contain. The chat of `sy-core` does not offer tools to the model yet.
 
 ## How It Works
 
-Each chat request runs a two-pass tool selection:
+For each chat request, the gateway decides in three steps which tools it offers to the model.
 
-### Pass 1 — Feature-Flag Filter
-All feature-gate-allowed tools for the active personality are collected. This is the existing gate: global toggle AND per-personality toggle must both be enabled.
+### Step 1 — What Is Allowed
 
-### Pass 2 — Relevance Filter
-From the allowed tools, only schemas for *relevant groups* are sent to the AI model in `AIRequest.tools`:
+- A tool of SecureYeoman's own MCP service needs two switches: the operator's under **Connections > MCP** and the one of the personality. Some tools have only an operator's switch, and tools without a switch are always allowed. The table of the switches is in `packages/core/src/mcp/tool-switches.ts`.
+- The tools of any other MCP server are allowed when the personality has selected that server.
 
-| Group | Included when message or recent history mentions… |
+### Step 2 — What Matters for the Request
+
+From the allowed tools, the request gets the schemas of:
+
+- **Core tools** — every tool that is in none of the groups below (brain, tasks, system, soul, audit …)
+- **Tools of other MCP servers** that the personality has selected
+- **Relevant groups** — when one of their words appears in the message, or in what the assistant said in the last 20 messages
+- **Named tools** — when the name of the tool is in the message or in the prompt of the personality
+
+| Group | Words that count (selection) |
 |---|---|
 | Git / GitHub CLI | git, commit, branch, merge, diff, checkout, pull request |
-| GitHub API | github, repo, repository, fork, ssh key, issue |
-| Filesystem | file, directory, folder, path, read/write file |
-| Web Scraping | scrape, crawl, fetch url, extract, parse html |
+| GitHub API | github, repo, repository, fork, ssh key, issue, push, clone |
+| Filesystem | file, directory, folder, path, read file, write file |
+| Web Scraping | scrape, crawl, fetch url, extract, parse html, web page |
 | Web Search | search, google, look up, find online |
-| Browser | browser, screenshot, click, navigate |
-| Gmail | email, gmail, inbox, compose, send email |
+| Browser | browser, chrome, screenshot, click, navigate |
+| Gmail | email, gmail, inbox, compose, message, mail, attachment |
 | Twitter | twitter, tweet, post, mention, timeline |
-| Network | network, device, ping, traceroute, vlan, bgp |
+| Network | network, device, topology, ping, traceroute, vlan, bgp |
 | Twingate | twingate, vpn, zero trust, remote access |
 | Security | scan, nmap, sqlmap, nuclei, vulnerability, pentest |
-| Ollama | ollama, model, pull model, local model |
-| **Core** (brain, task, sys, soul, audit …) | **Always included** |
+| Ollama | ollama, model, pull model, local model, llm |
 
-**History scan**: If the AI called a tool from a group in the last 20 conversation turns, that group's schemas stay hot for the remainder of the exchange.
+A word counts wherever it appears, also as a part of another word. The full lists are in `packages/core/src/ai/mcp-tool-selection.ts`.
+
+Tool descriptions longer than 200 characters are cut.
+
+### Step 3 — What Fits
+
+Many providers refuse a request with too many tools:
+
+| Provider | Most tools per request |
+|---|---|
+| Anthropic, Ollama, LM Studio, LocalAI | No limit |
+| Grok | 1000 |
+| All others | 128 |
+
+If there are more tools than that, those that matter least are left out. The order is: tools named in the message, tools named earlier in the conversation or in the prompt of the personality, tools that the message is about, tools that were chosen for this personality (from its skills and the servers it has selected), core tools, all others. The log of the gateway then has the entry `Left <n> tools out of the request` with the names.
 
 ### MCP Tool Catalog
 
-All allowed tools (Pass 1) are listed in a compact catalog appended to the system prompt, regardless of whether their schemas are sent. This means the AI always knows what tools are *available*, even if the schemas aren't in `AIRequest.tools` this turn:
+All allowed tools (step 1) are listed in a compact catalog at the end of the system prompt, with the first sentence of their description. So the model knows which tools exist, even if their schemas are not part of the request:
 
 ```
 ## Available MCP Tools
 Full tool schemas are loaded on-demand based on conversation context. All listed tools are available to call.
 
-**GitHub API (OAuth)** (20): `github_profile`, `github_list_repos`, …
-**Gmail** (7): `gmail_profile`, `gmail_list_messages`, …
-**Core (Brain, Tasks, System, Soul)** (15): `brain_remember`, `task_create`, …
+**GitHub API (OAuth)** (18): `github_profile`: …, `github_list_repos`: …
+**Gmail** (7): `gmail_profile`: …, `gmail_list_messages`: …
+**Core (Brain, Tasks, System, Soul)** (15): `knowledge_search`: …, `task_create`: …
 ```
 
 ## Configuration
 
 ### Smart Schema Delivery (default: on)
 
-Go to **Settings → Security → Scope** and find the **Smart Schema Delivery** toggle at the top.
+Go to **Security > Scope** and find the **Smart Schema Delivery** toggle.
 
 | Setting | Behavior |
 |---|---|
-| ✅ Smart Schema Delivery (default) | Only relevant schemas per turn (~60–90% token reduction on cold requests) |
-| ❌ Full Schemas Every Request | All enabled tool schemas on every turn (higher cost, deterministic) |
+| Smart Schema Delivery (default) | Only the schemas of step 2 |
+| Full Schemas Every Request | The schemas of all allowed tools with every request, as far as the limit of the provider allows |
+
+The same with the API: `PATCH /api/v1/mcp/config` with `{ "alwaysSendFullSchemas": true }`.
 
 ### When to disable Smart Schema Delivery
 
-- **Integrations that call the API directly** and need all schemas available every turn.
-- **Custom workflows** that jump between unrelated tool groups mid-conversation.
+- **Conversations** that jump between unrelated tool groups.
 - **Debugging**: if the AI unexpectedly fails to call a tool it should know about, try disabling to rule out schema selection as the cause.
 
-## Token Savings Estimate
-
-A typical deployment with GitHub API, Gmail, Git, and Filesystem all enabled:
-
-| Mode | Schemas sent (cold request) | Estimated tokens |
-|---|---|---|
-| Full schemas | ~80 tools | 4,000–10,000 |
-| Smart delivery (unrelated message) | ~15 core tools | 400–800 |
-| Smart delivery (github-related message) | ~35 tools | 1,500–3,000 |
+It is often enough to write the name of the tool in the message.
 
 ## Telemetry
 
-Each request emits a `mcp_tools_selected` audit event (level `debug`) with:
-- `tools_available_count` — tools allowed by feature flags
-- `tools_sent_count` — schemas actually sent this turn
-- `full_schemas` — `true` when the bypass is active
+Each chat request with MCP tools records a `mcp_tools_selected` audit event (level `debug`) with:
 
-View these in **Settings → Audit Log** filtered by event `mcp_tools_selected`.
+- `tools_available_count` — tools that are allowed
+- `tools_sent_count` — schemas actually sent
+- `tools_left_out_count` — tools left out because of the limit of the provider
+- `full_schemas` — `true` when Smart Schema Delivery is off
+- `personalityId` — the personality
 
-## GitHub API Tools Fix (Phase 72 bugfix)
+View these in **Security > Reports & Logs**.
 
-Prior to Phase 72, all `github_*`-prefixed tools were gated under `exposeGit`. This meant the 20 Phase-70 GitHub REST API tools (`github_profile`, `github_list_repos`, `github_sync_fork`, etc.) required the **Git** feature flag to be enabled — not the **GitHub** flag.
+## Git and GitHub Switches
 
-**Fixed**: Phase-70 API tools are now correctly gated by `exposeGithub`. The CLI `gh`-binary tools (`github_pr_list`, `github_issue_view`, `github_repo_view`) remain under `exposeGit`.
+There are two kinds of GitHub tools with a switch of their own:
 
-If you had GitHub API tools working before, you may have had `exposeGit: true`. You can now disable `exposeGit` and enable only `exposeGithub` to expose solely the REST API tools.
+- `github_pr_*`, `github_issue_*` and `github_repo_*` use the `gh` program. They belong to the switch `exposeGit`, like the `git_*` tools.
+- All other `github_*` tools (`github_profile`, `github_list_repos`, `github_sync_fork` …) use the GitHub REST API with a connected account. They belong to the switch `exposeGithub`.

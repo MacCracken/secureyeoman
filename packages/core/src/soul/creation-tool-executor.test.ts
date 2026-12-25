@@ -1,6 +1,6 @@
 /**
  * Tests for creation-tool-executor:
- *   - 'create_task' case — executor executes and returns; does NOT own storage
+ *   - 'create_task' case — executor executes and returns, or says why not
  *   - 'delete_personality' case — self-deletion guard + deletion mode guards
  *   - 'delete_custom_role' / 'revoke_role' — RBAC delegation
  *   - 'delete_experiment' — experiment manager delegation
@@ -12,6 +12,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { executeCreationTool } from './creation-tool-executor.js';
+import { actingPersonality } from '../ai/mcp-tool-selection.js';
 import type { ToolCall } from '@secureyeoman/shared';
 
 // ── Mock rbac module (used by delete_custom_role, revoke_role, assign_role) ───
@@ -106,35 +107,12 @@ beforeEach(() => {
 });
 
 describe('executeCreationTool — create_task', () => {
-  describe('without a taskExecutor', () => {
-    it('returns a pending task object', async () => {
-      const sy = makeSecureYeoman();
-      const result = await executeCreationTool(
-        makeToolCall('create_task', { name: 'My Task', type: 'execute' }),
-        sy as any
-      );
-      expect(result.isError).toBe(false);
-      const task = (result.output as { task: Record<string, unknown> }).task;
-      expect(task.name).toBe('My Task');
-      expect(task.status).toBe('pending');
-    });
-
-    it("does not call getTaskStorage — storage is the caller's responsibility", async () => {
-      const sy = makeSecureYeoman();
-      await executeCreationTool(makeToolCall('create_task', { name: 'My Task' }), sy as any);
-      expect(sy.getTaskStorage).not.toHaveBeenCalled();
-    });
-
-    it('includes a generated id in the returned task', async () => {
-      const sy = makeSecureYeoman();
-      const result = await executeCreationTool(
-        makeToolCall('create_task', { name: 'Named Task' }),
-        sy as any
-      );
-      const task = (result.output as { task: Record<string, unknown> }).task;
-      expect(typeof task.id).toBe('string');
-      expect((task.id as string).length).toBeGreaterThan(0);
-    });
+  it('says so without a taskExecutor', async () => {
+    const result = await executeCreationTool(
+      makeToolCall('create_task', { name: 'My Task' }),
+      makeSecureYeoman() as any
+    );
+    expect(result).toEqual({ output: { error: 'Task executor not available' }, isError: true });
   });
 
   describe('with taskExecutor that succeeds', () => {
@@ -183,34 +161,20 @@ describe('executeCreationTool — create_task', () => {
     });
   });
 
-  describe('with taskExecutor that throws', () => {
-    it('falls back to returning the local pending task', async () => {
-      const sy = {
-        ...makeSecureYeoman(),
-        getTaskExecutor: vi.fn().mockReturnValue({
-          submit: vi.fn().mockRejectedValue(new Error('executor unavailable')),
-        }),
-      };
-      const result = await executeCreationTool(
-        makeToolCall('create_task', { name: 'Fallback Task', type: 'execute' }),
-        sy as any
-      );
-      expect(result.isError).toBe(false);
-      const task = (result.output as { task: Record<string, unknown> }).task;
-      expect(task.name).toBe('Fallback Task');
-      expect(task.status).toBe('pending');
-    });
-
-    it('does not propagate the executor error', async () => {
-      const sy = {
-        ...makeSecureYeoman(),
-        getTaskExecutor: vi.fn().mockReturnValue({
-          submit: vi.fn().mockRejectedValue(new Error('boom')),
-        }),
-      };
-      await expect(
-        executeCreationTool(makeToolCall('create_task', { name: 'Task' }), sy as any)
-      ).resolves.toMatchObject({ isError: false });
+  it('tells the model why a task was not taken, instead of inventing a pending one', async () => {
+    const sy = {
+      ...makeSecureYeoman(),
+      getTaskExecutor: () => ({
+        submit: vi.fn().mockRejectedValue(new Error('No handler registered for task type: file')),
+      }),
+    };
+    const result = await executeCreationTool(
+      makeToolCall('create_task', { name: 'Task', type: 'file' }),
+      sy as any
+    );
+    expect(result).toEqual({
+      output: { error: 'No handler registered for task type: file' },
+      isError: true,
     });
   });
 });
@@ -931,19 +895,25 @@ describe('executeCreationTool — update_task', () => {
     expect((result.output as { error: string }).error).toMatch(/task storage not available/i);
   });
 
-  it('calls taskStorage.updateTask and returns { updated: true, id } on success', async () => {
-    const mockUpdateTask = vi.fn();
+  it('changes the name, and says so only when the task is there', async () => {
+    const updateTaskMetadata = vi.fn(async (id: string) => id === 't-42');
     const sy = {
       ...makeSecureYeoman(),
-      getTaskStorage: vi.fn().mockReturnValue({ updateTask: mockUpdateTask }),
+      getTaskStorage: vi.fn().mockReturnValue({ updateTaskMetadata }),
     };
     const result = await executeCreationTool(
-      makeToolCall('update_task', { id: 't-42', status: 'completed' }),
+      makeToolCall('update_task', { id: 't-42', name: 'New name' }),
       sy as any
     );
     expect(result.isError).toBe(false);
     expect(result.output).toMatchObject({ updated: true, id: 't-42' });
-    expect(mockUpdateTask).toHaveBeenCalledWith('t-42', { status: 'completed' });
+    expect(updateTaskMetadata).toHaveBeenCalledWith('t-42', { name: 'New name' });
+
+    const unknown = await executeCreationTool(
+      makeToolCall('update_task', { id: 't-43', name: 'New name' }),
+      sy as any
+    );
+    expect(unknown.isError).toBe(true);
   });
 });
 
@@ -1023,30 +993,58 @@ describe('executeCreationTool — delegate_task', () => {
     expect((result.output as { error: string }).error).toMatch(/sub-agent manager not available/i);
   });
 
-  it('calls agentManager.delegate and returns the delegation', async () => {
-    const mockDelegate = vi.fn().mockResolvedValue({ id: 'del-1', status: 'running' });
-    const sy = {
-      ...makeSecureYeoman(),
-      getSubAgentManager: vi
-        .fn()
-        .mockReturnValue({ delegate: mockDelegate, list: vi.fn(), getResult: vi.fn() }),
-    };
+  it('hands the task to the agent', async () => {
+    const delegate = vi.fn().mockResolvedValue({ delegationId: 'del-1', status: 'completed' });
+    const sy = { ...makeSecureYeoman(), getSubAgentManager: vi.fn().mockReturnValue({ delegate }) };
     const result = await executeCreationTool(
-      makeToolCall('delegate_task', {
-        profile: 'scanner',
-        task: 'scan network',
-        context: { key: 'val' },
-      }),
+      makeToolCall('delegate_task', { profile: 'scanner', task: 'scan network' }),
       sy as any
     );
     expect(result.isError).toBe(false);
-    expect((result.output as { delegation: unknown }).delegation).toEqual({
-      id: 'del-1',
-      status: 'running',
-    });
-    expect(mockDelegate).toHaveBeenCalledWith(
+    expect((result.output as any).delegation.delegationId).toBe('del-1');
+    expect(delegate).toHaveBeenCalledWith(
       expect.objectContaining({ profile: 'scanner', task: 'scan network' })
     );
+  });
+
+  it('starts agents, swarms and workflows with the switches of the personality', async () => {
+    const body = { selectedServers: ['wiki'], mcpFeatures: { exposeDocker: true } };
+    const seen: unknown[] = [];
+    const work = async () => {
+      // A workflow runs in the background
+      await new Promise((resolve) => setImmediate(resolve));
+      seen.push(actingPersonality.getStore());
+      return { status: 'completed' };
+    };
+    const base = makeSecureYeoman();
+    base.getSoulManager().getPersonality = vi.fn().mockResolvedValue({ id: 'p-1', body }) as any;
+    const templates = [{ id: 't', name: 'recon' }];
+    const sy = {
+      ...base,
+      getSubAgentManager: () => ({ delegate: work }),
+      getSwarmManager: () => ({ executeSwarm: work, listTemplates: async () => ({ templates }) }),
+      getWorkflowManager: () => ({ triggerRun: work }),
+    };
+    for (const call of [
+      makeToolCall('delegate_task', { profile: 'scanner', task: 'scan' }),
+      makeToolCall('create_swarm', { template: 'recon', task: 'scan' }),
+      makeToolCall('trigger_workflow', { id: 'w' }),
+    ]) {
+      await executeCreationTool(call, sy as any, { personalityId: 'p-1' });
+    }
+    const acting = { id: 'p-1', ...body };
+    expect(seen).toEqual([acting, acting, acting]);
+  });
+
+  it('tells the model when the agent did not finish', async () => {
+    const delegate = vi.fn().mockResolvedValue({ status: 'timeout', error: 'too slow' });
+    const sy = { ...makeSecureYeoman(), getSubAgentManager: vi.fn().mockReturnValue({ delegate }) };
+    const result = await executeCreationTool(
+      makeToolCall('delegate_task', { profile: 'scanner', task: 'scan network' }),
+      sy as any
+    );
+    expect(result.isError).toBe(true);
+    expect((result.output as any).delegation.error).toBe('too slow');
   });
 });
 
@@ -1060,11 +1058,13 @@ describe('executeCreationTool — list_sub_agents', () => {
     expect((result.output as { agents: unknown[] }).agents).toEqual([]);
   });
 
-  it('returns agents list from agentManager.list', async () => {
+  it('returns the active agents', async () => {
     const agents = [{ id: 'a-1' }, { id: 'a-2' }];
     const sy = {
       ...makeSecureYeoman(),
-      getSubAgentManager: vi.fn().mockReturnValue({ list: vi.fn().mockResolvedValue(agents) }),
+      getSubAgentManager: vi
+        .fn()
+        .mockReturnValue({ listActive: vi.fn().mockResolvedValue(agents) }),
     };
     const result = await executeCreationTool(makeToolCall('list_sub_agents'), sy as any);
     expect(result.isError).toBe(false);
@@ -1113,21 +1113,51 @@ describe('executeCreationTool — create_swarm', () => {
     expect((result.output as { error: string }).error).toMatch(/swarm manager not available/i);
   });
 
-  it('calls swarmManager.createSwarm and returns the swarm', async () => {
-    const mockCreate = vi.fn().mockResolvedValue({ id: 'sw-1', status: 'running' });
-    const sy = {
-      ...makeSecureYeoman(),
-      getSwarmManager: vi.fn().mockReturnValue({ createSwarm: mockCreate }),
+  function withSwarms(status = 'completed') {
+    const executeSwarm = vi.fn().mockResolvedValue({ id: 'sw-1', status });
+    const listTemplates = vi.fn().mockResolvedValue({
+      templates: [{ id: 't-9', name: 'recon' }],
+      total: 1,
+    });
+    return {
+      executeSwarm,
+      sy: {
+        ...makeSecureYeoman(),
+        getSwarmManager: vi.fn().mockReturnValue({ executeSwarm, listTemplates }),
+      },
     };
+  }
+
+  it.each(['recon', 't-9'])('runs the swarm of the template %s', async (template) => {
+    const { sy, executeSwarm } = withSwarms();
     const result = await executeCreationTool(
-      makeToolCall('create_swarm', { template: 'recon', task: 'scan net', tokenBudget: 5000 }),
+      makeToolCall('create_swarm', { template, task: 'scan net', tokenBudget: 5000 }),
       sy as any
     );
     expect(result.isError).toBe(false);
     expect((result.output as { swarm: { id: string } }).swarm.id).toBe('sw-1');
-    expect(mockCreate).toHaveBeenCalledWith(
-      expect.objectContaining({ template: 'recon', task: 'scan net' })
+    expect(executeSwarm).toHaveBeenCalledWith(
+      expect.objectContaining({ templateId: 't-9', task: 'scan net', tokenBudget: 5000 })
     );
+  });
+
+  it('names the templates there are for one that is not', async () => {
+    const { sy, executeSwarm } = withSwarms();
+    const result = await executeCreationTool(
+      makeToolCall('create_swarm', { template: 'nope', task: 'scan' }),
+      sy as any
+    );
+    expect(result.isError).toBe(true);
+    expect((result.output as { error: string }).error).toContain('recon');
+    expect(executeSwarm).not.toHaveBeenCalled();
+  });
+
+  it('reports a swarm that failed as failed', async () => {
+    const result = await executeCreationTool(
+      makeToolCall('create_swarm', { template: 'recon', task: 'scan' }),
+      withSwarms('failed').sy as any
+    );
+    expect(result.isError).toBe(true);
   });
 });
 
@@ -1251,19 +1281,18 @@ describe('executeCreationTool — a2a_connect', () => {
     expect((result.output as { error: string }).error).toMatch(/a2a manager not available/i);
   });
 
-  it('calls a2aManager.connect and returns { connected: true }', async () => {
-    const mockConnect = vi.fn().mockResolvedValue({ status: 'connected' });
-    const sy = {
-      ...makeSecureYeoman(),
-      getA2AManager: vi.fn().mockReturnValue({ connect: mockConnect, sendMessage: vi.fn() }),
-    };
+  it('adds the agent as a peer', async () => {
+    const addPeer = vi.fn().mockResolvedValue({ id: 'peer-1' });
+    const sy = { ...makeSecureYeoman(), getA2AManager: vi.fn().mockReturnValue({ addPeer }) };
     const result = await executeCreationTool(
       makeToolCall('a2a_connect', { agentUrl: 'https://agent.example.com', agentName: 'Remote' }),
       sy as any
     );
-    expect(result.isError).toBe(false);
-    expect((result.output as { connected: boolean }).connected).toBe(true);
-    expect(mockConnect).toHaveBeenCalledWith('https://agent.example.com', 'Remote');
+    expect(result).toEqual({
+      output: { connected: true, peer: { id: 'peer-1' } },
+      isError: false,
+    });
+    expect(addPeer).toHaveBeenCalledWith('https://agent.example.com', 'Remote');
   });
 });
 
@@ -1280,19 +1309,28 @@ describe('executeCreationTool — a2a_send', () => {
     expect((result.output as { error: string }).error).toMatch(/a2a manager not available/i);
   });
 
-  it('calls a2aManager.sendMessage and returns { sent: true }', async () => {
-    const mockSend = vi.fn().mockResolvedValue({ ack: true });
+  it('sends to the connected agent, and says when that did not work', async () => {
+    const delegate = vi.fn().mockResolvedValueOnce({ id: 'm-1' }).mockResolvedValue(null);
+    const listPeers = vi
+      .fn()
+      .mockResolvedValue({ peers: [{ id: 'peer-1', url: 'https://agent.example.com' }], total: 1 });
     const sy = {
       ...makeSecureYeoman(),
-      getA2AManager: vi.fn().mockReturnValue({ connect: vi.fn(), sendMessage: mockSend }),
+      getA2AManager: vi.fn().mockReturnValue({ delegate, listPeers }),
     };
-    const result = await executeCreationTool(
-      makeToolCall('a2a_send', { agentUrl: 'https://agent.example.com', message: 'do recon' }),
-      sy as any
-    );
-    expect(result.isError).toBe(false);
-    expect((result.output as { sent: boolean }).sent).toBe(true);
-    expect(mockSend).toHaveBeenCalledWith('https://agent.example.com', 'do recon');
+    const send = (agentUrl: string) =>
+      executeCreationTool(makeToolCall('a2a_send', { agentUrl, message: 'do recon' }), sy as any);
+
+    expect(await send('https://agent.example.com/')).toMatchObject({
+      output: { sent: true },
+      isError: false,
+    });
+    expect(delegate).toHaveBeenCalledWith('peer-1', 'do recon');
+    // The agent does not answer
+    expect((await send('https://agent.example.com')).isError).toBe(true);
+    // Nobody connected to this one
+    expect((await send('https://other.example.com')).isError).toBe(true);
+    expect(delegate).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1337,7 +1375,9 @@ describe('executeCreationTool — create_workflow', () => {
       expect.objectContaining({
         name: 'My Workflow',
         createdBy: 'p-creator',
-      })
+      }),
+      // With the rights of which a schedule of the workflow runs
+      { personalityId: 'p-creator' }
     );
   });
 });
@@ -1368,10 +1408,15 @@ describe('executeCreationTool — update_workflow', () => {
     };
     const result = await executeCreationTool(
       makeToolCall('update_workflow', { id: 'wf-1', name: 'Updated Workflow' }),
-      sy as any
+      sy as any,
+      { personalityId: 'p-editor' }
     );
     expect(result.isError).toBe(false);
-    expect(mockUpdate).toHaveBeenCalledWith('wf-1', { name: 'Updated Workflow' });
+    expect(mockUpdate).toHaveBeenCalledWith(
+      'wf-1',
+      { name: 'Updated Workflow' },
+      { personalityId: 'p-editor' }
+    );
   });
 });
 
@@ -1439,13 +1484,7 @@ describe('executeCreationTool — trigger_workflow', () => {
     );
     expect(result.isError).toBe(false);
     expect((result.output as { run: { id: string } }).run.id).toBe('run-1');
-    expect(mockTrigger).toHaveBeenCalledWith(
-      'wf-1',
-      expect.objectContaining({
-        triggeredBy: 'manual',
-        input: { key: 'value' },
-      })
-    );
+    expect(mockTrigger).toHaveBeenCalledWith('wf-1', { key: 'value' });
   });
 });
 

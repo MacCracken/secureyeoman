@@ -13,4 +13,7 @@ export interface EmbeddingProvider {
 
   /** Provider name for logging. */
   readonly name: string;
+
+  /** End what the provider keeps running. */
+  close?(): Promise<void>;
 }

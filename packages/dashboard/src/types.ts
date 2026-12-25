@@ -4,6 +4,8 @@
  * Mirrors the shared types but optimized for frontend use
  */
 
+import type { McpFeatures } from '@secureyeoman/shared';
+
 export interface MetricsSnapshot {
   timestamp: number;
   tasks: TaskMetrics;
@@ -11,57 +13,59 @@ export interface MetricsSnapshot {
   security: SecurityMetrics;
 }
 
+/** In the metrics, null is a figure the server does not measure. */
 export interface TaskMetrics {
-  total: number;
-  tasksToday?: number;
-  byStatus: Record<string, number>;
-  byType: Record<string, number>;
-  successRate: number;
-  failureRate: number;
-  avgDurationMs: number;
-  minDurationMs: number;
-  maxDurationMs: number;
-  p50DurationMs: number;
-  p95DurationMs: number;
-  p99DurationMs: number;
-  queueDepth: number;
-  inProgress: number;
+  total: number | null;
+  tasksToday?: number | null;
+  byStatus: Record<string, number> | null;
+  byType: Record<string, number> | null;
+  successRate: number | null;
+  failureRate: number | null;
+  avgDurationMs: number | null;
+  minDurationMs: number | null;
+  maxDurationMs: number | null;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  p99DurationMs: number | null;
+  queueDepth: number | null;
+  inProgress: number | null;
 }
 
 export interface ResourceMetrics {
-  cpuPercent: number;
-  memoryUsedMb: number;
-  memoryLimitMb: number;
-  memoryPercent: number;
-  diskUsedMb: number;
-  diskLimitMb?: number;
-  inputTokensToday: number;
-  outputTokensToday: number;
-  tokensUsedToday: number;
-  tokensLimitDaily?: number;
-  tokensCachedToday: number;
-  costUsdToday: number;
-  costUsdMonth: number;
-  apiCallsTotal: number;
-  apiErrorsTotal: number;
-  apiLatencyAvgMs: number;
+  cpuPercent: number | null;
+  memoryUsedMb: number | null;
+  memoryLimitMb: number | null;
+  memoryPercent: number | null;
+  diskUsedMb: number | null;
+  diskLimitMb?: number | null;
+  inputTokensToday: number | null;
+  outputTokensToday: number | null;
+  tokensUsedToday: number | null;
+  tokensLimitDaily?: number | null;
+  tokensCachedToday: number | null;
+  costUsdToday: number | null;
+  costUsdMonth: number | null;
+  apiCallsTotal: number | null;
+  apiErrorsTotal: number | null;
+  apiLatencyAvgMs: number | null;
 }
 
 export interface SecurityMetrics {
-  authAttemptsTotal: number;
-  authSuccessTotal: number;
-  authFailuresTotal: number;
-  activeSessions: number;
-  permissionChecksTotal: number;
-  permissionDenialsTotal: number;
-  blockedRequestsTotal: number;
-  rateLimitHitsTotal: number;
-  injectionAttemptsTotal: number;
-  eventsBySeverity: Record<string, number>;
-  eventsByType: Record<string, number>;
-  auditEntriesTotal: number;
-  auditChainValid: boolean;
-  lastAuditVerification?: number;
+  authAttemptsTotal: number | null;
+  authSuccessTotal: number | null;
+  authFailuresTotal: number | null;
+  activeSessions: number | null;
+  permissionChecksTotal: number | null;
+  permissionDenialsTotal: number | null;
+  blockedRequestsTotal: number | null;
+  rateLimitHitsTotal: number | null;
+  injectionAttemptsTotal: number | null;
+  eventsBySeverity: Record<string, number> | null;
+  eventsByType: Record<string, number> | null;
+  auditEntriesTotal: number | null;
+  /** Null when the chain has not been verified, or could not be. */
+  auditChainValid: boolean | null;
+  lastAuditVerification?: number | null;
 }
 
 export interface Task {
@@ -121,9 +125,10 @@ export interface HealthStatus {
   version: string;
   uptime: number;
   networkMode?: 'local' | 'lan' | 'public';
+  /** Missing while the server does not answer: nothing is known about them then. */
   checks: {
-    database: boolean;
-    auditChain: boolean;
+    database?: boolean;
+    auditChain?: boolean;
   };
 }
 
@@ -141,6 +146,15 @@ export interface DefaultModel {
   provider: string;
   model: string;
 }
+
+/**
+ * The tool families a personality may use. The editor saves two of them under names of its own,
+ * which the gateway reads as well.
+ */
+export type PersonalityMcpFeatures = Partial<McpFeatures> & {
+  exposeTwingateTools?: boolean;
+  exposeOrgIntentTools?: boolean;
+};
 
 export interface Personality {
   id: string;
@@ -181,32 +195,7 @@ export interface Personality {
     selectedServers?: string[];
     selectedIntegrations?: string[];
     integrationAccess?: { id: string; mode: 'auto' | 'draft' | 'suggest' }[];
-    mcpFeatures?: {
-      exposeGit?: boolean;
-      exposeFilesystem?: boolean;
-      exposeWeb?: boolean;
-      exposeWebScraping?: boolean;
-      exposeWebSearch?: boolean;
-      exposeBrowser?: boolean;
-      exposeDesktopControl?: boolean;
-      exposeNetworkDevices?: boolean;
-      exposeNetworkDiscovery?: boolean;
-      exposeNetworkAudit?: boolean;
-      exposeNetBox?: boolean;
-      exposeNvd?: boolean;
-      exposeNetworkUtils?: boolean;
-      exposeTwingateTools?: boolean;
-      exposeOrgIntentTools?: boolean;
-      exposeGmail?: boolean;
-      exposeTwitter?: boolean;
-      exposeGithub?: boolean;
-      exposeDocker?: boolean;
-      exposeTerminal?: boolean;
-      exposeIfran?: boolean;
-      exposeDelta?: boolean;
-      exposeVoice?: boolean;
-      exposeEdge?: boolean;
-    };
+    mcpFeatures?: PersonalityMcpFeatures;
     activeHours?: {
       enabled?: boolean;
       start?: string;
@@ -282,6 +271,7 @@ export interface PersonalityCreate {
   includeArchetypes?: boolean;
   injectDateTime?: boolean;
   empathyResonance?: boolean;
+  avatarUrl?: string | null;
   body?: {
     enabled?: boolean;
     capabilities?: string[];
@@ -302,32 +292,7 @@ export interface PersonalityCreate {
     selectedServers?: string[];
     selectedIntegrations?: string[];
     integrationAccess?: { id: string; mode: 'auto' | 'draft' | 'suggest' }[];
-    mcpFeatures?: {
-      exposeGit?: boolean;
-      exposeFilesystem?: boolean;
-      exposeWeb?: boolean;
-      exposeWebScraping?: boolean;
-      exposeWebSearch?: boolean;
-      exposeBrowser?: boolean;
-      exposeDesktopControl?: boolean;
-      exposeNetworkDevices?: boolean;
-      exposeNetworkDiscovery?: boolean;
-      exposeNetworkAudit?: boolean;
-      exposeNetBox?: boolean;
-      exposeNvd?: boolean;
-      exposeNetworkUtils?: boolean;
-      exposeTwingateTools?: boolean;
-      exposeOrgIntentTools?: boolean;
-      exposeGmail?: boolean;
-      exposeTwitter?: boolean;
-      exposeGithub?: boolean;
-      exposeDocker?: boolean;
-      exposeTerminal?: boolean;
-      exposeIfran?: boolean;
-      exposeDelta?: boolean;
-      exposeVoice?: boolean;
-      exposeEdge?: boolean;
-    };
+    mcpFeatures?: PersonalityMcpFeatures;
     activeHours?: {
       enabled?: boolean;
       start?: string;
@@ -609,13 +574,6 @@ export interface OnboardingStatus {
   personality: Personality | null;
 }
 
-export interface PromptPreview {
-  prompt: string;
-  tools: { name: string; description: string; inputSchema: Record<string, unknown> }[];
-  charCount: number;
-  estimatedTokens: number;
-}
-
 // ─── API Key Types ──────────────────────────────────────────
 
 export interface ApiKey {
@@ -687,6 +645,11 @@ export interface Memory {
   source: string;
   importance: number;
   createdAt: number;
+}
+
+/** A memory found by a search; the server leaves out how when it only compared words. */
+export interface MemoryMatch extends Memory {
+  _matchSource?: 'Vector' | 'FullText' | 'Hybrid';
 }
 
 export interface BrainContext {
@@ -812,6 +775,14 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  /** Place among the stored messages; not known for those sent from this page. */
+  position?: number;
+  /** A question whose reply failed: the server may not have stored it. */
+  failed?: boolean;
+  /** The part of a reply that arrived before it failed. It is not stored. */
+  incomplete?: boolean;
+  /** Not a reply but the failure itself, shown in its place. It is not stored. */
+  isError?: boolean;
   model?: string;
   provider?: string;
   tokensUsed?: number;
@@ -857,16 +828,21 @@ export interface CodeSession {
 export interface ModelInfo {
   provider: string;
   model: string;
-  inputPer1M: number;
-  outputPer1M: number;
+  name?: string;
+  /** Null when the price is not known. */
+  inputPer1M: number | null;
+  outputPer1M: number | null;
   cachedInputPer1M?: number;
+  /** Bytes on disk, for Ollama models. */
+  size?: number;
 }
 
 export interface ModelCurrentConfig {
   provider: string;
   model: string;
   maxTokens: number;
-  temperature: number;
+  /** Null when the server leaves it to the provider. */
+  temperature: number | null;
   localFirst: boolean;
 }
 
@@ -932,6 +908,7 @@ export interface McpFeatureConfig {
   exposeDeltaTools: boolean;
   exposeVoiceTools: boolean;
   exposeEdgeTools: boolean;
+  exposeShrutiTools: boolean;
 }
 
 export interface CicdPlatformConfig {
@@ -1082,13 +1059,6 @@ export interface ExternalFinding {
   importedAt: number;
 }
 
-export interface CreateRiskAssessmentOptions {
-  name: string;
-  assessmentTypes?: RiskDomain[];
-  windowDays?: number;
-  options?: Record<string, unknown>;
-}
-
 export interface CreateExternalFeedOptions {
   name: string;
   description?: string;
@@ -1189,15 +1159,6 @@ export interface KbDocument {
   errorMessage?: string;
   createdAt: number;
   updatedAt: number;
-}
-
-export interface KnowledgeHealthStats {
-  totalDocuments: number;
-  totalChunks: number;
-  byFormat: Record<string, number>;
-  recentQueryCount: number;
-  avgTopScore: number | null;
-  lowCoverageQueries: number;
 }
 
 // ─── Memory Audit types (Phase 118) ─────────────────────────────────────────

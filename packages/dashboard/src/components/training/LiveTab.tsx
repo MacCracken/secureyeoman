@@ -16,6 +16,7 @@ import {
   triggerQualityScoring,
   type QualityScore,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 interface StreamPoint {
   ts: number;
@@ -27,10 +28,12 @@ export function LiveTab() {
   const [throughput, setThroughput] = useState(0);
   const [agreement, setAgreement] = useState(0);
   const [rewardSeries, setRewardSeries] = useState<StreamPoint[]>([]);
+  const [streamError, setStreamError] = useState<Error | null>(null);
 
   const {
     data: qualityData,
     isLoading: qualityLoading,
+    error: qualityError,
     refetch: refetchQuality,
   } = useQuery({
     queryKey: ['training-quality'],
@@ -65,7 +68,7 @@ export function LiveTab() {
       } catch {
         // skip malformed
       }
-    });
+    }, setStreamError);
   }, []);
 
   const qualityConvs = qualityData?.conversations ?? [];
@@ -79,23 +82,27 @@ export function LiveTab() {
         </p>
       </div>
 
-      {/* KPI row */}
-      <div className="grid grid-cols-2 gap-4">
-        <div className="rounded-lg border p-4">
-          <div className="text-xs text-muted-foreground flex items-center gap-1">
-            <Zap className="w-3 h-3" /> Throughput
+      {/* KPI row: without a stream its zeros would look measured */}
+      {streamError ? (
+        <ErrorNote error={streamError} />
+      ) : (
+        <div className="grid grid-cols-2 gap-4">
+          <div className="rounded-lg border p-4">
+            <div className="text-xs text-muted-foreground flex items-center gap-1">
+              <Zap className="w-3 h-3" /> Throughput
+            </div>
+            <div className="text-2xl font-semibold mt-1">{throughput.toFixed(1)}</div>
+            <div className="text-xs text-muted-foreground">samples / min</div>
           </div>
-          <div className="text-2xl font-semibold mt-1">{throughput.toFixed(1)}</div>
-          <div className="text-xs text-muted-foreground">samples / min</div>
-        </div>
-        <div className="rounded-lg border p-4">
-          <div className="text-xs text-muted-foreground flex items-center gap-1">
-            <Activity className="w-3 h-3" /> Agreement Rate
+          <div className="rounded-lg border p-4">
+            <div className="text-xs text-muted-foreground flex items-center gap-1">
+              <Activity className="w-3 h-3" /> Agreement Rate
+            </div>
+            <div className="text-2xl font-semibold mt-1">{(agreement * 100).toFixed(1)}%</div>
+            <div className="text-xs text-muted-foreground">avg char-Jaccard</div>
           </div>
-          <div className="text-2xl font-semibold mt-1">{(agreement * 100).toFixed(1)}%</div>
-          <div className="text-xs text-muted-foreground">avg char-Jaccard</div>
         </div>
-      </div>
+      )}
 
       {/* Loss chart */}
       {lossSeries.length > 0 && (
@@ -106,7 +113,7 @@ export function LiveTab() {
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="ts" hide />
               <YAxis domain={['auto', 'auto']} width={40} />
-              <Tooltip formatter={(v: number) => v.toFixed(4)} />
+              <Tooltip formatter={(v) => Number(v).toFixed(4)} />
               <Line
                 type="monotone"
                 dataKey="value"
@@ -128,7 +135,7 @@ export function LiveTab() {
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="ts" hide />
               <YAxis domain={['auto', 'auto']} width={40} />
-              <Tooltip formatter={(v: number) => v.toFixed(3)} />
+              <Tooltip formatter={(v) => Number(v).toFixed(3)} />
               <Line
                 type="monotone"
                 dataKey="value"
@@ -162,6 +169,8 @@ export function LiveTab() {
         </div>
         {qualityLoading ? (
           <div className="text-sm text-muted-foreground">Loading quality scores…</div>
+        ) : qualityError ? (
+          <ErrorNote error={qualityError} />
         ) : qualityConvs.length === 0 ? (
           <p className="text-sm text-muted-foreground">No quality scores yet. Click "Score now".</p>
         ) : (
@@ -182,6 +191,7 @@ export function LiveTab() {
             })}
           </div>
         )}
+        <ErrorNote error={scoreMut.error} />
         {scoreMut.data && (
           <p className="text-xs text-muted-foreground mt-1">
             Scored {scoreMut.data.scored} conversation(s)

@@ -1,20 +1,21 @@
 /**
- * Personality Command — export/import portable personality markdown files
- *
- * Sub-commands:
- *   list            List all personalities
- *   export <name>   Export a personality to markdown or JSON
- *   import <file>   Import a personality from a .md or .json file
+ * Personality Command — list, create, export/import and version personalities
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
+import type { DriftSummary, Personality, PersonalityVersion } from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractBoolFlag,
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  findPersonality,
+  formatCount,
+  formatTime,
+  LONG_TIMEOUT_MS,
 } from '../utils.js';
 
 const USAGE = `
@@ -24,7 +25,7 @@ Subcommands:
   list                        List all personalities
   export <name>               Export personality (--format md|json, --output file)
   import <file>               Import personality from .md or .json file
-  create                      Create a new personality (--wizard for guided flow)
+  create --wizard             Create a new personality in a guided dialog
   distill <name>              Distill personality to portable markdown
   history <name>              List version history
   tag <name> [tag]            Tag a release (auto-generates tag if omitted)
@@ -38,8 +39,8 @@ Options:
   --include-memory    Include memory snapshot in distillation
   --diff              Show diff between export and distilled output
   --wizard            Run interactive creation wizard
-  --url <url>         Server URL (default: http://127.0.0.1:3000)
-  --token <token>     Auth token
+  --url <url>         Server URL (default: http://127.0.0.1:18789)
+  --token <token>     Auth token (default: SECUREYEOMAN_TOKEN)
   --json              Output raw JSON
   -h, --help          Show this help
 `;
@@ -47,8 +48,9 @@ Options:
 export const personalityCommand: Command = {
   name: 'personality',
   aliases: ['pers'],
-  description: 'Export and import portable personality files',
-  usage: 'secureyeoman personality <list|export|import> [options]',
+  description: 'Manage, export and import personalities',
+  usage:
+    'secureyeoman personality <list|export|import|create|distill|history|tag|rollback|drift|diff> [options]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -103,6 +105,13 @@ export const personalityCommand: Command = {
   },
 };
 
+/** The answer of a request that has to succeed. */
+async function request(...args: Parameters<typeof apiCall>): Promise<unknown> {
+  const res = await apiCall(...args);
+  if (!res.ok) throw new Error(`Request failed: ${apiErrorMessage(res)}`);
+  return res.data;
+}
+
 // ── List ─────────────────────────────────────────────────────────
 
 async function runList(
@@ -111,17 +120,9 @@ async function runList(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/soul/personalities', { token });
-  const { personalities, total } = res.data as {
-    personalities: {
-      id: string;
-      name: string;
-      description: string;
-      isActive: boolean;
-      isDefault: boolean;
-    }[];
-    total: number;
-  };
+  const { personalities, total } = (await request(baseUrl, '/api/v1/soul/personalities?limit=100', {
+    token,
+  })) as { personalities: Personality[]; total: number };
 
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify({ personalities, total }, null, 2) + '\n');
@@ -129,7 +130,7 @@ async function runList(
   }
 
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(c.bold(`Personalities (${total})\n`));
+  ctx.stdout.write(c.bold(`Personalities (${formatCount(personalities.length, total)})\n`));
   ctx.stdout.write('─'.repeat(72) + '\n');
 
   for (const p of personalities) {
@@ -149,13 +150,13 @@ async function runExport(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
-  _jsonOutput: boolean,
+  jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
   let argv = args;
 
   const formatResult = extractFlag(argv, 'format', 'f');
-  const format = formatResult.value ?? 'md';
+  const format = jsonOutput ? 'json' : (formatResult.value ?? 'md');
   argv = formatResult.rest;
 
   const outputResult = extractFlag(argv, 'output', 'o');
@@ -163,29 +164,18 @@ async function runExport(
   argv = outputResult.rest;
 
   const name = argv[0];
-  if (!name) {
+  if (!name || (format !== 'md' && format !== 'json')) {
     ctx.stderr.write(
       'Usage: secureyeoman personality export <name> [--format md|json] [--output file]\n'
     );
     return 1;
   }
 
-  // Find personality by name
-  const listRes = await apiCall(baseUrl, '/api/v1/soul/personalities', { token });
-  const { personalities } = listRes.data as {
-    personalities: { id: string; name: string }[];
-  };
-  const match = personalities.find((p) => p.name.toLowerCase() === name.toLowerCase());
-  if (!match) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
+  const url = `/api/v1/soul/personalities/${id}/export?format=${format}`;
+  const data = await request(baseUrl, url, { token });
 
-  // Fetch export
-  const url = `/api/v1/soul/personalities/${match.id}/export?format=${format}`;
-  const res = await apiCall(baseUrl, url, { token });
-
-  const content = typeof res.data === 'string' ? res.data : JSON.stringify(res.data, null, 2);
+  const content = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
 
   if (outputFile) {
     writeFileSync(outputFile, content, 'utf-8');
@@ -216,43 +206,30 @@ async function runImport(
 
   // For import, we parse locally and POST as JSON to the create endpoint
   // This avoids multipart complexity in the CLI
+  let data: unknown;
+  let warnings: string[] = [];
   if (isJson) {
-    const data = JSON.parse(content);
-    const res = await apiCall(baseUrl, '/api/v1/soul/personalities', {
-      method: 'POST',
-      body: data,
-      token,
-    });
-    if (jsonOutput) {
-      ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    } else {
-      const personality = (res.data as { personality: { name: string; id: string } }).personality;
-      ctx.stdout.write(`Imported personality: ${personality.name} (${personality.id})\n`);
-    }
-    return 0;
+    data = JSON.parse(content);
+  } else {
+    const { PersonalityMarkdownSerializer } = await import('../../soul/personality-serializer.js');
+    ({ data, warnings } = new PersonalityMarkdownSerializer().fromMarkdown(content));
   }
 
-  // Markdown: parse locally with the serializer, then POST
-  const { PersonalityMarkdownSerializer } = await import('../../soul/personality-serializer.js');
-  const serializer = new PersonalityMarkdownSerializer();
-  const { data, warnings } = serializer.fromMarkdown(content);
-
-  const res = await apiCall(baseUrl, '/api/v1/soul/personalities', {
+  const result = (await request(baseUrl, '/api/v1/soul/personalities', {
     method: 'POST',
     body: data,
     token,
-  });
+  })) as { personality: Personality };
 
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify({ ...(res.data as object), warnings }, null, 2) + '\n');
+    const output = isJson ? result : { ...result, warnings };
+    ctx.stdout.write(JSON.stringify(output, null, 2) + '\n');
   } else {
-    const personality = (res.data as { personality: { name: string; id: string } }).personality;
+    const { personality } = result;
     ctx.stdout.write(`Imported personality: ${personality.name} (${personality.id})\n`);
-    if (warnings.length > 0) {
-      const c = colorContext(ctx.stdout);
-      for (const w of warnings) {
-        ctx.stdout.write(`  ${c.yellow('⚠')} ${w}\n`);
-      }
+    const c = colorContext(ctx.stdout);
+    for (const w of warnings) {
+      ctx.stdout.write(`  ${c.yellow('⚠')} ${w}\n`);
     }
   }
   return 0;
@@ -289,19 +266,15 @@ async function runDistill(
     return 1;
   }
 
-  // Find personality by name
-  const listRes = await apiCall(baseUrl, '/api/v1/soul/personalities', { token });
-  const { personalities } = listRes.data as { personalities: { id: string; name: string }[] };
-  const match = personalities.find((p) => p.name.toLowerCase() === name.toLowerCase());
-  if (!match) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
+  const options = { token, timeoutMs: LONG_TIMEOUT_MS };
 
   if (showDiff) {
-    const url = `/api/v1/soul/personalities/${match.id}/distill/diff`;
-    const res = await apiCall(baseUrl, url, { token });
-    const diffData = res.data as { diff: string; hasChanges: boolean };
+    const url = `/api/v1/soul/personalities/${id}/distill/diff`;
+    const diffData = (await request(baseUrl, url, options)) as {
+      diff: string;
+      hasChanges: boolean;
+    };
     if (jsonOutput) {
       ctx.stdout.write(JSON.stringify(diffData, null, 2) + '\n');
     } else if (diffData.hasChanges) {
@@ -313,20 +286,18 @@ async function runDistill(
   }
 
   const qs = includeMemory ? '?includeMemory=true' : '';
-  const url = `/api/v1/soul/personalities/${match.id}/distill${qs}`;
-  const res = await apiCall(baseUrl, url, { token });
-  const result = res.data as { markdown: string; metadata: Record<string, unknown> };
+  const url = `/api/v1/soul/personalities/${id}/distill${qs}`;
+  const result = (await request(baseUrl, url, options)) as {
+    markdown: string;
+    metadata: Record<string, unknown>;
+  };
 
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(result, null, 2) + '\n');
-    return 0;
-  }
-
+  const content = jsonOutput ? JSON.stringify(result, null, 2) + '\n' : result.markdown;
   if (outputFile) {
-    writeFileSync(outputFile, result.markdown, 'utf-8');
+    writeFileSync(outputFile, content, 'utf-8');
     ctx.stdout.write(`Distilled personality written to ${outputFile}\n`);
   } else {
-    ctx.stdout.write(result.markdown);
+    ctx.stdout.write(content);
   }
   return 0;
 }
@@ -351,21 +322,40 @@ async function runCreate(
     return 1;
   }
 
-  // Interactive wizard using process.stdin
+  if (!process.stdin.isTTY) {
+    ctx.stderr.write(
+      'The wizard needs a terminal. Use "secureyeoman personality import <file>" in a script.\n'
+    );
+    return 1;
+  }
+
+  // Interactive wizard using process.stdin; with --json, stdout is for the result.
+  const dialog = jsonOutput ? ctx.stderr : ctx.stdout;
   const readline = await import('node:readline');
   const rl = readline.createInterface({
     input: process.stdin,
-    output: ctx.stdout,
+    output: dialog,
   });
 
-  const ask = (prompt: string): Promise<string> =>
-    new Promise((resolve) => {
-      rl.question(prompt, resolve);
+  // A question that is open when Ctrl+C or Ctrl+D ends the input is never answered.
+  const inputEnded = new Promise<never>((_resolve, reject) => {
+    rl.once('close', () => {
+      reject(new Error('Cancelled: no personality was created'));
     });
+  });
+  inputEnded.catch(() => undefined);
+
+  const ask = (prompt: string): Promise<string> =>
+    Promise.race([
+      inputEnded,
+      new Promise<string>((resolve) => {
+        rl.question(prompt, resolve);
+      }),
+    ]);
 
   const askChoice = async (prompt: string, choices: string[]): Promise<string> => {
     const choiceStr = choices.map((c, i) => `  ${i + 1}. ${c}`).join('\n');
-    ctx.stdout.write(`${prompt}\n${choiceStr}\n`);
+    dialog.write(`${prompt}\n${choiceStr}\n`);
     const answer = await ask('Choice (number or text): ');
     const idx = parseInt(answer, 10) - 1;
     if (idx >= 0 && idx < choices.length) return choices[idx]!;
@@ -374,8 +364,8 @@ async function runCreate(
 
   try {
     const c = colorContext(ctx.stdout);
-    ctx.stdout.write(c.bold('\nPersonality Creation Wizard\n'));
-    ctx.stdout.write('─'.repeat(40) + '\n\n');
+    dialog.write(c.bold('\nPersonality Creation Wizard\n'));
+    dialog.write('─'.repeat(40) + '\n\n');
 
     // 1. Name
     const name = await ask("What is this personality's name? ");
@@ -433,17 +423,16 @@ async function runCreate(
       avatarUrl: null,
     };
 
-    const res = await apiCall(baseUrl, '/api/v1/soul/personalities', {
+    const result = (await request(baseUrl, '/api/v1/soul/personalities', {
       method: 'POST',
       body,
       token,
-    });
-
-    const personality = (res.data as { personality: { name: string; id: string } }).personality;
+    })) as { personality: Personality };
 
     if (jsonOutput) {
-      ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+      ctx.stdout.write(JSON.stringify(result, null, 2) + '\n');
     } else {
+      const { personality } = result;
       ctx.stdout.write('\n' + c.bold(`Created personality: ${personality.name}`) + '\n');
       ctx.stdout.write(`  ID: ${personality.id}\n`);
       ctx.stdout.write(`  Traits: ${formality}, ${humor}, ${verbosity}, ${reasoning}\n`);
@@ -452,19 +441,6 @@ async function runCreate(
   } finally {
     rl.close();
   }
-}
-
-// ── Version helpers ───────────────────────────────────────────
-
-async function resolvePersonalityId(
-  baseUrl: string,
-  token: string | undefined,
-  name: string
-): Promise<string | null> {
-  const listRes = await apiCall(baseUrl, '/api/v1/soul/personalities', { token });
-  const { personalities } = listRes.data as { personalities: { id: string; name: string }[] };
-  const match = personalities.find((p) => p.name.toLowerCase() === name.toLowerCase());
-  return match?.id ?? null;
 }
 
 // ── History ───────────────────────────────────────────────────
@@ -482,38 +458,27 @@ async function runHistory(
     return 1;
   }
 
-  const id = await resolvePersonalityId(baseUrl, token, name);
-  if (!id) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
 
-  const res = await apiCall(baseUrl, `/api/v1/soul/personalities/${id}/versions`, { token });
-  const { versions, total } = res.data as {
-    versions: {
-      id: string;
-      versionTag: string | null;
-      changedFields: string[];
-      author: string;
-      createdAt: number;
-    }[];
-    total: number;
-  };
+  const history = (await request(baseUrl, `/api/v1/soul/personalities/${id}/versions?limit=100`, {
+    token,
+  })) as { versions: PersonalityVersion[]; total: number };
 
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    ctx.stdout.write(JSON.stringify(history, null, 2) + '\n');
     return 0;
   }
 
+  const { versions, total } = history;
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(c.bold(`Version history for ${name}`) + ` (${total} versions)\n\n`);
+  ctx.stdout.write(
+    c.bold(`Version history for ${name}`) + ` (${formatCount(versions.length, total)} versions)\n\n`
+  );
   for (const v of versions) {
     const tag = v.versionTag ? c.green(v.versionTag) : c.dim('untagged');
-    const date = new Date(v.createdAt).toISOString().slice(0, 19);
+    const date = formatTime(v.createdAt);
     const fields = v.changedFields.length > 0 ? ` [${v.changedFields.join(', ')}]` : '';
-    ctx.stdout.write(
-      `  ${tag}  ${c.dim(date)}  ${v.author}${fields}  ${c.dim(v.id.slice(0, 8))}\n`
-    );
+    ctx.stdout.write(`  ${tag}  ${c.dim(date)}  ${v.author}${fields}  ${c.dim(v.id)}\n`);
   }
   return 0;
 }
@@ -533,31 +498,24 @@ async function runTag(
     return 1;
   }
 
-  const id = await resolvePersonalityId(baseUrl, token, name);
-  if (!id) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
 
   const body: Record<string, unknown> = {};
   if (args[1]) body.tag = args[1];
 
-  const res = await apiCall(baseUrl, `/api/v1/soul/personalities/${id}/versions/tag`, {
+  const version = (await request(baseUrl, `/api/v1/soul/personalities/${id}/versions/tag`, {
     method: 'POST',
     body,
     token,
-  });
+  })) as PersonalityVersion;
 
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    ctx.stdout.write(JSON.stringify(version, null, 2) + '\n');
     return 0;
   }
 
-  const version = res.data as { versionTag: string; id: string };
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(
-    c.bold(`Tagged release: ${version.versionTag}`) + ` (${version.id.slice(0, 8)})\n`
-  );
+  ctx.stdout.write(c.bold(`Tagged release: ${version.versionTag}`) + ` (${version.id})\n`);
   return 0;
 }
 
@@ -576,20 +534,16 @@ async function runRollback(
     return 1;
   }
 
-  const id = await resolvePersonalityId(baseUrl, token, name);
-  if (!id) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
 
-  const res = await apiCall(
+  const version = await request(
     baseUrl,
-    `/api/v1/soul/personalities/${id}/versions/${versionId}/rollback`,
+    `/api/v1/soul/personalities/${id}/versions/${encodeURIComponent(versionId)}/rollback`,
     { method: 'POST', token }
   );
 
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    ctx.stdout.write(JSON.stringify(version, null, 2) + '\n');
     return 0;
   }
 
@@ -613,25 +567,17 @@ async function runDrift(
     return 1;
   }
 
-  const id = await resolvePersonalityId(baseUrl, token, name);
-  if (!id) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
 
-  const res = await apiCall(baseUrl, `/api/v1/soul/personalities/${id}/drift`, { token });
+  const drift = (await request(baseUrl, `/api/v1/soul/personalities/${id}/drift`, {
+    token,
+  })) as DriftSummary;
 
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    ctx.stdout.write(JSON.stringify(drift, null, 2) + '\n');
     return 0;
   }
 
-  const drift = res.data as {
-    lastTaggedVersion: string | null;
-    uncommittedChanges: number;
-    changedFields: string[];
-    diffSummary: string;
-  };
   const c = colorContext(ctx.stdout);
 
   if (!drift.lastTaggedVersion) {
@@ -667,22 +613,19 @@ async function runDiff(
     return 1;
   }
 
-  const id = await resolvePersonalityId(baseUrl, token, name);
-  if (!id) {
-    ctx.stderr.write(`Personality not found: ${name}\n`);
-    return 1;
-  }
+  const { id } = await findPersonality(baseUrl, token, name);
 
-  const res = await apiCall(baseUrl, `/api/v1/soul/personalities/${id}/versions/${vA}/diff/${vB}`, {
-    token,
-  });
+  const versions = `${encodeURIComponent(vA)}/diff/${encodeURIComponent(vB)}`;
+  const { diff } = (await request(
+    baseUrl,
+    `/api/v1/soul/personalities/${id}/versions/${versions}`,
+    { token }
+  )) as { diff: string };
 
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+    ctx.stdout.write(JSON.stringify({ diff }, null, 2) + '\n');
     return 0;
   }
-
-  const { diff } = res.data as { diff: string };
   if (!diff) {
     ctx.stdout.write('No differences.\n');
   } else {

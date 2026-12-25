@@ -18,6 +18,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::types::config::env_value;
+
 /// Where the persistent chain's signing key came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigningKeySource {
@@ -40,10 +42,10 @@ impl AuditTrail {
     /// secret when that is unset or too short (entries then verify only for
     /// as long as the JWT secret stays the same).
     pub fn from_env(jwt_secret: &str) -> Self {
-        match std::env::var("SECUREYEOMAN_SIGNING_KEY") {
-            Ok(key) if key.len() >= 32 => Self::with_key(key, SigningKeySource::Configured),
+        match env_value("SECUREYEOMAN_SIGNING_KEY") {
+            Some(key) if key.len() >= 32 => Self::with_key(key, SigningKeySource::Configured),
             other => {
-                if other.is_ok() {
+                if other.is_some() {
                     tracing::warn!(
                         "SECUREYEOMAN_SIGNING_KEY is shorter than 32 bytes; deriving the audit \
                          chain key from the JWT secret instead"

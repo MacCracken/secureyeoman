@@ -5,17 +5,17 @@
 //!
 //! Env: IFRAN_API_URL (default http://localhost:8420)
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use std::convert::Infallible;
 
 use crate::state::AppState;
+use crate::types::config::env_value;
 
 fn ifran_url() -> String {
-    std::env::var("IFRAN_API_URL").unwrap_or_else(|_| "http://localhost:8420".to_string())
+    env_value("IFRAN_API_URL").unwrap_or_else(|| "http://localhost:8420".to_string())
 }
 
 pub fn router() -> Router<AppState> {
@@ -307,33 +307,14 @@ async fn sse_relay(path: &str, body: Option<&serde_json::Value>) -> axum::respon
         }
     };
 
-    // Read NDJSON/SSE body and relay as SSE events
-    let text = match response.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": format!("Failed to read Ifran stream: {e}")})),
-            )
-                .into_response();
-        }
-    };
-
-    let events: Vec<Result<Event, Infallible>> = text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .filter_map(|line| {
-            if let Some(data) = line.strip_prefix("data: ") {
-                Some(Ok(Event::default().data(data)))
-            } else if !line.starts_with(':') {
-                Some(Ok(Event::default().data(line)))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    Sse::new(tokio_stream::iter(events))
-        .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(10)))
+    // Passed on as it arrives: a training stream stays open for hours, so
+    // nothing may wait for its end.
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(response.bytes_stream()),
+    )
         .into_response()
 }

@@ -43,7 +43,6 @@ import {
   clearDefaultPersonality,
   updatePersonality,
   // Documents
-  uploadDocument,
   listDocuments,
   deleteDocument,
   // API keys
@@ -61,8 +60,6 @@ import {
   fetchNotifications,
   markNotificationRead,
   // Export/Import
-  exportPersonality,
-  importPersonality,
   // Multimodal
   analyzeImage,
   updateMultimodalProvider,
@@ -79,7 +76,6 @@ import {
   cancelSwarmRun,
   fetchGroupChatChannels,
   fetchGroupChatMessages,
-  sendGroupChatMessage,
   fetchRoutingRules,
   createRoutingRule,
   updateRoutingRule,
@@ -102,7 +98,6 @@ import {
   approveSoulAction,
   rejectSoulAction,
   checkSecret,
-  generateTlsCert,
   fetchActiveIntent,
   activateIntent,
   fetchEnforcementLog,
@@ -202,6 +197,11 @@ import {
   completeAbTest,
   cancelAbTest,
   evaluateAbTest,
+  exportAccountCostsCsv,
+  exportAuditLog,
+  exportConversation,
+  exportPreferencesAsDpo,
+  synthesizeSpeechStream,
 } from './client';
 
 // ── Setup ────────────────────────────────────────────────────────────
@@ -340,7 +340,18 @@ describe('verifySession', () => {
     expect(await verifySession()).toBe(true);
   });
 
-  it('returns false when /metrics call fails', async () => {
+  it.each([
+    ['the server is unreachable', () => Promise.reject(new TypeError('Failed to fetch'))],
+    ['the server is starting', () => errorResponse('Unavailable', 503)],
+    ['the client is rate limited', () => errorResponse('Too many requests', 429)],
+  ])('keeps the session when %s', async (_case, respond) => {
+    setAuthTokens('valid', 'r');
+    mockFetch.mockImplementation(respond);
+    expect(await verifySession()).toBe(true);
+    expect(localStorage.getItem('refreshToken')).toBe('r');
+  });
+
+  it('returns false when the server rejects both tokens', async () => {
     setAuthTokens('expired', 'r');
     // 401 → refresh attempt fails
     mockFetch.mockReturnValueOnce(errorResponse('Unauthorized', 401));
@@ -367,14 +378,14 @@ describe('fetchHealth', () => {
   it('returns error health on network failure', async () => {
     mockFetch.mockRejectedValueOnce(new Error('Network error'));
     const result = await fetchHealth();
-    expect(result.status).toBe('error');
-    expect(result.version).toBe('unknown');
+    // What is not known is neither up nor down
+    expect(result).toEqual({ status: 'error', version: 'unknown', uptime: 0, checks: {} });
   });
 
   it('returns error health on non-ok response', async () => {
     mockFetch.mockReturnValueOnce(errorResponse('Down', 503));
     const result = await fetchHealth();
-    expect(result.status).toBe('error');
+    expect(result).toEqual({ status: 'error', version: 'unknown', uptime: 0, checks: {} });
   });
 });
 
@@ -388,11 +399,9 @@ describe('fetchMetrics', () => {
     expect(result.timestamp).toBe(metrics.timestamp);
   });
 
-  it('returns fallback metrics on failure', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await fetchMetrics();
-    expect(result.timestamp).toBeGreaterThan(0);
-    expect(result.tasks.total).toBe(0);
+  it('reports a failure instead of numbers', async () => {
+    mockFetch.mockReturnValueOnce(errorResponse('Database unavailable', 503));
+    await expect(fetchMetrics()).rejects.toThrow('Database unavailable');
   });
 });
 
@@ -413,6 +422,18 @@ describe('fetchPersonalities', () => {
     const result = await fetchPersonalities();
     expect(result.personalities).toEqual([]);
     expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/soul/personalities');
+  });
+});
+
+describe('fetchActivePersonality', () => {
+  it('has none when none is active, which the server answers with a 404', async () => {
+    mockFetch.mockReturnValueOnce(errorResponse('No active personality', 404));
+    expect(await fetchActivePersonality()).toEqual({ personality: null });
+  });
+
+  it('reports any other failure', async () => {
+    mockFetch.mockReturnValueOnce(errorResponse('Database not available', 503));
+    await expect(fetchActivePersonality()).rejects.toThrow('Database not available');
   });
 });
 
@@ -536,6 +557,103 @@ describe('Token refresh on 401', () => {
   });
 });
 
+describe('a refresh that fails for a passing reason', () => {
+  it.each([
+    ['no connection', () => Promise.reject(new TypeError('Failed to fetch')), 'Failed to fetch'],
+    ['a rate limit', () => errorResponse('Too many requests', 429), 'could not be renewed'],
+    ['a server error', () => errorResponse('Unavailable', 503), 'could not be renewed'],
+  ])('keeps the session: %s', async (_case, refresh, message) => {
+    const onFail = vi.fn();
+    setOnAuthFailure(onFail);
+    setAuthTokens('expired', 'goodRefresh');
+    mockFetch
+      .mockReturnValueOnce(errorResponse('Unauthorized', 401))
+      .mockImplementationOnce(refresh);
+    await expect(createSkill({ name: 'x' } as any)).rejects.toThrow(message);
+
+    expect(onFail).not.toHaveBeenCalled();
+    expect(getRefreshToken()).toBe('goodRefresh');
+
+    // The next attempt gets through, with the same tokens.
+    mockFetch
+      .mockReturnValueOnce(errorResponse('Unauthorized', 401))
+      .mockReturnValueOnce(jsonResponse({ accessToken: 'new', refreshToken: 'newRefresh' }))
+      .mockReturnValueOnce(jsonResponse({ id: 's1' }));
+    await expect(createSkill({ name: 'x' } as any)).resolves.toEqual({ id: 's1' });
+  });
+});
+
+describe('requests that are not JSON calls', () => {
+  it.each<[string, string, () => Promise<unknown>]>([
+    ['training export', '/training/export', () => exportTrainingDataset({ format: 'raw' })],
+    ['audit backup', '/audit/export', () => exportAuditBackup()],
+    ['audit export', '/audit/export', () => exportAuditLog({ format: 'csv' })],
+    ['Ollama pull', '/model/ollama/pull', () => fetchOllamaPull('m').next()],
+    ['report download', '/reports/r1/download', () => downloadReport('r1')],
+    [
+      'conversation export',
+      '/conversations/c1/export?format=markdown',
+      () => exportConversation('c1'),
+    ],
+    ['speech', '/multimodal/audio/speak/stream', () => synthesizeSpeechStream({ text: 'x' })],
+    ['risk report', '/risk/assessments/a1/report/md', () => downloadRiskReport('a1', 'md')],
+    ['backup download', '/admin/backups/b1/download', () => downloadBackup('b1')],
+    [
+      'personality bundle',
+      '/federation/personalities/p1/export',
+      () => exportPersonalityBundle('p1', 'secret'),
+    ],
+    ['preference export', '/training/preferences/export', () => exportPreferencesAsDpo()],
+    ['cost export', '/provider-accounts/costs/export', () => exportAccountCostsCsv()],
+  ])('renews an expired token: %s', async (_name, path, call) => {
+    URL.createObjectURL = vi.fn(() => 'blob:x');
+    URL.revokeObjectURL = vi.fn();
+    HTMLAnchorElement.prototype.click = vi.fn();
+    setAuthTokens('expired', 'r');
+    mockFetch.mockImplementation((url: string, init: RequestInit) => {
+      if (url === '/api/v1/auth/refresh') {
+        return jsonResponse({ accessToken: 'fresh', refreshToken: 'r2' });
+      }
+      const { Authorization } = init.headers as Record<string, string>;
+      return Authorization === 'Bearer fresh'
+        ? jsonResponse({ ok: true })
+        : errorResponse('Unauthorized', 401);
+    });
+
+    await call();
+    expect(mockFetch.mock.calls.map((c) => c[0] as string)).toEqual([
+      `/api/v1${path}`,
+      '/api/v1/auth/refresh',
+      `/api/v1${path}`,
+    ]);
+  });
+
+  it.each<[string, () => Promise<unknown>]>([
+    ['training export', () => exportTrainingDataset({ format: 'raw' })],
+    ['conversation export', () => exportConversation('c1')],
+    ['speech', () => synthesizeSpeechStream({ text: 'x' })],
+    ['personality bundle', () => exportPersonalityBundle('p1', 'secret')],
+    ['preference export', () => exportPreferencesAsDpo()],
+    ['cost export', () => exportAccountCostsCsv()],
+    ['backup download', () => downloadBackup('b1')],
+    ['annotation export', () => exportAnnotationsAsDataset()],
+  ])("passes on the server's reason for a refusal: %s", async (_name, call) => {
+    mockFetch.mockImplementationOnce(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: 'Not implemented', message: 'No such thing here' }), {
+          status: 501,
+        })
+      )
+    );
+    await expect(call()).rejects.toThrow(/^No such thing here$/);
+
+    mockFetch.mockImplementationOnce(() =>
+      Promise.resolve(new Response('{"error":"Database not available"}', { status: 503 }))
+    );
+    await expect(call()).rejects.toThrow(/^Database not available$/);
+  });
+});
+
 // ── Chat functions ──────────────────────────────────────────────────
 
 describe('sendChatMessage', () => {
@@ -627,10 +745,9 @@ describe('fetchKnowledge', () => {
     expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/brain/knowledge?personalityId=p1');
   });
 
-  it('returns empty array on failure', async () => {
+  it('rejects on failure, so that it does not read as an empty list', async () => {
     mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await fetchKnowledge();
-    expect(result).toEqual({ knowledge: [] });
+    await expect(fetchKnowledge()).rejects.toThrow('fail');
   });
 });
 
@@ -667,11 +784,9 @@ describe('fetchSecurityPolicy', () => {
     expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/security/policy');
   });
 
-  it('returns fallback policy on failure', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await fetchSecurityPolicy();
-    expect(result.allowSubAgents).toBe(false);
-    expect(result.allowExecution).toBe(true);
+  it('fails when the policy cannot be read, instead of inventing one', async () => {
+    mockFetch.mockReturnValueOnce(jsonResponse({ error: 'Database not available' }, 503));
+    await expect(fetchSecurityPolicy()).rejects.toThrow('Database not available');
   });
 });
 
@@ -776,26 +891,6 @@ describe('clearDefaultPersonality', () => {
 
 // ── Documents ───────────────────────────────────────────────────────
 
-describe('uploadDocument', () => {
-  it('sends POST with FormData to /brain/documents/upload', async () => {
-    const doc = { document: { id: 'd1', title: 'test.pdf' } };
-    mockFetch.mockReturnValueOnce(jsonResponse(doc));
-    const file = new File(['content'], 'test.pdf', { type: 'application/pdf' });
-    const result = await uploadDocument(file, { title: 'My Doc' });
-    expect(result).toEqual(doc);
-    const [url, opts] = mockFetch.mock.calls[0];
-    expect(url).toBe('/api/v1/brain/documents/upload');
-    expect(opts.method).toBe('POST');
-    expect(opts.body).toBeInstanceOf(FormData);
-  });
-
-  it('throws APIError on non-ok response', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('Too large', 413));
-    const file = new File(['x'], 'big.pdf');
-    await expect(uploadDocument(file)).rejects.toThrow('Too large');
-  });
-});
-
 describe('listDocuments', () => {
   it('calls GET /brain/documents', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ documents: [], total: 0 }));
@@ -888,10 +983,9 @@ describe('fetchIntegrations', () => {
     expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/integrations');
   });
 
-  it('returns fallback on failure', async () => {
+  it('passes a failure on', async () => {
     mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await fetchIntegrations();
-    expect(result).toEqual({ integrations: [], total: 0, running: 0 });
+    await expect(fetchIntegrations()).rejects.toThrow('fail');
   });
 });
 
@@ -938,54 +1032,6 @@ describe('markNotificationRead', () => {
 
 // ── Export / Import personality ──────────────────────────────────────
 
-describe('exportPersonality', () => {
-  it('calls GET /soul/personalities/:id/export with format param', async () => {
-    // Use string body — jsdom's Response doesn't support Blob constructor bodies
-    mockFetch.mockReturnValueOnce(
-      Promise.resolve(
-        new Response('# personality', { status: 200, headers: { 'Content-Type': 'text/markdown' } })
-      )
-    );
-    const result = await exportPersonality('p1', 'md');
-    // Check duck-type rather than instanceof — jsdom's Blob differs from Node's on Node 22
-    expect(result).toHaveProperty('size');
-    expect(result).toHaveProperty('type');
-    expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/soul/personalities/p1/export?format=md');
-  });
-
-  it('throws on non-ok response', async () => {
-    mockFetch.mockReturnValueOnce(Promise.resolve(new Response(null, { status: 404 })));
-    await expect(exportPersonality('p1')).rejects.toThrow('Export failed: 404');
-  });
-});
-
-describe('importPersonality', () => {
-  it('sends POST with FormData to /soul/personalities/import', async () => {
-    const resp = { personality: { id: 'p2', name: 'Imported' }, warnings: [] };
-    mockFetch.mockReturnValueOnce(jsonResponse(resp));
-    const file = new File(['data'], 'personality.json', { type: 'application/json' });
-    const result = await importPersonality(file);
-    expect(result).toEqual(resp);
-    const [url, opts] = mockFetch.mock.calls[0];
-    expect(url).toBe('/api/v1/soul/personalities/import');
-    expect(opts.method).toBe('POST');
-    expect(opts.body).toBeInstanceOf(FormData);
-  });
-
-  it('throws with error from response body on failure', async () => {
-    mockFetch.mockReturnValueOnce(
-      Promise.resolve(
-        new Response(JSON.stringify({ error: 'Invalid format' }), {
-          status: 400,
-          headers: { 'Content-Type': 'application/json' },
-        })
-      )
-    );
-    const file = new File(['bad'], 'bad.json');
-    await expect(importPersonality(file)).rejects.toThrow('Invalid format');
-  });
-});
-
 // ── Bulk API function tests ──────────────────────────────────────────
 // Test many simple request wrappers to maximize coverage of the ~517 exported functions.
 
@@ -1003,7 +1049,6 @@ import {
   disableSkill,
   approveSkill,
   rejectSkill,
-  fetchPromptPreview,
   fetchSoulConfig,
   updateSoulConfig,
   fetchAvailablePlatforms,
@@ -1055,7 +1100,6 @@ import {
   fetchDepartments,
   fetchRegisterEntries,
   listAlertRules,
-  createAlertRule,
   deleteAlertRule,
   fetchPersonalityVersions,
   tagPersonalityRelease,
@@ -1091,22 +1135,10 @@ describe('ML / Audit', () => {
     expect(result.enabled).toBe(true);
   });
 
-  it('fetchMlSummary returns fallback on error', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await fetchMlSummary();
-    expect(result.enabled).toBe(false);
-  });
-
   it('fetchAuditEntries calls /audit', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ entries: [], total: 0, limit: 50, offset: 0 }));
     const result = await fetchAuditEntries({ level: 'info', limit: 10 });
     expect(result.entries).toEqual([]);
-  });
-
-  it('fetchAuditEntries returns fallback on error', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await fetchAuditEntries();
-    expect(result.total).toBe(0);
   });
 
   it('verifyAuditChain calls POST /audit/verify', async () => {
@@ -1115,10 +1147,14 @@ describe('ML / Audit', () => {
     expect(result.valid).toBe(true);
   });
 
-  it('verifyAuditChain returns fallback on error', async () => {
-    mockFetch.mockRejectedValueOnce(new Error('fail'));
-    const result = await verifyAuditChain();
-    expect(result.valid).toBe(false);
+  it.each<[string, () => Promise<unknown>]>([
+    ['fetchMlSummary', () => fetchMlSummary()],
+    ['fetchAuditEntries', () => fetchAuditEntries()],
+    ['fetchSecurityEvents', () => fetchSecurityEvents()],
+    ['verifyAuditChain', () => verifyAuditChain()],
+  ])('%s passes a failure on instead of answering with zeros', async (_name, call) => {
+    mockFetch.mockReturnValueOnce(errorResponse('Database not available', 503));
+    await expect(call()).rejects.toThrow('Database not available');
   });
 });
 
@@ -1169,12 +1205,6 @@ describe('Skill operations', () => {
 });
 
 describe('Soul config', () => {
-  it('fetchPromptPreview calls GET', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ prompt: 'You are...' }));
-    await fetchPromptPreview('p1');
-    expect(mockFetch.mock.calls[0][0]).toContain('preview');
-  });
-
   it('fetchSoulConfig calls GET /soul/config', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ config: {} }));
     await fetchSoulConfig();
@@ -1200,8 +1230,8 @@ describe('Integrations', () => {
   });
 
   it('updateIntegration sends PUT', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ integration: {} }));
-    await updateIntegration('i1', {} as any);
+    mockFetch.mockReturnValueOnce(jsonResponse({ integration: { id: 'i1' } }));
+    expect(await updateIntegration('i1', {} as any)).toEqual({ id: 'i1' });
     expect(mockFetch.mock.calls[0][0]).toContain('i1');
   });
 
@@ -1480,12 +1510,6 @@ describe('Alert Rules', () => {
     await listAlertRules();
   });
 
-  it('createAlertRule sends POST', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ rule: {} }));
-    await createAlertRule({} as any);
-    expect(mockFetch.mock.calls[0][1].method).toBe('POST');
-  });
-
   it('deleteAlertRule sends DELETE', async () => {
     mockFetch.mockReturnValueOnce(new Response(null, { status: 204 }));
     await deleteAlertRule('r1');
@@ -1517,8 +1541,7 @@ describe('Notification preferences', () => {
 
 import {
   switchModel,
-  patchModelConfig,
-  fetchProviderHealth,
+  fetchModelHealth,
   fetchModelDefault,
   setModelDefault,
   clearModelDefault,
@@ -1558,7 +1581,6 @@ import {
   fetchA2APeers,
   addA2APeer,
   removeA2APeer,
-  discoverA2APeers,
   fetchA2ACapabilities,
   fetchProactiveTriggers,
   fetchBuiltinTriggers,
@@ -1576,9 +1598,6 @@ import {
   fetchSwarmRuns,
   closeBrowserSession,
   fetchBrowserConfig,
-  fetchExternalSyncStatus,
-  triggerExternalSync,
-  fetchExternalBrainConfig,
   fetchCicdConfig,
   rememberChatMessage,
   submitFeedback,
@@ -1586,7 +1605,6 @@ import {
   updatePassion,
   updateInspiration,
   updatePain,
-  updateHeartbeatTask,
   fetchHeartbeatLog,
   fetchRoles,
   createRole,
@@ -1602,7 +1620,6 @@ import {
   fetchTlsStatus,
   fetchAutonomyOverview,
   fetchAuditRuns,
-  fetchKnowledgeHealth,
   fetchConversationHistory,
   sealConversationTopic,
   fetchCompressedContext,
@@ -1622,14 +1639,11 @@ import {
   deleteIntent,
   fetchIntent,
   updateIntent,
-  ingestUrl,
   ingestText,
-  ingestGithubWiki,
   fetchConsolidationSchedule,
   updateConsolidationSchedule,
   fetchConsolidationHistory,
   runConsolidation,
-  reindexBrain,
 } from './client';
 
 describe('Model management', () => {
@@ -1637,13 +1651,9 @@ describe('Model management', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ ok: true }));
     await switchModel({ provider: 'openai', model: 'gpt-4' });
   });
-  it('patchModelConfig', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ ok: true }));
-    await patchModelConfig({ temperature: 0.7 } as any);
-  });
-  it('fetchProviderHealth', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ openai: { status: 'ok' } }));
-    await fetchProviderHealth();
+  it('fetchModelHealth', async () => {
+    mockFetch.mockReturnValueOnce(jsonResponse({ status: 'ok', ollama: 'ok' }));
+    await fetchModelHealth();
   });
   it('fetchModelDefault', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
@@ -1687,6 +1697,10 @@ describe('MCP management', () => {
   it('fetchMcpConfig', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await fetchMcpConfig();
+  });
+  it('fetchMcpConfig does not answer a failure with an empty configuration', async () => {
+    mockFetch.mockImplementation(() => errorResponse('Database unavailable', 503));
+    await expect(fetchMcpConfig()).rejects.toThrow('Database unavailable');
   });
   it('patchMcpConfig', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
@@ -1822,10 +1836,6 @@ describe('A2A', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ success: true }));
     await removeA2APeer('p1');
   });
-  it('discoverA2APeers', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ peers: [] }));
-    await discoverA2APeers();
-  });
   it('fetchA2ACapabilities', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ capabilities: [] }));
     await fetchA2ACapabilities();
@@ -1923,28 +1933,6 @@ describe('Browser', () => {
   });
 });
 
-describe('External sync', () => {
-  it('fetchExternalSyncStatus', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ sources: [] }));
-    await fetchExternalSyncStatus();
-  });
-  it('triggerExternalSync', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ result: {} }));
-    await triggerExternalSync();
-  });
-  it('fetchExternalBrainConfig', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await fetchExternalBrainConfig();
-  });
-});
-
-describe('CI/CD', () => {
-  it('fetchCicdConfig', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await fetchCicdConfig();
-  });
-});
-
 describe('Chat extras', () => {
   it('rememberChatMessage', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ ok: true }));
@@ -1972,10 +1960,6 @@ describe('Memory extras', () => {
   it('updatePain', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await updatePain('p1', { description: 'updated' });
-  });
-  it('updateHeartbeatTask', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await updateHeartbeatTask('t1', { enabled: true });
   });
   it('fetchHeartbeatLog', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ entries: [] }));
@@ -2011,6 +1995,10 @@ describe('RBAC', () => {
   it('revokeAssignment', async () => {
     mockFetch.mockReturnValueOnce(new Response(null, { status: 204 }));
     await revokeAssignment('a1');
+  });
+  it('fetchAuditStats reports a failure', async () => {
+    mockFetch.mockReturnValueOnce(errorResponse('Database unavailable', 503));
+    await expect(fetchAuditStats()).rejects.toThrow('Database unavailable');
   });
   it('fetchAuditStats', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ totalEntries: 100 }));
@@ -2049,10 +2037,6 @@ describe('Security extras', () => {
 });
 
 describe('Knowledge extras', () => {
-  it('fetchKnowledgeHealth', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ totalDocuments: 0 }));
-    await fetchKnowledgeHealth();
-  });
   it('fetchConversationHistory', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ entries: [] }));
     await fetchConversationHistory('c1');
@@ -2073,21 +2057,9 @@ describe('Knowledge extras', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ results: [] }));
     await searchSimilar({ query: 'test', threshold: 0.7 } as any);
   });
-  it('ingestUrl', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ document: {} }));
-    await ingestUrl('https://example.com');
-  });
   it('ingestText', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ document: {} }));
     await ingestText('title', 'content');
-  });
-  it('ingestGithubWiki', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ documents: [] }));
-    await ingestGithubWiki('owner', 'repo');
-  });
-  it('reindexBrain', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ ok: true }));
-    await reindexBrain();
   });
 });
 
@@ -2243,10 +2215,12 @@ describe('Cost Analytics', () => {
     const result = await fetchCostBreakdown();
     expect(result.byProvider).toEqual({});
   });
-  it('fetchCostBreakdown returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchCostBreakdown();
-    expect(result.recommendations).toEqual([]);
+  it.each([
+    ['fetchCostBreakdown', () => fetchCostBreakdown()],
+    ['fetchCostHistory', () => fetchCostHistory()],
+  ])('%s rejects on failure, so that it does not read as no costs', async (_name, call) => {
+    mockFetch.mockReturnValueOnce(errorResponse('Database not available', 503));
+    await expect(call()).rejects.toThrow('Database not available');
   });
   it('fetchCostHistory', async () => {
     mockFetch.mockReturnValueOnce(
@@ -2257,11 +2231,6 @@ describe('Cost Analytics', () => {
     );
     const result = await fetchCostHistory({ from: '2025-01-01', provider: 'openai' });
     expect(result.records).toEqual([]);
-  });
-  it('fetchCostHistory returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchCostHistory();
-    expect(result.totals.costUsd).toBe(0);
   });
   it('resetUsageStat', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ success: true }));
@@ -2282,10 +2251,21 @@ describe('Swarm API', () => {
     const result = await fetchSwarmRun('r1');
     expect(result).toHaveProperty('run');
   });
-  it('fetchSwarmRun returns null on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('not found', 404));
-    const result = await fetchSwarmRun('bad');
-    expect(result).toBeNull();
+  it.each([
+    ['fetchSwarmRun', () => fetchSwarmRun('bad')],
+    ['fetchSwarmRuns', () => fetchSwarmRuns()],
+    ['fetchAgentConfig', () => fetchAgentConfig()],
+    ['fetchHeartbeatStatus', () => fetchHeartbeatStatus()],
+    ['fetchMcpTools', () => fetchMcpTools()],
+    ['fetchHeartbeatLog', () => fetchHeartbeatLog()],
+    ['fetchExecutionConfig', () => fetchExecutionConfig()],
+    ['fetchMultimodalConfig', () => fetchMultimodalConfig()],
+    ['fetchMultimodalJobs', () => fetchMultimodalJobs()],
+    ['fetchBrowserSessions', () => fetchBrowserSessions()],
+    ['closeBrowserSession', () => closeBrowserSession('b1')],
+  ])('%s passes a failure on', async (_name, load) => {
+    mockFetch.mockReturnValueOnce(errorResponse('Not allowed', 403));
+    await expect(load()).rejects.toThrow('Not allowed');
   });
   it('cancelSwarmRun', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ success: true }));
@@ -2305,15 +2285,6 @@ describe('Group Chat API', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ messages: [] }));
     const result = await fetchGroupChatMessages('ch1');
     expect(result.messages).toEqual([]);
-  });
-  it('sendGroupChatMessage', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ message: { id: 'm1' } }));
-    const result = await sendGroupChatMessage({
-      channelId: 'ch1',
-      content: 'hi',
-      senderProfileName: 'user',
-    });
-    expect(result).toHaveProperty('message');
   });
 });
 
@@ -2426,11 +2397,6 @@ describe('Secrets & TLS', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ name: 'key1', exists: true }));
     const result = await checkSecret('key1');
     expect(result.exists).toBe(true);
-  });
-  it('generateTlsCert', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ generated: true, paths: {} }));
-    const result = await generateTlsCert();
-    expect(result.generated).toBe(true);
   });
 });
 
@@ -2717,11 +2683,6 @@ describe('Sandbox Scanning', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ rows: [], total: 0 }));
     await fetchScanHistory({ limit: 10, verdict: 'safe' });
   });
-  it('fetchScanHistory returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchScanHistory();
-    expect(result.total).toBe(0);
-  });
   it('fetchScanStats', async () => {
     mockFetch.mockReturnValueOnce(
       jsonResponse({
@@ -2730,19 +2691,9 @@ describe('Sandbox Scanning', () => {
     );
     await fetchScanStats();
   });
-  it('fetchScanStats returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchScanStats();
-    expect(result.stats.total).toBe(0);
-  });
   it('fetchQuarantineItems', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ items: [] }));
     await fetchQuarantineItems();
-  });
-  it('fetchQuarantineItems returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchQuarantineItems();
-    expect(result.items).toEqual([]);
   });
   it('approveQuarantine', async () => {
     mockFetch.mockReturnValueOnce(new Response(null, { status: 204 }));
@@ -2758,19 +2709,19 @@ describe('Sandbox Scanning', () => {
     );
     await fetchThreatIntelligence();
   });
-  it('fetchThreatIntelligence returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchThreatIntelligence();
-    expect(result.patternCount).toBe(0);
-  });
   it('fetchSandboxPolicy', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ policy: { enabled: true } }));
     await fetchSandboxPolicy();
   });
-  it('fetchSandboxPolicy returns fallback on error', async () => {
-    mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchSandboxPolicy();
-    expect(result.policy.enabled).toBe(false);
+  it.each<[string, () => Promise<unknown>]>([
+    ['fetchScanHistory', () => fetchScanHistory()],
+    ['fetchScanStats', () => fetchScanStats()],
+    ['fetchQuarantineItems', () => fetchQuarantineItems()],
+    ['fetchThreatIntelligence', () => fetchThreatIntelligence()],
+    ['fetchSandboxPolicy', () => fetchSandboxPolicy()],
+  ])('%s passes a failure on instead of answering with nothing', async (_name, call) => {
+    mockFetch.mockReturnValueOnce(errorResponse('Not implemented', 501));
+    await expect(call()).rejects.toThrow('Not implemented');
   });
 });
 
@@ -2806,9 +2757,11 @@ describe('Editor API', () => {
     mockFetch.mockReturnValueOnce(new Response(null, { status: 204 }));
     await deleteAnnotation('a1');
   });
-  it('exportAnnotationsAsDataset', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse('jsonl data'));
-    await exportAnnotationsAsDataset({ format: 'jsonl' });
+  it('exportAnnotationsAsDataset hands out the lines as the server wrote them', async () => {
+    const jsonl = '{"role":"user","content":"a"}\n{"role":"assistant","content":"b"}';
+    mockFetch.mockResolvedValueOnce(new Response(jsonl));
+    expect(await exportAnnotationsAsDataset({ format: 'jsonl' })).toBe(jsonl);
+    expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/editor/annotations/export?format=jsonl');
   });
   it('fetchInlineCompletion', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ completion: 'console.log()' }));
@@ -2853,10 +2806,9 @@ describe('Proactive Patterns', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ patterns: [] }));
     await fetchProactivePatterns();
   });
-  it('fetchProactivePatterns returns fallback on error', async () => {
+  it('fetchProactivePatterns passes the error on', async () => {
     mockFetch.mockReturnValueOnce(errorResponse('error', 500));
-    const result = await fetchProactivePatterns();
-    expect(result.patterns).toEqual([]);
+    await expect(fetchProactivePatterns()).rejects.toThrow('error');
   });
   it('convertPatternToTrigger', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ id: 't1' }));
@@ -2999,7 +2951,6 @@ import {
   acknowledgeRiskFinding,
   resolveRiskFinding,
   fetchRiskAssessment,
-  runRiskAssessment,
   createDepartment,
   updateDepartment,
   deleteDepartment,
@@ -3027,7 +2978,6 @@ import {
   fetchAuditSchedules,
   updateAuditSchedule,
   exportAuditBackup,
-  repairAuditChain,
   fetchReplayJobs,
   fetchReplayJob,
   createReplayBatch,
@@ -3085,7 +3035,6 @@ import {
   fetchNotificationCount,
   fetchTechStack,
   patchAlertRule,
-  testAlertRule,
   createUser,
   updateUser,
   deleteUser,
@@ -3096,12 +3045,10 @@ import {
   fetchOAuthTokens,
   revokeOAuthToken,
   refreshOAuthToken,
-  claimGmailOAuth,
   fetchPeerMarketplace,
   installSkillFromPeer,
   fetchA2AConfig,
   updateA2ATrust,
-  delegateA2ATask,
   fetchA2AMessages,
   fetchDelegation,
   fetchDelegationMessages,
@@ -3119,7 +3066,6 @@ import {
   fetchMemoryHealth,
   triggerMemoryAudit,
   triggerSummarize,
-  updateExternalBrainConfig,
   fetchOllamaPull,
   deleteOllamaModel,
   registerFinetuneAdapter,
@@ -3174,10 +3120,6 @@ describe('Bulk API coverage tests', () => {
   it('fetchRiskAssessment', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await fetchRiskAssessment('d1');
-  });
-  it('runRiskAssessment', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await runRiskAssessment('d1');
   });
 
   // Department API
@@ -3297,11 +3239,6 @@ describe('Bulk API coverage tests', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await exportAuditBackup();
   });
-  it('repairAuditChain', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await repairAuditChain();
-  });
-
   // Replay
   it('fetchReplayJobs', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ jobs: [] }));
@@ -3522,8 +3459,13 @@ describe('Bulk API coverage tests', () => {
 
   // Training
   it('exportTrainingDataset', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:export');
     mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await exportTrainingDataset('d1');
+    const result = await exportTrainingDataset({ format: 'raw' });
+    expect(createObjectURL).toHaveBeenCalledOnce();
+    expect(result.url).toBe('blob:export');
+    expect(result.filename).toMatch(/^training-export-\d{4}-\d{2}-\d{2}\.txt$/);
+    createObjectURL.mockRestore();
   });
   it('fetchEvalRunScores', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse([]));
@@ -3561,11 +3503,6 @@ describe('Bulk API coverage tests', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await patchAlertRule('r1', {} as any);
   });
-  it('testAlertRule', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await testAlertRule('r1');
-  });
-
   // Users
   it('createUser', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({ id: 'u1' }));
@@ -3611,10 +3548,6 @@ describe('Bulk API coverage tests', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await refreshOAuthToken('t1');
   });
-  it('claimGmailOAuth', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await claimGmailOAuth('code1');
-  });
 
   // Peer Marketplace
   it('fetchPeerMarketplace', async () => {
@@ -3634,10 +3567,6 @@ describe('Bulk API coverage tests', () => {
   it('updateA2ATrust', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await updateA2ATrust('peer1', {} as any);
-  });
-  it('delegateA2ATask', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await delegateA2ATask({} as any);
   });
   it('fetchA2AMessages', async () => {
     mockFetch.mockReturnValueOnce(jsonResponse([]));
@@ -3715,10 +3644,6 @@ describe('Bulk API coverage tests', () => {
     mockFetch.mockReturnValueOnce(jsonResponse({}));
     await triggerSummarize('c1');
   });
-  it('updateExternalBrainConfig', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await updateExternalBrainConfig({} as any);
-  });
 
   // Ollama
   it('fetchOllamaPull', async () => {
@@ -3771,13 +3696,21 @@ describe('Bulk API coverage tests', () => {
   });
 
   // Personality Avatar
-  it('uploadPersonalityAvatar', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
-    await uploadPersonalityAvatar('p1', new File([''], 'avatar.png'));
-  });
-  it('deletePersonalityAvatar', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({}));
+  it('stores an avatar in the personality, and clears it there', async () => {
+    mockFetch
+      .mockReturnValueOnce(jsonResponse({ personality: { id: 'p1' } }))
+      .mockReturnValueOnce(jsonResponse({ personality: { id: 'p1' } }));
+    await uploadPersonalityAvatar('p1', new File(['png'], 'avatar.png', { type: 'image/png' }));
     await deletePersonalityAvatar('p1');
+    const sent = mockFetch.mock.calls.map(([url, init]) => [url, init.method, init.body]);
+    expect(sent).toEqual([
+      [
+        '/api/v1/soul/personalities/p1',
+        'PUT',
+        JSON.stringify({ avatarUrl: 'data:image/png;base64,cG5n' }),
+      ],
+      ['/api/v1/soul/personalities/p1', 'PUT', JSON.stringify({ avatarUrl: null })],
+    ]);
   });
 
   // Proactive
@@ -3840,8 +3773,6 @@ import {
   createEventStreamParser,
   subscribeTrainingStream,
   fetchCognitiveStats,
-  fetchDocument,
-  ingestExcalidraw,
 } from './client';
 
 describe('toListResponse', () => {
@@ -4033,20 +3964,5 @@ describe('authenticated replacements for raw fetch calls', () => {
 
     mockFetch.mockReturnValueOnce(jsonResponse({ memoryCount: 1 }));
     expect(await fetchCognitiveStats()).toBeNull();
-  });
-
-  it('fetchDocument and ingestExcalidraw send the token', async () => {
-    mockFetch.mockReturnValueOnce(jsonResponse({ document: { id: 'd 1' } }));
-    await fetchDocument('d 1');
-    expect(mockFetch.mock.calls[0][0]).toBe('/api/v1/brain/documents/d%201');
-    expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer tok');
-
-    mockFetch.mockReturnValueOnce(jsonResponse({ document: { id: 'd2' } }));
-    await ingestExcalidraw({ elements: [] }, 'Sketch');
-    const [url, init] = mockFetch.mock.calls[1];
-    expect(url).toBe('/api/v1/brain/documents/ingest-excalidraw');
-    expect(init.method).toBe('POST');
-    expect(init.headers.Authorization).toBe('Bearer tok');
-    expect(JSON.parse(init.body)).toEqual({ scene: { elements: [] }, title: 'Sketch' });
   });
 });

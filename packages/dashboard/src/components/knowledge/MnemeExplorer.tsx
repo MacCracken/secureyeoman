@@ -58,7 +58,11 @@ export function MnemeExplorer() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
 
-  const { data: notes, isLoading: notesLoading } = useQuery({
+  const {
+    data: notes,
+    isLoading: notesLoading,
+    error: notesError,
+  } = useQuery({
     queryKey: ['mneme-notes'],
     queryFn: () => mnemeGet<MnemeNote[]>('/v1/notes'),
     staleTime: 15000,
@@ -70,11 +74,16 @@ export function MnemeExplorer() {
     staleTime: 30000,
   });
 
-  const { data: searchResults } = useQuery({
+  const searching = searchQuery.length > 1;
+  const {
+    data: searchResults,
+    isLoading: searchLoading,
+    error: searchError,
+  } = useQuery({
     queryKey: ['mneme-search', searchQuery],
     queryFn: () =>
       mnemeGet<{ results: MnemeSearchHit[] }>(`/v1/search?q=${encodeURIComponent(searchQuery)}`),
-    enabled: searchQuery.length > 1,
+    enabled: searching,
     staleTime: 5000,
   });
 
@@ -115,20 +124,11 @@ export function MnemeExplorer() {
     return { nodes: graphNodes, edges };
   }, [notes, selectedNoteId]);
 
-  const displayNotes =
-    searchQuery && searchResults?.results?.length
-      ? searchResults.results.map((r) => ({
-          id: r.note_id,
-          title: r.title,
-          snippet: r.snippet,
-          score: r.score,
-        }))
-      : (notes ?? []).map((n) => ({
-          id: n.id,
-          title: n.title,
-          snippet: n.path,
-          score: 0,
-        }));
+  const displayNotes = searching
+    ? searchResults?.results.map((r) => ({ id: r.note_id, title: r.title, snippet: r.snippet }))
+    : notes?.map((n) => ({ id: n.id, title: n.title, snippet: n.path }));
+  const listLoading = searching ? searchLoading : notesLoading;
+  const shownError = searching && viewMode === 'list' ? searchError : notesError;
 
   return (
     <div className="space-y-3">
@@ -205,21 +205,27 @@ export function MnemeExplorer() {
         </div>
       )}
 
-      {viewMode === 'graph' && graphData.nodes.length === 0 && !notesLoading && (
+      {viewMode === 'graph' && notes?.length === 0 && (
         <p className="text-xs text-muted-foreground text-center py-8">
           No notes found. Add notes in Mneme to see the knowledge graph.
+        </p>
+      )}
+
+      {shownError && (
+        <p role="alert" className="text-xs text-destructive text-center py-6">
+          Mneme could not be read at {String(MNEME_URL)}: {shownError.message}
         </p>
       )}
 
       {/* List View */}
       {viewMode === 'list' && (
         <div className="space-y-1 max-h-[400px] overflow-y-auto">
-          {notesLoading && (
+          {listLoading && (
             <div className="flex items-center justify-center py-8">
               <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
             </div>
           )}
-          {displayNotes.map((note) => (
+          {displayNotes?.map((note) => (
             <button
               key={note.id}
               onClick={() => {
@@ -233,9 +239,9 @@ export function MnemeExplorer() {
               <div className="text-muted-foreground truncate mt-0.5">{note.snippet}</div>
             </button>
           ))}
-          {!notesLoading && displayNotes.length === 0 && (
+          {displayNotes?.length === 0 && (
             <p className="text-xs text-muted-foreground text-center py-6">
-              {searchQuery ? 'No results found.' : 'No notes in Mneme.'}
+              {searching ? 'No results found.' : 'No notes in Mneme.'}
             </p>
           )}
         </div>

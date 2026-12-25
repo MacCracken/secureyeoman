@@ -49,8 +49,8 @@ describe('Resource Exhaustion', () => {
     }
 
     // All should be able to read
-    const results = readers.map((r) =>
-      (r.prepare('SELECT COUNT(*) as cnt FROM test').get() as any).cnt,
+    const results = readers.map(
+      (r) => (r.prepare('SELECT COUNT(*) as cnt FROM test').get() as any).cnt
     );
 
     expect(results.every((c) => c === 100)).toBe(true);
@@ -138,9 +138,11 @@ describe('Resource Exhaustion', () => {
     }
 
     // All tables should exist
-    const tables = db.prepare(
-      "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name LIKE 'test_%'",
-    ).get() as any;
+    const tables = db
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name LIKE 'test_%'"
+      )
+      .get() as any;
     expect(tables.cnt).toBe(100);
 
     // Drop them all
@@ -148,9 +150,11 @@ describe('Resource Exhaustion', () => {
       db.exec(`DROP TABLE test_${i}`);
     }
 
-    const after = db.prepare(
-      "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name LIKE 'test_%'",
-    ).get() as any;
+    const after = db
+      .prepare(
+        "SELECT COUNT(*) as cnt FROM sqlite_master WHERE type='table' AND name LIKE 'test_%'"
+      )
+      .get() as any;
     expect(after.cnt).toBe(0);
 
     db.close();

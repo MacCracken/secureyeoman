@@ -41,7 +41,7 @@ function makeHistoryRow(overrides: Partial<HistoryRow> = {}): HistoryRow {
   return {
     date: '2026-03-01',
     provider: 'anthropic',
-    model: 'claude-opus-4-20250514',
+    model: 'claude-opus-4-6',
     personalityId: null,
     inputTokens: 5000,
     outputTokens: 200,
@@ -138,7 +138,7 @@ describe('CostOptimizer', () => {
   it('analyzeDetailed returns correct per-model stats', async () => {
     const rows: HistoryRow[] = [
       makeHistoryRow({
-        model: 'claude-opus-4-20250514',
+        model: 'claude-opus-4-6',
         calls: 10,
         costUsd: 5,
         totalTokens: 10000,
@@ -162,7 +162,7 @@ describe('CostOptimizer', () => {
     const result = await optimizer.analyzeDetailed({ days: 7 });
     expect(result.perModelStats).toHaveLength(2);
     // Sorted by cost descending
-    expect(result.perModelStats[0].model).toBe('claude-opus-4-20250514');
+    expect(result.perModelStats[0].model).toBe('claude-opus-4-6');
     expect(result.perModelStats[0].totalCostUsd).toBe(5);
     expect(result.perModelStats[0].avgCostPerCall).toBe(0.5);
     expect(result.perModelStats[1].model).toBe('gpt-4o-mini');
@@ -195,7 +195,7 @@ describe('CostOptimizer', () => {
     const rows: HistoryRow[] = [
       // Premium model with low output tokens — should suggest cheaper alternative
       makeHistoryRow({
-        model: 'claude-opus-4-20250514',
+        model: 'claude-opus-4-6',
         provider: 'anthropic',
         calls: 50,
         outputTokens: 5000, // avg 100 per call < 500 threshold
@@ -211,15 +211,15 @@ describe('CostOptimizer', () => {
 
     const suggestions = await optimizer.getRoutingSuggestions();
     expect(suggestions.length).toBeGreaterThan(0);
-    expect(suggestions[0].currentModel).toBe('claude-opus-4-20250514');
-    expect(suggestions[0].suggestedModel).toBe('claude-haiku-3-5-20241022');
+    expect(suggestions[0].currentModel).toBe('claude-opus-4-6');
+    expect(suggestions[0].suggestedModel).toBe('claude-haiku-4-5');
     expect(suggestions[0].affectedCalls).toBe(50);
   });
 
   it('getRoutingSuggestions calculates savings correctly', async () => {
     const rows: HistoryRow[] = [
       makeHistoryRow({
-        model: 'claude-opus-4-20250514',
+        model: 'claude-opus-4-6',
         provider: 'anthropic',
         calls: 100,
         outputTokens: 10000, // avg 100
@@ -247,7 +247,7 @@ describe('CostOptimizer', () => {
     const rows: HistoryRow[] = [
       // High output tokens — not a simple task, no suggestion needed
       makeHistoryRow({
-        model: 'claude-opus-4-20250514',
+        model: 'claude-opus-4-6',
         calls: 10,
         outputTokens: 20000, // avg 2000
         costUsd: 5,
@@ -479,7 +479,7 @@ describe('CostOptimizer', () => {
         costUsd: 2,
       }),
       makeHistoryRow({
-        model: 'claude-opus-4-20250514',
+        model: 'claude-opus-4-6',
         provider: 'anthropic',
         calls: 50,
         outputTokens: 5000,
@@ -500,7 +500,7 @@ describe('CostOptimizer', () => {
 
   it('analyzeDetailed populates topModels from perModelStats', async () => {
     const rows: HistoryRow[] = [
-      makeHistoryRow({ model: 'claude-opus-4-20250514', costUsd: 10 }),
+      makeHistoryRow({ model: 'claude-opus-4-6', costUsd: 10 }),
       makeHistoryRow({ model: 'gpt-4o-mini', provider: 'openai', costUsd: 2 }),
     ];
     const optimizer = new CostOptimizer({

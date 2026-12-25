@@ -1,193 +1,95 @@
 # Inference Optimization Guide
 
-This guide covers batch inference, semantic caching, KV cache warming, and the speculative decoding roadmap introduced in Phase 132.
+This guide covers the response cache, batch inference and model warming, and says which of them work today.
 
-## Semantic Cache
+| Feature | Gateway (released binaries, published image) | `sy-core` (built by this repository's `Dockerfile`) |
+|---------|----------------------------------------------|------------------------------------------------------|
+| Response cache | Works | Not available |
+| Batch inference | Works, with the Pro license | Lists, shows and cancels stored jobs; creating one answers `501` |
+| Model warming | Works for Ollama, on request | Not available: `501` |
+| Semantic cache | Not available | Not available |
+| Speculative decoding | Not available | Not available |
 
-The semantic cache intercepts inference requests and returns cached responses for semantically similar prompts, reducing latency and cost.
+## Response Cache
+
+The gateway keeps the answers of the AI provider in memory and returns a kept answer when exactly the same request comes again. This saves tokens on repeated questions.
 
 ### Configuration
 
-Add to your soul configuration:
+The cache is on by default. Change it in the YAML configuration file of the gateway:
 
-```json
-{
-  "inference": {
-    "cache": {
-      "enabled": true,
-      "similarityThreshold": 0.92,
-      "ttlSeconds": 86400,
-      "maxEntries": 50000
-    }
-  }
-}
+```yaml
+model:
+  responseCache:
+    enabled: true
+    ttlMs: 300000
+    maxEntries: 1000
 ```
 
-| Field                 | Default | Description                                      |
-|-----------------------|---------|--------------------------------------------------|
-| `enabled`             | `false` | Enable semantic response caching                 |
-| `similarityThreshold` | `0.92`  | Cosine similarity minimum for cache hit          |
-| `ttlSeconds`          | `86400` | Cache entry lifetime (24 hours)                  |
-| `maxEntries`          | `50000` | Maximum cached entries before LRU eviction        |
+| Field        | Default  | Description                                                            |
+|--------------|----------|------------------------------------------------------------------------|
+| `enabled`    | `true`   | Keep answers in memory                                                 |
+| `ttlMs`      | `300000` | Lifetime of an entry in milliseconds (5 minutes; at most 24 hours)     |
+| `maxEntries` | `1000`   | Entries kept before the oldest is dropped (at most 10,000)             |
 
 ### How It Works
 
-1. Incoming prompt is embedded using the configured embedding model.
-2. pgvector cosine similarity search finds the nearest cached entry.
-3. If similarity >= threshold and the entry is not expired, the cached response is returned with `x-cache: hit`.
-4. On cache miss, the LLM is called normally and the response is stored with its prompt embedding.
+1. The key is made of the provider, the model, all messages, the temperature, the maximum number of tokens and the names of the tools. A request that differs in any of them is not a hit.
+2. Only answers that are not streamed are kept.
+3. The cache lives in the memory of the process. It is empty after a restart and is not shared between instances.
 
-Cache entries are scoped per personality ID to prevent cross-contamination between different system prompts.
+There is no comparison by meaning: a rephrased question is a new request.
 
-### Cache Management
+### Cache Statistics
 
-```
-# View cache statistics
-GET /inference/cache/stats
-
-# Clear cache for a personality
-DELETE /inference/cache?personalityId=default
-
-# Clear all cache entries
-DELETE /inference/cache
+```bash
+curl http://127.0.0.1:18789/api/v1/ai/cache/stats \
+  -H "Authorization: Bearer <token>"
 ```
 
-### Tuning the Threshold
+Response of the gateway:
 
-- **0.95+**: Very strict, only near-identical prompts match. Low false-positive risk but fewer cache hits.
-- **0.90-0.94**: Good default range. Catches rephrasings of the same question.
-- **Below 0.88**: Risk of returning irrelevant cached responses. Not recommended for production.
+```json
+{
+  "lru": { "hits": 12, "misses": 340, "entries": 87, "hitRate": 0.034 },
+  "semantic": null
+}
+```
 
-Monitor the `inference_cache_hit_ratio` Prometheus metric to assess effectiveness.
+`semantic` is always `null`. On `sy-core`, `lru` is `null` too. There is no route that empties the cache: `POST /api/v1/ai/cache/clear` answers `503` on the gateway and `501` on `sy-core`. Restart the gateway to empty it.
 
 ## Batch Inference
 
-Batch inference processes arrays of prompts with controlled concurrency, optimized for throughput rather than latency.
+The gateway answers a list of prompts in the background, 5 at a time, with the current model. The role needs the permission `ai:write`, which only `admin` has.
 
-### Create a Batch Job
-
-```
-POST /inference/batch
-{
-  "prompts": [
-    { "id": "q1", "messages": [{ "role": "user", "content": "Summarize Q1 results" }] },
-    { "id": "q2", "messages": [{ "role": "user", "content": "Summarize Q2 results" }] }
-  ],
-  "personalityId": "default",
-  "concurrency": 5,
-  "model": "llama3.2:3b"
-}
-```
-
-For large batches, provide a JSONL file path instead:
-
-```
-POST /inference/batch
-{
-  "inputPath": "/data/prompts.jsonl",
-  "personalityId": "default",
-  "concurrency": 5
-}
-```
-
-### Monitor Progress
-
-```
-GET /inference/batch/{jobId}
-```
-
-Response:
+| Method | Path | Gateway | `sy-core` |
+|--------|------|---------|-----------|
+| `POST` | `/api/v1/ai/batch` | `202` with the job; the prompts run in the background | `501` |
+| `GET` | `/api/v1/ai/batch` | Lists the last 100 jobs | Lists stored jobs |
+| `GET` | `/api/v1/ai/batch/{id}` | Shows a job with its answers | Shows a stored job |
+| `DELETE` | `/api/v1/ai/batch/{id}` | Cancels a job; what was answered stays | Cancels a stored job |
 
 ```json
 {
-  "id": "batch-abc",
-  "status": "running",
-  "total": 500,
-  "completed": 342,
-  "failed": 2,
-  "outputPath": "/data/results-batch-abc.jsonl"
+  "name": "Translations",
+  "prompts": [
+    { "id": "1", "prompt": "Translate to French: good morning", "systemPrompt": "Answer with the translation only." }
+  ],
+  "concurrency": 3
 }
 ```
 
-### Concurrency Guidelines
+A batch has at most 10,000 prompts; `concurrency` can be 5 at most. The prompts go straight to the model: without a personality, tools, memories or guardrails. A finished job has the `status` `completed`, or `failed` if not one prompt was answered, and in `results` a `response` or an `error` for each `promptId`. A job that a restart of the gateway interrupts is not continued and stays `running`: cancel it and submit the rest again. The command line has no command for batches.
 
-| Provider       | Recommended Concurrency |
-|----------------|------------------------|
-| Local Ollama   | 1-2 (GPU bound)       |
-| OpenAI         | 10-20                  |
-| Anthropic      | 5-10                   |
-| Azure OpenAI   | 5-15                   |
+## Model Warming
 
-The worker respects provider rate limits and backs off on 429 responses automatically.
-
-### CLI Usage
+`POST /api/v1/ai/warmup` with `{ "model": "llama3.2:3b" }` makes Ollama load the model and keep it for 30 minutes; a `systemPrompt` is read in beforehand too. The answer says in `warmed` whether it worked. The gateway asks the Ollama that is set as `model.baseUrl`, or `http://localhost:11434` with another provider. `sy-core` answers `501`, and neither server warms a model by itself. To keep every model loaded, set Ollama's own `OLLAMA_KEEP_ALIVE`, or send it a request with `keep_alive`:
 
 ```bash
-secureyeoman inference batch \
-  --input /data/prompts.jsonl \
-  --personality default \
-  --concurrency 5 \
-  --output /data/results.jsonl
+curl http://localhost:11434/api/generate \
+  -d '{"model": "llama3.2:3b", "keep_alive": "30m"}'
 ```
 
-## KV Cache Warming
+## Speculative Decoding
 
-Model warming pre-loads models into Ollama's memory, eliminating cold-start latency on the first user request.
-
-### Automatic Warming
-
-Models referenced in active personality configurations are warmed on application startup. Configure the keep-alive duration:
-
-```json
-{
-  "inference": {
-    "warming": {
-      "enabled": true,
-      "keepAliveMinutes": 30,
-      "modelsToWarm": ["llama3.2:3b", "nomic-embed-text"]
-    }
-  }
-}
-```
-
-If `modelsToWarm` is omitted, all models in active personalities are warmed automatically.
-
-### Manual Warming
-
-```
-POST /inference/warm
-{
-  "model": "llama3.2:7b",
-  "keepAliveMinutes": 60
-}
-```
-
-### How It Works
-
-The warmer sends a minimal request to Ollama (`POST /api/chat` with `num_predict: 1` and the specified `keep_alive`). This loads the model weights and KV cache into GPU memory. Requests are sent sequentially to avoid VRAM contention during startup.
-
-### VRAM Considerations
-
-Each warmed model consumes VRAM for the keep-alive duration. Monitor GPU memory via `GET /training/gpu-status` and adjust the model list and keep-alive times to fit available hardware.
-
-## Speculative Decoding (Roadmap)
-
-> **Note:** Speculative decoding is a planned feature and is not yet available. The configuration below is a scaffold for the future implementation.
-
-Phase 132 adds a `draftModel` configuration field but does not implement speculative decoding logic. This establishes the configuration path for Phase 132-B.
-
-### Configuration (Scaffold Only)
-
-```json
-{
-  "models": {
-    "primary": {
-      "provider": "ollama",
-      "model": "llama3.2:7b",
-      "draftModel": "llama3.2:1b"
-    }
-  }
-}
-```
-
-The `draftModel` field is validated (model must exist in the provider) but has no runtime effect in Phase 132. Phase 132-B will implement token-level speculative decoding where the draft model generates candidate tokens that the primary model verifies in a single forward pass, targeting 2-3x throughput improvement for autoregressive generation.
+The configuration of the gateway accepts a `model.draftModel`, but nothing uses it.

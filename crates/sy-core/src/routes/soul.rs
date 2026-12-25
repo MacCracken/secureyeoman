@@ -4,12 +4,13 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::db::soul;
+use crate::routes::respond;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -54,7 +55,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/soul/agent-name", get(get_agent_name))
         .route("/api/v1/soul/agent-name", put(set_agent_name))
         .route("/api/v1/soul/personality", get(get_active_personality))
-        .route("/api/v1/soul/strategies", get(list_strategies))
         .route(
             "/api/v1/soul/personalities/clear-default",
             post(clear_default_personality),
@@ -79,129 +79,61 @@ async fn list_personalities(State(state): State<AppState>) -> impl IntoResponse 
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreatePersonalityRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    system_prompt: String,
-    #[serde(default = "default_traits")]
-    traits: serde_json::Value,
+fn invalid_personality(message: String) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
 }
 
-fn default_traits() -> serde_json::Value {
-    serde_json::json!({})
+fn no_database() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": "Database not available"})),
+    )
+        .into_response()
 }
 
+/// POST /api/v1/soul/personalities — `201 { personality }`.
 async fn create_personality(
     State(state): State<AppState>,
-    Json(body): Json<CreatePersonalityRequest>,
+    Json(input): Json<soul::PersonalityInput>,
 ) -> impl IntoResponse {
+    if let Err(message) = input.validate(true) {
+        return invalid_personality(message);
+    }
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return no_database();
     };
     let id = uuid::Uuid::now_v7().to_string();
-    match soul::create_personality(
-        pool,
-        &id,
-        &body.name,
-        &body.description,
-        &body.system_prompt,
-        &body.traits,
-        "unspecified",
-        "default",
-    )
-    .await
-    {
+    match soul::create_personality(pool, &id, &input, "default").await {
         Ok(row) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "personality": row })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdatePersonalityRequest {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    system_prompt: String,
-    #[serde(default = "default_traits")]
-    traits: serde_json::Value,
-    // Accept the full body blob — includes mcpFeatures, activeHours, capabilities, etc.
-    #[serde(default)]
-    body: Option<serde_json::Value>,
-    #[serde(default)]
-    voice: Option<String>,
-    #[serde(default)]
-    sex: Option<String>,
-    #[serde(default)]
-    preferred_language: Option<String>,
-    #[serde(default)]
-    include_archetypes: Option<bool>,
-    #[serde(default)]
-    inject_date_time: Option<bool>,
-    #[serde(default)]
-    empathy_resonance: Option<bool>,
-    #[serde(default)]
-    brain_config: Option<serde_json::Value>,
-    #[serde(default)]
-    default_model: Option<serde_json::Value>,
-}
-
+/// PUT /api/v1/soul/personalities/{id} — absent fields keep their value;
+/// `{ personality }`.
 async fn update_personality(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<UpdatePersonalityRequest>,
+    Json(input): Json<soul::PersonalityInput>,
 ) -> impl IntoResponse {
+    if let Err(message) = input.validate(false) {
+        return invalid_personality(message);
+    }
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return no_database();
     };
-    match soul::update_personality(
-        pool,
-        &id,
-        &body.name,
-        &body.description,
-        &body.system_prompt,
-        &body.traits,
-        body.body.as_ref(),
-        body.voice.as_deref(),
-        body.sex.as_deref(),
-        body.include_archetypes,
-        body.default_model.as_ref(),
-        "default",
-    )
-    .await
-    {
-        Ok(Some(row)) => Json(serde_json::json!({"personality": row})).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Personality not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match soul::update_personality(pool, &id, &input, "default").await {
+        Ok(Some(row)) => Json(serde_json::json!({ "personality": row })).into_response(),
+        Ok(None) => personality_not_found(),
+        Err(e) => internal_error(e),
     }
 }
 
@@ -496,34 +428,81 @@ async fn patch_soul_config(
     }
 }
 
-async fn get_onboarding_status(State(state): State<AppState>) -> impl IntoResponse {
+/// GET /api/v1/soul/onboarding/status — `{ needed, agentName, personality }`.
+/// Onboarding is needed while the agent has no name, or no personality.
+async fn get_onboarding_status(State(state): State<AppState>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return respond::db_unavailable();
     };
-    // Onboarding is considered complete if at least one non-default personality exists
-    match soul::list_personalities(pool, "default").await {
-        Ok(rows) => {
-            let completed = rows.iter().any(|r| !r.is_default);
-            Json(serde_json::json!({"completed": completed})).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    let status = async {
+        let agent_name = soul::get_agent_name(pool).await?;
+        let needed = agent_name.is_none() || !soul::has_personality(pool, "default").await?;
+        Ok(serde_json::json!({
+            "needed": needed,
+            "agentName": agent_name,
+            "personality": soul::get_active_personality(pool, "default").await?,
+        }))
+    };
+    match status.await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => respond::internal_error(e),
     }
 }
 
-async fn complete_onboarding(State(state): State<AppState>) -> impl IntoResponse {
-    let Some(_pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+/// The agent's name and its personality; what is left out gets a default.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Onboarding {
+    agent_name: Option<String>,
+    #[serde(flatten)]
+    personality: soul::PersonalityInput,
+}
+
+/// POST /api/v1/soul/onboarding/complete — name the agent, and create and
+/// activate its personality; 201 `{ agentName, personality }`.
+async fn complete_onboarding(
+    State(state): State<AppState>,
+    body: Option<Json<Onboarding>>,
+) -> Response {
+    let Onboarding {
+        agent_name,
+        mut personality,
+    } = body.map(|Json(body)| body).unwrap_or_default();
+    let agent_name = agent_name
+        .or_else(|| personality.name.clone())
+        .unwrap_or_else(|| DEFAULT_AGENT_NAME.to_string());
+    let agent_name = match checked_agent_name(&agent_name) {
+        Ok(name) => name,
+        Err(message) => return respond::bad_request(message),
     };
-    // Mark onboarding as complete — currently a no-op acknowledgement
-    StatusCode::NO_CONTENT.into_response()
+    personality.name.get_or_insert_with(|| agent_name.into());
+    personality
+        .description
+        .get_or_insert_with(|| "Friendly, Reliable, Intelligent Digitally Adaptable Yeoman".into());
+    personality.system_prompt.get_or_insert_with(|| {
+        format!(
+            "You are {agent_name}, a helpful and security-conscious AI assistant. You are direct, \
+             technically precise, and proactive about identifying risks."
+        )
+    });
+    personality
+        .include_archetypes
+        .get_or_insert(agent_name == DEFAULT_AGENT_NAME);
+    if let Err(message) = personality.validate(true) {
+        return respond::bad_request(message);
+    }
+    let Some(pool) = state.db() else {
+        return respond::db_unavailable();
+    };
+    let id = uuid::Uuid::now_v7().to_string();
+    match soul::complete_onboarding(pool, agent_name, &id, &personality, "default").await {
+        Ok(active) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "agentName": agent_name, "personality": active })),
+        )
+            .into_response(),
+        Err(e) => respond::internal_error(e),
+    }
 }
 
 // ── Agent Name ─────────────────────────────────────────────────────────
@@ -531,12 +510,21 @@ async fn complete_onboarding(State(state): State<AppState>) -> impl IntoResponse
 /// The name the TS gateway seeded at onboarding, used until one is set.
 const DEFAULT_AGENT_NAME: &str = "FRIDAY";
 
+/// The name without surrounding space, or what is wrong with it.
+fn checked_agent_name(name: &str) -> Result<&str, &'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err("Agent name must be 1-100 characters");
+    }
+    Ok(name)
+}
+
 /// GET /api/v1/soul/agent-name — `{ agentName }` (stored in `soul.meta`).
 async fn get_agent_name(State(state): State<AppState>) -> impl IntoResponse {
     let Some(pool) = state.db() else {
         return Json(serde_json::json!({ "agentName": DEFAULT_AGENT_NAME })).into_response();
     };
-    match soul::get_meta(pool, "agent_name").await {
+    match soul::get_agent_name(pool).await {
         Ok(name) => Json(serde_json::json!({
             "agentName": name.unwrap_or_else(|| DEFAULT_AGENT_NAME.to_string()),
         }))
@@ -561,18 +549,14 @@ async fn set_agent_name(
     State(state): State<AppState>,
     Json(body): Json<AgentNameRequest>,
 ) -> impl IntoResponse {
-    let name = body.agent_name.trim();
-    if name.is_empty() || name.chars().count() > 100 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Agent name must be 1-100 characters"})),
-        )
-            .into_response();
-    }
+    let name = match checked_agent_name(&body.agent_name) {
+        Ok(name) => name,
+        Err(message) => return respond::bad_request(message),
+    };
     let Some(pool) = state.db() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match soul::set_meta(pool, "agent_name", name).await {
+    match soul::set_agent_name(pool, name).await {
         Ok(()) => Json(serde_json::json!({ "agentName": name })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -605,19 +589,6 @@ async fn get_active_personality(State(state): State<AppState>) -> impl IntoRespo
         )
             .into_response(),
     }
-}
-
-// ── Strategies ─────────────────────────────────────────────────────────
-
-async fn list_strategies() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "strategies": [
-            {"id": "balanced", "name": "Balanced", "description": "Default balanced reasoning", "isDefault": true},
-            {"id": "analytical", "name": "Analytical", "description": "Step-by-step logical analysis", "isDefault": false},
-            {"id": "creative", "name": "Creative", "description": "Open-ended creative exploration", "isDefault": false},
-            {"id": "concise", "name": "Concise", "description": "Brief, direct responses", "isDefault": false},
-        ]
-    }))
 }
 
 // ── Clear Default Personality ──────────────────────────────────────────

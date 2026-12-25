@@ -10,7 +10,7 @@ const { Pool, types } = pg;
 
 // Parse BIGINT (OID 20) as JavaScript number instead of string.
 // Safe for timestamps and counters (all our BIGINT usage fits in Number.MAX_SAFE_INTEGER).
-types.setTypeParser(20, (val: string) => parseInt(val, 10));
+types.setTypeParser(types.builtins.INT8, (val: string) => parseInt(val, 10));
 
 let pool: pg.Pool | null = null;
 let replicaPools: pg.Pool[] = [];
@@ -81,8 +81,68 @@ export function initPool(config: PgPoolConfig): pg.Pool {
   return pool;
 }
 
+type ConnectionSettings = Partial<
+  Pick<PgPoolConfig, 'host' | 'port' | 'database' | 'user' | 'password' | 'ssl'>
+>;
+
+/**
+ * Whether an `sslmode` asks for TLS. `allow` and `prefer` only say that it would be nice, and the
+ * driver cannot fall back to a plain connection, so for these the configuration decides.
+ */
+function sslFromMode(mode: string | undefined, source: string): boolean | undefined {
+  switch (mode) {
+    case undefined:
+    case '':
+    case 'allow':
+    case 'prefer':
+      return undefined;
+    case 'disable':
+      return false;
+    case 'require':
+    case 'verify-ca':
+    case 'verify-full':
+      return true;
+    default:
+      throw new Error(`${source} is not a known sslmode: "${mode}"`);
+  }
+}
+
+/** The settings in DATABASE_URL. The value holds the password, so no error may quote it. */
+function settingsFromUrl(raw: string): ConnectionSettings {
+  let url: URL;
+  let user: string, password: string, database: string, host: string;
+  try {
+    url = new URL(raw);
+    user = decodeURIComponent(url.username);
+    password = decodeURIComponent(url.password);
+    database = decodeURIComponent(url.pathname.slice(1));
+    host = url.searchParams.get('host') ?? decodeURIComponent(url.hostname);
+  } catch {
+    throw new Error(
+      'DATABASE_URL is not a valid URL. Special characters in the password must be percent-encoded.'
+    );
+  }
+  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    throw new Error('DATABASE_URL must start with postgres:// or postgresql://');
+  }
+  return {
+    host: host.replace(/^\[|\]$/g, '') || undefined,
+    port: url.port ? Number(url.port) : undefined,
+    user: user || undefined,
+    password: password || undefined,
+    database: database || undefined,
+    ssl: sslFromMode(url.searchParams.get('sslmode') ?? undefined, 'sslmode in DATABASE_URL'),
+  };
+}
+
+/**
+ * Connects with DATABASE_URL, or without one with DATABASE_HOST, _PORT, _USER and _NAME, as
+ * sy-core does. What the environment leaves out comes from the configuration file.
+ */
 export function initPoolFromConfig(dbConfig: DatabaseConfig): pg.Pool {
-  const envPassword = process.env[dbConfig.passwordEnv];
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  const fromUrl = databaseUrl ? settingsFromUrl(databaseUrl) : undefined;
+  const envPassword = fromUrl?.password ?? process.env[dbConfig.passwordEnv];
 
   // In production, the DB password must be explicitly set via environment variable.
   // Fall back to the dev default only in non-production environments.
@@ -94,9 +154,21 @@ export function initPoolFromConfig(dbConfig: DatabaseConfig): pg.Pool {
   }
 
   const password = envPassword ?? 'secureyeoman_dev';
-  const host = process.env.DATABASE_HOST ?? dbConfig.host;
-  const user = process.env.DATABASE_USER ?? dbConfig.user;
-  const database = process.env.DATABASE_NAME ?? dbConfig.database;
+  let settings = fromUrl;
+  if (!settings) {
+    const portEnv = process.env.DATABASE_PORT?.trim();
+    const port = portEnv ? Number(portEnv) : undefined;
+    if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+      throw new Error(`DATABASE_PORT is not a port number: "${portEnv}"`);
+    }
+    settings = {
+      host: process.env.DATABASE_HOST,
+      port,
+      user: process.env.DATABASE_USER,
+      database: process.env.DATABASE_NAME,
+    };
+  }
+  const ssl = settings.ssl ?? sslFromMode(process.env.PGSSLMODE, 'PGSSLMODE') ?? dbConfig.ssl;
 
   // SSL certificate verification. Default: enabled (secure).
   // Override with DATABASE_SSL_REJECT_UNAUTHORIZED=false for dev self-signed certs.
@@ -104,12 +176,12 @@ export function initPoolFromConfig(dbConfig: DatabaseConfig): pg.Pool {
   const sslCa = process.env.DATABASE_CA ?? undefined;
 
   return initPool({
-    host,
-    port: dbConfig.port,
-    database,
-    user,
+    host: settings.host ?? dbConfig.host,
+    port: settings.port ?? dbConfig.port,
+    database: settings.database ?? dbConfig.database,
+    user: settings.user ?? dbConfig.user,
     password,
-    ssl: dbConfig.ssl,
+    ssl,
     sslRejectUnauthorized,
     sslCa,
     poolSize: dbConfig.poolSize,

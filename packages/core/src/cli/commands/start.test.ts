@@ -1,4 +1,7 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // ─── Hoisted Mocks ────────────────────────────────────────────
 
@@ -12,7 +15,7 @@ const {
 } = vi.hoisted(() => {
   const mockInstance = {
     getConfig: vi.fn().mockReturnValue({
-      gateway: { host: '127.0.0.1', port: 3000 },
+      gateway: { host: '127.0.0.1', port: 3000, tls: { enabled: false } },
     }),
     shutdown: vi.fn().mockResolvedValue(undefined),
   };
@@ -70,7 +73,7 @@ describe('startCommand', () => {
     vi.clearAllMocks();
     mockCreateSecureYeoman.mockResolvedValue(mockInstance);
     mockInstance.getConfig.mockReturnValue({
-      gateway: { host: '127.0.0.1', port: 3000 },
+      gateway: { host: '127.0.0.1', port: 3000, tls: { enabled: false } },
     });
     mockInstance.shutdown.mockResolvedValue(undefined);
     mockIsOpenSSLAvailable.mockReturnValue(true);
@@ -133,6 +136,14 @@ describe('startCommand', () => {
       expect(ctx.err.join('')).toContain('Config not found');
     });
 
+    it('says that nothing listens on the port of the database', async () => {
+      const refused = new Error('connect ECONNREFUSED 127.0.0.1:5432');
+      mockCreateSecureYeoman.mockRejectedValue(new AggregateError([refused]));
+      const ctx = makeCtx([]);
+      expect(await startCommand.run(ctx as any)).toBe(1);
+      expect(ctx.err.join('')).toContain('SecureYeoman: connect ECONNREFUSED 127.0.0.1:5432');
+    });
+
     it('writes failure message on startup error', async () => {
       mockCreateSecureYeoman.mockRejectedValue(new Error('DB failed'));
       const ctx = makeCtx([]);
@@ -173,10 +184,73 @@ describe('startCommand', () => {
           }),
         })
       );
+      const { tls } = mockCreateSecureYeoman.mock.lastCall![0].config.overrides.gateway;
+      expect(tls).not.toHaveProperty('caPath'); // it would ask every browser for a certificate
+    });
+  });
+
+  describe('--tls with a certificate in the config', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sy-start-'));
+    const configPath = join(dir, 'secureyeoman.yaml');
+
+    afterAll(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('uses that certificate', async () => {
+      writeFileSync(
+        configPath,
+        'gateway:\n  tls:\n    certPath: /etc/sy/tls.crt\n    keyPath: /etc/sy/tls.key\n'
+      );
+      mockCreateSecureYeoman.mockRejectedValue(new Error('stop'));
+      await startCommand.run(makeCtx(['--tls', '-c', configPath]) as any);
+      expect(mockGenerateDevCerts).not.toHaveBeenCalled();
+      expect(mockCreateSecureYeoman.mock.calls[0]![0].config.overrides).toEqual({
+        gateway: { tls: { enabled: true } },
+      });
+    });
+  });
+
+  describe('help', () => {
+    it('names the real defaults and flags', async () => {
+      const ctx = makeCtx(['--help']);
+      await startCommand.run(ctx as any);
+      const help = ctx.out.join('');
+      expect(help).toContain('18789');
+      expect(help).toContain('--dashboard-dist');
+      expect(help).not.toContain('3000');
+      // The configuration has no such level.
+      expect(help).not.toContain('fatal');
     });
   });
 
   describe('flag parsing', () => {
+    it.each([
+      [['--url', 'http://sy.test', 'status'], '--url'],
+      [['--prot', '4000'], '--prot'],
+      [['--port'], '--port'],
+    ])('starts no server for %j', async (argv, named) => {
+      const ctx = makeCtx(argv);
+      expect(await startCommand.run(ctx as any)).toBe(1);
+      expect(ctx.err.join('')).toContain(`without its value: ${named}\n`);
+      expect(mockCreateSecureYeoman).not.toHaveBeenCalled();
+    });
+
+    it('refuses a port that is no number instead of starting on another one', async () => {
+      const ctx = makeCtx(['--port', '80a']);
+      expect(await startCommand.run(ctx as any)).toBe(1);
+      expect(ctx.err.join('')).toContain('80a');
+      expect(mockCreateSecureYeoman).not.toHaveBeenCalled();
+    });
+
+    it('hands port 0 to the check of the configuration', async () => {
+      mockCreateSecureYeoman.mockRejectedValue(new Error('stop'));
+      await startCommand.run(makeCtx(['--port', '0']) as any);
+      expect(mockCreateSecureYeoman.mock.calls[0]![0].config.overrides).toEqual({
+        gateway: { port: 0 },
+      });
+    });
+
     it('passes port override to createSecureYeoman', async () => {
       mockCreateSecureYeoman.mockRejectedValue(new Error('stop'));
       const ctx = makeCtx(['-p', '4000']);
@@ -220,22 +294,19 @@ describe('startCommand', () => {
   });
 
   describe('banner', () => {
-    it('writes banner after successful start (then sends SIGINT to stop)', async () => {
-      // After startup succeeds, the command blocks on signal — emit SIGINT to unblock
-      let signalHandler: (() => void) | null = null;
-      const _origOn = process.on.bind(process);
-      vi.spyOn(process, 'on').mockImplementation((event: string, handler: any) => {
-        if (event === 'SIGINT') signalHandler = handler;
-        return process;
+    it('shows https when the config turns TLS on, then stops on SIGINT', async () => {
+      mockInstance.getConfig.mockReturnValue({
+        gateway: { host: '127.0.0.1', port: 18789, tls: { enabled: true } },
       });
-
-      const runPromise = startCommand.run(makeCtx([]) as any);
-      // Trigger SIGINT immediately
-      await Promise.resolve();
-      if (signalHandler) (signalHandler as any)();
-      await runPromise;
-
-      vi.restoreAllMocks();
+      const ctx = makeCtx([]);
+      const running = startCommand.run(ctx as any);
+      await vi.waitFor(() => {
+        expect(process.listenerCount('SIGINT')).toBeGreaterThan(0);
+      });
+      process.emit('SIGINT');
+      expect(await running).toBe(0);
+      expect(mockInstance.shutdown).toHaveBeenCalled();
+      expect(ctx.out.join('')).toContain('https://127.0.0.1:18789/health');
     });
   });
 

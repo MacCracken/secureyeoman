@@ -4,13 +4,21 @@
  * Subcommands: list, ingest-url, ingest-file, ingest-text, delete
  */
 
+import { readFileSync } from 'node:fs';
+import { basename } from 'node:path';
+import type { KbDocument } from '../../brain/types.js';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractBoolFlag,
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
+  formatTime,
+  handleLicenseError,
+  LONG_TIMEOUT_MS,
 } from '../utils.js';
 
 const USAGE = `
@@ -18,16 +26,15 @@ Usage: secureyeoman knowledge <subcommand> [options]
 
 Subcommands:
   list                     List ingested documents
-  ingest-url <url> [--depth N]  Ingest content from URL
-  ingest-file <file>       Ingest a local file (PDF, MD, HTML, TXT)
+  ingest-url <url>         Ingest content from URL
+  ingest-file <file>       Ingest a local file (MD, TXT; PDF and HTML need a license)
   ingest-text [--title T]  Ingest text from stdin
   delete <id>              Delete an ingested document
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
-  --depth <n>       URL crawl depth (default: 0)
   --title <title>   Title for ingested text
   -h, --help        Show this help
 `;
@@ -86,35 +93,70 @@ async function runList(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/brain/documents', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch documents\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch documents: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const docs = (res.data as any)?.documents ?? [];
-  if (docs.length === 0) {
+  const { documents, total } = res.data as { documents: KbDocument[]; total: number };
+  if (documents.length === 0) {
     ctx.stdout.write('  No ingested documents.\n');
     return 0;
   }
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Ingested Documents')} (${docs.length})\n\n`);
-  for (const doc of docs) {
-    const id = (doc.id ?? '').slice(0, 8);
-    const docType = doc.type ?? 'unknown';
-    const chunks = doc.chunkCount ?? 0;
-    const created = doc.createdAt ? new Date(doc.createdAt).toLocaleDateString() : '';
+  ctx.stdout.write(
+    `\n  ${c.bold('Ingested Documents')} (${formatCount(documents.length, total)})\n\n`
+  );
+  for (const doc of documents) {
+    const state = doc.status === 'ready' ? `${doc.chunkCount} chunks` : c.red(doc.status);
     ctx.stdout.write(
-      `  ${c.cyan(id)}  ${doc.title ?? 'Untitled'}  ${c.dim(docType)}  ${chunks} chunks  ${c.dim(created)}\n`
+      `  ${c.cyan(doc.id)}  ${doc.title}  ${c.dim(doc.format ?? 'unknown')}  ${state}  ${c.dim(formatTime(doc.createdAt))}\n`
     );
   }
   ctx.stdout.write('\n');
   return 0;
 }
 
-// ── ingest-url ────────────────────────────────────────────────────────────────
+// ── ingest ────────────────────────────────────────────────────────────────────
+
+async function ingest(
+  ctx: CommandContext,
+  baseUrl: string,
+  token: string | undefined,
+  jsonOutput: boolean,
+  route: string,
+  body: unknown
+): Promise<number> {
+  const res = await apiCall(baseUrl, `/api/v1/brain/documents/${route}`, {
+    method: 'POST',
+    token,
+    body,
+    timeoutMs: LONG_TIMEOUT_MS,
+  });
+  if (handleLicenseError(res, ctx.stderr)) return 1;
+  if (!res.ok) {
+    ctx.stderr.write(`Ingest failed: ${apiErrorMessage(res)}\n`);
+    return 1;
+  }
+
+  // A page that cannot be fetched or a file that cannot be parsed is a 201 too.
+  const { document } = res.data as { document: KbDocument };
+  const failed = document.status === 'error';
+  if (jsonOutput) {
+    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
+  } else if (failed) {
+    ctx.stderr.write(`Ingest failed: ${document.errorMessage ?? 'unknown error'}\n`);
+  } else {
+    const c = colorContext(ctx.stdout);
+    ctx.stdout.write(
+      `  ${c.green('Ingested')} ${document.title}  (${document.chunkCount} chunks)\n`
+    );
+  }
+  return failed ? 1 : 0;
+}
 
 async function runIngestUrl(
   ctx: CommandContext,
@@ -123,41 +165,13 @@ async function runIngestUrl(
   jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
-  const depthResult = extractFlag(args, 'depth', 'd');
-  const url = depthResult.rest[0];
-
+  const url = args[0];
   if (!url) {
-    ctx.stderr.write('Usage: secureyeoman knowledge ingest-url <url> [--depth N]\n');
+    ctx.stderr.write('Usage: secureyeoman knowledge ingest-url <url>\n');
     return 1;
   }
-
-  const depth = depthResult.value ? parseInt(depthResult.value, 10) : 0;
-
-  const res = await apiCall(baseUrl, '/api/v1/brain/documents/ingest-url', {
-    method: 'POST',
-    token,
-    body: { url, depth },
-  });
-
-  if (!res?.ok) {
-    ctx.stderr.write(`Ingest failed: ${JSON.stringify((res as any)?.data)}\n`);
-    return 1;
-  }
-
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
-  }
-
-  const doc = (res.data as any)?.document;
-  const c = colorContext(ctx.stdout);
-  ctx.stdout.write(
-    `  ${c.green('Ingested')} ${doc?.title ?? url}  (${doc?.chunkCount ?? 0} chunks)\n`
-  );
-  return 0;
+  return ingest(ctx, baseUrl, token, jsonOutput, 'ingest-url', { url });
 }
-
-// ── ingest-file ───────────────────────────────────────────────────────────────
 
 async function runIngestFile(
   ctx: CommandContext,
@@ -172,43 +186,26 @@ async function runIngestFile(
     return 1;
   }
 
-  const { readFileSync } = await import('node:fs');
-  const { basename } = await import('node:path');
-  let content: string;
+  let content: Buffer;
   try {
-    content = readFileSync(filePath, 'utf-8');
+    content = readFileSync(filePath);
   } catch {
     ctx.stderr.write(`Failed to read file: ${filePath}\n`);
     return 1;
   }
 
   const title = basename(filePath);
-
-  const res = await apiCall(baseUrl, '/api/v1/brain/documents/ingest-text', {
-    method: 'POST',
-    token,
-    body: { text: content, title },
+  // Only the upload route takes the text out of these formats.
+  if (/\.(pdf|html?)$/i.test(title)) {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(content)]), title);
+    return ingest(ctx, baseUrl, token, jsonOutput, 'upload', form);
+  }
+  return ingest(ctx, baseUrl, token, jsonOutput, 'ingest-text', {
+    text: content.toString('utf-8'),
+    title,
   });
-
-  if (!res?.ok) {
-    ctx.stderr.write(`Ingest failed: ${JSON.stringify((res as any)?.data)}\n`);
-    return 1;
-  }
-
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
-  }
-
-  const doc = (res.data as any)?.document;
-  const c = colorContext(ctx.stdout);
-  ctx.stdout.write(
-    `  ${c.green('Ingested')} ${doc?.title ?? title}  (${doc?.chunkCount ?? 0} chunks)\n`
-  );
-  return 0;
 }
-
-// ── ingest-text ───────────────────────────────────────────────────────────────
 
 async function runIngestText(
   ctx: CommandContext,
@@ -217,8 +214,7 @@ async function runIngestText(
   jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
-  const titleResult = extractFlag(args, 'title', 't');
-  const title = titleResult.value ?? 'Untitled';
+  const title = extractFlag(args, 'title', 't').value ?? 'Untitled';
 
   const chunks: Buffer[] = [];
   const stdin = process.stdin;
@@ -227,29 +223,7 @@ async function runIngestText(
     chunks.push(chunk as Buffer);
   }
   const text = Buffer.concat(chunks).toString('utf-8');
-
-  const res = await apiCall(baseUrl, '/api/v1/brain/documents/ingest-text', {
-    method: 'POST',
-    token,
-    body: { text, title },
-  });
-
-  if (!res?.ok) {
-    ctx.stderr.write(`Ingest failed: ${JSON.stringify((res as any)?.data)}\n`);
-    return 1;
-  }
-
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
-  }
-
-  const doc = (res.data as any)?.document;
-  const c = colorContext(ctx.stdout);
-  ctx.stdout.write(
-    `  ${c.green('Ingested')} ${doc?.title ?? title}  (${doc?.chunkCount ?? 0} chunks)\n`
-  );
-  return 0;
+  return ingest(ctx, baseUrl, token, jsonOutput, 'ingest-text', { text, title });
 }
 
 // ── delete ────────────────────────────────────────────────────────────────────
@@ -267,21 +241,15 @@ async function runDelete(
     return 1;
   }
 
-  const res = await apiCall(baseUrl, `/api/v1/brain/documents/${id}`, {
+  const res = await apiCall(baseUrl, `/api/v1/brain/documents/${encodeURIComponent(id)}`, {
     method: 'DELETE',
     token,
   });
-
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to delete: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to delete: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
-  }
-
-  ctx.stdout.write(`  Deleted ${id.slice(0, 8)}\n`);
+  ctx.stdout.write(jsonOutput ? JSON.stringify({ deleted: true, id }) + '\n' : `  Deleted ${id}\n`);
   return 0;
 }

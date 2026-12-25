@@ -1,8 +1,7 @@
 /**
  * Voice Profile Tools — manage voice profiles for personality TTS output.
  *
- * Provides MCP tools to create, list, and assign voice profiles to
- * personalities. Voice profiles store provider-specific configuration
+ * Provides MCP tools to create and list voice profiles. Voice profiles store provider-specific configuration
  * (e.g. ElevenLabs, Azure TTS, Google TTS) so personalities can speak
  * with consistent, customisable voices.
  *
@@ -25,7 +24,7 @@ export function registerVoiceTools(
   config: McpServiceConfig,
   middleware: ToolMiddleware
 ): void {
-  if (!(config as Record<string, unknown>).exposeVoiceTools) {
+  if (!config.exposeVoiceTools) {
     registerDisabledStub(server, middleware, 'voice_status', DISABLED_MSG);
     return;
   }
@@ -86,28 +85,8 @@ export function registerVoiceTools(
       },
     },
     wrapToolHandler('voice_profile_list', middleware, async (args) => {
-      const qs = args.provider ? `?provider=${encodeURIComponent(args.provider)}` : '';
-      const result = await client.get(`/api/v1/voice/profiles${qs}`);
-      return jsonResponse(result);
-    })
-  );
-
-  // ── Switch Voice Profile ────────────────────────────────────────────────────
-
-  server.registerTool(
-    'voice_profile_switch',
-    {
-      description:
-        'Assign a voice profile to the current personality. The personality will use this ' +
-        'voice for all subsequent TTS output until changed.',
-      inputSchema: {
-        profileId: z.string().min(1).describe('Voice profile ID to assign'),
-      },
-    },
-    wrapToolHandler('voice_profile_switch', middleware, async (args) => {
-      const result = await client.post('/api/v1/voice/profiles/switch', {
-        profileId: args.profileId,
-      });
+      const query: Record<string, string> = args.provider ? { provider: args.provider } : {};
+      const result = await client.get('/api/v1/voice/profiles', query);
       return jsonResponse(result);
     })
   );

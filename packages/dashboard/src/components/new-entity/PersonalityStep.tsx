@@ -18,6 +18,9 @@ export function PersonalityStep({
   handleClose,
   navigateTo,
 }: PersonalityStepProps) {
+  // A model is known by its provider and its name, "provider:model" in this form and the URL.
+  const modelIsComplete = !personality.model || /^[^:]+:./.test(personality.model);
+
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
@@ -51,9 +54,12 @@ export function PersonalityStep({
         />
       </div>
       <div>
-        <label className="block text-sm font-medium mb-1">Model</label>
+        <label className="block text-sm font-medium mb-1" htmlFor="new-personality-model">
+          Model
+        </label>
         {Object.keys(modelsByProvider).length > 0 ? (
           <select
+            id="new-personality-model"
             value={personality.model}
             onChange={(e) => {
               setPersonality({ ...personality, model: e.target.value });
@@ -64,7 +70,7 @@ export function PersonalityStep({
             {Object.entries(modelsByProvider).map(([provider, models]) => (
               <optgroup key={provider} label={provider}>
                 {models.map((m) => (
-                  <option key={m.model} value={m.model}>
+                  <option key={m.model} value={`${provider}:${m.model}`}>
                     {m.model}
                   </option>
                 ))}
@@ -73,13 +79,14 @@ export function PersonalityStep({
           </select>
         ) : (
           <input
+            id="new-personality-model"
             type="text"
             value={personality.model}
             onChange={(e) => {
               setPersonality({ ...personality, model: e.target.value });
             }}
             className="w-full px-3 py-2 rounded-sm border bg-background"
-            placeholder="e.g., claude-3-5-sonnet-20241022"
+            placeholder="provider:model, e.g., anthropic:claude-sonnet-4-6"
           />
         )}
       </div>
@@ -88,11 +95,11 @@ export function PersonalityStep({
           Cancel
         </button>
         <button
-          disabled={!personality.name.trim()}
+          disabled={!personality.name.trim() || !modelIsComplete}
           className="btn btn-ghost"
           onClick={() => {
             navigateTo(
-              `/personality?create=true&name=${encodeURIComponent(personality.name)}&description=${encodeURIComponent(personality.description)}&model=${encodeURIComponent(personality.model)}`
+              `/personality/new?create=true&name=${encodeURIComponent(personality.name)}&description=${encodeURIComponent(personality.description)}&model=${encodeURIComponent(personality.model)}`
             );
           }}
         >

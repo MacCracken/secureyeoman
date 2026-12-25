@@ -4,28 +4,34 @@
  * Subcommands: list, show, install, uninstall, sync
  */
 
+import type { MarketplaceSkill } from '@secureyeoman/shared';
+import type { CommunitySyncResult } from '../../marketplace/manager.js';
 import type { Command, CommandContext } from '../router.js';
 import {
   extractBoolFlag,
   extractCommonFlags,
   extractFlag,
   apiCall,
+  apiErrorMessage,
   colorContext,
+  formatCount,
+  LONG_TIMEOUT_MS,
+  unwrap,
 } from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman skill <subcommand> [options]
 
 Subcommands:
-  list [--query Q] [--category C]  Search/list marketplace skills
+  list [--query Q] [--category C]  Search/list marketplace skills (at most 100)
   show <id>                        Show skill details
   install <id>                     Install a skill
   uninstall <id>                   Uninstall a skill
   sync                             Sync community skills repository
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   --query <q>       Search query
   --category <c>    Filter by category
@@ -89,16 +95,13 @@ async function runList(
   const queryResult = extractFlag(args, 'query', 'q');
   const categoryResult = extractFlag(queryResult.rest, 'category', 'c');
 
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ limit: '100' });
   if (queryResult.value) params.set('query', queryResult.value);
   if (categoryResult.value) params.set('category', categoryResult.value);
 
-  const qs = params.toString();
-  const path = `/api/v1/marketplace${qs ? `?${qs}` : ''}`;
-
-  const res = await apiCall(baseUrl, path, { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch skills\n');
+  const res = await apiCall(baseUrl, `/api/v1/marketplace?${params.toString()}`, { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch skills: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -107,19 +110,21 @@ async function runList(
     return 0;
   }
 
-  const skills = (res.data as any)?.skills ?? [];
+  const { skills, total } = res.data as { skills: MarketplaceSkill[]; total: number };
   if (skills.length === 0) {
     ctx.stdout.write('  No skills found.\n');
     return 0;
   }
 
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Marketplace Skills')} (${skills.length})\n\n`);
+  ctx.stdout.write(
+    `\n  ${c.bold('Marketplace Skills')} (${formatCount(skills.length, total)})\n\n`
+  );
   for (const s of skills) {
     const sourceColor =
       s.source === 'builtin' ? c.dim : s.source === 'community' ? c.cyan : c.green;
     ctx.stdout.write(
-      `  ${c.cyan(s.id)}  ${s.name ?? ''}  ${sourceColor(s.source ?? 'unknown')}  ${s.category ?? ''}\n`
+      `  ${c.cyan(s.id)}  ${s.name}  ${sourceColor(s.source)}  ${s.category ?? ''}\n`
     );
   }
   ctx.stdout.write('\n');
@@ -141,9 +146,9 @@ async function runShow(
     return 1;
   }
 
-  const res = await apiCall(baseUrl, `/api/v1/marketplace/${id}`, { token });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to fetch skill: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(baseUrl, `/api/v1/marketplace/${encodeURIComponent(id)}`, { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch skill: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -152,15 +157,15 @@ async function runShow(
     return 0;
   }
 
-  const skill = (res.data as any)?.skill ?? (res.data as any);
+  const skill = unwrap<MarketplaceSkill>(res.data, 'skill');
   const c = colorContext(ctx.stdout);
   const sourceColor =
     skill.source === 'builtin' ? c.dim : skill.source === 'community' ? c.cyan : c.green;
 
   ctx.stdout.write(`\n  ${c.bold('Skill Details')}\n\n`);
-  ctx.stdout.write(`  ID:          ${c.cyan(skill.id ?? id)}\n`);
-  ctx.stdout.write(`  Name:        ${skill.name ?? ''}\n`);
-  ctx.stdout.write(`  Source:      ${sourceColor(skill.source ?? 'unknown')}\n`);
+  ctx.stdout.write(`  ID:          ${c.cyan(skill.id)}\n`);
+  ctx.stdout.write(`  Name:        ${skill.name}\n`);
+  ctx.stdout.write(`  Source:      ${sourceColor(skill.source)}\n`);
   ctx.stdout.write(`  Category:    ${skill.category ?? ''}\n`);
   ctx.stdout.write(`  Version:     ${skill.version ?? ''}\n`);
   ctx.stdout.write(`  Description: ${skill.description ?? ''}\n`);
@@ -183,12 +188,12 @@ async function runInstall(
     return 1;
   }
 
-  const res = await apiCall(baseUrl, `/api/v1/marketplace/${id}/install`, {
+  const res = await apiCall(baseUrl, `/api/v1/marketplace/${encodeURIComponent(id)}/install`, {
     method: 'POST',
     token,
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to install skill: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to install skill: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -216,12 +221,12 @@ async function runUninstall(
     return 1;
   }
 
-  const res = await apiCall(baseUrl, `/api/v1/marketplace/${id}/uninstall`, {
+  const res = await apiCall(baseUrl, `/api/v1/marketplace/${encodeURIComponent(id)}/uninstall`, {
     method: 'POST',
     token,
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to uninstall skill: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to uninstall skill: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
@@ -245,18 +250,22 @@ async function runSync(
   const res = await apiCall(baseUrl, '/api/v1/marketplace/community/sync', {
     method: 'POST',
     token,
+    timeoutMs: LONG_TIMEOUT_MS,
   });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to sync community repository\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to sync community repository: ${apiErrorMessage(res)}\n`);
     return 1;
   }
 
+  // The server answers 200 for a sync that failed, with the reasons in `errors`.
+  const data = res.data as CommunitySyncResult;
   if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
+    ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  } else {
+    ctx.stdout.write(
+      `  Community skills: ${data.added} added, ${data.updated} updated, ${data.removed} removed, ${data.skipped} skipped\n`
+    );
+    for (const error of data.errors) ctx.stderr.write(`  ${error}\n`);
   }
-
-  const data = res.data as any;
-  ctx.stdout.write(`  Community repository synced (${data?.synced ?? 0} skills updated)\n`);
-  return 0;
+  return data.errors.length > 0 ? 1 : 0;
 }

@@ -1,8 +1,12 @@
 # CI/CD Integration Guide
 
-SecureYeoman Phase 90 adds bidirectional CI/CD integration: agents can trigger and monitor
-builds across GitHub Actions, Jenkins, GitLab CI, and Northflank — and your CI/CD platforms
-can fire inbound events that automatically trigger workflow definitions.
+Agents can trigger and monitor builds across GitHub Actions, Jenkins, GitLab CI, and Northflank,
+and your CI/CD platforms can send inbound events that start workflow definitions.
+
+> The tools are part of the MCP service. Chat uses them only with the gateway (released binaries,
+> published container image). The inbound endpoint and the step types `ci_trigger` and `ci_wait`
+> are only in the gateway too; `sy-core`, which `Dockerfile` and `docker-compose.yml` build, does
+> not have them.
 
 ---
 
@@ -17,13 +21,13 @@ Agent ──────► MCP Tools ──────► GitHub Actions / Jen
    WorkflowEngine ──► matching event-triggered workflow
 ```
 
-**21 new MCP tools** let agents list jobs, trigger builds, poll status, cancel runs, and
+**21 MCP tools** let agents list jobs, trigger builds, poll status, cancel runs, and
 fetch logs for all four platforms.
 
-**2 new workflow step types** (`ci_trigger`, `ci_wait`) let workflow DAGs dispatch CI jobs
+**2 workflow step types** (`ci_trigger`, `ci_wait`) let workflow DAGs dispatch CI jobs
 and block until they complete.
 
-**4 built-in workflow templates** provide ready-to-use CI/CD automation patterns.
+**4 built-in workflow templates** show CI/CD automation patterns.
 
 ---
 
@@ -31,11 +35,17 @@ and block until they complete.
 
 ### 1. Enable GitHub Actions tools
 
-In the dashboard → **Connections** → **Yeoman MCP** → **CI/CD Platforms**, toggle
-**GitHub Actions** on.
+Set these for the MCP service and restart it:
 
-This sets `exposeGithubActions: true` in the MCP config. The GitHub OAuth token you
-connected under OAuth is reused automatically.
+```bash
+MCP_EXPOSE_GITHUB_ACTIONS=true
+GITHUB_TOKEN=<token with the repo and workflow scopes>
+```
+
+Then, in the dashboard → **Connections** → **MCP** → **YEOMAN MCP** → **CI/CD Platforms**, toggle
+**GitHub Actions** on. Also switch on **CI/CD Platforms** for the personality, in its editor under
+**Body - Endowments** → **MCP Connections** → **Infrastructure Tools**. The tools are offered in chat
+only while both switches are on.
 
 ### 2. Ask the agent to list your workflows
 
@@ -57,16 +67,18 @@ The agent calls `gha_dispatch_workflow` and the GitHub Actions workflow starts.
 
 ## Platform Setup
 
+The settings below are environment variables of the MCP service. For chat, each platform
+also needs its switch in the dashboard (**Connections** → **MCP** → **YEOMAN MCP** → **CI/CD Platforms**),
+and the personality needs the switch **CI/CD Platforms** in its editor.
+
 ### GitHub Actions
 
-**MCP config fields:**
+| Variable | Description |
+|----------|-------------|
+| `MCP_EXPOSE_GITHUB_ACTIONS` | Enable `gha_*` tools (default: `false`) |
 
-| Field | Description |
-|-------|-------------|
-| `exposeGithubActions` | Enable `gha_*` tools (default: `false`) |
-
-**Auth:** Reuses the GitHub OAuth token stored via Settings → Connections → OAuth.
-Alternatively, set `GITHUB_TOKEN` or `GH_TOKEN` environment variable on the MCP container.
+**Auth:** The token in `GITHUB_TOKEN`, or else `GH_TOKEN`, of the MCP service. The GitHub
+account connected under Connections → Integrations → OAuth is not used.
 
 **Available tools:**
 - `gha_list_workflows` — list workflow definitions in a repo
@@ -80,14 +92,12 @@ Alternatively, set `GITHUB_TOKEN` or `GH_TOKEN` environment variable on the MCP 
 
 ### Jenkins
 
-**MCP config fields:**
-
-| Field | Description |
-|-------|-------------|
-| `exposeJenkins` | Enable `jenkins_*` tools (default: `false`) |
-| `jenkinsUrl` | Jenkins server base URL (e.g. `https://ci.example.com`) |
-| `jenkinsUsername` | Username for Basic Auth |
-| `jenkinsApiToken` | API token for Basic Auth (not the password) |
+| Variable | Description |
+|----------|-------------|
+| `MCP_EXPOSE_JENKINS` | Enable `jenkins_*` tools (default: `false`) |
+| `JENKINS_URL` | Jenkins server base URL (e.g. `https://ci.example.com`) |
+| `JENKINS_USERNAME` | Username for Basic Auth |
+| `JENKINS_API_TOKEN` | API token for Basic Auth (not the password) |
 
 **Auth:** HTTP Basic — `username:apiToken`. Generate a token in Jenkins →
 User → Configure → API Token → Add new Token.
@@ -103,13 +113,11 @@ User → Configure → API Token → Add new Token.
 
 ### GitLab CI
 
-**MCP config fields:**
-
-| Field | Description |
-|-------|-------------|
-| `exposeGitlabCi` | Enable `gitlab_*` tools (default: `false`) |
-| `gitlabUrl` | GitLab server URL (default: `https://gitlab.com`) |
-| `gitlabToken` | Personal Access Token with `api` scope |
+| Variable | Description |
+|----------|-------------|
+| `MCP_EXPOSE_GITLAB_CI` | Enable `gitlab_*` tools (default: `false`) |
+| `GITLAB_URL` | GitLab server URL (default: `https://gitlab.com`) |
+| `GITLAB_TOKEN` | Personal Access Token with `api` scope |
 
 **Create a token:** GitLab → Profile → Access Tokens → add token with `api` scope.
 
@@ -124,12 +132,10 @@ User → Configure → API Token → Add new Token.
 
 ### Northflank
 
-**MCP config fields:**
-
-| Field | Description |
-|-------|-------------|
-| `exposeNorthflank` | Enable `northflank_*` tools (default: `false`) |
-| `northflankApiKey` | Northflank API key (create under Account → API Keys) |
+| Variable | Description |
+|----------|-------------|
+| `MCP_EXPOSE_NORTHFLANK` | Enable `northflank_*` tools (default: `false`) |
+| `NORTHFLANK_API_KEY` | Northflank API key (create under Account → API Keys) |
 
 **Available tools:**
 - `northflank_list_services` — list services in a project
@@ -142,13 +148,16 @@ User → Configure → API Token → Add new Token.
 
 ## Workflow Templates
 
-Four built-in workflow templates are pre-seeded. Find them in the dashboard under
-**Workflows** → **Templates**.
+The gateway comes with four built-in workflow templates for CI/CD. They are in the list under
+**Security → Automations → Workflows**.
 
 ### `pr-ci-triage` (manual trigger)
 
 Triggers a GitHub Actions workflow, waits for it, analyses any failure with an agent,
-then posts a diagnosis to a webhook (e.g. a GitHub PR comment API endpoint).
+then posts a diagnosis to a webhook.
+
+> The gateway needs `GITHUB_TOKEN` in its own environment, see [`ci_trigger`](#ci_trigger). The
+> wait step ends with a timeout after 30 minutes.
 
 **Required inputs:**
 ```json
@@ -157,7 +166,7 @@ then posts a diagnosis to a webhook (e.g. a GitHub PR comment API endpoint).
   "repo": "myrepo",
   "ref": "feature/my-branch",
   "workflowId": "ci.yml",
-  "webhookUrl": "https://api.github.com/repos/myorg/myrepo/issues/123/comments"
+  "webhookUrl": "https://your-service.example.com/ci-result"
 }
 ```
 
@@ -165,25 +174,33 @@ then posts a diagnosis to a webhook (e.g. a GitHub PR comment API endpoint).
 
 ### `build-failure-triage` (event trigger: `build.failed`)
 
-Fires when a `build.failed` event arrives via the inbound webhook. An agent reads the
-log URL from the event payload, diagnoses the failure, and opens a GitHub issue.
+An agent reads the log URL, diagnoses the failure, and posts the diagnosis to a webhook.
 
-**Required inputs (from CI event payload):**
+**Inputs:**
 ```json
 {
   "repo": "myorg/myrepo",
   "branch": "main",
   "logUrl": "https://ci.example.com/job/myrepo/55/console",
-  "webhookUrl": "https://api.github.com/repos/myorg/myrepo/issues"
+  "webhookUrl": "https://your-service.example.com/build-failed"
 }
 ```
+
+> Start this template by hand or through the API with these inputs. The inbound webhook does not
+> fit it as it is: no platform sends an event with exactly the name `build.failed`, except
+> Northflank if the `type` in its payload says so, and a started workflow gets the event as
+> `input.ciEvent`, not as the inputs above. See [Event names](#event-names).
 
 ---
 
 ### `daily-pr-digest` (schedule: weekdays 09:00)
 
-Uses `github_list_issues` to fetch open PRs, summarises CI status with an agent, and
-POSTs the digest to a webhook (e.g. Slack incoming webhook).
+Fetches the open PRs with the MCP tool `github_list_prs`, summarises them with an agent, and posts
+the digest to a webhook.
+
+> It starts by itself only after you have saved it with the inputs below in the `config.input` of its
+> trigger, and only while **Workflow Orchestration** is on. See
+> [Triggering a Run](../platform-features/workflows.md#automatically).
 
 **Required inputs:**
 ```json
@@ -198,8 +215,11 @@ POSTs the digest to a webhook (e.g. Slack incoming webhook).
 
 ### `dev-env-provision` (manual trigger)
 
-Runs `docker_compose_up` to start a dev stack, then asks an agent to seed test data,
-then notifies via webhook.
+Starts a dev stack with the MCP tool `docker_compose_up`, asks an agent to seed test data, and
+notifies via webhook.
+
+> It needs the [Docker MCP tools](../deployment/docker-mcp-tools.md) and an agent profile with the
+> name `default`. Without the profile no test data is added, but the webhook still says `ready`.
 
 **Required inputs:**
 ```json
@@ -215,8 +235,8 @@ then notifies via webhook.
 
 ## Webhook Setup (Inbound Events)
 
-SecureYeoman exposes a public endpoint that normalises CI/CD events and dispatches
-matching workflow definitions.
+The gateway has an endpoint that normalises CI/CD events and starts matching workflow
+definitions.
 
 ### Endpoint
 
@@ -224,7 +244,12 @@ matching workflow definitions.
 POST https://your-secureyeoman-host/api/v1/webhooks/ci/:provider
 ```
 
-Replace `:provider` with: `github`, `jenkins`, `gitlab`, or `northflank`.
+Replace `:provider` with: `github`, `jenkins`, `gitlab`, `northflank`, `delta`, `travis`,
+`bitbucket`, or `gitea`.
+
+The endpoint needs no sign-in: the proof is the signature or token that the platform sends, so the
+[variable of the provider](#environment-variables) has to be set. A delivery that arrives a second
+time is acknowledged but starts nothing. The body can have at most 1 MB.
 
 ### GitHub Webhooks
 
@@ -238,7 +263,7 @@ Replace `:provider` with: `github`, `jenkins`, `gitlab`, or `northflank`.
 
 1. Install the [Generic Webhook Trigger](https://plugins.jenkins.io/generic-webhook-trigger/) plugin.
 2. Set the webhook URL to `https://your-host/api/v1/webhooks/ci/jenkins`.
-3. Set `JENKINS_WEBHOOK_TOKEN` in SecureYeoman's `.env` and use it as the crumb header value.
+3. Set `JENKINS_WEBHOOK_TOKEN` in SecureYeoman's `.env` and send it in the header `X-Jenkins-Crumb`.
 
 ### GitLab Webhooks
 
@@ -253,17 +278,39 @@ Replace `:provider` with: `github`, `jenkins`, `gitlab`, or `northflank`.
 2. Set **URL** to `https://your-host/api/v1/webhooks/ci/northflank`.
 3. Set `NORTHFLANK_WEBHOOK_SECRET` in `.env` to the shared secret.
 
+### Event Names
+
+A workflow starts when it has a trigger of the type `event` whose `event` is exactly the name of
+the incoming event:
+
+| Provider | Name | Example |
+|----------|------|---------|
+| GitHub | event, and the action if there is one | `push`, `workflow_run.completed` |
+| Jenkins | `build.` and the phase in lower case | `build.finalized` |
+| GitLab | the event header in lower case with underscores | `pipeline_hook` |
+| Northflank | the `type` in the payload | |
+| Delta, Gitea | the event header | `push` |
+| Travis CI | the `type` in the payload | |
+| Bitbucket | the event header with dots instead of colons | `repo.push` |
+
+The workflow gets the event as `input.ciEvent`, with the fields `provider`, `event`, `ref`,
+`conclusion`, `runId`, `repoUrl`, `logsUrl`, and `metadata`.
+
 ### Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `SECUREYEOMAN_WEBHOOK_SECRET` | HMAC secret for GitHub signature verification |
-| `JENKINS_WEBHOOK_TOKEN` | Static token for Jenkins crumb header |
-| `GITLAB_WEBHOOK_TOKEN` | Static token for GitLab-Token header |
+| `JENKINS_WEBHOOK_TOKEN` | Static token for the header `X-Jenkins-Crumb` |
+| `GITLAB_WEBHOOK_TOKEN` | Static token for the header `X-Gitlab-Token` |
 | `NORTHFLANK_WEBHOOK_SECRET` | HMAC secret for Northflank signature verification |
+| `DELTA_WEBHOOK_SECRET` | Secret for Delta |
+| `TRAVIS_WEBHOOK_TOKEN` | Token for Travis CI |
+| `BITBUCKET_WEBHOOK_SECRET` | Secret for Bitbucket |
+| `GITEA_WEBHOOK_SECRET` | Secret for Gitea |
 
-All variables are **optional** — if unset, signature verification is skipped (useful in
-development but not recommended in production).
+The variable of a provider is required for its webhooks. If it is not set, the endpoint answers
+`503` and says which one is missing.
 
 ---
 
@@ -292,12 +339,19 @@ Dispatches a CI/CD job and returns immediately.
 }
 ```
 
-**Supported providers:** `github-actions`, `gitlab`
+**Supported providers:** `github-actions`, `gitlab` (with `projectId` instead of `owner`, `repo`
+and `workflowId`)
+
+**Auth:** the environment of the gateway, not of the MCP service: `GITHUB_TOKEN`, or else
+`GH_TOKEN`; `GITLAB_TOKEN` and, for a server of your own, `GITLAB_URL` (default:
+`https://gitlab.com`).
 
 **Returns:** `{ runId, url, status: "queued", ... }`
 
-> **Note:** GitHub Actions dispatch does not return a run ID. Use `gha_list_runs` to find
-> the latest run, or hardcode the run ID in the subsequent `ci_wait` step.
+> **Note:** GitHub does not return a run ID when a workflow is dispatched. The step waits up to a
+> minute until GitHub lists a new run of this workflow and branch, and returns the ID of that one.
+> When somebody else starts the same workflow on the same branch at that moment, it can be theirs.
+> If no run appears, `runId` is empty and `ci_wait` fails.
 
 ### `ci_wait`
 
@@ -312,7 +366,7 @@ Polls until the run reaches a terminal state.
     "provider": "github-actions",
     "owner": "{{input.owner}}",
     "repo": "{{input.repo}}",
-    "runId": "{{input.runId}}",
+    "runId": "{{steps.trigger.output.runId}}",
     "pollIntervalMs": 15000,
     "timeoutMs": 1800000
   },
@@ -322,56 +376,49 @@ Polls until the run reaches a terminal state.
 
 **Returns:** `{ status, conclusion, logs_url, durationMs }`
 
-**Conclusion values:** `success`, `failure`, `cancelled`, `skipped`, `timed_out`
+**Conclusion values:** the ones of the platform, for GitHub for example `success`, `failure`,
+`cancelled`, `skipped`, `timed_out`. For GitLab it is the status of the pipeline.
 
 ---
 
 ## Inner-Loop Patterns
 
-### "Commit and CI" agent loop
+### "Run CI, then open a PR" agent loop
 
 Give an agent a prompt like:
 
 ```
-Push the changes in this diff to the feature/auth-refactor branch, then trigger the
-ci.yml workflow and wait for the result. If CI passes, open a PR. If CI fails,
-diagnose the failure and suggest a fix.
+Trigger the ci.yml workflow of myorg/myrepo on the feature/auth-refactor branch and check the result.
+If CI passes, open a PR. If CI fails, diagnose the failure and suggest a fix.
 ```
 
-The agent uses `github_create_commit` → `gha_dispatch_workflow` → `gha_list_runs` →
-`gha_get_run` (polling) → `gha_get_run_logs` → analysis.
-
-### "Watch and triage" proactive agent
-
-Configure a proactive agent (Personality Editor → Proactive) with a custom scheduled task:
-
-```
-Every 30 minutes, check if any GitHub Actions workflow runs in myorg/myrepo have failed
-in the last hour. For each failure, fetch the logs and post a diagnosis as a comment on
-the associated PR.
-```
+The agent uses `gha_dispatch_workflow` → `gha_list_runs` → `gha_get_run` (polling) →
+`github_create_pr`, or `gha_get_run_logs` → analysis.
 
 ---
 
 ## Troubleshooting
 
 **"GitHub Actions tools are disabled"**
-→ Enable `exposeGithubActions` in MCP config (Connections → Yeoman MCP → CI/CD Platforms).
+→ Set `MCP_EXPOSE_GITHUB_ACTIONS=true` for the MCP service and restart it.
 
 **"GitHub authentication failed"**
-→ Reconnect your GitHub account via Settings → Connections → OAuth to re-authorize with
-the `repo` scope.
+→ Check the token in `GITHUB_TOKEN` of the MCP service. It needs the `repo` and `workflow`
+scopes, or for a fine-grained token read and write access to Actions.
 
 **Jenkins tools return 401**
-→ Check `jenkinsUrl`, `jenkinsUsername`, and `jenkinsApiToken` in MCP config.
+→ Check `JENKINS_URL`, `JENKINS_USERNAME` and `JENKINS_API_TOKEN` of the MCP service.
 Ensure the API token was generated from Jenkins, not the user password.
 
 **GitLab tools return 403**
 → Your PAT may not have the `api` scope. Regenerate the token with full `api` access.
 
 **Inbound webhook returns 401**
-→ Check that your webhook secret in the platform matches the environment variable
-(`SECUREYEOMAN_WEBHOOK_SECRET`, `GITLAB_WEBHOOK_TOKEN`, etc.).
+→ `Invalid … signature` or `token`: the webhook secret in the platform does not match the
+environment variable (`SECUREYEOMAN_WEBHOOK_SECRET`, `GITLAB_WEBHOOK_TOKEN`, etc.).
+
+**Inbound webhook returns 503**
+→ The environment variable for this provider is not set.
 
 **`ci_wait` times out**
 → Increase `timeoutMs` in the step config (default: 30 minutes). Check the run URL

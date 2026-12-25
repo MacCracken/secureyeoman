@@ -2,28 +2,28 @@
 # build-firecracker-rootfs.sh — Build minimal rootfs + kernel for Firecracker sandbox
 #
 # Produces:
-#   artifacts/firecracker/rootfs.ext4  (~50 MB, Alpine + Node.js 22)
-#   artifacts/firecracker/vmlinux     (~5 MB, stripped uncompressed kernel)
+#   artifacts/firecracker/rootfs.ext4  (128 MB, Alpine + its Node.js package)
+#   artifacts/firecracker/vmlinux     (~40 MB, uncompressed kernel)
 #
 # Requirements: docker (builds inside container for reproducibility)
 #
 # Usage:
 #   ./scripts/build-firecracker-rootfs.sh
-#   FIRECRACKER_ROOTFS_SIZE=100M ./scripts/build-firecracker-rootfs.sh
+#   FIRECRACKER_ROOTFS_SIZE=256M ./scripts/build-firecracker-rootfs.sh
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 ARTIFACTS_DIR="$PROJECT_ROOT/artifacts/firecracker"
-ROOTFS_SIZE="${FIRECRACKER_ROOTFS_SIZE:-64M}"
-NODE_VERSION="${FIRECRACKER_NODE_VERSION:-22}"
-ALPINE_VERSION="${FIRECRACKER_ALPINE_VERSION:-3.21}"
+ROOTFS_SIZE="${FIRECRACKER_ROOTFS_SIZE:-128M}"
+# The Alpine release decides the Node.js version: 3.25 ships Node 26.
+ALPINE_VERSION="${FIRECRACKER_ALPINE_VERSION:-3.25}"
 KERNEL_VERSION="${FIRECRACKER_KERNEL_VERSION:-6.1.102}"
 
 mkdir -p "$ARTIFACTS_DIR"
 
-echo "==> Building Firecracker rootfs (Alpine $ALPINE_VERSION + Node.js $NODE_VERSION)"
+echo "==> Building Firecracker rootfs (Alpine $ALPINE_VERSION + Node.js)"
 echo "    Rootfs size: $ROOTFS_SIZE"
 echo "    Output: $ARTIFACTS_DIR/"
 
@@ -31,25 +31,21 @@ echo "    Output: $ARTIFACTS_DIR/"
 
 ROOTFS_IMG="$ARTIFACTS_DIR/rootfs.ext4"
 
-docker run --rm --privileged \
+docker run --rm \
   -v "$ARTIFACTS_DIR:/output" \
   "alpine:$ALPINE_VERSION" \
   sh -c "
 set -e
 
 # Install tools
-apk add --no-cache e2fsprogs nodejs npm
-
-# Create empty ext4 image
-dd if=/dev/zero of=/output/rootfs.ext4 bs=1M count=${ROOTFS_SIZE%M} 2>/dev/null
-mkfs.ext4 -q /output/rootfs.ext4
-
-# Mount and populate
-mkdir -p /rootfs
-mount /output/rootfs.ext4 /rootfs
+apk add --no-cache e2fsprogs nodejs
 
 # Install minimal Alpine base
-mkdir -p /rootfs/{bin,sbin,usr/bin,usr/sbin,usr/lib,etc,proc,sys,dev,tmp,run,var}
+# This runs in Alpine's sh, which has no {a,b} expansion. /task is here because the VM
+# gets this image read-only, so overlay-init cannot create its mount point.
+for dir in bin sbin lib usr/bin usr/sbin usr/lib etc proc sys dev tmp run var task; do
+  mkdir -p /rootfs/\$dir
+done
 
 # Copy busybox + core utilities
 cp /bin/busybox /rootfs/bin/
@@ -61,16 +57,18 @@ done
 cp \$(which node) /rootfs/usr/bin/node
 # Copy required shared libraries
 for lib in \$(ldd \$(which node) | grep '=>' | awk '{print \$3}'); do
-  cp -L \"\$lib\" /rootfs/usr/lib/ 2>/dev/null || true
+  cp -L \"\$lib\" /rootfs/usr/lib/
 done
-cp -L /lib/ld-musl-*.so.1 /rootfs/lib/ 2>/dev/null || true
+cp -L /lib/ld-musl-*.so.1 /rootfs/lib/
+chroot /rootfs /usr/bin/node --version
 
 # Create overlay-init script (Firecracker boot target)
 cat > /rootfs/sbin/overlay-init << 'INITEOF'
 #!/bin/sh
 mount -t proc proc /proc
 mount -t sysfs sys /sys
-mount -t devtmpfs dev /dev
+# The kernel may have mounted this one already
+mount -t devtmpfs dev /dev 2>/dev/null
 
 # Mount task drive (second virtio block device)
 mkdir -p /task
@@ -81,8 +79,10 @@ if [ -f /task/task.mjs ]; then
   /usr/bin/node /task/task.mjs
 fi
 
-# Halt after task completes
-echo o > /proc/sysrq-trigger
+# End the VM: Firecracker exits when the guest reboots, and has no power-off. The console
+# carries the output of the task, so the kernel must not announce the reboot on it.
+echo 0 > /proc/sys/kernel/printk
+/bin/busybox reboot -f
 INITEOF
 chmod +x /rootfs/sbin/overlay-init
 
@@ -91,8 +91,9 @@ echo 'root:x:0:0:root:/root:/bin/sh' > /rootfs/etc/passwd
 echo 'root:x:0:' > /rootfs/etc/group
 echo 'nameserver 8.8.8.8' > /rootfs/etc/resolv.conf
 
-# Unmount
-umount /rootfs
+# Create the ext4 image from the tree; -d needs neither a loop device nor privileges
+rm -f /output/rootfs.ext4
+mkfs.ext4 -q -d /rootfs /output/rootfs.ext4 $ROOTFS_SIZE
 echo 'Rootfs built successfully'
 "
 
@@ -104,18 +105,20 @@ VMLINUX="$ARTIFACTS_DIR/vmlinux"
 
 if [ ! -f "$VMLINUX" ]; then
   echo "==> Downloading Firecracker-compatible kernel $KERNEL_VERSION"
-  KERNEL_URL="https://s3.amazonaws.com/spec.ccfc.min/img/quickstart_guide/x86_64/kernels/vmlinux-${KERNEL_VERSION}"
+  KERNEL_URL="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.11/x86_64/vmlinux-${KERNEL_VERSION}"
 
+  # Under another name until it is complete: the next run keeps a vmlinux that exists
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$KERNEL_URL" -o "$VMLINUX" 2>/dev/null || {
+    { curl -fsSL "$KERNEL_URL" -o "$VMLINUX.part" && mv "$VMLINUX.part" "$VMLINUX"; } || {
       echo "    Kernel download failed. Build manually or provide vmlinux path."
       echo "    See: https://github.com/firecracker-microvm/firecracker/blob/main/docs/rootfs-and-kernel-setup.md"
     }
   elif command -v wget >/dev/null 2>&1; then
-    wget -q "$KERNEL_URL" -O "$VMLINUX" 2>/dev/null || {
+    { wget -q "$KERNEL_URL" -O "$VMLINUX.part" && mv "$VMLINUX.part" "$VMLINUX"; } || {
       echo "    Kernel download failed."
     }
   fi
+  rm -f "$VMLINUX.part"
 fi
 
 if [ -f "$VMLINUX" ]; then

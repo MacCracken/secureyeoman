@@ -1,8 +1,14 @@
 # Responsible AI Guide
 
-> Phase 130 — Cohort error analysis, fairness metrics, SHAP explainability, data provenance audit, and model card generation.
+> Phase 130 — Cohort error analysis, fairness metrics, SHAP explainability, and model card generation.
 
-SecureYeoman's Responsible AI module provides enterprise governance, EU AI Act compliance, and transparency tooling for deployed AI models. Inspired by Azure Responsible AI Dashboard and Google Vertex AI Explainability.
+SecureYeoman's Responsible AI module analyses evaluation results of deployed AI models and keeps model cards for them. It is used over the API; the dashboard has no page for it.
+
+| Feature | TypeScript gateway | `sy-core` |
+|---------|--------------------|-----------|
+| Cohort analysis, fairness metrics, SHAP | Yes | No, answers 501 |
+| Data provenance | No, answers 501 | No, answers 501 |
+| Model cards | Yes | Yes |
 
 ---
 
@@ -10,16 +16,16 @@ SecureYeoman's Responsible AI module provides enterprise governance, EU AI Act c
 
 ### 1. Cohort-Based Error Analysis
 
-Slice evaluation results by conversation metadata to identify systematic failures in specific subgroups.
+Slice the results of an evaluation run of the [LLM judge](../ai-and-llm/training-ml.md) to identify systematic failures in specific subgroups. A sample counts as an error if its average score is below 3 of 5.
 
 **Supported dimensions:**
-- `topic_category` — Error rates by topic
-- `user_role` — Performance by user role
-- `time_of_day` — Temporal patterns (morning/afternoon/evening/night)
-- `personality_id` — Per-personality performance
-- `model_name` — Cross-model comparison
-- `language` — Multi-language performance
-- `custom` — Any metadata key
+- `model_name` — The model of the evaluated response
+- `personality_id` — The personality of the dataset
+- `time_of_day` — When the sample was scored (morning/afternoon/evening/night)
+- `topic_category`, `user_role`, `language` — The value with this name in the `metadata` of the sample
+- `custom` — Any other metadata key, named by `customKey`
+
+The metadata comes from the samples you upload with the dataset. If no sample has the value, the request is refused.
 
 **API:**
 ```bash
@@ -40,11 +46,11 @@ Slices are sorted by error rate descending — worst-performing cohorts appear f
 
 ### 2. Fairness Metrics
 
-Compute parity metrics for any evaluation dataset with demographic metadata.
+Compute parity metrics for an evaluation run whose dataset names the group of each sample in its `metadata`. The samples have to name at least two groups.
 
 **Metrics computed:**
-- **Demographic Parity** — Max difference in positive rates across groups
-- **Equalized Odds** — Max difference in true positive rates across groups
+- **Demographic Parity** — Max difference in positive rates across groups. A sample is positive if its average score is 3 or more
+- **Equalized Odds** — The same number as demographic parity: nothing says what the right outcome of a sample would have been
 - **Disparate Impact Ratio** — Ratio of min to max positive rate (four-fifths rule)
 
 **API:**
@@ -62,7 +68,7 @@ The default threshold follows the **four-fifths rule** (0.8): if the selection r
 
 ### 3. SHAP Token Attribution
 
-Approximate Shapley values for input tokens using leave-one-out perturbation. Each token's attribution measures how much removing it changes the model's output quality.
+Approximate Shapley values for the words of a prompt using leave-one-out perturbation. The configured model rates the response once for the whole prompt and once per word with that word masked; the attribution of a word is the difference. Each word costs an AI call, and prompts can have up to 500 characters.
 
 **API:**
 ```bash
@@ -75,36 +81,15 @@ POST /api/v1/responsible-ai/shap
 }
 ```
 
-Returns normalized token attributions (sum to 1.0). Positive attribution = token improves the score; negative = token hurts it.
+Returns normalized token attributions (their absolute values sum to 1.0). Positive attribution = token improves the score; negative = token hurts it.
 
 ### 4. Data Provenance Audit
 
-Track the lineage of every conversation included in (or excluded from) training datasets.
-
-**Entry statuses:**
-- `included` — Used in training
-- `filtered` — Excluded with reason (e.g., `low_quality`, `duplicate`, `short_conversation`)
-- `synthetic` — Synthetically generated data
-- `redacted` — Removed via GDPR erasure request
-
-**API:**
-```bash
-# Query provenance entries
-GET /api/v1/responsible-ai/provenance?datasetId=ds-456&status=filtered
-
-# Get summary for a dataset
-GET /api/v1/responsible-ai/provenance/summary/ds-456
-
-# Check if a user's data was used in training
-GET /api/v1/responsible-ai/provenance/user/user-789
-
-# GDPR right-to-erasure
-POST /api/v1/responsible-ai/provenance/redact/user-789
-```
+Not available. No server records which conversations went into a training dataset, or whose they were, so SecureYeoman can neither answer whether the data of a user was used in training nor remove it from a dataset. The endpoints under `/api/v1/responsible-ai/provenance` answer 501.
 
 ### 5. Model Cards
 
-Auto-generate structured model cards aligned with the Hugging Face Model Card format and EU AI Act transparency requirements.
+Keep model cards and render them in the Hugging Face Model Card format. A card holds what you state in the request; only `personalityId` and `modelName` are required. If the intended use or the limitations are missing, a general sentence takes their place. Training data, evaluation results and fairness are not filled in.
 
 **API:**
 ```bash
@@ -130,9 +115,11 @@ GET /api/v1/responsible-ai/model-cards/by-personality/:personalityId
 
 **EU AI Act Risk Classifications:**
 - `minimal` — No restrictions
-- `limited` — Transparency obligations (default)
+- `limited` — Transparency obligations
 - `high` — Conformity assessment required
 - `unacceptable` — Prohibited
+
+The class is what you state. A card without one says nothing about it.
 
 ---
 
@@ -145,7 +132,6 @@ All data stored in the `responsible_ai` PostgreSQL schema:
 | `cohort_analyses` | Cohort error analysis results |
 | `fairness_reports` | Fairness metric computations |
 | `shap_explanations` | Token attribution results |
-| `provenance_entries` | Data lineage records |
 | `model_cards` | Model card documents |
 
 ---
@@ -160,6 +146,6 @@ All data stored in the `responsible_ai` PostgreSQL schema:
 
 ## Related
 
-- [ADR 012: Operations & Lifecycle](../adr/012-operations-and-lifecycle.md)
-- [Training & ML Guide](./training-ml.md)
+- [ADR 012: Operations & Lifecycle](../../adr/012-operations-and-lifecycle.md)
+- [Training & ML Guide](../ai-and-llm/training-ml.md)
 - [EU AI Act Overview](https://artificialintelligenceact.eu/)

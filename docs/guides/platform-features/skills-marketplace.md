@@ -1,19 +1,19 @@
 # Skills & Marketplace
 
-SecureYeoman's marketplace hosts skills, workflows, and swarm templates as portable **shareables** -- JSON files with a `requires` compatibility manifest that describes what integrations, tools, or agent profiles are needed to use them.
+The catalog (**Catalog** in the sidebar) holds skills, workflows, swarm templates, themes and personalities. They can be shared between instances as files. The exports of workflows and swarm templates have a `requires` field that names the integrations, tools or agent profiles they need.
 
-| Type | Description | Requires manifest |
+| Type | Description | `requires` in the export |
 |------|-------------|-------------------|
-| **Skill** | AI skill definition injected into agent prompts | `{ mcpToolsAllowed }` |
+| **Skill** | Instructions injected into the prompt of a personality or a sub-agent | none; the tools are in the skill's own `mcpToolsAllowed` |
 | **Workflow** | Multi-step automation pipeline | `{ integrations?, tools? }` |
-| **Swarm template** | Multi-agent team configuration | `{ profileRoles? }` |
+| **Swarm template** | Multi-agent team configuration | `{ profileRoles }` |
 
-All three types follow the same distribution pattern:
+They come from four places:
 
-- **Builtin** -- Shipped with SecureYeoman, seeded at startup, read-only.
-- **Community** -- Contributed to the [`secureyeoman-community-repo`](https://github.com/MacCracken/secureyeoman-community-repo) repository; synced via the Marketplace Community tab.
+- **Builtin** -- Shipped with SecureYeoman, added at startup.
+- **Community** -- Contributed to the [`secureyeoman-community-repo`](https://github.com/MacCracken/secureyeoman-community-repo) repository; synced in **Catalog → Community**.
 - **User** -- Created by you on this instance.
-- **Imported** -- Installed from a shared JSON file.
+- **Imported** -- Added from a shared JSON file.
 
 ---
 
@@ -28,11 +28,11 @@ SecureYeoman uses two related skill schemas:
 | `CatalogSkillSchema` | `marketplace.skills` | Distribution -- browse, install, community sync |
 | `SkillSchema` | `brain.skills` | Runtime -- active capability injected into the inference engine |
 
-Both extend `BaseSkillSchema`, which owns the shared routing quality fields (`useWhen`, `doNotUseWhen`, `successCriteria`, `mcpToolsAllowed`, `routing`, `autonomyLevel`). Fields in `BaseSkillSchema` are guaranteed to survive the full lifecycle -- authoring, catalog, brain, inference prompt -- without loss.
+Both extend `BaseSkillSchema`, which owns the shared routing quality fields (`useWhen`, `doNotUseWhen`, `successCriteria`, `mcpToolsAllowed`, `routing`, `autonomyLevel`). They are copied when a skill is installed.
 
 ### Community Skill JSON
 
-Community skills live in a Git repository under `skills/<category>/<name>.json`. The schema enforces `additionalProperties: false` -- only catalog-layer fields are allowed.
+Community skills live in a Git repository under `skills/<category>/<name>.json`. Only `name` is required.
 
 ```json
 {
@@ -53,7 +53,7 @@ Community skills live in a Git repository under `skills/<category>/<name>.json`.
 }
 ```
 
-**Fields NOT allowed in community JSON** (brain-runtime only, will fail schema validation):
+**Fields that a sync ignores in community JSON** (they belong to installed skills):
 `source`, `status`, `enabled`, `personalityId`, `actions`, `triggers`, `dependencies`, `provides`, `requireApproval`, `allowedPermissions`
 
 ### `author` Field
@@ -69,11 +69,11 @@ Community skills live in a Git repository under `skills/<category>/<name>.json`.
 }
 ```
 
-When an object is provided, `authorInfo` is stored in the catalog for display.
+When an object is provided, it is stored as `authorInfo`. The preview of the skill in the dashboard links to it.
 
 ### Autonomy Levels
 
-All catalog skills carry an `autonomyLevel` (`L1`--`L5`) that is propagated to the brain skill on install. This feeds the Autonomy Audit system (see [AI Governance Guide](./ai-governance.md)).
+All catalog skills carry an `autonomyLevel` (`L1`--`L5`) that is propagated to the brain skill on install. It is a label for the autonomy audit (see [AI Governance Guide](../security/ai-governance.md)); it does not restrict what the skill does.
 
 | Level | Description |
 |-------|-------------|
@@ -87,23 +87,13 @@ Community skill authors should default to `L1` unless the skill is intentionally
 
 ### Credential Hygiene
 
-Never put literal credentials in skill instructions. The API will warn you:
+Never put literal credentials in skill instructions: they become part of the prompt and are sent to the AI provider. The gateway warns you when you save such a skill (`sy-core` does not):
 
 ```json
-{ "skill": {...}, "warnings": ["Bearer token detected -- use a $VAR_NAME reference instead"] }
+{ "skill": {...}, "warnings": ["Bearer token detected — use a $VAR_NAME reference instead"] }
 ```
 
-Instead of:
-```
-Authorization: Bearer eyJhbGciOiJSUzI1NiJ9...
-```
-
-Use:
-```
-Authorization: Bearer $AUTH_TOKEN
-```
-
-Set `$AUTH_TOKEN` via the Secrets Manager (Settings, Security, Secrets). The skill instructions reference the variable name; the actual value is injected at runtime by the secrets system.
+A name like `$AUTH_TOKEN` in the instructions is only text. Neither server replaces it with a secret. Give the credentials to the tool or the integration that needs them instead.
 
 ### `{{output_dir}}` Template Variable
 
@@ -123,7 +113,7 @@ Becomes:
 Save your analysis to outputs/code-reviewer/2026-02-24/report.md
 ```
 
-This creates a consistent, date-scoped output structure across all skill runs.
+The server does not create the directory; it only writes the path into the prompt.
 
 ### Full Skill Example
 
@@ -152,56 +142,46 @@ Every catalog skill has an `origin` field derived from its `source` at read time
 | `source` (DB) | `origin` (derived) | Meaning |
 |---|---|---|
 | `builtin` | `marketplace` | Shipped with SecureYeoman |
-| `published` | `marketplace` | Published via the API |
+| `published` | `marketplace` | Published via the API of the gateway (`sy-core` stores `local`) |
 | `community` | `community` | Synced from a community JSON repository |
 
 Use `origin` (not `source`) when you need to distinguish marketplace vs community skills in code or API calls. `source` is a distribution sub-type; `origin` is the high-level discriminator.
 
 ### Installing a Skill
 
-`POST /api/v1/marketplace/install/:id`
+`POST /api/v1/marketplace/:id/install`, with `{ "personalityId": "..." }` for one personality or an empty object for all of them. On the command line: `secureyeoman skill install <id>`.
 
 When a catalog skill is installed:
 
 1. The catalog record is found by `id`
-2. A new `brain.skills` row is created via `SkillCreateSchema.parse()` -- all `BaseSkillSchema` fields (including `mcpToolsAllowed`, `routing`, `autonomyLevel`, etc.) are carried through
-3. `brainSource` is set from `skill.origin`: `'community'` skills become brain source `'community'`; marketplace skills become `'marketplace'`
+2. A new `brain.skills` row is created with the fields of `BaseSkillSchema` (including `mcpToolsAllowed`, `routing`, `autonomyLevel`)
+3. Its `source` becomes `community` for community skills and `marketplace` for all others
 4. `personalityId` scopes the brain skill to a specific personality (or `null` for global)
 5. `marketplace.skills.installed` is set to `true`
 
-The install is idempotent -- if a brain skill with the same name and personality scope already exists, no duplicate is created.
+If the personality already has the skill, or it is installed for all personalities, no second copy is made.
 
 ### Uninstalling a Skill
 
-`DELETE /api/v1/marketplace/install/:id`
+`POST /api/v1/marketplace/:id/uninstall`, or `secureyeoman skill uninstall <id>`
 
 1. All matching brain skill records are removed (or only the personality-scoped one if `personalityId` is provided)
 2. `marketplace.skills.installed` is reset to `false` only if no brain records remain for that skill name
 
-Deleting a brain skill directly (via the Personality Editor, Skills tab) also triggers `onBrainSkillDeleted()`, which resets the catalog installed flag when the last brain record is removed.
+Deleting an installed skill directly also resets the flag when the last copy is removed.
 
 ### Dashboard
 
-Navigate to **Marketplace** in the sidebar.
-
-#### Filter Tabs
+Open **Catalog** in the sidebar.
 
 | Tab | Shows |
 |-----|-------|
-| All | Every skill in the catalog |
-| Marketplace | Builtin + published skills (`origin=marketplace`) |
-| Community | Community-synced skills (`origin=community`) |
+| Personal | The skills of your personalities. **Add Skill** creates one, **Import** reads a `.skill.json` file, and each skill can be exported as such a file |
+| Marketplace | Builtin and published items |
+| Community | Items synced from the community repository. Only visible when **Administration → Security → Community Skills** is on |
+| Installed | What is installed, grouped by where it came from: AI Created, User Created, Marketplace, Community |
 
-Community skills display a **Community** badge on their card.
-
-#### Skills Manager
-
-Installed skills appear in **Skills Manager** (Agents, Skills). The `Source` column shows:
-- `Builtin` -- ships with SecureYeoman
-- `Published` -- published via API
-- `Community` -- synced from community repo
-- `User` -- created manually
-- `AI Proposed` -- suggested by the AI
+In the tabs Marketplace, Community and Installed you choose between Skills, Workflows, Swarm Templates, Themes and Personalities. Workflows and swarm templates appear only when **Workflow Orchestration** and **Sub-Agent Delegation** are on in **Administration → Security**.
 
 ---
 
@@ -209,7 +189,7 @@ Installed skills appear in **Skills Manager** (Agents, Skills). The `Source` col
 
 ### `triggerPatterns`
 
-Regex patterns matched against the user's message. The first match wins.
+Regex patterns matched against the user's message, without regard to case. If one of them matches, the full instructions of the skill are added to the prompt. A skill without patterns is added when the message contains a word of its name that is longer than 3 characters. All other skills are only listed with name, description, `useWhen` and `doNotUseWhen`.
 
 ```json
 "triggerPatterns": ["review.*code|code.*review", "\\bpr\\b|pull.?request"]
@@ -287,7 +267,7 @@ Best practices:
 
 ### `mcpToolsAllowed`
 
-When non-empty, only the listed MCP tool names are available while this skill is active (prompt-level restriction).
+When non-empty, the prompt tells the model to use only the listed MCP tools while this skill is active.
 
 ```json
 "mcpToolsAllowed": ["read_file", "list_directory", "web_search"]
@@ -298,44 +278,24 @@ Use cases:
 - Skills that should only read, not write
 - Focused skills where other tools would be distracting
 
-Note: this is a prompt-level hint, not a server-level enforcement. The MCP server still gates access by its own permissions.
-
-### `linkedWorkflowId`
-
-Links this skill to a workflow. When the skill activates, the model is informed that a specific workflow should be triggered.
-
-```json
-"linkedWorkflowId": "wf_incident_response_001"
-```
-
-The catalog entry will include: "Triggers workflow: wf_incident_response_001."
-
-### `invokedCount` and Routing Precision
-
-`invokedCount` tracks how often the router selects this skill (i.e., how often the skill's instructions are expanded into the system prompt). `usageCount` tracks how often the user explicitly used the skill.
-
-**Routing precision** = `usageCount / invokedCount x 100%`
-
-- **100%**: every time the skill was activated, it was the right call
-- **<70%**: the skill may be activating on false positives -- tighten `triggerPatterns` or add `doNotUseWhen`
-- **Displayed in Skills Manager** when `invokedCount > 0`
+Note: this is an instruction to the model. The server does not enforce it.
 
 ---
 
-## Marketplace Workflows
+## Sharing Workflows
 
 ### Exporting a Workflow
 
 #### Via the Dashboard
 
-1. Open **Marketplace, Workflows**.
-2. Find the workflow you want to share and click **Export as JSON** (down-arrow icon).
+1. Open **Catalog → Marketplace** (or **Community**) and select **Workflows**.
+2. Click **Export** on the workflow.
 3. The browser downloads `<name>.workflow.json`.
 
 #### Via the API
 
 ```bash
-curl https://localhost:18789/api/v1/workflows/<id>/export \
+curl http://localhost:18789/api/v1/workflows/<id>/export \
   -H "Authorization: Bearer $TOKEN" \
   | jq .
 ```
@@ -346,8 +306,7 @@ Response:
 {
   "exportedAt": 1709295600000,
   "requires": {
-    "integrations": ["gmail"],
-    "tools": []
+    "integrations": ["gmail"]
   },
   "workflow": {
     "id": "wf-abc",
@@ -361,22 +320,24 @@ The `requires` field is **inferred automatically**:
 - `integrations` -- Keywords like `gmail`, `github`, `slack` found in step configs.
 - `tools` -- MCP tool names found in `step.config.toolName` fields.
 
+A list that is empty is left out.
+
 ### Importing a Workflow
 
 #### Via the Dashboard
 
-1. Open **Marketplace, Workflows**.
-2. Click **Install** on a community workflow, or drag-and-drop a `.workflow.json` file.
-3. A compatibility report shows any gaps (e.g., "requires Gmail integration -- not connected").
-4. Click **Install anyway** to proceed, or **Cancel** to configure the integration first.
+The dashboard cannot import a workflow file. The workflows that the catalog lists, builtin ones (gateway only) and those from a community sync, are already on your instance: open them in **Automation**. The **Install** button in the catalog does not add anything, because a workflow of that name already exists.
 
 #### Via the API
 
+The body has the exported file in the field `workflow`:
+
 ```bash
-curl -X POST https://localhost:18789/api/v1/workflows/import \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d @daily-morning-brief.workflow.json
+jq '{ workflow: . }' daily-morning-brief.workflow.json |
+  curl -X POST http://localhost:18789/api/v1/workflows/import \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d @-
 ```
 
 Response (201):
@@ -393,30 +354,30 @@ Response (201):
 }
 ```
 
-Imports are **non-blocking**: the workflow is created regardless of compatibility gaps. Connect missing integrations in **Settings, Connections** afterward.
+`gaps` repeats what the file requires. The server does not check whether the integration is connected or the tool exists, so `compatible` is only `true` when the file requires nothing. The workflow is created in any case, and is enabled. A workflow of the same name must not exist. Connect integrations in **Connections**.
 
-### Workflow Compatibility Manifest
+### `requires` of a Workflow
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `integrations` | `string[]` | Integration keywords (`gmail`, `github`, `slack`, `jira`, `notion`, `linear`, `hubspot`, `stripe`, `discord`, `telegram`, `twitter`) |
+| `integrations` | `string[]` | Integration keywords (`github`, `gmail`, `slack`, `discord`, `telegram`, `notion`, `jira`, `stripe`, `twitter`, `youtube`, `spotify`, `linear`, `airtable`, `figma`, `gitlab`, `azure`, `aws`) |
 | `tools` | `string[]` | MCP tool names referenced in step configs |
 
 ---
 
-## Marketplace Swarm Templates
+## Sharing Swarm Templates
 
 ### Exporting a Swarm Template
 
 #### Via the Dashboard
 
-1. Open **Marketplace, Swarm Templates**.
-2. Click **Export as JSON** on any non-builtin template.
+1. Open **Catalog → Marketplace** (or **Community**) and select **Swarm Templates**.
+2. Click **Export** on the template. The browser downloads `<name>.swarm.json`.
 
 #### Via the API
 
 ```bash
-curl https://localhost:18789/api/v1/agents/swarms/templates/<id>/export \
+curl http://localhost:18789/api/v1/agents/swarms/templates/<id>/export \
   -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -443,11 +404,14 @@ The `profileRoles` list is inferred from `roles[].profileName`. These are the su
 
 #### Via the API
 
+The body has the exported file in the field `template`:
+
 ```bash
-curl -X POST https://localhost:18789/api/v1/agents/swarms/templates/import \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d @security-audit-team.swarm.json
+jq '{ template: . }' security-audit-team.swarm.json |
+  curl -X POST http://localhost:18789/api/v1/agents/swarms/templates/import \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    -d @-
 ```
 
 Response (201):
@@ -464,9 +428,11 @@ Response (201):
 }
 ```
 
-Missing profiles can be created in **Sub-Agents, Profiles, New Profile**.
+On `sy-core`, `gaps` names the profiles that do not exist there. The gateway repeats all profiles of the file without checking them. Create missing profiles in **Agents → Swarm → Profiles** with **New Profile**.
 
-### Swarm Template Compatibility Manifest
+As with workflows, the dashboard cannot import a file, and **Install** in the catalog fails because the template is already there.
+
+### `requires` of a Swarm Template
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -474,31 +440,28 @@ Missing profiles can be created in **Sub-Agents, Profiles, New Profile**.
 
 ### Skills on Sub-Agent Profiles
 
-Skills can be attached directly to sub-agent profiles, not just soul personalities. When a swarm runs, installed skills are injected into the context for each role that has them.
+Skills can be attached directly to sub-agent profiles, not just soul personalities. The skills must be in the catalog; they do not have to be installed for a personality.
 
-**Adding a skill to a profile via the dashboard** -- Open **Sub-Agents, Profiles**, expand a profile, scroll to the **Skills** section, and click **Add skill**.
+**Adding a skill to a profile via the dashboard** -- Open **Agents → Swarm → Profiles**, expand **Skills** on a profile and add one from the catalog.
 
 **Adding a skill to a profile via the API**:
 
 ```bash
-# List installed skills for a profile
+# List the skills of a profile
 GET /api/v1/agents/profiles/<profileId>/skills
 
 # Add a skill
 POST /api/v1/agents/profiles/<profileId>/skills
-{ "skillId": "skill-abc" }
+{ "skillId": "<id of the catalog item>" }
 
 # Remove a skill
 DELETE /api/v1/agents/profiles/<profileId>/skills/<skillId>
 ```
 
-**How skill injection works in swarms:**
+**What the sub-agent gets:**
 
-When `SwarmManager.runSequential()` executes a role:
-
-1. It looks up the agent profile by `role.profileName`.
-2. Fetches all installed skills for that profile from `agents.profile_skills`.
-3. Appends a skill catalog block to the context before delegation:
+- On `sy-core`, the full instructions of all its skills are part of the sub-agent's system prompt, up to 64,000 characters, in every kind of delegation.
+- On the gateway, only a list with names and descriptions is added, and only in sequential swarms:
 
 ```
 [Available skills for this agent]
@@ -506,65 +469,62 @@ When `SwarmManager.runSequential()` executes a role:
 - **Code Reviewer**: Static analysis and best practices
 ```
 
-This follows the same injection pattern as personality-level skills in `SoulManager`.
-
 ---
 
 ## Community Skills
 
 ### Community Repository Structure
 
-The `secureyeoman-community-repo` repository contains:
+A sync reads these directories of the repository:
 
 ```
-skills/        -- skill JSON files
-workflows/     -- workflow JSON files
-swarms/        -- swarm template JSON files
-schema/
-  workflow.schema.json         -- JSON Schema Draft-07 for workflows
-  swarm-template.schema.json   -- JSON Schema Draft-07 for swarm templates
+skills/         -- skill JSON files (this directory must exist)
+workflows/      -- workflow JSON files
+swarms/         -- swarm template JSON files
+councils/       -- council template JSON files
+themes/         -- theme JSON files
+personalities/  -- personality Markdown files
 ```
+
+The gateway also reads `security-templates/`, and workflows and swarms that are a directory with a `metadata.json`.
 
 ### Contributing a Workflow
 
-Create a JSON file in `workflows/` matching `schema/workflow.schema.json`. Required fields: `name`, `steps`. See `CONTRIBUTING.md` in the community repo.
+Create a JSON file in `workflows/`. Required fields: `name`, `steps`.
 
 ### Contributing a Swarm Template
 
-Create a JSON file in `swarms/` matching `schema/swarm-template.schema.json`. Required fields: `name`, `roles`. Each role must have `role` and `profileName` fields.
+Create a JSON file in `swarms/`. Required fields: `name`, `roles`. Each role must have `role` and `profileName` fields.
 
-### Syncing Community Skills
+### Syncing the Community Repository
+
+Click **Sync** in **Catalog → Community**, run `secureyeoman skill sync`, or call the API:
 
 ```bash
-# REST API
 POST /api/v1/marketplace/community/sync
-{
-  "localPath": "/usr/share/secureyeoman/community-repo",
-  "repoUrl": "https://github.com/your-org/community-repo"  // optional, triggers git pull
-}
+{ "repoUrl": "https://github.com/your-org/community-repo" }   # optional
 ```
 
-Sync is additive + pruning:
-- **New files** -- `INSERT` into `marketplace.skills` with `source='community'`
-- **Existing files** (matched by name) -- `UPDATE`
-- **Removed files** -- `DELETE` from the catalog
+Nothing is synced automatically at startup. `repoUrl` is only accepted when **Administration → Security → Community Skills** (`allowCommunityGitFetch`) is on.
 
-Enable automatic git fetch by setting `allowCommunityGitFetch: true` in your configuration and providing a `communityGitUrl`.
+| | `sy-core` | Gateway |
+|---|---|---|
+| Fetches the repository with git | At every sync | Only when **Community Skills** is on. Otherwise it reads the directory as it is |
+| Which repository | `repoUrl`, then `communityGitUrl` of the security policy (both only when **Community Skills** is on), then `COMMUNITY_GIT_URL`, then the public repository | `repoUrl`, then `communityGitUrl` of the security policy, which `COMMUNITY_GIT_URL` sets, then the public repository |
+| Directory | `COMMUNITY_REPO_PATH`, default `/usr/share/secureyeoman/community-repo` | `security.communityRepoPath` or `COMMUNITY_REPO_PATH`, default `./community-repo` |
 
-### Syncing Community Workflows and Swarm Templates
+What the sync does with the items:
 
-Community workflows and swarm templates are synced when:
-
-- SecureYeoman starts with `COMMUNITY_REPO_PATH` set (auto-sync).
-- You trigger a manual sync in the Marketplace UI.
-
-The sync walks `workflows/` and `swarms/`, upserting definitions with `source='community'`. Removed files cause corresponding definitions to be deleted (pruned) on next sync.
+- **New files** are added with `source='community'`. Workflows and swarm templates can be used at once; skills, themes and personalities have to be installed.
+- **Existing items** with the same name are updated. A skill that is already installed keeps its old text until you uninstall it and install it again.
+- **Removed files**: the item disappears from the catalog. Workflows are deleted too. Installed skills, swarm templates and council templates stay.
 
 ---
 
 ## Related
 
-- [AI Governance Guide](./ai-governance.md) -- autonomy levels, emergency stop
+- [AI Governance Guide](../security/ai-governance.md) -- autonomy levels, emergency stop
+- [Personalities](./personalities.md) -- format of community personalities and themes
 - [Swarms Guide](./swarms.md)
 - [Workflows Guide](./workflows.md)
-- [Marketplace & Skills ADR](../adr/011-marketplace-and-skills.md)
+- [Marketplace & Skills ADR](../../adr/011-marketplace-and-skills.md)

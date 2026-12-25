@@ -1,9 +1,11 @@
 # TLS / HTTPS Certificates
 
-SecureYeoman supports two TLS modes:
+There are two ways to serve SecureYeoman over HTTPS:
 
-1. **Caddy reverse proxy** (recommended for Docker) — Caddy handles TLS termination; Fastify stays HTTP on `127.0.0.1`. Supports auto-HTTPS via ACME or provided certificates.
-2. **Direct Fastify TLS** (bare-metal / legacy) — Fastify handles HTTPS directly via the `TlsManager`.
+1. **Caddy reverse proxy** (Docker) — Caddy, which is part of the container, handles HTTPS and passes requests on to the server over plain HTTP. Works with your own certificate or gets one through ACME.
+2. **TLS in the TypeScript gateway** (without Docker) — The gateway serves HTTPS itself.
+
+`sy-core` serves plain HTTP only, and does not start when its config file sets `[tls] enabled = true`. Outside the container, put a reverse proxy in front of it.
 
 ## Unified TLS Environment Variables
 
@@ -12,7 +14,7 @@ These variables are shared across SecureYeoman, Agnostic, and AGNOS:
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `TLS_ENABLED` | Enable Caddy TLS reverse proxy | `false` |
-| `TLS_CERT_PATH` | Path to PEM certificate file | — |
+| `TLS_CERT_PATH` | Path to PEM certificate file, with the intermediate chain | — |
 | `TLS_KEY_PATH` | Path to PEM private key file | — |
 | `TLS_DOMAIN` | Domain for cert/ACME | `localhost` |
 | `TLS_PORT` | TLS listen port | `443` |
@@ -23,7 +25,7 @@ Legacy `SECUREYEOMAN_TLS_*` variables are still supported; unified `TLS_*` vars 
 
 ### Mode A — Provided Certificates
 
-Supply your cert and key. Caddy handles TLS termination, Fastify serves HTTP internally:
+Supply your cert and key:
 
 ```bash
 # .env.dev (or .env)
@@ -49,63 +51,78 @@ TLS_DOMAIN=secureyeoman.example.com
 
 ### Mode C — HTTP (Default)
 
-When `TLS_ENABLED` is unset or `false`, Caddy is not started. Fastify serves HTTP directly on port 18789.
+When `TLS_ENABLED` is unset or `false`, Caddy is not started. The server answers over HTTP on port 18789.
 
 ### Architecture
 
-Inside the container, **supervisord** manages four processes:
+Inside the container, **supervisord** manages these processes:
 
 | Process | Port | Description |
 |---------|------|-------------|
+| `postgres` | 5432 | Built-in PostgreSQL (not started with an external database) |
 | `caddy` | 443 (configurable) | TLS reverse proxy (only when `TLS_ENABLED=true`) |
 | `llm_gateway` | 8088 | AGNOS LLM Gateway (127.0.0.1) |
 | `agent_runtime` | 8090 | AGNOS Agent Runtime (127.0.0.1) |
-| `secureyeoman` | 18789 | Main application (127.0.0.1 behind Caddy, or 0.0.0.0 without) |
+| `secureyeoman` | 18789 | Main application, plain HTTP |
 
 When TLS is enabled, the entrypoint:
 1. Generates a Caddyfile from the template using `envsubst`
-2. Sets `SECUREYEOMAN_HOST=127.0.0.1` (Fastify only listens locally)
-3. Disables Fastify's built-in TLS (`SECUREYEOMAN_TLS_ENABLED=false`)
+2. Keeps the server on plain HTTP and tells it that a proxy handles TLS (`TLS_TERMINATED_BY_PROXY=true`)
+3. Lets the server trust the client address that Caddy reports (`SECUREYEOMAN_TRUSTED_PROXIES=127.0.0.1,::1`, unless you set it)
 4. Enables the Caddy supervisord program
 
-## Direct Fastify TLS (Bare-Metal)
+> Port 18789 stays reachable over plain HTTP: `docker-compose.yml` publishes it, and the other containers use it. Remove the port mapping if clients should only come in over HTTPS.
 
-For non-Docker deployments, Fastify can handle TLS directly:
+## TLS in the TypeScript Gateway
 
-### Quick Start (Development)
+Without Docker, the gateway can serve HTTPS itself:
 
-Enable TLS with automatic self-signed cert generation:
+### Bring Your Own Cert
+
+Supply your certificate and key files:
 
 ```yaml
-# ~/.config/secureyeoman/config.yaml
+# ~/.secureyeoman/config.yaml
 gateway:
   tls:
     enabled: true
-    autoGenerate: true   # generates certs in <dataDir>/tls/
-```
-
-On first startup, SecureYeoman generates:
-- `<dataDir>/tls/ca-cert.pem` — self-signed CA
-- `<dataDir>/tls/server-cert.pem` — server certificate (signed by CA)
-- `<dataDir>/tls/server-key.pem` — server private key
-
-> **Requires** `openssl` on `PATH`. Most systems have it pre-installed.
-> Self-signed certs will trigger browser warnings — trust the CA cert or use a proper cert for any shared environment.
-
-### Production (Bring Your Own Cert)
-
-Supply your certificate and key files directly:
-
-```yaml
-gateway:
-  tls:
-    enabled: true
-    certPath: /etc/ssl/certs/secureyeoman.crt
-    keyPath:  /etc/ssl/private/secureyeoman.key
+    certPath: /etc/ssl/certs/secureyeoman.crt    # certificate, with the intermediate chain
+    keyPath: /etc/ssl/private/secureyeoman.key
     # caPath: /etc/ssl/certs/ca.crt   # enable mTLS (client cert verification)
 ```
 
-> **`caPath` enables mTLS** — when set, the server requires every client to present a certificate signed by that CA. Only set this if you explicitly want mutual TLS (e.g. machine-to-machine with client certs). Do **not** set `caPath` just to provide the intermediate chain — it is not needed for standard HTTPS.
+> **`caPath` enables mTLS** — when set, the server requires every client to present a certificate signed by that CA, and refuses browsers that have none. Only set this if you explicitly want mutual TLS (e.g. machine-to-machine with client certs). Do **not** set `caPath` just to provide the intermediate chain — append the chain to the file in `certPath` instead.
+
+A client with a certificate needs no token. The common name (CN) of the certificate is its user ID; it has the role assigned to that ID, or `operator` when there is none.
+
+### Self-Signed Certificates (Development)
+
+`secureyeoman start --tls` generates certificates in `~/.secureyeoman/dev-certs/` when the config names none. With this config they are generated at the first start:
+
+```yaml
+gateway:
+  tls:
+    enabled: true
+    autoGenerate: true # generates certs in ~/.secureyeoman/data/tls/
+```
+
+- `ca-cert.pem`, `ca-key.pem` — self-signed CA
+- `server-cert.pem`, `server-key.pem` — server certificate for `localhost` (signed by the CA)
+
+> **Requires** `openssl` on `PATH`.
+
+> Browsers do not know the generated CA and warn about the certificate. For anything but development, bring your own.
+
+To try mTLS out, set `caPath` to the generated `ca-cert.pem`. Browsers are refused then. A client certificate for `curl` and other programs is made with the same CA:
+
+```bash
+cd ~/.secureyeoman/data/tls
+openssl req -new -newkey rsa:2048 -nodes -keyout client-key.pem -out client.csr -subj "/CN=alice"
+openssl x509 -req -in client.csr -CA ca-cert.pem -CAkey ca-key.pem -CAcreateserial \
+  -out client-cert.pem -days 365
+
+curl --cacert ca-cert.pem --cert client-cert.pem --key client-key.pem https://localhost:18789/health
+```
 
 ### AWS ACM Wildcard Certificates
 
@@ -124,15 +141,10 @@ openssl rsa -in certs/private_key.txt -out certs/private_key_decrypted.txt
 chmod 600 certs/private_key_decrypted.txt
 ```
 
-ACM also provides the certificate and chain as separate downloads. Map them to config:
+ACM also provides the certificate and the chain (`--query Certificate` and `--query CertificateChain`). Put both into one file, the certificate first, and use it as `TLS_CERT_PATH` or `certPath`:
 
-```yaml
-gateway:
-  tls:
-    enabled: true
-    certPath: certs/certificate.txt        # the leaf cert (or fullchain)
-    keyPath:  certs/private_key_decrypted.txt
-    caPath:   certs/certificate_chain.txt  # intermediate chain
+```bash
+cat certs/certificate_leaf.txt certs/certificate_chain.txt > certs/certificate.txt
 ```
 
 > **Note:** ACM-managed public certs (created inside ACM) cannot have their private key exported — they are only usable with AWS-native services (ALB, CloudFront, API Gateway). To use a cert on your own server you need an ACM Private CA cert, a Let's Encrypt cert, or another externally-managed cert.
@@ -141,13 +153,9 @@ gateway:
 
 ## Certificate Expiry
 
-`TlsManager` checks the configured cert's `notAfter` date at startup (via `openssl x509`). An expiry warning is issued 30 days before the certificate expires.
+The TypeScript gateway reads the expiry date of its certificate (via `openssl x509`) and warns 30 days ahead, in the dashboard and in risk assessments. A self-signed certificate that has expired is replaced at the next start.
 
-The dashboard Security overview card shows:
-- TLS enabled / disabled
-- Days until expiry
-- Warning badge when within 30 days
-- Expired badge when past expiry
+`sy-core` does not know the expiry date: the certificate belongs to the proxy.
 
 ## Dashboard
 
@@ -155,51 +163,46 @@ The dashboard Security overview card shows:
 
 | State | Display |
 |-------|---------|
-| TLS disabled | Grayed lock icon |
-| Valid cert | Green lock · N days remaining |
-| Expiring soon | Yellow lock · "Expires in Nd" |
-| Expired | Red lock · "Cert expired" |
-| Self-signed | "(self-signed)" badge + regenerate button |
+| TLS disabled | "Disabled" |
+| Valid cert | "Valid · Nd" |
+| Behind a proxy, expiry not known | "Enabled" |
+| Expiring soon | "Expires in Nd" |
+| Expired | "Cert expired" |
+| Self-signed | "(self-signed)" added |
 
 ## REST API
 
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET`  | `/api/v1/security/tls` | Cert status (expiry, paths, flags) |
-| `POST` | `/api/v1/security/tls/generate` | Regenerate self-signed cert (dev only, blocked in production) |
+| `POST` | `/api/v1/security/tls/generate` | Generate the self-signed cert if there is none or it has expired. Not in production. TypeScript gateway only: `sy-core` answers 501 |
 
 ## Remote Access
 
-SecureYeoman is **local-first by default**. The gateway only accepts connections from RFC 1918 private ranges and loopback (`127.0.0.1`, `10.x`, `172.16–31.x`, `192.168.x`). All other IPs get a `403 Access Denied`. This is intentional and is not configurable via environment variables — it requires an explicit opt-in in the config file.
+SecureYeoman is **local-first by default**. The gateway only accepts connections from RFC 1918 private ranges and loopback (`127.0.0.1`, `10.x`, `172.16–31.x`, `192.168.x`). All other IPs get a `403` with the message "Dashboard is only accessible from local network".
 
-To allow access from a routable IP (e.g. enterprise network, cloud VM, or custom hostname resolving to a public IP), set `allowRemoteAccess: true`. **Always pair this with TLS** — accepting credentials over plain HTTP from a public network exposes session tokens to interception.
+To allow access from a routable IP (e.g. enterprise network, cloud VM, or custom hostname resolving to a public IP), set `SECUREYEOMAN_ALLOW_REMOTE_ACCESS=true`. **Always pair this with TLS** — accepting credentials over plain HTTP from a public network exposes session tokens to interception.
+
+The TypeScript gateway also takes it from its config file:
 
 ```yaml
 gateway:
   allowRemoteAccess: true
-  tls:
-    enabled: true
-    certPath: /path/to/certificate.pem
-    keyPath:  /path/to/private_key.pem
 ```
 
-> When running in Docker, the gateway sees inter-container traffic as `::ffff:172.x.x.x` (IPv6-mapped IPv4). These addresses are correctly identified as private — inter-container proxy traffic does **not** require `allowRemoteAccess`.
+> When running in Docker, the server sees inter-container traffic as `::ffff:172.x.x.x` (IPv6-mapped IPv4). These addresses are correctly identified as private — inter-container proxy traffic does **not** require `allowRemoteAccess`.
 
 ### File Permissions in Docker
 
-The gateway runs as a non-root user inside the container. Private key files must be readable by that user when bind-mounted. There are three approaches, in order of preference:
+Caddy and the server run as the non-root user `secureyeoman` (UID 1001) inside the container. Private key files must be readable by that user when bind-mounted. There are three approaches, in order of preference:
 
 **Option 1 — Match container UID (most secure)**
 
-Find the UID the container runs as, then `chown` the key to match:
+Set ownership and keep tight permissions:
 
 ```bash
-# Find the container UID
-docker exec secureyeoman-core-1 id secureyeoman
-
-# Set ownership and keep tight permissions
-chown <UID> certs/private_key_decrypted.txt
-chmod 600 certs/private_key_decrypted.txt
+sudo chown 1001 certs/private_key_decrypted.txt
+sudo chmod 600 certs/private_key_decrypted.txt
 ```
 
 **Option 2 — World-readable (dev only)**
@@ -214,47 +217,51 @@ chmod 644 certs/private_key_decrypted.txt
 
 **Option 3 — Secrets manager (production)**
 
-Don't bind-mount key files at all. Store the key in HashiCorp Vault or your cloud provider's secrets manager and configure SecureYeoman to retrieve it via the secrets backend (see [Secrets Management](./secrets-management.md)). The `keyPath` config then points to a path written by the secrets manager at startup.
+Let your secrets manager write the key file where UID 1001 can read it, and mount that. SecureYeoman does not fetch the key itself.
 
-## Full TLS Setup via Environment Variables
+## TypeScript Gateway: TLS via Environment Variables
 
-All gateway TLS settings are configured through environment variables — no `secureyeoman.yaml` required. Add the following to `.env.dev` (gitignored):
+The gateway takes its TLS settings from the environment too; they win over the config file:
 
 ```bash
-# Gateway TLS
-SECUREYEOMAN_TLS_ENABLED=true
-SECUREYEOMAN_TLS_CERT_PATH=/app/certs/certificate.txt    # path inside the Docker container
-SECUREYEOMAN_TLS_KEY_PATH=/app/certs/private_key_decrypted.txt
-SECUREYEOMAN_ALLOW_REMOTE_ACCESS=true                    # allow non-LAN access; pair with TLS
-SECUREYEOMAN_CORS_ORIGINS=https://dev.yourdomain.com:3000
+TLS_ENABLED=true
+TLS_CERT_PATH=/etc/ssl/certs/secureyeoman.crt
+TLS_KEY_PATH=/etc/ssl/private/secureyeoman.key
+SECUREYEOMAN_TLS_CA_PATH=/etc/ssl/certs/ca.crt    # enables mTLS
+SECUREYEOMAN_TLS_AUTO_GENERATE=true               # self-signed certificate, see above
+SECUREYEOMAN_ALLOW_REMOTE_ACCESS=true             # allow non-LAN access; pair with TLS
+SECUREYEOMAN_CORS_ORIGINS=https://dev.yourdomain.com:3000    # comma-separated
+```
 
-# Gateway URLs (must match — use https:// when TLS is enabled)
-VITE_GATEWAY_URL=https://core:18789
-MCP_CORE_URL=https://core:18789
+## Dashboard Dev Server
 
-# Vite dev server HTTPS (paths relative to repo root)
+The dashboard's dev server (port 3000) reads these from `.env.dev`:
+
+```bash
+VITE_GATEWAY_URL=http://sy-core:18789    # stays http behind Caddy; https:// only when the gateway serves TLS itself
 VITE_ALLOWED_HOSTS=dev.yourdomain.com    # comma-separated; allows custom hostnames
-VITE_TLS_CERT=certs/certificate.txt
+VITE_TLS_CERT=certs/certificate.txt      # paths relative to repo root
 VITE_TLS_KEY=certs/private_key_decrypted.txt
 ```
 
-**To revert to plain HTTP**, comment out everything above. The defaults (`SECUREYEOMAN_TLS_ENABLED` unset → `false`, gateway URLs `http://`) take effect automatically on next container restart.
+Without `VITE_TLS_CERT` and `VITE_TLS_KEY` it uses the files of `TLS_CERT_PATH` and `TLS_KEY_PATH`, with a leading `/app/` removed. Without either pair it serves plain HTTP.
 
-When `VITE_TLS_CERT` and `VITE_TLS_KEY` are set, Vite starts an HTTPS server on port 3000. Without them it falls back to plain HTTP.
+> The key must be an **unencrypted** PEM key. Decrypt with `openssl rsa` first (see AWS ACM section above).
 
-> The `VITE_TLS_KEY` must be an **unencrypted** PEM key. Decrypt with `openssl rsa` first (see AWS ACM section above).
+## MCP → Core over HTTPS
 
-### MCP → Core over HTTPS
+In Docker the MCP service reaches the server at `http://sy-core:18789`, also when Caddy serves HTTPS to the outside.
 
-The MCP service reaches the core gateway at `https://core:18789` (Docker-internal hostname). Because the TLS cert is issued for a public hostname (e.g. `dev.yourhost.com`) rather than `core`, a standard TLS handshake would fail hostname verification.
+When `MCP_CORE_URL` is an `https://` address, the MCP service checks the certificate of core, and refuses the connection when the check fails, for example because the certificate is issued for another host name. It skips the check in two cases only:
 
-The MCP `CoreApiClient` handles this automatically: when `MCP_CORE_URL` starts with `https://`, it uses a per-connection undici `Agent` with `rejectUnauthorized: false` for all MCP→core calls. All other HTTPS calls made by the MCP process (web scraping, external APIs) still use the default agent and perform full certificate verification.
+- `NODE_ENV=development` is set for the MCP service, or
+- `NODE_TLS_REJECT_UNAUTHORIZED=0` is set for it. Node then skips the check for all other HTTPS calls of the process too (web scraping, external APIs), so prefer the first.
 
-> **WARNING:** Disabling TLS verification (`rejectUnauthorized: false`) bypasses certificate validation. Use only in development.
+> **WARNING:** Without the check anybody on the network path can pose as core and receive the service key. Use these settings only in development.
 
-No `NODE_TLS_REJECT_UNAUTHORIZED` env var is needed.
+In production, let `MCP_CORE_URL` name a host that the certificate is issued for, and make a private CA known to the service with `NODE_EXTRA_CA_CERTS=/path/to/ca-cert.pem`.
 
-### DNS
+## DNS
 
 Add a DNS A record pointing your chosen hostname to your machine's IP. For local-only use, `/etc/hosts` works:
 
@@ -262,21 +269,23 @@ Add a DNS A record pointing your chosen hostname to your machine's IP. For local
 127.0.0.1  dev.secureyeoman.ai
 ```
 
-## Trusting the Self-Signed CA (macOS / Linux)
+## Trusting a Private CA (macOS / Linux)
+
+If your certificate comes from a private CA, make the CA known to the machines that connect.
 
 ### macOS
 ```sh
 sudo security add-trusted-cert -d -r trustRoot \
-  -k /Library/Keychains/System.keychain ~/.secureyeoman/data/tls/ca-cert.pem
+  -k /Library/Keychains/System.keychain ca-cert.pem
 ```
 
 ### Linux (Debian / Ubuntu)
 ```sh
-sudo cp ~/.secureyeoman/data/tls/ca-cert.pem /usr/local/share/ca-certificates/secureyeoman-dev.crt
+sudo cp ca-cert.pem /usr/local/share/ca-certificates/secureyeoman.crt
 sudo update-ca-certificates
 ```
 
 ### curl / httpie
 ```sh
-curl --cacert ~/.secureyeoman/data/tls/ca-cert.pem https://localhost:18789/api/v1/health
+curl --cacert ca-cert.pem https://secureyeoman.example.com/health
 ```

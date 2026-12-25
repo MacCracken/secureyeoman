@@ -6,10 +6,10 @@
  * Normalizes inbound webhook payloads to UnifiedMessage.
  */
 
-import { timingSafeEqual } from 'node:crypto';
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { WebhookIntegration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
+import { secureCompare } from '../../utils/crypto.js';
 
 // ─── Config types ─────────────────────────────────────────
 
@@ -206,18 +206,14 @@ export class GitLabIntegration implements WebhookIntegration {
 
   verifyWebhook(_payload: string, signature: string): boolean {
     // GitLab uses a shared secret token via X-Gitlab-Token header
-    try {
-      return timingSafeEqual(Buffer.from(signature), Buffer.from(this.webhookSecret));
-    } catch {
-      return false;
-    }
+    return !!this.webhookSecret && secureCompare(signature, this.webhookSecret);
   }
 
   /**
    * Handle a raw webhook event. Called by the webhook route handler.
    */
   async handleWebhook(eventName: string, payloadStr: string, token: string): Promise<void> {
-    if (token !== this.webhookSecret) {
+    if (!this.verifyWebhook(payloadStr, token)) {
       throw new Error('Invalid webhook token');
     }
 

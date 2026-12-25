@@ -37,4 +37,5 @@ export {
   InvalidResponseError,
   ProviderUnavailableError,
   AuthenticationError,
+  RefusalError,
 } from './errors.js';

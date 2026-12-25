@@ -14,9 +14,9 @@ import type { CostCalculator } from './cost-calculator.js';
 /** Minimal CostCalculator stub — returns per-model pricing or fallback defaults. */
 function makeMockCostCalculator(): CostCalculator {
   const PER_MODEL: Record<string, { inputPer1M: number; outputPer1M: number }> = {
-    'claude-haiku-3-5-20241022': { inputPer1M: 0.8, outputPer1M: 4 },
-    'claude-sonnet-4-20250514': { inputPer1M: 3, outputPer1M: 15 },
-    'claude-opus-4-20250514': { inputPer1M: 15, outputPer1M: 75 },
+    'claude-haiku-4-5': { inputPer1M: 0.8, outputPer1M: 4 },
+    'claude-sonnet-4-6': { inputPer1M: 3, outputPer1M: 15 },
+    'claude-opus-4-6': { inputPer1M: 15, outputPer1M: 75 },
     'gpt-4o-mini': { inputPer1M: 0.15, outputPer1M: 0.6 },
     'gpt-4o': { inputPer1M: 2.5, outputPer1M: 10 },
   };
@@ -53,17 +53,17 @@ vi.mock('./cost-calculator.js', async (importOriginal) => {
       anthropic: [
         {
           provider: 'anthropic',
-          model: 'claude-haiku-3-5-20241022',
+          model: 'claude-haiku-4-5',
           inputPer1M: 0.8,
           outputPer1M: 4,
         },
         {
           provider: 'anthropic',
-          model: 'claude-sonnet-4-20250514',
+          model: 'claude-sonnet-4-6',
           inputPer1M: 3,
           outputPer1M: 15,
         },
-        { provider: 'anthropic', model: 'claude-opus-4-20250514', inputPer1M: 15, outputPer1M: 75 },
+        { provider: 'anthropic', model: 'claude-opus-4-6', inputPer1M: 15, outputPer1M: 75 },
       ],
       openai: [
         { provider: 'openai', model: 'gpt-4o-mini', inputPer1M: 0.15, outputPer1M: 0.6 },
@@ -160,7 +160,7 @@ describe('ModelRouter', () => {
       expect(decision.tier).toBe('fast');
       expect(decision.selectedModel).not.toBeNull();
       // Should pick the cheapest fast model
-      expect(['claude-haiku-3-5-20241022', 'gpt-4o-mini']).toContain(decision.selectedModel);
+      expect(['claude-haiku-4-5', 'gpt-4o-mini']).toContain(decision.selectedModel);
     });
 
     it('selects a capable-tier model for moderate coding tasks', () => {
@@ -189,12 +189,12 @@ describe('ModelRouter', () => {
     describe('allowedModels filtering', () => {
       it('only considers models in the allowedModels list', () => {
         const decision = router.route('summarize this', {
-          allowedModels: ['claude-sonnet-4-20250514'],
+          allowedModels: ['claude-sonnet-4-6'],
           tokenBudget: 10000,
         });
         // Even though haiku would normally win for 'fast' tier,
         // the allowlist restricts to sonnet
-        expect(decision.selectedModel).toBe('claude-sonnet-4-20250514');
+        expect(decision.selectedModel).toBe('claude-sonnet-4-6');
       });
 
       it('falls back gracefully when no allowed models match', () => {
@@ -220,13 +220,13 @@ describe('ModelRouter', () => {
         const decision = router.route(
           'implement a complex algorithm with extensive reasoning about edge cases',
           {
-            allowedModels: ['claude-sonnet-4-20250514', 'claude-haiku-3-5-20241022'],
+            allowedModels: ['claude-sonnet-4-6', 'claude-haiku-4-5'],
             tokenBudget: 50000,
           }
         );
-        expect(decision.selectedModel).toBe('claude-sonnet-4-20250514');
+        expect(decision.selectedModel).toBe('claude-sonnet-4-6');
         expect(decision.cheaperAlternative).not.toBeNull();
-        expect(decision.cheaperAlternative?.model).toBe('claude-haiku-3-5-20241022');
+        expect(decision.cheaperAlternative?.model).toBe('claude-haiku-4-5');
       });
 
       it('returns null cheaperAlternative when selected is already cheapest', () => {
@@ -255,23 +255,13 @@ describe('ModelRouter', () => {
 
   describe('estimateCost()', () => {
     it('returns a non-negative cost', () => {
-      const cost = router.estimateCost(
-        'summarize this',
-        'claude-sonnet-4-20250514',
-        'anthropic',
-        50000
-      );
+      const cost = router.estimateCost('summarize this', 'claude-sonnet-4-6', 'anthropic', 50000);
       expect(cost).toBeGreaterThanOrEqual(0);
     });
 
     it('returns higher cost for larger token budgets', () => {
-      const small = router.estimateCost('summarize', 'claude-sonnet-4-20250514', 'anthropic', 1000);
-      const large = router.estimateCost(
-        'summarize',
-        'claude-sonnet-4-20250514',
-        'anthropic',
-        100000
-      );
+      const small = router.estimateCost('summarize', 'claude-sonnet-4-6', 'anthropic', 1000);
+      const large = router.estimateCost('summarize', 'claude-sonnet-4-6', 'anthropic', 100000);
       expect(large).toBeGreaterThan(small);
     });
 

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { runCommand } from '../__tests__/run-command.js';
 import { pluginCommand } from './plugin.js';
 
 function createStreams() {
@@ -216,6 +217,56 @@ describe('plugin command', () => {
     expect(code).toBe(0);
     expect(getStdout()).toContain('removed');
     expect(existsSync(pluginFile)).toBe(false);
+  });
+
+  describe('with a plugin whose file is not named after its platform', () => {
+    const source =
+      "export const platform = 'matrix';\nexport const createIntegration = () => ({});\n";
+    let pluginDir: string;
+
+    beforeEach(async () => {
+      const file = join(tmpDir, 'my-bridge.mjs');
+      writeFileSync(file, source);
+      pluginDir = join(tmpDir, 'installed');
+      mkdirSync(pluginDir);
+      const added = await runCommand(pluginCommand, ['add', file, '--dir', pluginDir]);
+      expect(added.code).toBe(0);
+      expect(added.out).toContain('Plugin installed: matrix');
+    });
+
+    it('lists the platform', async () => {
+      const { out } = await runCommand(pluginCommand, ['list', '--dir', pluginDir, '--json']);
+      expect(JSON.parse(out).plugins).toMatchObject([
+        { platform: 'matrix', file: 'my-bridge.mjs' },
+      ]);
+    });
+
+    it.each(['matrix', 'my-bridge'])('finds it as %s', async (name) => {
+      const { code, out } = await runCommand(pluginCommand, ['info', name, '--dir', pluginDir]);
+      expect(code).toBe(0);
+      expect(out).toContain('Plugin: matrix');
+      expect(out).toContain('Loadable:  true');
+    });
+
+    it('removes it by its platform', async () => {
+      const { code } = await runCommand(pluginCommand, ['remove', 'matrix', '--dir', pluginDir]);
+      expect(code).toBe(0);
+      expect(existsSync(join(pluginDir, 'my-bridge.mjs'))).toBe(false);
+    });
+  });
+
+  it.each([
+    ['no factory', "export const platform = 'x';\n", 'must export a "createIntegration"'],
+    ['an import that fails', "throw new Error('needs FOO_KEY');\n", 'needs FOO_KEY'],
+  ])('add: does not install a plugin with %s, and says why', async (_, source, reason) => {
+    const file = join(tmpDir, 'broken.mjs');
+    writeFileSync(file, source);
+    const pluginDir = join(tmpDir, 'installed');
+    mkdirSync(pluginDir);
+    const { code, err } = await runCommand(pluginCommand, ['add', file, '--dir', pluginDir]);
+    expect(code).toBe(1);
+    expect(err).toContain(reason);
+    expect(existsSync(join(pluginDir, 'broken.mjs'))).toBe(false);
   });
 
   it('should return 1 for unknown action', async () => {

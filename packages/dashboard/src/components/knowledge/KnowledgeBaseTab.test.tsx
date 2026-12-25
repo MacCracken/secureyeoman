@@ -26,26 +26,6 @@ vi.mock('../../api/client', () => ({
     total: 1,
   }),
   deleteDocument: vi.fn().mockResolvedValue(undefined),
-  uploadDocument: vi.fn().mockResolvedValue({
-    document: {
-      id: 'doc-2',
-      title: 'Uploaded',
-      status: 'processing',
-      format: 'md',
-      chunkCount: 0,
-      visibility: 'private',
-    },
-  }),
-  ingestUrl: vi.fn().mockResolvedValue({
-    document: {
-      id: 'doc-3',
-      title: 'https://example.com',
-      status: 'ready',
-      format: 'url',
-      chunkCount: 2,
-      visibility: 'private',
-    },
-  }),
   ingestText: vi.fn().mockResolvedValue({
     document: {
       id: 'doc-4',
@@ -55,26 +35,6 @@ vi.mock('../../api/client', () => ({
       chunkCount: 1,
       visibility: 'private',
     },
-  }),
-  ingestGithubWiki: vi.fn().mockResolvedValue({
-    documents: [
-      {
-        id: 'doc-5',
-        title: 'wiki',
-        status: 'ready',
-        format: 'md',
-        chunkCount: 1,
-        visibility: 'shared',
-      },
-    ],
-  }),
-  fetchKnowledgeHealth: vi.fn().mockResolvedValue({
-    totalDocuments: 5,
-    totalChunks: 20,
-    byFormat: { txt: 3, md: 2 },
-    recentQueryCount: 10,
-    avgTopScore: 0.75,
-    lowCoverageQueries: 2,
   }),
   getAccessToken: vi.fn().mockReturnValue(null),
 }));
@@ -95,11 +55,21 @@ describe('KnowledgeBaseTab', () => {
     vi.clearAllMocks();
   });
 
-  it('renders the 3 sub-tabs', () => {
+  it('renders the sub-tabs', () => {
     renderTab();
     expect(screen.getByRole('button', { name: /documents/i })).toBeDefined();
-    expect(screen.getByRole('button', { name: /connectors/i })).toBeDefined();
+    expect(screen.getByRole('button', { name: /add text/i })).toBeDefined();
     expect(screen.getByRole('button', { name: /health/i })).toBeDefined();
+  });
+
+  it('offers Mneme where the page can reach it: not when the core serves it', () => {
+    const { unmount } = renderTab();
+    expect(screen.getByRole('button', { name: 'Mneme' })).toBeInTheDocument();
+    unmount();
+    vi.stubEnv('DEV', false);
+    renderTab();
+    expect(screen.queryByRole('button', { name: 'Mneme' })).not.toBeInTheDocument();
+    vi.unstubAllEnvs();
   });
 
   it('shows DocumentsPanel by default', async () => {
@@ -124,39 +94,11 @@ describe('KnowledgeBaseTab', () => {
     });
   });
 
-  it('switches to ConnectorsPanel on click', async () => {
-    const user = userEvent.setup();
-    renderTab();
-    await user.click(screen.getByRole('button', { name: /connectors/i }));
-    await waitFor(() => {
-      expect(screen.getByPlaceholderText(/https:\/\/example\.com\/docs/)).toBeDefined();
-    });
-  });
-
-  it('ConnectorsPanel: ingest URL on button click', async () => {
-    const { ingestUrl } = await import('../../api/client');
-    const user = userEvent.setup();
-    renderTab();
-    await user.click(screen.getByRole('button', { name: /connectors/i }));
-
-    await waitFor(() => screen.getByPlaceholderText(/https:\/\/example\.com\/docs/));
-
-    await user.type(
-      screen.getByPlaceholderText(/https:\/\/example\.com\/docs/),
-      'https://mysite.com'
-    );
-    await user.click(screen.getByRole('button', { name: /ingest url/i }));
-
-    await waitFor(() => {
-      expect(ingestUrl).toHaveBeenCalled();
-    });
-  });
-
   it('ConnectorsPanel: ingest text on button click', async () => {
     const { ingestText } = await import('../../api/client');
     const user = userEvent.setup();
     renderTab();
-    await user.click(screen.getByRole('button', { name: /connectors/i }));
+    await user.click(screen.getByRole('button', { name: /add text/i }));
 
     await waitFor(() => screen.getByPlaceholderText(/Title \*/));
 
@@ -174,18 +116,7 @@ describe('KnowledgeBaseTab', () => {
     renderTab();
     await user.click(screen.getByRole('button', { name: /health/i }));
     await waitFor(() => {
-      expect(screen.getByText('Total Documents')).toBeDefined();
-      expect(screen.getByText('5')).toBeDefined();
-      expect(screen.getByText('Total Chunks')).toBeDefined();
-    });
-  });
-
-  it('KnowledgeHealthPanel shows low coverage warning', async () => {
-    const user = userEvent.setup();
-    renderTab();
-    await user.click(screen.getByRole('button', { name: /health/i }));
-    await waitFor(() => {
-      expect(screen.getByText(/returned 0 results in the last 24h/i)).toBeDefined();
+      expect(screen.getByText('Chunks').nextElementSibling).toHaveTextContent('3');
     });
   });
 
@@ -211,23 +142,6 @@ describe('KnowledgeBaseTab', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/No documents ingested yet/)).toBeDefined();
-    });
-  });
-
-  it('ConnectorsPanel: Sync Wiki button triggers ingestGithubWiki', async () => {
-    const { ingestGithubWiki } = await import('../../api/client');
-    const user = userEvent.setup();
-    renderTab();
-    await user.click(screen.getByRole('button', { name: /connectors/i }));
-
-    await waitFor(() => screen.getByPlaceholderText('owner'));
-
-    await user.type(screen.getByPlaceholderText('owner'), 'myorg');
-    await user.type(screen.getByPlaceholderText('repository'), 'myrepo');
-    await user.click(screen.getByRole('button', { name: /sync wiki/i }));
-
-    await waitFor(() => {
-      expect(ingestGithubWiki).toHaveBeenCalledWith('myorg', 'myrepo', undefined, undefined);
     });
   });
 });

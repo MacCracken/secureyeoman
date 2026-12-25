@@ -16,7 +16,10 @@ const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const REFRESH_BUFFER_MS = 5 * 60 * 1000; // refresh 5 minutes before expiry
 
-export interface GoogleClientCredentials {
+/** The names tokens for Google Drive are stored under: the sign-in uses the first one. */
+export const GOOGLE_DRIVE_PROVIDERS = ['googledrive', 'gdrive'];
+
+export interface OAuthClientCredentials {
   clientId: string;
   clientSecret: string;
 }
@@ -24,23 +27,19 @@ export interface GoogleClientCredentials {
 export interface OAuthTokenServiceDeps {
   storage: OAuthTokenStorage;
   logger: SecureLogger;
-  /** Google OAuth2 client credentials (used for Calendar, Drive, Gmail refresh). */
-  googleCredentials?: GoogleClientCredentials;
-  /** GitHub OAuth App credentials (used for token refresh if needed). */
-  githubCredentials?: GoogleClientCredentials;
+  /** The client credentials of a provider: only the client that got a token can renew it. */
+  credentials?: (provider: string) => OAuthClientCredentials | undefined;
 }
 
 export class OAuthTokenService {
   private readonly storage: OAuthTokenStorage;
   private readonly logger: SecureLogger;
-  private readonly googleCredentials?: GoogleClientCredentials;
-  private readonly githubCredentials?: GoogleClientCredentials;
+  private readonly credentials: NonNullable<OAuthTokenServiceDeps['credentials']>;
 
   constructor(deps: OAuthTokenServiceDeps) {
     this.storage = deps.storage;
     this.logger = deps.logger;
-    this.googleCredentials = deps.googleCredentials;
-    this.githubCredentials = deps.githubCredentials;
+    this.credentials = deps.credentials ?? (() => undefined);
   }
 
   // ── Public API ──────────────────────────────────────────────
@@ -96,6 +95,13 @@ export class OAuthTokenService {
     return this.storage.deleteToken(id);
   }
 
+  /** Forget every account connected with a provider. Returns how many there were. */
+  async revokeProvider(provider: string): Promise<number> {
+    return this.storage.deleteByProvider(
+      GOOGLE_DRIVE_PROVIDERS.includes(provider) ? GOOGLE_DRIVE_PROVIDERS : [provider]
+    );
+  }
+
   /**
    * Force a token refresh by ID, bypassing the near-expiry buffer check.
    * Use this when an upstream API returns 401 to recover without requiring the
@@ -128,7 +134,7 @@ export class OAuthTokenService {
       return record.accessToken; // return stale token; caller must handle 401
     }
 
-    const creds = this.getCredentials(record.provider);
+    const creds = this.credentials(record.provider);
     if (!creds) {
       this.logger.warn(
         {
@@ -183,21 +189,5 @@ export class OAuthTokenService {
       );
       return record.accessToken;
     }
-  }
-
-  /** Returns credentials for a given OAuth provider. */
-  private getCredentials(provider: string): GoogleClientCredentials | undefined {
-    if (
-      provider === 'google' ||
-      provider === 'gmail' ||
-      provider === 'googlecalendar' ||
-      provider === 'googledrive'
-    ) {
-      return this.googleCredentials;
-    }
-    if (provider === 'github') {
-      return this.githubCredentials;
-    }
-    return undefined;
   }
 }

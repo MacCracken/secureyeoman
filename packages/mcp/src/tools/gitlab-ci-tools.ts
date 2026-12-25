@@ -1,7 +1,8 @@
 /**
  * GitLab CI Tools — list, trigger, and monitor GitLab CI/CD pipelines.
  *
- * Requires exposeGitlabCi=true and a configured gitlabToken (Personal Access Token).
+ * Requires MCP_EXPOSE_GITLAB_CI=true and GITLAB_TOKEN (Personal Access Token);
+ * GITLAB_URL for a GitLab of your own.
  * Auth: PRIVATE-TOKEN header.
  *
  * Phase 90: CI/CD Integration
@@ -17,9 +18,15 @@ import {
   errorResponse,
   checkHttpOk,
   textResponse,
+  pathSegment,
 } from './tool-utils.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/** GitLab takes `group/repo` as one encoded segment. Older callers encoded it themselves. */
+function projectPath(projectId: string): string {
+  return `/api/v4/projects/${pathSegment(projectId.replace(/%2F/gi, '/'))}`;
+}
 
 function gitlabHeaders(config: McpServiceConfig): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -53,7 +60,7 @@ async function gitlabFetch(
 }
 
 const GITLAB_DISABLED_MSG =
-  'GitLab CI tools are disabled. Set exposeGitlabCi=true and configure gitlabToken in MCP config.';
+  'GitLab CI tools are disabled. Set MCP_EXPOSE_GITLAB_CI=true and GITLAB_TOKEN to enable them.';
 
 // ─── Tool Registration ───────────────────────────────────────────────────────
 
@@ -70,7 +77,7 @@ export function registerGitlabCiTools(
       projectId: z
         .string()
         .min(1)
-        .describe('GitLab project ID (numeric) or URL-encoded path (e.g. group%2Frepo)'),
+        .describe('GitLab project ID (numeric) or path (e.g. group/repo)'),
       ref: z.string().default('').describe('Filter by branch or tag (empty = all)'),
       status: z
         .enum([
@@ -99,10 +106,7 @@ export function registerGitlabCiTools(
         const params = new URLSearchParams({ per_page: String(perPage) });
         if (ref) params.set('ref', ref);
         if (status) params.set('status', status);
-        const result = await gitlabFetch(
-          config,
-          `/api/v4/projects/${projectId}/pipelines?${params}`
-        );
+        const result = await gitlabFetch(config, `${projectPath(projectId)}/pipelines?${params}`);
         return checkHttpOk(result, 'GitLab API error') ?? jsonResponse(result.body);
       }
     )
@@ -113,7 +117,7 @@ export function registerGitlabCiTools(
     'gitlab_trigger_pipeline',
     'Trigger a new GitLab CI/CD pipeline on a specified ref',
     {
-      projectId: z.string().min(1).describe('GitLab project ID or URL-encoded path'),
+      projectId: z.string().min(1).describe('GitLab project ID or path (e.g. group/repo)'),
       ref: z.string().min(1).describe('Branch, tag, or commit SHA to run the pipeline on'),
       variables: z
         .array(z.object({ key: z.string(), value: z.string() }))
@@ -125,7 +129,7 @@ export function registerGitlabCiTools(
       middleware,
       async ({ projectId, ref, variables }) => {
         if (!config.exposeGitlabCi) return errorResponse(GITLAB_DISABLED_MSG);
-        const result = await gitlabFetch(config, `/api/v4/projects/${projectId}/pipeline`, {
+        const result = await gitlabFetch(config, `${projectPath(projectId)}/pipeline`, {
           method: 'POST',
           body: JSON.stringify({ ref, variables }),
         });
@@ -139,15 +143,12 @@ export function registerGitlabCiTools(
     'gitlab_get_pipeline',
     'Get details and status of a specific GitLab CI/CD pipeline',
     {
-      projectId: z.string().min(1).describe('GitLab project ID or URL-encoded path'),
+      projectId: z.string().min(1).describe('GitLab project ID or path (e.g. group/repo)'),
       pipelineId: z.number().int().positive().describe('Pipeline ID'),
     },
     wrapToolHandler('gitlab_get_pipeline', middleware, async ({ projectId, pipelineId }) => {
       if (!config.exposeGitlabCi) return errorResponse(GITLAB_DISABLED_MSG);
-      const result = await gitlabFetch(
-        config,
-        `/api/v4/projects/${projectId}/pipelines/${pipelineId}`
-      );
+      const result = await gitlabFetch(config, `${projectPath(projectId)}/pipelines/${pipelineId}`);
       return checkHttpOk(result, 'GitLab API error') ?? jsonResponse(result.body);
     })
   );
@@ -157,12 +158,12 @@ export function registerGitlabCiTools(
     'gitlab_get_job_log',
     'Get the log (trace) output for a specific GitLab CI job',
     {
-      projectId: z.string().min(1).describe('GitLab project ID or URL-encoded path'),
+      projectId: z.string().min(1).describe('GitLab project ID or path (e.g. group/repo)'),
       jobId: z.number().int().positive().describe('Job ID'),
     },
     wrapToolHandler('gitlab_get_job_log', middleware, async ({ projectId, jobId }) => {
       if (!config.exposeGitlabCi) return errorResponse(GITLAB_DISABLED_MSG);
-      const result = await gitlabFetch(config, `/api/v4/projects/${projectId}/jobs/${jobId}/trace`);
+      const result = await gitlabFetch(config, `${projectPath(projectId)}/jobs/${jobId}/trace`);
       return checkHttpOk(result, 'GitLab API error') ?? textResponse(String(result.body));
     })
   );
@@ -172,14 +173,14 @@ export function registerGitlabCiTools(
     'gitlab_cancel_pipeline',
     'Cancel a running GitLab CI/CD pipeline',
     {
-      projectId: z.string().min(1).describe('GitLab project ID or URL-encoded path'),
+      projectId: z.string().min(1).describe('GitLab project ID or path (e.g. group/repo)'),
       pipelineId: z.number().int().positive().describe('Pipeline ID to cancel'),
     },
     wrapToolHandler('gitlab_cancel_pipeline', middleware, async ({ projectId, pipelineId }) => {
       if (!config.exposeGitlabCi) return errorResponse(GITLAB_DISABLED_MSG);
       const result = await gitlabFetch(
         config,
-        `/api/v4/projects/${projectId}/pipelines/${pipelineId}/cancel`,
+        `${projectPath(projectId)}/pipelines/${pipelineId}/cancel`,
         { method: 'POST' }
       );
       return checkHttpOk(result, 'GitLab API error') ?? jsonResponse(result.body);

@@ -18,10 +18,14 @@ vi.mock('./linux-sandbox.js', () => ({
       this.opts = opts;
     }
     isAvailable() {
-      return true;
+      return !this.opts?.enforceLandlock || mockLinuxGetCapabilities().landlock;
     }
     getCapabilities() {
       return mockLinuxGetCapabilities();
+    }
+    async run(fn: () => Promise<unknown>) {
+      const violations = this.opts?.enforceLandlock ? [] : [{ type: 'isolation', description: '' }];
+      return { success: true, result: await fn(), violations };
     }
     readonly [Symbol.toStringTag] = 'LinuxSandbox';
   },
@@ -128,6 +132,7 @@ vi.mock('../logging/logger.js', () => ({
 }));
 
 import { SandboxManager } from './manager.js';
+import { AgnosSandbox } from './agnos-sandbox.js';
 
 const makeLogger = () => ({
   info: vi.fn(),
@@ -252,6 +257,25 @@ describe('SandboxManager — Phase 105 platform + proxy coverage', () => {
       const sb = mgr.createSandbox();
       expect((sb as any).opts).toEqual({ enforceLandlock: false });
     });
+
+    it('shows strength and health of what is really in use', async () => {
+      const capabilities = { landlock: true, seccomp: false, platform: 'linux' };
+      mockLinuxGetCapabilities.mockReturnValue(capabilities);
+      const confined = new SandboxManager(makeConfig({ technology: 'auto' }), {
+        logger: makeLogger() as any,
+      });
+      expect(confined.getStatus().strength).toBe(50);
+      expect((await confined.healthCheck()).healthy).toBe(true);
+
+      mockLinuxGetCapabilities.mockReturnValue({ ...capabilities, landlock: false });
+      const logger = makeLogger();
+      const bare = new SandboxManager(makeConfig({ technology: 'auto' }), {
+        logger: logger as any,
+      });
+      expect(bare.getStatus().strength).toBe(0);
+      expect((await bare.healthCheck()).healthy).toBe(false);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('without isolation'));
+    });
   });
 
   describe('createSandbox() with auto on darwin', () => {
@@ -274,7 +298,7 @@ describe('SandboxManager — Phase 105 platform + proxy coverage', () => {
   });
 
   describe('createSandbox() with auto on other', () => {
-    it('falls back to NoopSandbox', () => {
+    it('falls back to NoopSandbox and does not call that healthy', async () => {
       Object.defineProperty(process, 'platform', { value: 'win32', writable: true });
       const logger = makeLogger();
       const mgr = new SandboxManager(makeConfig({ enabled: true, technology: 'auto' }), {
@@ -286,6 +310,9 @@ describe('SandboxManager — Phase 105 platform + proxy coverage', () => {
         expect.any(Object),
         expect.stringContaining('No sandbox available')
       );
+      const health = await mgr.healthCheck();
+      expect(health.healthy).toBe(false);
+      expect(health.error).toContain('without isolation');
     });
   });
 
@@ -304,47 +331,6 @@ describe('SandboxManager — Phase 105 platform + proxy coverage', () => {
       });
       const sb = mgr.createSandbox();
       expect((sb as any).opts).toEqual({ enforceLandlock: true });
-    });
-
-    it('falls back to NoopSandbox when not on linux', () => {
-      Object.defineProperty(process, 'platform', { value: 'darwin', writable: true });
-      mockDarwinGetCapabilities.mockReturnValue({
-        landlock: false,
-        seccomp: false,
-        namespaces: false,
-        rlimits: false,
-        platform: 'darwin',
-      });
-      const logger = makeLogger();
-      const mgr = new SandboxManager(makeConfig({ enabled: true, technology: 'landlock' }), {
-        logger: logger as any,
-      });
-      const sb = mgr.createSandbox();
-      expect(sb.constructor.name).toBe('NoopSandbox');
-      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Landlock requested'));
-    });
-  });
-
-  describe('createSandbox() with seccomp technology', () => {
-    it('falls back to NoopSandbox (not implemented)', () => {
-      Object.defineProperty(process, 'platform', { value: 'linux', writable: true });
-      mockLinuxGetCapabilities.mockReturnValue({
-        landlock: false,
-        seccomp: false,
-        namespaces: false,
-        rlimits: false,
-        platform: 'linux',
-      });
-      const logger = makeLogger();
-      const mgr = new SandboxManager(makeConfig({ enabled: true, technology: 'seccomp' }), {
-        logger: logger as any,
-      });
-      const sb = mgr.createSandbox();
-      expect(sb.constructor.name).toBe('NoopSandbox');
-      expect(logger.warn).toHaveBeenCalledWith(
-        expect.objectContaining({ technology: 'seccomp' }),
-        expect.stringContaining('not implemented')
-      );
     });
   });
 
@@ -373,6 +359,16 @@ describe('SandboxManager — Phase 105 platform + proxy coverage', () => {
         ['example.com']
       );
       expect(url).toBe('http://127.0.0.1:9999');
+    });
+
+    it('starts its own proxy when daimon reports one that does not listen', async () => {
+      mockProxyStart.mockResolvedValue({ proxyUrl: 'http://127.0.0.1:9999', stop: mockProxyStop });
+      const mgr = new SandboxManager(makeConfig(), { logger: makeLogger() as any });
+      const daimon = Object.assign(new AgnosSandbox(), {
+        startCredentialProxy: async () => ({ http_proxy: 'http://127.0.0.1:0' }),
+      });
+      (mgr as any).sandbox = daimon;
+      expect(await mgr.startProxy([], [])).toBe('http://127.0.0.1:9999');
     });
 
     it('stops existing proxy before starting new one', async () => {

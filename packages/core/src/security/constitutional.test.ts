@@ -350,5 +350,19 @@ describe('ConstitutionalEngine', () => {
       await engine.critique('test', 'test');
       expect(chat.mock.calls[0][1]).toEqual({ model: 'critique-model', temperature: 0.1 });
     });
+
+    it('uses the primary model for critique and revision when none is configured', async () => {
+      const chat = vi
+        .fn<any>()
+        .mockResolvedValueOnce(
+          '[{"principleId":"honesty","violated":true,"explanation":"x","severity":"high"}]'
+        )
+        .mockResolvedValue('A better answer.');
+      const engine = new ConstitutionalEngine(makeConfig(), makeDeps(chat));
+
+      const result = await engine.critiqueAndRevise('test', 'test');
+      expect(result.revisedResponse).toBe('A better answer.');
+      expect(chat.mock.calls.map((c) => c[1].model)).toEqual([undefined, undefined]);
+    });
   });
 });

@@ -1,9 +1,9 @@
-node_modules
+**/node_modules
 .git
 .github
-dist
-!dist/secureyeoman-linux-x64
-!dist/migrations/
+**/dist
+crates/target
+artifacts
 *.db
 .env
 .env.*

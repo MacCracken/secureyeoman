@@ -623,14 +623,18 @@ describe('MemoryReorganizer', () => {
       expect(result.errors[0]).toContain('Split topic k-err');
     });
 
-    it('passes personalityId when creating new knowledge entries', async () => {
+    it('gives the new entries the personality of the split one', async () => {
       const longContent = 'Part A.\n\n' + 'e'.repeat(2000);
-      const entry = makeKnowledge({ id: 'k-pid', content: longContent });
+      const entry = makeKnowledge({
+        id: 'k-pid',
+        content: longContent,
+        personalityId: 'personality-42',
+      });
       brainStorage.queryMemories.mockResolvedValue([]);
       brainStorage.queryKnowledge.mockResolvedValue([entry]);
 
       const r = new MemoryReorganizer({ brainStorage, auditStorage, logger });
-      await r.reorganize('weekly', 'r-1', 'personality-42');
+      await r.reorganize('weekly', 'r-1');
 
       expect(brainStorage.createKnowledge).toHaveBeenCalledWith(
         expect.any(Object),
@@ -826,9 +830,8 @@ describe('MemoryReorganizer', () => {
     });
 
     it('topics with distance exactly 2 still merge', async () => {
-      // "abc" → "axc" = 1 substitution; "abc" → "abcde" = 2 insertions
-      const k1 = makeKnowledge({ id: 'k-1', topic: 'abc', confidence: 0.9 });
-      const k2 = makeKnowledge({ id: 'k-2', topic: 'abcde', confidence: 0.5 });
+      const k1 = makeKnowledge({ id: 'k-1', topic: 'secret', confidence: 0.9 });
+      const k2 = makeKnowledge({ id: 'k-2', topic: 'secretly', confidence: 0.5 });
       brainStorage.queryMemories.mockResolvedValue([]);
       brainStorage.queryKnowledge.mockResolvedValue([k1, k2]);
 

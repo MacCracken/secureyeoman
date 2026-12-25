@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle } from 'lucide-react';
 import { fetchAnomalies, type UsageAnomalyItem } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 const SEVERITY_COLORS: Record<string, string> = {
   critical: 'bg-red-500/10 text-red-500 border-red-500/20',
@@ -33,7 +34,7 @@ function timeAgo(isoString: string): string {
 export function AnomalyAlertsList() {
   const [typeFilter, setTypeFilter] = useState('all');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['anomalies', typeFilter],
     queryFn: () =>
       fetchAnomalies({
@@ -68,7 +69,8 @@ export function AnomalyAlertsList() {
         )}
       </div>
 
-      {isLoading ? (
+      <ErrorNote prefix="Could not load the anomalies" error={error} />
+      {!data && error ? null : isLoading ? (
         <div className="text-sm text-muted-foreground">Loading anomalies...</div>
       ) : anomalies.length === 0 ? (
         <div className="flex flex-col items-center py-8 text-muted-foreground">

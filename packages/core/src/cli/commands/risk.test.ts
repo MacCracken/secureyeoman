@@ -50,9 +50,46 @@ function mockFetchSequence(...responses: { data: unknown; status?: number }[]) {
   return mock;
 }
 
+/** Runs the command against one stubbed answer, returning also the request that it sent. */
+async function run(argv: string[], data: unknown = {}, status = 200) {
+  mockFetch(data, status);
+  const { stdout, stderr, getStdout, getStderr } = createStreams();
+  const code = await riskCommand.run({ argv, stdout, stderr });
+  const [url, init] = (vi.mocked(fetch).mock.calls[0] ?? []) as [string?, RequestInit?];
+  return { code, out: getStdout(), err: getStderr(), url, init };
+}
+
 describe('risk command', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it.each([
+    [['departments'], 'Failed to fetch departments'],
+    [['departments', 'show', 'x'], 'Failed to fetch department'],
+    [['departments', 'delete', 'x'], 'Failed to delete department'],
+    [['register'], 'Failed to fetch register entries'],
+    [['register', 'show', 'x'], 'Failed to fetch register entry'],
+    [['register', 'close', 'x'], 'Failed to close entry'],
+    [['register', 'delete', 'x'], 'Failed to delete entry'],
+    [['heatmap'], 'Failed to fetch heatmap'],
+    [['summary'], 'Failed to fetch summary'],
+    [['report', 'executive'], 'Failed to generate report'],
+  ])('says why %j failed', async (argv, prefix) => {
+    const data = { error: 'Unauthorized', message: 'Invalid or expired token', statusCode: 401 };
+    const { code, err } = await run(argv, data, 401);
+    expect(code).toBe(1);
+    expect(err).toContain(`${prefix}: Invalid or expired token (HTTP 401)`);
+  });
+
+  it.each([
+    [['departments', 'delete', 'x'], { deleted: true }],
+    [['register', 'close', 'x'], { entry: { id: 'x', status: 'closed' } }],
+    [['register', 'delete', 'x'], { deleted: true }],
+  ])('prints only JSON for %j --json', async (argv, data) => {
+    const { code, out } = await run([...argv, '--json'], data);
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toEqual(data);
   });
 
   // ── help ──────────────────────────────────────────────────────
@@ -84,14 +121,28 @@ describe('risk command', () => {
     expect(getStderr()).toContain('Unknown subcommand');
   });
 
+  it('shows its usage without a subcommand', async () => {
+    const { code, err } = await run([]);
+    expect(code).toBe(1);
+    expect(err).toContain('Usage: secureyeoman risk');
+    expect(err).not.toContain('undefined');
+  });
+
   // ── departments list ──────────────────────────────────────────
 
   it('lists departments', async () => {
-    mockFetch({ items: [{ id: 'dept-abcdef12', name: 'Engineering', parentId: null }], total: 1 });
+    mockFetch({
+      items: [{ id: '0193f3c0-1111-7000-8000-000000000006', name: 'Engineering', parentId: null }],
+      total: 130,
+    });
     const { stdout, stderr, getStdout } = createStreams();
     const code = await riskCommand.run({ argv: ['departments'], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('Engineering');
+    expect(getStdout()).toContain('(1 of 130)');
+    // show and delete need the whole ID.
+    expect(getStdout()).toContain('0193f3c0-1111-7000-8000-000000000006');
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toMatch(/departments\?limit=100$/);
   });
 
   it('lists departments --json', async () => {
@@ -230,7 +281,7 @@ describe('risk command', () => {
     const { stdout, stderr, getStderr } = createStreams();
     const code = await riskCommand.run({ argv: ['departments', 'show', 'bad'], stdout, stderr });
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Department not found');
+    expect(getStderr()).toContain('Failed to fetch department: not found (HTTP 404)');
   });
 
   // ── departments create ────────────────────────────────────────
@@ -330,6 +381,14 @@ describe('risk command', () => {
     expect(fm.mock.calls[0]![0]).toContain('force=true');
   });
 
+  it('takes --force before the ID too', async () => {
+    const { code, url } = await run(['departments', 'delete', '--force', 'dept-1'], {
+      deleted: true,
+    });
+    expect(code).toBe(0);
+    expect(url).toMatch(/\/departments\/dept-1\?force=true$/);
+  });
+
   it('requires id for departments delete', async () => {
     const { stdout, stderr, getStderr } = createStreams();
     const code = await riskCommand.run({ argv: ['departments', 'delete'], stdout, stderr });
@@ -421,6 +480,15 @@ describe('risk command', () => {
     expect(url).toContain('departmentId=dept-1');
     expect(url).toContain('status=open');
     expect(url).toContain('category=security');
+  });
+
+  it('takes the filters without "list"', async () => {
+    const { code, url } = await run(['register', '--status', 'open', '--severity', 'high'], {
+      items: [],
+      total: 0,
+    });
+    expect(code).toBe(0);
+    expect(url).toMatch(/\/risk\/register\?limit=100&status=open&severity=high$/);
   });
 
   it('lists register entries with high severity color', async () => {
@@ -549,7 +617,7 @@ describe('risk command', () => {
     const { stdout, stderr, getStderr } = createStreams();
     const code = await riskCommand.run({ argv: ['register', 'show', 'bad'], stdout, stderr });
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Register entry not found');
+    expect(getStderr()).toContain('Failed to fetch register entry: not found (HTTP 404)');
   });
 
   // ── register create ───────────────────────────────────────────
@@ -976,6 +1044,13 @@ describe('risk command', () => {
     expect(url).toContain('format=json');
   });
 
+  it('report rejects an unknown format', async () => {
+    const { code, err, url } = await run(['report', 'executive', '--format', 'pdf']);
+    expect(code).toBe(1);
+    expect(err).toContain('md|html|csv|json');
+    expect(url).toBeUndefined();
+  });
+
   it('report handles API failure', async () => {
     mockFetch({ error: 'not found' }, 404);
     const { stdout, stderr, getStderr } = createStreams();
@@ -1016,6 +1091,48 @@ describe('risk command', () => {
     const code = await riskCommand.run({ argv: ['--local'], stdout, stderr });
     expect(code).toBe(1);
     expect(getStderr()).toContain('--local mode only supports');
+  });
+
+  it('--local says why the database cannot be opened', async () => {
+    vi.doMock('../lite-bootstrap.js', () => ({
+      liteBootstrap: vi.fn().mockRejectedValue(new Error('Environment variable X is not set')),
+    }));
+    const { stdout, stderr, getStderr } = createStreams();
+    const code = await riskCommand.run({ argv: ['--local', 'dept'], stdout, stderr });
+    expect(code).toBe(1);
+    expect(getStderr()).toContain('Environment variable X is not set');
+    vi.doUnmock('../lite-bootstrap.js');
+  });
+
+  it('--local register passes the filters on', async () => {
+    const listRegisterEntries = vi.fn().mockResolvedValue({ items: [], total: 0 });
+    vi.doMock('../lite-bootstrap.js', () => ({
+      liteBootstrap: vi.fn().mockResolvedValue({ pool: {}, cleanup: vi.fn() }),
+    }));
+    vi.doMock('../../risk-assessment/department-risk-storage.js', () => ({
+      DepartmentRiskStorage: function () {
+        return { listRegisterEntries };
+      },
+    }));
+    vi.doMock('../../risk-assessment/department-risk-manager.js', () => ({
+      DepartmentRiskManager: function () {
+        return {};
+      },
+    }));
+    const { stdout, stderr, getStderr } = createStreams();
+    const code = await riskCommand.run({
+      argv: ['--local', 'reg', '--status', 'open', '-d', 'dept-1'],
+      stdout,
+      stderr,
+    });
+    expect(getStderr()).toBe('');
+    expect(code).toBe(0);
+    expect(listRegisterEntries).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'open', departmentId: 'dept-1' })
+    );
+    vi.doUnmock('../lite-bootstrap.js');
+    vi.doUnmock('../../risk-assessment/department-risk-storage.js');
+    vi.doUnmock('../../risk-assessment/department-risk-manager.js');
   });
 
   it('--local summary calls local bootstrap', async () => {
@@ -1366,14 +1483,18 @@ describe('risk command', () => {
     vi.doUnmock('../../risk-assessment/department-risk-manager.js');
   });
 
-  it('--local catches errors and calls cleanup', async () => {
+  it.each([
+    [new Error('storage init failed'), 'storage init failed'],
+    // What Node throws when "localhost" refuses the connection.
+    [Object.assign(new AggregateError([]), { code: 'ECONNREFUSED' }), 'ECONNREFUSED'],
+  ])('--local catches errors and calls cleanup', async (error, reason) => {
     const mockCleanup = vi.fn();
     vi.doMock('../lite-bootstrap.js', () => ({
       liteBootstrap: vi.fn().mockResolvedValue({ pool: {}, cleanup: mockCleanup }),
     }));
     vi.doMock('../../risk-assessment/department-risk-storage.js', () => ({
       DepartmentRiskStorage: function () {
-        throw new Error('storage init failed');
+        throw error;
       },
     }));
     vi.doMock('../../risk-assessment/department-risk-manager.js', () => ({
@@ -1386,7 +1507,7 @@ describe('risk command', () => {
     const { stdout, stderr, getStderr } = createStreams();
     const code = await cmd.run({ argv: ['--local', 'summary'], stdout, stderr });
     expect(code).toBe(1);
-    expect(getStderr()).toContain('Local mode error');
+    expect(getStderr()).toContain(`Local mode error: ${reason}`);
     expect(mockCleanup).toHaveBeenCalled();
 
     vi.doUnmock('../lite-bootstrap.js');

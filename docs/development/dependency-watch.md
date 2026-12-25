@@ -9,6 +9,9 @@ Check these whenever running `npm update` or when the relevant packages release 
 | Dependency | Severity | Advisory | Issue | Blocked By | Check When |
 |---|---|---|---|---|---|
 | `yauzl` <3.2.1 (via `@capacitor/cli` → `native-run`) | MODERATE | GHSA-gmq8-994r-jv83 | Off-by-one error in ZIP parsing. Only affects Capacitor CLI (mobile build tooling), not production runtime. `npm audit fix --force` would downgrade `@capacitor/cli` to v2 (breaking). Not surfaced by `npm audit` (nested optional dev dep), but still present at `node_modules/yauzl@2.10.0`. | `native-run` releasing with `yauzl@>=3.2.1` | Any `@capacitor/cli` or `native-run` release |
+| `rsa` 0.9 (via `openidconnect` 4.1) | MODERATE | RUSTSEC-2023-0071 | Timing side channel on RSA private-key operations. We only verify ID-token signatures with the IdP's public key, so it does not apply. Ignored in `crates/deny.toml` and `crates/.cargo/audit.toml`. | `openidconnect` moving to `rsa` 0.10, which has the fix (`webauthn-rs` already uses it) | Any `openidconnect` release |
+| `chrono` | none (unmaintained) | RUSTSEC-2026-0543 | No known vulnerability. `bhava`, `szal`, `oauth2` and `openidconnect` depend on it, so replacing our own uses would not remove it. Ignored in the same two files. | Those four crates moving to `jiff` or `time` | Any release of them |
+| `typescript` 6.0 (beside 7.1) | none | — | TypeScript 7 is a native compiler without the JavaScript compiler API. `typescript-eslint` 8 needs that API and accepts `<6.1`. The type check and the builds run TypeScript 7 (`@typescript/native`); only linting loads 6.0, and Storybook 11, which accepts either, uses the same copy. | `typescript-eslint` supporting TypeScript 7 | Any `typescript-eslint` major |
 
 ---
 
@@ -20,7 +23,26 @@ Check these whenever running `npm update` or when the relevant packages release 
 
 ---
 
-## npm audit Summary (2026-09-25)
+## Root `overrides` (package.json)
+
+Each entry raises a transitive dependency that its parent pins to a version with an advisory. Remove an entry when the parent no longer needs it.
+
+| Override | Why |
+|---|---|
+| `@excalidraw/excalidraw` → `nanoid`, `sass` | pinned to releases with advisories (`sass` 1.51 also pulled in `braces`) |
+| `@excalidraw/mermaid-to-excalidraw` → `nanoid` | same |
+| `monaco-editor` → `dompurify` | pins an old 3.x |
+| `katex`, `lodash-es` | several parents pin older releases; one version in the tree |
+| `node-html-markdown` → `node-html-parser` | pins an old parser |
+| `workbox-build` → `glob` | pins a deprecated major |
+
+---
+
+## Audit summary (2026-12-25)
+
+Every npm package and crate is at its latest release, taken with a 24-hour delay, except as listed above. `npm audit`: **0** (55 on the same day before the refresh: 3 critical, 17 high, 26 moderate, 9 low). `cargo audit`: **0** (16 before). `cargo deny check`: green (failing before). CI now runs both Rust checks.
+
+## Audit summary (2026-09-25)
 
 `npm audit` reports **0 vulnerabilities** (was 50 before this refresh: 1 critical, 20 high, 26 moderate, 3 low — accumulated since the 0.5.1 clean slate).
 
@@ -36,4 +58,4 @@ Rust side for the same date: `cargo audit` 0 advisories (was 2: RUSTSEC-2026-018
 
 ---
 
-*Last updated: 2026-09-25 — 1 active item (`yauzl` via `@capacitor/cli` → `native-run`, dev-only, not surfaced by `npm audit`). The mermaid XSS chain was resolved upstream.*
+*Last updated: 2026-12-25 — 4 active items.*

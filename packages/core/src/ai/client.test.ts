@@ -158,6 +158,14 @@ describe('AIClient', () => {
       expect(client.getProviderName()).toBe('anthropic');
     });
 
+    it('has a cheap model for side calls only where the provider knows it', () => {
+      const fastModel = (provider: any) =>
+        new AIClient({ model: makeModelConfig(provider) }).getFastModel();
+      expect(fastModel('anthropic')).toBe('claude-haiku-4-5');
+      expect(fastModel('openai')).toBeUndefined();
+      expect(fastModel('ollama')).toBeUndefined();
+    });
+
     it('should create OpenAIProvider for openai config', () => {
       const client = new AIClient({ model: makeModelConfig('openai') });
       expect(client.getProviderName()).toBe('openai');
@@ -255,6 +263,53 @@ describe('AIClient', () => {
       expect(received).toHaveLength(3);
       expect(received[0]).toEqual({ type: 'content_delta', content: 'Hello' });
       expect(received[2]!.type).toBe('done');
+    });
+  });
+
+  describe('refused requests', () => {
+    // What the provider returns: an empty or cut-off text and the stop reason
+    const refused: AIResponse = {
+      ...mockResponse,
+      content: '',
+      stopReason: 'refusal',
+      refusalReason: 'Not allowed here.',
+    };
+
+    it('chat() fails with the reason instead of returning an empty answer', async () => {
+      const client = new AIClient({
+        model: {
+          ...makeModelConfig('anthropic'),
+          responseCache: { enabled: true, ttlMs: 300_000, maxEntries: 500 },
+        },
+      });
+      const chat = vi.fn().mockResolvedValue(refused);
+      (client as any).provider.chat = chat;
+
+      const failure = { name: 'RefusalError', message: expect.stringContaining('Not allowed') };
+      await expect(client.chat(mockRequest)).rejects.toMatchObject(failure);
+      // Not served from the cache either
+      await expect(client.chat(mockRequest)).rejects.toMatchObject(failure);
+      expect(chat).toHaveBeenCalledTimes(2);
+      // Billed, and no fault of the provider
+      expect(client.getUsageStats().tokensUsedToday).toBe(60);
+      expect(client.getUsageStats().apiErrorsTotal).toBe(0);
+    });
+
+    it('chatStream() passes on what came and then fails', async () => {
+      const client = new AIClient({ model: makeModelConfig('anthropic') });
+      (client as any).provider.chatStream = async function* () {
+        yield { type: 'content_delta', content: 'Well' };
+        yield { type: 'done', stopReason: 'refusal', usage: mockResponse.usage };
+      };
+
+      const chunks: AIStreamChunk[] = [];
+      const read = async () => {
+        for await (const chunk of client.chatStream(mockRequest)) chunks.push(chunk);
+      };
+      await expect(read()).rejects.toThrow('The model declined to answer this request');
+      expect(chunks.map((c) => c.type)).toEqual(['content_delta', 'done']);
+      expect(client.getUsageStats().tokensUsedToday).toBe(30);
+      expect(client.getUsageStats().apiErrorsTotal).toBe(0);
     });
   });
 
@@ -406,6 +461,23 @@ describe('AIClient', () => {
       expect((client as any).fallbackProviders.size).toBe(0);
     });
 
+    it('sends a fallback of another provider to that one, not to the address of the first', () => {
+      const own = 'http://gpu-box:11434';
+      const client = new AIClient({
+        model: { ...makeModelConfig('ollama'), baseUrl: own } as ModelConfig,
+      });
+      const createProvider = vi.spyOn(client as any, 'createProvider');
+      const addressOf = (fallback: FallbackModelConfig) => {
+        (client as any).getOrCreateFallbackProvider(-1, fallback);
+        (client as any).fallbackProviders.clear();
+        return (createProvider.mock.lastCall![0] as { model: ModelConfig }).model.baseUrl;
+      };
+      expect(addressOf({ provider: 'openai', model: 'gpt-4o' } as any)).toBeUndefined();
+      expect(addressOf({ provider: 'ollama', model: 'qwen3' } as any)).toBe(own);
+      const proxy = 'https://proxy.example/v1';
+      expect(addressOf({ provider: 'openai', model: 'gpt-4o', baseUrl: proxy } as any)).toBe(proxy);
+    });
+
     it('should audit-log fallback_triggered, fallback_attempt, fallback_success', async () => {
       const mockAuditChain = { record: vi.fn().mockResolvedValue(undefined) };
       const client = new AIClient(
@@ -462,6 +534,81 @@ describe('AIClient', () => {
 
       const result = await client.chat(mockRequest);
       expect(result.content).toBe('Hello world');
+    });
+
+    it('records and prices a stream under the model that answered', async () => {
+      const client = new AIClient({ model: makeModelConfig('anthropic') });
+      const provider = (client as any).provider;
+      provider.resolveModel = (request: any) => request.model ?? 'claude-opus-4-6';
+      provider.chatStream = vi.fn().mockImplementation(async function* () {
+        yield {
+          type: 'done',
+          stopReason: 'end_turn',
+          usage: { inputTokens: 1_000_000, outputTokens: 0, cachedTokens: 0, totalTokens: 1e6 },
+        };
+      });
+      const record = vi.spyOn((client as any).usageTracker, 'record');
+
+      for await (const _ of client.chatStream({ ...mockRequest, model: undefined })) {
+        /* drain */
+      }
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({ model: 'claude-opus-4-6', costUsd: 5 })
+      );
+    });
+
+    it.each(['chat', 'chatStream'] as const)(
+      '%s asks a fallback for its own model, not for one that the first provider knows',
+      async (method) => {
+        const client = new AIClient({ model: makeModelConfig('anthropic', fallbacks) });
+        const asked = vi.fn();
+        const provider = (name: string, error?: Error) => ({
+          name,
+          chat: async (request: AIRequest) => {
+            asked(name, request.model);
+            if (error) throw error;
+            return { ...mockResponse, provider: name };
+          },
+          chatStream: async function* (request: AIRequest) {
+            asked(name, request.model);
+            if (error) throw error;
+            yield { type: 'content_delta', content: 'Hi' } as AIStreamChunk;
+          },
+        });
+        (client as any).provider = provider('anthropic', new RateLimitError('anthropic'));
+        (client as any).fallbackProviders.set(0, provider('openai'));
+
+        const request = { ...mockRequest, model: 'claude-haiku-4-5' };
+        if (method === 'chat') await client.chat(request);
+        else for await (const _ of client.chatStream(request));
+        expect(asked.mock.calls).toEqual([
+          ['anthropic', 'claude-haiku-4-5'],
+          ['openai', undefined],
+        ]);
+      }
+    );
+
+    it('records what a fallback costs under its own name, and not for the first account', async () => {
+      const recordCost = vi.fn().mockResolvedValue(undefined);
+      const resolveApiKey = async (provider: string) =>
+        provider === 'anthropic'
+          ? { apiKey: 'test-api-key', accountId: 'anthropic-account' }
+          : null;
+      const client = new AIClient({ model: makeModelConfig('anthropic', fallbacks) }, {
+        getProviderAccountManager: () => ({ recordCost, resolveApiKey }),
+      } as any);
+      (client as any).provider.chat = vi.fn().mockRejectedValue(new RateLimitError('anthropic'));
+      (client as any).fallbackProviders.set(0, {
+        name: 'openai',
+        chat: async () => ({ ...mockResponse, provider: 'openai', model: 'gpt-4o' }),
+      });
+      const record = vi.spyOn((client as any).usageTracker, 'record');
+
+      await client.chat(mockRequest);
+      expect(record).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: 'openai', model: 'gpt-4o' })
+      );
+      expect(recordCost).not.toHaveBeenCalled();
     });
 
     it('should fall back on stream error', async () => {
@@ -721,6 +868,32 @@ describe('AIClient', () => {
       expect(result.provider).toBe('ollama');
       // Primary provider should NOT have been called
       expect((client as any).provider.chat).not.toHaveBeenCalled();
+    });
+
+    it('looks for local models among the fallbacks of the request, not those of the system', async () => {
+      const client = new AIClient({
+        model: makeLocalFirstConfig([
+          { provider: 'ollama', model: 'llama3', apiKeyEnv: 'OLLAMA_KEY' },
+        ]),
+      });
+      const asked: string[] = [];
+      (client as any).provider.chat = async () => {
+        asked.push('anthropic');
+        return mockResponse;
+      };
+      (client as any).createProvider = ({ model }: { model: ModelConfig }) => ({
+        name: model.provider,
+        chat: async () => {
+          asked.push(model.provider);
+          return { ...mockResponse, provider: model.provider };
+        },
+      });
+
+      const gemini = { provider: 'gemini', model: 'gemini-3-flash', apiKeyEnv: 'GOOGLE_API_KEY' };
+      const local = { provider: 'ollama', model: 'qwen3', apiKeyEnv: 'OLLAMA_KEY' };
+      await client.chat(mockRequest, undefined, [gemini] as FallbackModelConfig[]);
+      await client.chat(mockRequest, undefined, [gemini, local] as FallbackModelConfig[]);
+      expect(asked).toEqual(['anthropic', 'ollama']);
     });
 
     it('falls through to primary when local pre-attempt throws ProviderUnavailableError', async () => {

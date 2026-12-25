@@ -9,7 +9,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { buildQueryFromArgs, registerApiProxyTool, wrapToolHandler } from './tool-utils.js';
+import { buildQueryFromArgs, registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerGoogleCalendarTools(
   server: McpServer,
@@ -54,7 +54,7 @@ export function registerGoogleCalendarTools(
       eventId: z.string().describe('Google Calendar event ID'),
       calendarId: z.string().optional().describe('Calendar ID (default "primary")'),
     },
-    buildPath: (args) => `/api/v1/integrations/googlecalendar/events/${args.eventId}`,
+    buildPath: (args) => `/api/v1/integrations/googlecalendar/events/${pathSegment(args.eventId)}`,
     buildQuery: (args) => buildQueryFromArgs(args, ['calendarId']),
   });
 
@@ -117,7 +117,7 @@ export function registerGoogleCalendarTools(
       calendarId: z.string().optional().describe('Calendar ID (default "primary")'),
     },
     method: 'put',
-    buildPath: (args) => `/api/v1/integrations/googlecalendar/events/${args.eventId}`,
+    buildPath: (args) => `/api/v1/integrations/googlecalendar/events/${pathSegment(args.eventId)}`,
     buildBody: (args) => ({
       summary: args.summary,
       start: args.start,
@@ -129,31 +129,18 @@ export function registerGoogleCalendarTools(
   });
 
   // ── gcal_delete_event ───────────────────────────────────────────
-  // Uses wrapToolHandler directly because client.delete() does not accept
-  // query params, and we need to pass the optional calendarId.
-  const deleteSchema = {
-    eventId: z.string().describe('Google Calendar event ID to delete'),
-    calendarId: z.string().optional().describe('Calendar ID (default "primary")'),
-  };
-
-  server.registerTool(
-    'gcal_delete_event',
-    {
-      description:
-        'Delete a Google Calendar event by its ID. This action is permanent and cannot be undone.',
-      inputSchema: deleteSchema,
+  registerApiProxyTool(server, client, middleware, {
+    name: 'gcal_delete_event',
+    description:
+      'Delete a Google Calendar event by its ID. This action is permanent and cannot be undone.',
+    inputSchema: {
+      eventId: z.string().describe('Google Calendar event ID to delete'),
+      calendarId: z.string().optional().describe('Calendar ID (default "primary")'),
     },
-    wrapToolHandler('gcal_delete_event', middleware, async (args: Record<string, unknown>) => {
-      const eventId = args.eventId as string;
-      const calendarId = args.calendarId as string | undefined;
-      let path = `/api/v1/integrations/googlecalendar/events/${eventId}`;
-      if (calendarId) {
-        path += `?calendarId=${encodeURIComponent(calendarId)}`;
-      }
-      const result = await client.delete(path);
-      return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
-    })
-  );
+    method: 'delete',
+    buildPath: (args) => `/api/v1/integrations/googlecalendar/events/${pathSegment(args.eventId)}`,
+    buildQuery: (args) => buildQueryFromArgs(args, ['calendarId']),
+  });
 
   // ── gcal_list_calendars ─────────────────────────────────────────
   registerApiProxyTool(server, client, middleware, {

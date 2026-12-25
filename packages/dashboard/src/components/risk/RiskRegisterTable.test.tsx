@@ -99,8 +99,8 @@ describe('RiskRegisterTable', () => {
 
   it('should display status values', () => {
     render(<RiskRegisterTable {...defaultProps} />);
-    // Statuses appear in select dropdowns
-    expect(true).toBe(true);
+    expect(screen.getByLabelText('Status for Data Breach Risk')).toHaveValue('open');
+    expect(screen.getByLabelText('Status for Compliance Gap')).toHaveValue('in_progress');
   });
 
   it('should display owner information', () => {
@@ -110,7 +110,7 @@ describe('RiskRegisterTable', () => {
 
   it('should show empty state when no entries', () => {
     render(<RiskRegisterTable {...defaultProps} entries={[]} />);
-    expect(screen.getByText(/no risk/i)).toBeInTheDocument();
+    expect(screen.getByText('No risk entries yet.')).toBeInTheDocument();
   });
 
   it('should sort by column when header clicked', () => {
@@ -151,13 +151,11 @@ describe('RiskRegisterTable', () => {
   it('should filter entries by category', () => {
     render(<RiskRegisterTable {...defaultProps} />);
 
-    // Look for filter controls
-    const filterInput = screen.queryByPlaceholderText(/filter|search/i);
-    if (filterInput) {
-      fireEvent.change(filterInput, { target: { value: 'security' } });
-    }
-    // Either way, component should render without error
-    expect(true).toBe(true);
+    fireEvent.change(screen.getByLabelText('Filter by category'), {
+      target: { value: 'security' },
+    });
+    expect(screen.getByText('Data Breach Risk')).toBeInTheDocument();
+    expect(screen.queryByText('Compliance Gap')).not.toBeInTheDocument();
   });
 
   it('should call onDelete when delete is triggered', () => {

@@ -138,7 +138,7 @@ describe('gitlab-ci-tools', () => {
         perPage: 10,
       });
       expect(result.isError).toBe(true);
-      expect((result.content[0] as { text: string }).text).toContain('exposeGitlabCi=true');
+      expect((result.content[0] as { text: string }).text).toContain('MCP_EXPOSE_GITLAB_CI=true');
     });
   });
 

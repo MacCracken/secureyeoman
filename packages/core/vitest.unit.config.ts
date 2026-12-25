@@ -41,6 +41,15 @@ const DB_TEST_EXCLUDE = [
   'src/brain/debug2.test.ts',
   'src/brain/document-manager.test.ts',
   'src/brain/notebook-context.test.ts',
+  'src/brain/brain-search-db.test.ts',
+  'src/brain/vector/index-keeper-db.test.ts',
+  'src/brain/cognitive-memory-db.test.ts',
+  'src/brain/audit/audit-db.test.ts',
+  // Mood, extensions, risk assessment and conversation analytics against real tables
+  'src/simulation/simulation-db.test.ts',
+  'src/extensions/extension-storage-db.test.ts',
+  'src/risk-assessment/risk-assessment-db.test.ts',
+  'src/analytics/analytics-db.test.ts',
   // Domain manager tests with real DB
   'src/soul/soul.test.ts',
   'src/soul/soul-db-storage.test.ts',
@@ -72,8 +81,26 @@ const DB_TEST_EXCLUDE = [
   // Security DB tests not covered by *-storage pattern
   'src/security/auth.test.ts',
   'src/security/rotation/rotation.test.ts',
+  'src/modules/security-module-db.test.ts',
+  'src/modules/delegation-module-db.test.ts',
+  'src/modules/audit-module-db.test.ts',
+  'src/modules/secret-rotation-db.test.ts',
+  'src/execution/approval-db.test.ts',
+  'src/integrations/message-answer-db.test.ts',
+  'src/ai/batch-inference-db.test.ts',
+  'src/ai/provider-account-db.test.ts',
+  'src/events/event-delivery-db.test.ts',
+  // Peers, edge fleet and the standalone agent against real tables
+  'src/a2a/storage-db.test.ts',
+  'src/edge/edge-store-db.test.ts',
+  'src/agent/agent-runtime-db.test.ts',
   // Storage / migration tests that use initPool directly
   'src/storage/migrations/runner.test.ts',
+  'src/training/training-db.test.ts',
+  'src/training/training-containers-db.test.ts',
+  'src/simulation/training-experiments-db.test.ts',
+  'src/soul/skill-counters-db.test.ts',
+  'src/security-policy-db.test.ts',
   // Process-level integration tests (spawn full server, require running Postgres)
   'src/startup-time.test.ts',
   'src/memory-baseline.test.ts',

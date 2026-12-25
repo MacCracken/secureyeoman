@@ -1,5 +1,46 @@
 import { describe, it, expect, vi } from 'vitest';
 
+// Mock getSecret
+vi.mock('../config/loader.js', () => ({
+  getSecret: vi.fn().mockReturnValue('test-api-key'),
+}));
+
+vi.mock('./providers/anthropic.js', () => ({
+  AnthropicProvider: class {
+    name = 'anthropic';
+    chat = vi.fn();
+    chatStream = vi.fn();
+  },
+}));
+vi.mock('./providers/openai.js', () => ({
+  OpenAIProvider: class {
+    name = 'openai';
+    chat = vi.fn();
+    chatStream = vi.fn();
+  },
+}));
+vi.mock('./providers/gemini.js', () => ({
+  GeminiProvider: class {
+    name = 'gemini';
+    chat = vi.fn();
+    chatStream = vi.fn();
+  },
+}));
+vi.mock('./providers/ollama.js', () => ({
+  OllamaProvider: class {
+    name = 'ollama';
+    chat = vi.fn();
+    chatStream = vi.fn();
+  },
+}));
+vi.mock('./providers/opencode.js', () => ({
+  OpenCodeProvider: class {
+    name = 'opencode';
+    chat = vi.fn();
+    chatStream = vi.fn();
+  },
+}));
+
 /**
  * Tests for the switchModel logic. Since SecureYeoman requires full
  * initialization with real databases, we test the core switching logic
@@ -31,47 +72,6 @@ const BASE_RESPONSE_CACHE = { enabled: false, ttlMs: 300_000, maxEntries: 500 };
 
 // Test the AIClient constructor behavior with different providers
 describe('AIClient creation for model switch', () => {
-  // Mock getSecret
-  vi.mock('../config/loader.js', () => ({
-    getSecret: vi.fn().mockReturnValue('test-api-key'),
-  }));
-
-  vi.mock('./providers/anthropic.js', () => ({
-    AnthropicProvider: class {
-      name = 'anthropic';
-      chat = vi.fn();
-      chatStream = vi.fn();
-    },
-  }));
-  vi.mock('./providers/openai.js', () => ({
-    OpenAIProvider: class {
-      name = 'openai';
-      chat = vi.fn();
-      chatStream = vi.fn();
-    },
-  }));
-  vi.mock('./providers/gemini.js', () => ({
-    GeminiProvider: class {
-      name = 'gemini';
-      chat = vi.fn();
-      chatStream = vi.fn();
-    },
-  }));
-  vi.mock('./providers/ollama.js', () => ({
-    OllamaProvider: class {
-      name = 'ollama';
-      chat = vi.fn();
-      chatStream = vi.fn();
-    },
-  }));
-  vi.mock('./providers/opencode.js', () => ({
-    OpenCodeProvider: class {
-      name = 'opencode';
-      chat = vi.fn();
-      chatStream = vi.fn();
-    },
-  }));
-
   it('can create AIClient with anthropic provider', async () => {
     const { AIClient } = await import('./client.js');
     const client = new AIClient({

@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { _sortNodesByPosition } from './useCanvasShortcuts';
-import type { Node } from 'reactflow';
-import type { CanvasWidgetData } from './CanvasWidget';
+import type { CanvasNode } from './CanvasWidget';
 
-function makeNode(id: string, x: number, y: number): Node<CanvasWidgetData> {
+function makeNode(id: string, x: number, y: number): CanvasNode {
   return {
     id,
     type: 'canvasWidget',

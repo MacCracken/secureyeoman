@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerTradingTools } from './trading-tools.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
+import { connect, fakeCore, passThrough } from '../test-support/fake-core.js';
+import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
 
 function makeConfig(overrides?: Partial<McpServiceConfig>): McpServiceConfig {
@@ -16,6 +18,9 @@ function makeConfig(overrides?: Partial<McpServiceConfig>): McpServiceConfig {
     ...overrides,
   } as McpServiceConfig;
 }
+
+/** For the tools that do not talk to core. */
+const NO_CORE = {} as unknown as CoreApiClient;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -47,14 +52,14 @@ function captureHandlers(): Record<string, ToolHandler> {
     }
   );
 
-  registerTradingTools(server, makeConfig(), noopMiddleware());
+  registerTradingTools(server, NO_CORE, makeConfig(), noopMiddleware());
   return handlers;
 }
 
 function mockFetchOk(body: unknown): void {
   globalThis.fetch = vi.fn().mockResolvedValue({
     ok: true,
-    json: () => Promise.resolve(body),
+    text: () => Promise.resolve(JSON.stringify(body)),
   } as unknown as Response);
 }
 
@@ -62,7 +67,7 @@ function mockFetchError(status: number, errorBody: unknown): void {
   globalThis.fetch = vi.fn().mockResolvedValue({
     ok: false,
     status,
-    json: () => Promise.resolve(errorBody),
+    text: () => Promise.resolve(JSON.stringify(errorBody)),
   } as unknown as Response);
 }
 
@@ -79,7 +84,9 @@ function parseResult(result: { content: { text: string }[] }): unknown {
 describe('trading-tools — registration', () => {
   it('registers all tools without throwing', () => {
     const server = new McpServer({ name: 'test', version: '1.0.0' });
-    expect(() => registerTradingTools(server, makeConfig(), noopMiddleware())).not.toThrow();
+    expect(() =>
+      registerTradingTools(server, NO_CORE, makeConfig(), noopMiddleware())
+    ).not.toThrow();
   });
 
   it('registers exactly the 26 expected tool names', () => {
@@ -90,7 +97,7 @@ describe('trading-tools — registration', () => {
       return server;
     });
 
-    registerTradingTools(server, makeConfig(), noopMiddleware());
+    registerTradingTools(server, NO_CORE, makeConfig(), noopMiddleware());
 
     expect(registered).toEqual([
       'bullshift_health',
@@ -380,7 +387,7 @@ describe('rate limiter middleware', () => {
       },
     } as unknown as ToolMiddleware;
 
-    registerTradingTools(server, makeConfig(), blockedMiddleware);
+    registerTradingTools(server, NO_CORE, makeConfig(), blockedMiddleware);
     const result = await handlers['bullshift_health']({});
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('Rate limit');
@@ -398,7 +405,12 @@ describe('trading-tools — feature gating', () => {
       return server;
     });
 
-    registerTradingTools(server, makeConfig({ exposeBullshiftTools: false }), noopMiddleware());
+    registerTradingTools(
+      server,
+      NO_CORE,
+      makeConfig({ exposeBullshiftTools: false }),
+      noopMiddleware()
+    );
     expect(registered).toEqual(['bullshift_status']);
   });
 
@@ -411,7 +423,12 @@ describe('trading-tools — feature gating', () => {
         return server;
       }
     );
-    registerTradingTools(server, makeConfig({ exposeBullshiftTools: false }), noopMiddleware());
+    registerTradingTools(
+      server,
+      NO_CORE,
+      makeConfig({ exposeBullshiftTools: false }),
+      noopMiddleware()
+    );
     const result = await handler!({});
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('disabled');
@@ -683,5 +700,82 @@ describe('bullshift_ai_chat', () => {
     const body = JSON.parse(init.body as string);
     expect(body.provider_id).toBe('prov-1');
     expect(body.prompt).toBe('Analyze AAPL');
+  });
+});
+
+// ── Against stubbed services ─────────────────────────────────────────────────
+
+describe('market data and journal', () => {
+  beforeEach(() => {
+    vi.stubEnv('ALPHAVANTAGE_API_KEY', '');
+    vi.stubEnv('FINNHUB_API_KEY', '');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const run = async (tool: string, args: Record<string, unknown>, routes = {}) => {
+    const { client: core, requests } = fakeCore(routes);
+    const { call } = await connect((server) =>
+      registerTradingTools(server, core, makeConfig(), passThrough())
+    );
+    return { result: await call(tool, args), requests };
+  };
+
+  it('asks the Finnhub API below its base path', async () => {
+    vi.stubEnv('FINNHUB_API_KEY', 'fh-key');
+    const { result, requests } = await run(
+      'market_quote',
+      { symbol: 'aapl' },
+      { 'GET /api/v1/quote': { c: 190 } }
+    );
+    expect(result.json()).toEqual({ c: 190 });
+    expect(requests[0]?.query).toEqual({ symbol: 'AAPL' });
+  });
+
+  it('asks Alpha Vantage, and reports a refusal that comes with status 200', async () => {
+    vi.stubEnv('ALPHAVANTAGE_API_KEY', 'av-key');
+    const quote = { 'Global Quote': { '05. price': '190' } };
+    const good = await run('market_quote', { symbol: 'AAPL' }, { 'GET /query': quote });
+    expect(good.result.json()).toEqual(quote);
+    expect(good.requests[0]?.query).toMatchObject({ symbol: 'AAPL', apikey: 'av-key' });
+
+    const { result } = await run(
+      'market_quote',
+      { symbol: 'AAPL' },
+      { 'GET /query': { Information: 'Quota used up' } }
+    );
+    expect(result).toMatchObject({ isError: true });
+    expect(result.text).toContain('Quota used up');
+  });
+
+  const trade = {
+    instrument: 'AAPL',
+    direction: 'long',
+    entry_price: 100,
+    exit_price: 110,
+    quantity: 5,
+    entry_date: '2026-12-01',
+    exit_date: '2026-12-02',
+  };
+
+  it('stores a trade in the knowledge base', async () => {
+    const { result, requests } = await run('trading_journal_log', trade, {
+      'POST /api/v1/brain/knowledge': { knowledge: { id: 'k1' } },
+    });
+    expect(result.json()).toMatchObject({ status: 'logged', entry: { pnl: 50, result: 'win' } });
+    const { topic, source, content } = requests[0]!.body;
+    expect([topic, source]).toEqual(['trading journal', 'trading_journal_log']);
+    expect(content).toContain('"instrument":"AAPL"');
+  });
+
+  it('does not say that a trade was logged when core refuses it', async () => {
+    const { result } = await run('trading_journal_log', trade, {
+      'POST /api/v1/brain/knowledge': () =>
+        Response.json({ error: 'Database not available' }, { status: 503 }),
+    });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('Database not available');
   });
 });

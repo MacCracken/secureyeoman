@@ -11,7 +11,11 @@ import { fetchAuditStats, enforceRetention, exportAuditBackup } from '../api/cli
 
 export function LogRetentionSettings() {
   const queryClient = useQueryClient();
-  const { data: stats, isLoading } = useQuery({
+  const {
+    data: stats,
+    isLoading,
+    error,
+  } = useQuery({
     queryKey: ['audit-stats'],
     queryFn: fetchAuditStats,
   });
@@ -60,19 +64,23 @@ export function LogRetentionSettings() {
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading stats...
         </div>
+      ) : !stats ? (
+        <p role="alert" className="text-sm text-destructive">
+          The audit statistics could not be loaded: {error?.message}
+        </p>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
             <p className="text-xs text-muted-foreground">Total Audit Entries</p>
-            <p className="text-lg font-bold">{stats?.totalEntries?.toLocaleString() ?? 0}</p>
+            <p className="text-lg font-bold">{stats.totalEntries?.toLocaleString() ?? 0}</p>
           </div>
-          {stats?.dbSizeEstimateMb !== undefined && (
+          {stats.dbSizeEstimateMb != null && (
             <div>
               <p className="text-xs text-muted-foreground">Database Size</p>
               <p className="text-lg font-bold">{stats.dbSizeEstimateMb.toFixed(1)} MB</p>
             </div>
           )}
-          {stats?.oldestEntry && (
+          {stats.oldestEntry && (
             <div>
               <p className="text-xs text-muted-foreground">Oldest Entry</p>
               <p className="text-sm flex items-center gap-1">

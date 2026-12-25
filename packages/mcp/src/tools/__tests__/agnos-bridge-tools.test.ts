@@ -1,8 +1,16 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerAgnosTools } from '../agnos-tools.js';
-import { globalToolRegistry, clearGlobalToolRegistry } from '../tool-utils.js';
+import {
+  clearGlobalToolRegistry,
+  globalToolRegistry,
+  jsonResponse,
+  recordToolSchemas,
+  wrapToolHandler,
+} from '../tool-utils.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
+import { CoreApiClient } from '../../core-client.js';
 import type { ToolMiddleware } from '../index.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -75,8 +83,7 @@ describe('agnos-bridge-tools', () => {
     fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: () => Promise.resolve({}),
-      text: () => Promise.resolve(''),
+      text: () => Promise.resolve(JSON.stringify({})),
     });
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -89,7 +96,9 @@ describe('agnos-bridge-tools', () => {
   /** Register tools with the given config and extract handler map from the McpServer. */
   function registerAndExtract(configOverrides?: Partial<McpServiceConfig>): void {
     const server = new McpServer({ name: 'test', version: '1.0.0' });
-    registerAgnosTools(server, makeConfig(configOverrides), noopMiddleware());
+    // Not core, but another MCP client calls these, so core is not asked
+    const core = new CoreApiClient({ coreUrl: 'http://127.0.0.1:1', apiKey: 'none' });
+    registerAgnosTools(server, core, makeConfig(configOverrides), noopMiddleware());
 
     const rt = (server as any)._registeredTools as Record<string, { handler: ToolHandler }>;
     registeredTools = new Map(Object.entries(rt).map(([name, entry]) => [name, entry.handler]));
@@ -231,19 +240,27 @@ describe('agnos-bridge-tools', () => {
       expect(mockHandler).not.toHaveBeenCalled();
     });
 
-    it('succeeds for tools within the configured profile', async () => {
-      const mockHandler = vi.fn().mockResolvedValue({
-        content: [{ type: 'text', text: 'edge data' }],
-      });
-      globalToolRegistry.set('edge_list', mockHandler);
+    it('calls a tool within the profile as the protocol would', async () => {
+      const server = new McpServer({ name: 'test', version: '1.0.0' });
+      recordToolSchemas(server);
+      server.registerTool(
+        'edge_probe',
+        { inputSchema: { filter: z.string(), limit: z.number().default(20) } },
+        wrapToolHandler('edge_probe', noopMiddleware(), async (args) => jsonResponse(args))
+      );
 
       registerAndExtract({ agnosBridgeProfile: 'sensor' });
       const handler = registeredTools.get('agnos_bridge_call')!;
-      const result = await handler({ tool_name: 'edge_list', arguments: { filter: 'active' } });
+      const call = (args: Record<string, unknown>) =>
+        handler({ tool_name: 'edge_probe', arguments: args });
 
+      const result = await call({ filter: 'active', other: 1 });
       expect(result.isError).toBeUndefined();
-      expect(result.content[0]?.text).toBe('edge data');
-      expect(mockHandler).toHaveBeenCalledWith({ filter: 'active' });
+      expect(JSON.parse(result.content[0]!.text)).toEqual({ filter: 'active', limit: 20 });
+
+      const refused = await call({ filter: 7 });
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]!.text).toContain('Invalid arguments');
     });
 
     it('returns error when tool is not found in registry', async () => {
@@ -281,6 +298,27 @@ describe('agnos-bridge-tools', () => {
       expect(mockHandler).toHaveBeenCalled();
     });
 
+    it('reaches every enabled tool with the full profile, but not the bridge itself', async () => {
+      globalToolRegistry.set('bullshift_get_positions', async () => ({
+        content: [{ type: 'text', text: 'positions' }],
+      }));
+      registerAndExtract({ agnosBridgeProfile: 'full' });
+
+      const call = registeredTools.get('agnos_bridge_call')!;
+      const result = await call({ tool_name: 'bullshift_get_positions', arguments: {} });
+      expect(result.content[0]?.text).toBe('positions');
+      for (const tool_name of ['agnos_bridge_call', 'agnos_exec']) {
+        const refused = await call({ tool_name, arguments: { agent_id: 'a', command: 'id' } });
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0]?.text).toContain('not allowed');
+      }
+
+      const listing = await registeredTools.get('agnos_bridge_discover')!({});
+      const { tools } = JSON.parse(listing.content[0]!.text.split('---\n')[1]!);
+      expect(tools).toContain('bullshift_get_positions');
+      expect(tools.filter((name: string) => name.startsWith('agnos_'))).toEqual([]);
+    });
+
     it('uses config.agnosBridgeProfile NOT user-supplied profile (security fix)', async () => {
       const mockHandler = vi.fn().mockResolvedValue({
         content: [{ type: 'text', text: 'secret data' }],
@@ -313,8 +351,7 @@ describe('agnos-bridge-tools', () => {
       fetchMock.mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ registered: 2 }),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({ registered: 2 })),
       });
 
       registerAndExtract({ agnosBridgeProfile: 'sensor' });
@@ -354,8 +391,7 @@ describe('agnos-bridge-tools', () => {
       fetchMock.mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ registered: 2 }),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({ registered: 2 })),
       });
 
       registerAndExtract({ agnosBridgeProfile: 'devops' });
@@ -384,8 +420,7 @@ describe('agnos-bridge-tools', () => {
       fetchMock.mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ status: 'healthy' }),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({ status: 'healthy' })),
       });
 
       globalToolRegistry.set('edge_list', vi.fn());
@@ -425,8 +460,7 @@ describe('agnos-bridge-tools', () => {
       fetchMock.mockResolvedValue({
         ok: true,
         status: 200,
-        json: () => Promise.resolve({ status: 'healthy' }),
-        text: () => Promise.resolve(''),
+        text: () => Promise.resolve(JSON.stringify({ status: 'healthy' })),
       });
 
       globalToolRegistry.set('edge_list', vi.fn());

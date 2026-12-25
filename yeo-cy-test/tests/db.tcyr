@@ -1,0 +1,105 @@
+# The notes' ids (src/db.cyr): no id is given out twice.
+
+include "src/db.cyr"
+
+var TEST_DB = "yeo-test-notes.patra";
+
+fn insert(d): i64 {
+    return note_insert(d, str_new("a note", 6), 1);
+}
+
+fn delete(d, id): i64 { return assert_eq(db_exec_int(d, "DELETE FROM notes WHERE id = ?", id), PATRA_OK, "deleted"); }
+
+# A database from before the ids were counted, whose newest note has the id 7.
+fn test_older_file(): i64 {
+    test_group("a database without the counter");
+    var d = patra_open(TEST_DB);
+    patra_exec(d, "CREATE TABLE notes (id INT AUTOINCREMENT, body TEXT, created INT)");
+    patra_exec(d, "INSERT INTO notes (id, body, created) VALUES (3, 'older', 1)");
+    patra_exec(d, "INSERT INTO notes (id, body, created) VALUES (7, 'newest', 1)");
+    patra_close(d);
+    assert_eq(db_init(), 1, "opens");
+    d = patra_open(TEST_DB);
+    assert_eq(insert(d), 8, "counts on from its newest note");
+    assert_eq(insert(d), 9, "  one by one");
+    delete(d, 9);
+    delete(d, 8);
+    delete(d, 7);
+    patra_close(d);
+    assert_eq(db_init(), 1, "opens again");
+    d = patra_open(TEST_DB);
+    assert_eq(insert(d), 108, "  past the hundred taken before");
+    assert_eq(db_int(d, "SELECT COUNT(*) FROM notes"), 2, "nothing else is changed");
+    for (var i = 109; i <= 207; i = i + 1) { insert(d); }
+    assert_eq(insert(d), 208, "the next hundred follows on");
+    # An older version of this program stores a note without counting it.
+    patra_exec(d, "INSERT INTO notes (id, body, created) VALUES (500, 'older again', 1)");
+    patra_close(d);
+    assert_eq(db_init(), 1, "opens after an older version used it");
+    d = patra_open(TEST_DB);
+    assert_eq(insert(d), 501, "  and counts on from that version's note");
+    patra_close(d);
+    assert_eq(db_init(), 1, "opens");
+    d = patra_open(TEST_DB);
+    var notes = db_int(d, "SELECT COUNT(*) FROM notes");
+    patra_exec(d, "DELETE FROM note_ids");
+    assert_eq(insert(d), 0 - 1, "without its counter it stores nothing");
+    assert_eq(db_int(d, "SELECT COUNT(*) FROM notes"), notes, "  and leaves the notes as they were");
+    patra_close(d);
+    assert_eq(db_init(), 1, "  until it is opened again");
+    d = patra_open(TEST_DB);
+    assert_eq(insert(d), 502, "  and counts on from the newest note");
+    return patra_close(d);
+}
+
+var g_ids: i64[200];
+var g_started = 0;
+
+fn _taker(first): i64 {
+    var d = patra_open(TEST_DB);
+    atomic_fetch_add(&g_started, 1);
+    for (var i = first; i < first + 50; i = i + 1) { g_ids[i] = _new_note_id(d); }
+    return patra_close(d);
+}
+
+fn test_threads(): i64 {
+    test_group("four threads, each on its own handle");
+    var threads: i64[4];
+    mutex_lock(g_ids_lock);
+    for (var i = 0; i < 4; i = i + 1) { threads[i] = thread_create(&_taker, i * 50); }
+    while (atomic_load(&g_started) < 4) { sleep_ms(1); }
+    sleep_ms(150);
+    assert_eq(g_ids[0] + g_ids[50] + g_ids[100] + g_ids[150], 0, "none takes an id while another does");
+    mutex_unlock(g_ids_lock);
+    for (var i = 0; i < 4; i = i + 1) { thread_join(threads[i]); }
+    var d = patra_open(TEST_DB);
+    var last = db_int(d, "SELECT last FROM note_ids");
+    patra_close(d);
+    var seen = alloc(last + 1);
+    memset(seen, 0, last + 1);
+    var unique = 0;
+    for (var i = 0; i < 200; i = i + 1) {
+        var id = g_ids[i];
+        if ((id > 502) && (id <= last)) {
+            if (load8(seen + id) == 0) { store8(seen + id, 1); unique = unique + 1; }
+        }
+    }
+    return assert_eq(unique, 200, "  50 ids each, all different and new");
+}
+
+fn main() {
+    alloc_init();
+    fl_init();
+    patra_init();
+    g_dbpath = TEST_DB;
+    sys_unlink(TEST_DB);
+    test_older_file();
+    test_threads();
+    sys_unlink(TEST_DB);
+    var failed = assert_summary();
+    if (failed > 255) { failed = 255; }
+    return failed;
+}
+
+var r = main();
+sys_exit_group(r);

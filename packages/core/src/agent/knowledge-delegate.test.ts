@@ -1,151 +1,85 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { localServer, type LocalServer } from './__tests__/local-server.js';
 import { KnowledgeDelegate } from './knowledge-delegate.js';
 
-describe('KnowledgeDelegate', () => {
-  let delegate: KnowledgeDelegate;
-  const parentUrl = 'http://parent:18789';
+const MEMORIES = [
+  { id: 'm1', type: 'semantic', content: 'first memory', source: 'chat', importance: 0.9 },
+  { id: 'm2', type: 'episodic', content: 'second memory', source: 'chat', importance: 0.2 },
+];
+const KNOWLEDGE = [
+  { id: 'k1', topic: 'ports', content: 'first entry', source: 'docs', confidence: 0.8 },
+];
 
-  beforeEach(() => {
-    delegate = new KnowledgeDelegate({ parentUrl, registrationToken: 'reg-tok' });
-    vi.stubGlobal('fetch', vi.fn());
+let parent: LocalServer;
+let delegate: KnowledgeDelegate;
+beforeEach(async () => {
+  // The routes that both servers have
+  parent = await localServer(({ route, query, headers, body }) => {
+    if (headers['x-api-key'] !== 'sck_1') return Response.json({}, { status: 401 });
+    const type = query.get('type');
+    switch (route) {
+      case 'GET /api/v1/brain/memories':
+        return { memories: MEMORIES.filter((m) => !type || m.type === type) };
+      case 'GET /api/v1/brain/knowledge':
+        return { knowledge: KNOWLEDGE };
+      case 'POST /api/v1/brain/memories':
+        return Response.json({ memory: body }, { status: 201 });
+      default:
+        return undefined;
+    }
+  });
+  delegate = new KnowledgeDelegate({ parentUrl: `${parent.url}/`, registrationToken: 'sck_1' });
+});
+afterEach(async () => {
+  await parent.close();
+});
+
+describe('query', () => {
+  it('finds memories and knowledge, the best of each first', async () => {
+    const { results } = await delegate.query({ query: 'ports', personalityId: 'p1' });
+    expect(results.map((r) => r.content)).toEqual(['first memory', 'first entry', 'second memory']);
+    expect(results[0]).toMatchObject({ source: 'chat', type: 'semantic', metadata: { id: 'm1' } });
+    expect(results[1]).toMatchObject({
+      source: 'docs',
+      type: 'knowledge',
+      metadata: { topic: 'ports', confidence: 0.8 },
+    });
+    for (const { route, query } of parent.requests) {
+      // sy-core calls the search in the knowledge `q`.
+      expect(query.get(route.endsWith('knowledge') ? 'q' : 'search')).toBe('ports');
+      expect(query.get('search')).toBe('ports');
+      expect(query.get('personalityId')).toBe('p1');
+    }
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it('looks only where it is told to, and returns no more than asked for', async () => {
+    const contents = async (types: string[], limit?: number) =>
+      (await delegate.query({ query: 'x', types, limit })).results.map((r) => r.content);
+    expect(await contents(['episodic'])).toEqual(['second memory']);
+    expect(await contents(['knowledge'])).toEqual(['first entry']);
+    expect(await contents(['episodic', 'knowledge'], 1)).toEqual(['second memory']);
   });
 
-  describe('query', () => {
-    it('returns results from parent', async () => {
-      const mockResults = [
-        { content: 'test memory', source: 'brain', relevance: 0.9, type: 'memory' },
-      ];
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: vi.fn().mockResolvedValue({ results: mockResults, totalFound: 1 }),
-        })
-      );
+  it('does not take a refusal for an empty result', async () => {
+    const refused = new KnowledgeDelegate({ parentUrl: parent.url, registrationToken: 'sck_2' });
+    await expect(refused.query({ query: 'x' })).rejects.toThrow('(401)');
+    await parent.close();
+    await expect(delegate.query({ query: 'x' })).rejects.toThrow();
+  });
+});
 
-      const response = await delegate.query({ query: 'test query' });
+describe('remember', () => {
+  const memory = { type: 'semantic', content: 'c', source: 'agent' };
 
-      expect(response.results).toHaveLength(1);
-      expect(response.results[0].content).toBe('test memory');
-      expect(response.totalFound).toBe(1);
-      expect(response.queryTimeMs).toBeGreaterThanOrEqual(0);
-    });
-
-    it('sends correct request with all options', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ results: [], totalFound: 0 }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await delegate.query({
-        query: 'test',
-        personalityId: 'friday',
-        limit: 5,
-        types: ['memory', 'knowledge'],
-      });
-
-      expect(mockFetch).toHaveBeenCalledWith(
-        `${parentUrl}/api/v1/brain/query`,
-        expect.objectContaining({
-          method: 'POST',
-          headers: expect.objectContaining({
-            Authorization: 'Bearer reg-tok',
-          }),
-          body: JSON.stringify({
-            query: 'test',
-            personalityId: 'friday',
-            limit: 5,
-            types: ['memory', 'knowledge'],
-          }),
-        })
-      );
-    });
-
-    it('returns empty response on non-ok status', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 500 }));
-
-      const response = await delegate.query({ query: 'test' });
-      expect(response.results).toHaveLength(0);
-      expect(response.totalFound).toBe(0);
-    });
-
-    it('returns empty response on fetch error', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('timeout')));
-
-      const response = await delegate.query({ query: 'test' });
-      expect(response.results).toHaveLength(0);
-      expect(response.totalFound).toBe(0);
-      expect(response.queryTimeMs).toBeGreaterThanOrEqual(0);
-    });
-
-    it('defaults limit to 10', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: vi.fn().mockResolvedValue({ results: [] }),
-      });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await delegate.query({ query: 'test' });
-
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
-      expect(body.limit).toBe(10);
-    });
+  it('stores a memory on the parent', async () => {
+    expect(await delegate.remember(memory)).toBe(true);
+    expect(parent.requests[0]!.body).toEqual(memory);
   });
 
-  describe('remember', () => {
-    it('stores memory on parent successfully', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
-
-      const result = await delegate.remember({
-        type: 'conversation',
-        content: 'User prefers concise responses',
-        source: 'agent-chat',
-        personalityId: 'friday',
-      });
-
-      expect(result).toBe(true);
-    });
-
-    it('returns false on non-ok response', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 403 }));
-
-      const result = await delegate.remember({
-        type: 'fact',
-        content: 'test',
-        source: 'agent',
-      });
-
-      expect(result).toBe(false);
-    });
-
-    it('returns false on fetch error', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network error')));
-
-      const result = await delegate.remember({
-        type: 'fact',
-        content: 'test',
-        source: 'agent',
-      });
-
-      expect(result).toBe(false);
-    });
-
-    it('sends auth header when registration token is set', async () => {
-      const mockFetch = vi.fn().mockResolvedValue({ ok: true });
-      vi.stubGlobal('fetch', mockFetch);
-
-      await delegate.remember({
-        type: 'fact',
-        content: 'test',
-        source: 'agent',
-      });
-
-      expect(mockFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer reg-tok');
-    });
+  it('is not fatal when it fails', async () => {
+    const refused = new KnowledgeDelegate({ parentUrl: parent.url });
+    expect(await refused.remember(memory)).toBe(false);
+    await parent.close();
+    expect(await delegate.remember(memory)).toBe(false);
   });
 });

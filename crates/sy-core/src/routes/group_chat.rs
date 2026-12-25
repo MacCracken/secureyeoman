@@ -1,128 +1,158 @@
-//! Group chat routes — cross-platform channel and message aggregation.
+//! Group chat routes — the channels and messages of every integration in one
+//! view (TS `group-chat-routes.ts`). Reading works on the stored messages,
+//! sending on the integrations that have an adapter here.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
 
-use crate::db::group_chat;
+use crate::db::{group_chat, integrations};
+use crate::integrations::message::Message;
+use crate::routes::Page;
+use crate::routes::respond::{db_unavailable, error, internal_error};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/group-chat/channels", get(list_channels))
         .route(
-            "/api/v1/group-chat/channels/{channelId}/{platform}/messages",
-            get(list_messages),
+            "/api/v1/group-chat/channels/{integrationId}/{chatId}/messages",
+            get(list_messages).post(send_message),
         )
-        .route("/api/v1/group-chats/{id}/messages", post(send_message))
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ChannelQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
+    platform: Option<String>,
+    integration_id: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
-fn default_limit() -> i64 {
-    50
-}
-
-async fn list_channels(
-    State(state): State<AppState>,
-    Query(q): Query<ChannelQuery>,
-) -> impl IntoResponse {
+/// GET /api/v1/group-chat/channels — most recently active first;
+/// `{ channels, total }`.
+async fn list_channels(State(state): State<AppState>, Query(q): Query<ChannelQuery>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match group_chat::list_channels(pool, q.limit.min(200), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    let page = Page {
+        limit: q.limit,
+        offset: q.offset,
+    };
+    match group_chat::list_channels(
+        pool,
+        q.platform.as_deref(),
+        q.integration_id.as_deref(),
+        page.limit(20),
+        page.offset(),
+    )
+    .await
+    {
+        Ok((channels, total)) => {
+            Json(serde_json::json!({ "channels": channels, "total": total })).into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
 #[derive(Deserialize)]
 struct MessageQuery {
-    #[serde(default = "default_msg_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
+    /// Unix ms: only older messages.
+    before: Option<i64>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
-fn default_msg_limit() -> i64 {
-    100
-}
-
+/// GET /api/v1/group-chat/channels/{integrationId}/{chatId}/messages — newest
+/// first; `{ messages, total }`.
 async fn list_messages(
     State(state): State<AppState>,
-    Path((channel_id, platform)): Path<(String, String)>,
+    Path((integration_id, chat_id)): Path<(String, String)>,
     Query(q): Query<MessageQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match group_chat::list_messages(pool, &channel_id, &platform, q.limit.min(500), q.offset).await
+    match group_chat::integration_exists(pool, &integration_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!("Integration not found: {integration_id}"),
+            );
+        }
+        Err(e) => return internal_error(e),
+    }
+    let page = Page {
+        limit: q.limit,
+        offset: q.offset,
+    };
+    match group_chat::list_messages(
+        pool,
+        &integration_id,
+        &chat_id,
+        q.before,
+        page.limit(20),
+        page.offset(),
+    )
+    .await
     {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok((messages, total)) => {
+            Json(serde_json::json!({ "messages": messages, "total": total })).into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SendMessageRequest {
-    content: String,
-    sender_name: Option<String>,
-    platform: Option<String>,
+struct SendRequest {
+    #[serde(default)]
+    text: String,
 }
 
+/// POST /api/v1/group-chat/channels/{integrationId}/{chatId}/messages — send a
+/// text to the channel; 201 `{ success, integrationId, chatId, text }`.
 async fn send_message(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(body): Json<SendMessageRequest>,
-) -> impl IntoResponse {
-    let Some(_pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+    Path((integration_id, chat_id)): Path<(String, String)>,
+    Json(body): Json<SendRequest>,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
     };
-    let msg_id = uuid::Uuid::now_v7().to_string();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    (
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "id": msg_id,
-            "channelId": id,
-            "content": body.content,
-            "senderName": body.sender_name,
-            "platform": body.platform.unwrap_or_else(|| "unknown".to_string()),
-            "createdAt": now,
-        })),
-    )
-        .into_response()
+    let platform = match integrations::get_integration(pool, &integration_id).await {
+        Ok(Some(integration)) => integration.platform,
+        Ok(None) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                format!("Integration not found: {integration_id}"),
+            );
+        }
+        Err(e) => return internal_error(e),
+    };
+    let text = body.text.trim();
+    let message = Message {
+        chat_id: &chat_id,
+        text,
+        metadata: &serde_json::json!({ "source": "group_chat_dashboard" }),
+    };
+    match super::integrations::send_message(&state, &platform, Some(&integration_id), &message)
+        .await
+    {
+        Ok(_) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "success": true,
+                "integrationId": integration_id,
+                "chatId": chat_id,
+                "text": text,
+            })),
+        )
+            .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
 }

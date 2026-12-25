@@ -29,8 +29,70 @@ function mockFetch(data: object, ok = true, status = 200) {
   });
 }
 
+/** Runs the command against one stubbed answer, returning also the request that it sent. */
+async function run(argv: string[], data: object = {}, ok = true, status = 200) {
+  const fetchMock = mockFetch(data, ok, status);
+  vi.stubGlobal('fetch', fetchMock);
+  const { stdout, stderr, getStdout, getStderr } = createStreams();
+  const code = await roleCommand.run({ argv, stdout, stderr });
+  const [url, init] = (fetchMock.mock.calls[0] ?? []) as [string?, RequestInit?];
+  return { code, out: getStdout(), err: getStderr(), url, init };
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+describe('role command — common behaviour', () => {
+  it.each([
+    [['list'], { roles: [] }],
+    [['create', '--name', 'n', '--permissions', 'a:b'], { role: { id: 'role_n', name: 'n' } }],
+    [['delete', 'role_n'], { message: 'Role deleted' }],
+    [['assign', '--user', 'u', '--role', 'r'], { assignment: { userId: 'u', roleId: 'r' } }],
+    [['revoke', '--user', 'u'], { message: 'Assignment revoked' }],
+    [['assignments'], { assignments: [] }],
+  ])('sends the token with %j', async (argv, data) => {
+    const { code, init } = await run([...argv, '--token', 'tok'], data);
+    expect(code).toBe(0);
+    expect(init?.headers).toMatchObject({ Authorization: 'Bearer tok' });
+  });
+
+  it.each([
+    [['create', '--name', 'n', '--permissions', 'a:b'], { role: { id: 'role_n', name: 'n' } }],
+    [['delete', 'role_n'], { message: 'Role deleted' }],
+    [['assign', '--user', 'u', '--role', 'r'], { assignment: { userId: 'u', roleId: 'r' } }],
+    [['revoke', '--user', 'u'], { message: 'Assignment revoked' }],
+  ])('prints only JSON for %j --json', async (argv, data) => {
+    const { code, out } = await run([...argv, '--json'], data);
+    expect(code).toBe(0);
+    expect(() => JSON.parse(out) as unknown).not.toThrow();
+  });
+
+  it('shows its help', async () => {
+    const { code, out, url } = await run(['--help']);
+    expect(code).toBe(0);
+    expect(out).toContain('--permissions');
+    expect(url).toBeUndefined();
+  });
+
+  it('says why a request failed', async () => {
+    const { code, err } = await run(
+      ['delete', 'role_admin'],
+      { error: 'Forbidden', message: 'Cannot delete built-in roles', statusCode: 403 },
+      false,
+      403
+    );
+    expect(code).toBe(1);
+    expect(err).toBe('Error: Cannot delete built-in roles (HTTP 403)\n');
+  });
+
+  it('returns 1 when the server cannot be reached', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('fetch failed')));
+    const { stdout, stderr, getStderr } = createStreams();
+    expect(await roleCommand.run({ argv: ['list'], stdout, stderr })).toBe(1);
+    expect(getStderr()).toContain('Connection refused');
+  });
 });
 
 describe('role command — list', () => {
@@ -43,7 +105,7 @@ describe('role command — list', () => {
             id: 'role-1',
             name: 'admin',
             isBuiltin: true,
-            permissions: [{ resource: 'chat', action: 'read' }],
+            permissions: [{ resource: 'chat', actions: ['read', 'write'] }],
           },
         ],
       })
@@ -52,6 +114,37 @@ describe('role command — list', () => {
     const code = await roleCommand.run({ argv: ['list'], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('admin');
+    expect(getStdout()).toContain('chat:read, chat:write');
+  });
+
+  it.each([
+    [{ isBuiltin: true }, 'yes'],
+    [{ isBuiltin: false }, 'no'],
+    // The rows of sy-core.
+    [{ isSystem: true }, 'yes'],
+    [{ isSystem: false }, 'no'],
+  ])('shows a role with %j as built-in: %s', async (mark, shown) => {
+    const { out } = await run(['list'], {
+      roles: [{ id: 'role_x', name: 'X', permissions: [], ...mark }],
+    });
+    expect(out).toMatch(new RegExp(`role_x +X +${shown}\\b`));
+  });
+
+  it('lists the permissions as both servers send them, one action each', async () => {
+    const { out } = await run(['list'], {
+      roles: [
+        {
+          id: 'role_x',
+          name: 'X',
+          isBuiltin: false,
+          permissions: [
+            { resource: 'chat', action: 'read' },
+            { resource: 'chat', action: 'write' },
+          ],
+        },
+      ],
+    });
+    expect(out).toContain('chat:read, chat:write');
   });
 
   it('outputs JSON with --json flag', async () => {
@@ -90,6 +183,33 @@ describe('role command — create', () => {
     });
     expect(code).toBe(0);
     expect(getStdout()).toContain('Created role');
+  });
+
+  it('sends the actions of a resource as a list', async () => {
+    const { init } = await run(
+      ['create', '--name', 'Editor', '--permissions', 'chat:read, chat:write,brain'],
+      { role: { id: 'role_editor', name: 'Editor' } },
+      true,
+      201
+    );
+    expect(JSON.parse(init?.body as string)).toEqual({
+      name: 'Editor',
+      permissions: [
+        { resource: 'chat', actions: ['read', 'write'] },
+        { resource: 'brain', actions: ['*'] },
+      ],
+    });
+  });
+
+  it('reads the bare role of sy-core', async () => {
+    const { code, out } = await run(
+      ['create', '--name', 'editor', '--permissions', 'chat:read'],
+      { id: '0193', name: 'editor', permissions: [], isSystem: false },
+      true,
+      201
+    );
+    expect(code).toBe(0);
+    expect(out).toContain('0193 (editor)');
   });
 
   it('returns 1 when --name missing', async () => {

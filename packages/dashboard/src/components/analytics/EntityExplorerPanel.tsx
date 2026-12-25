@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Search } from 'lucide-react';
 import { fetchTopEntities, searchEntities } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 interface EntityExplorerPanelProps {
   personalityId: string | null;
@@ -25,17 +26,28 @@ export function EntityExplorerPanel({ personalityId }: EntityExplorerPanelProps)
   const [activeType, setActiveType] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
 
-  const { data: topEntities = [], isLoading } = useQuery({
+  const searching = searchTerm.length >= 2;
+
+  const {
+    data: topEntities = [],
+    isLoading,
+    error: topError,
+  } = useQuery({
     queryKey: ['topEntities', personalityId],
     queryFn: () => (personalityId ? fetchTopEntities(personalityId, 30) : Promise.resolve([])),
     enabled: !!personalityId,
   });
 
-  const { data: searchResults = [] } = useQuery({
+  const {
+    data: searchResults = [],
+    isLoading: isSearching,
+    error: searchError,
+  } = useQuery({
     queryKey: ['entitySearch', searchTerm, activeType],
-    queryFn: () => searchEntities(searchTerm, activeType === 'all' ? 'concept' : activeType),
-    enabled: searchTerm.length >= 2,
+    queryFn: () => searchEntities(searchTerm, activeType === 'all' ? undefined : activeType),
+    enabled: searching,
   });
+  const error = searching ? searchError : topError;
 
   const filteredEntities =
     activeType === 'all' ? topEntities : topEntities.filter((e) => e.entityType === activeType);
@@ -75,9 +87,11 @@ export function EntityExplorerPanel({ personalityId }: EntityExplorerPanelProps)
         ))}
       </div>
 
-      {isLoading ? (
+      {error ? (
+        <ErrorNote prefix="Could not load the entities" error={error} />
+      ) : (searching ? isSearching : isLoading) ? (
         <div className="text-sm text-muted-foreground">Loading entities...</div>
-      ) : searchTerm.length >= 2 ? (
+      ) : searching ? (
         <div className="space-y-1">
           {searchResults.length === 0 ? (
             <div className="text-sm text-muted-foreground">No results found</div>

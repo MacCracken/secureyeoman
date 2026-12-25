@@ -1,235 +1,200 @@
-//! IAC routes — infrastructure-as-code: templates, sync, validate, deployments, repo config.
+//! IaC routes — infrastructure-as-code templates and the record of what was
+//! deployed from them (TS `iac-routes.ts`). sy-core deploys nothing itself.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 
-use crate::db::iac;
+use crate::auth::middleware::AuthContext;
+use crate::db::iac::{self, DeploymentReport, TemplateFilter};
+use crate::routes::respond::{
+    bad_request, db_unavailable, internal_error, not_found, not_implemented,
+};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        // ── Templates ──
         .route("/api/v1/iac/templates", get(list_templates))
-        .route("/api/v1/iac/templates/{templateId}", get(get_template))
         .route(
             "/api/v1/iac/templates/{templateId}",
-            delete(delete_template),
+            get(get_template).delete(delete_template),
         )
-        // ── Sync & validate ──
-        .route("/api/v1/iac/sync", post(sync_templates))
+        .route("/api/v1/iac/sync", post(no_repository))
+        .route("/api/v1/iac/repo", get(no_repository))
         .route("/api/v1/iac/validate", post(validate_template))
-        // ── SRA control templates ──
         .route(
             "/api/v1/iac/sra/{controlId}/templates",
             get(list_sra_templates),
         )
-        // ── Deployments ──
-        .route("/api/v1/iac/deployments", get(list_deployments))
+        .route(
+            "/api/v1/iac/deployments",
+            get(list_deployments).post(record_deployment),
+        )
         .route(
             "/api/v1/iac/deployments/{deploymentId}",
             get(get_deployment),
         )
-        .route("/api/v1/iac/deployments", post(create_deployment))
-        // ── Repo config ──
-        .route("/api/v1/iac/repo", get(get_repo_config))
 }
 
-// ============================================================
-// Shared helpers
-// ============================================================
+const DEPLOYMENT_STATUSES: &[&str] = &[
+    "pending",
+    "planning",
+    "applying",
+    "applied",
+    "failed",
+    "destroyed",
+    "rolled_back",
+];
 
-#[derive(Deserialize)]
-struct PQ {
-    #[serde(default = "dl")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
-}
-fn dl() -> i64 {
-    20
-}
-
-fn no_db() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "No DB"})),
-    )
+/// The TS lists held 50 rows unless asked for up to 200.
+fn page_limit(limit: Option<i64>) -> i64 {
+    limit.filter(|l| *l >= 1).unwrap_or(50).min(200)
 }
 
-fn db_err(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": e.to_string()})),
-    )
-}
-
-fn not_found(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": msg})),
-    )
-}
-
-// ============================================================
-// Templates
-// ============================================================
-
-async fn list_templates(State(s): State<AppState>, Query(q): Query<PQ>) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return no_db().into_response();
-    };
-    match iac::list_templates(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(r) => Json(serde_json::to_value(r).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn get_template(
-    State(s): State<AppState>,
-    Path(template_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return no_db().into_response();
-    };
-    match iac::get_template(pool, &template_id).await {
-        Ok(Some(r)) => Json(serde_json::to_value(r).unwrap()).into_response(),
-        Ok(None) => not_found("Template not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn delete_template(
-    State(s): State<AppState>,
-    Path(template_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match iac::delete_template(pool, &template_id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Template not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-// ============================================================
-// Sync & validate (stubs — actual logic is external)
-// ============================================================
-
-async fn sync_templates(State(_s): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "accepted",
-        "message": "Template sync initiated"
-    }))
-}
-
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ValidateRequest {
-    content: String,
-    #[serde(default)]
-    kind: Option<String>,
+struct TemplateQuery {
+    tool: Option<String>,
+    cloud_provider: Option<String>,
+    category: Option<String>,
+    sra_control_id: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
-async fn validate_template(
-    State(_s): State<AppState>,
-    Json(body): Json<ValidateRequest>,
-) -> impl IntoResponse {
-    let _ = body.content;
-    Json(serde_json::json!({
-        "valid": true,
-        "errors": [],
-        "stub": true
-    }))
+/// `{ items, total }`, newest first and without the templates' files.
+async fn templates(state: &AppState, q: &TemplateQuery) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    let filter = TemplateFilter {
+        tool: q.tool.as_deref(),
+        cloud_provider: q.cloud_provider.as_deref(),
+        category: q.category.as_deref(),
+        sra_control_id: q.sra_control_id.as_deref(),
+    };
+    let offset = q.offset.unwrap_or(0).max(0);
+    match iac::list_templates(pool, &filter, page_limit(q.limit), offset).await {
+        Ok((items, total)) => {
+            Json(serde_json::json!({ "items": items, "total": total })).into_response()
+        }
+        Err(e) => internal_error(e),
+    }
 }
 
-// ============================================================
-// SRA control templates
-// ============================================================
+async fn list_templates(State(state): State<AppState>, Query(q): Query<TemplateQuery>) -> Response {
+    templates(&state, &q).await
+}
 
+/// GET /api/v1/iac/sra/{controlId}/templates — what remediates a control.
 async fn list_sra_templates(
-    State(s): State<AppState>,
+    State(state): State<AppState>,
     Path(control_id): Path<String>,
-    Query(q): Query<PQ>,
-) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return no_db().into_response();
+) -> Response {
+    let q = TemplateQuery {
+        sra_control_id: Some(control_id),
+        ..Default::default()
     };
-    match iac::list_templates_for_control(pool, "default", &control_id, q.limit.min(100), q.offset)
-        .await
-    {
-        Ok(r) => Json(serde_json::to_value(r).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+    templates(&state, &q).await
+}
+
+async fn get_template(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match iac::get_template(pool, &id).await {
+        Ok(Some(template)) => Json(template).into_response(),
+        Ok(None) => not_found("Template"),
+        Err(e) => internal_error(e),
     }
 }
 
-// ============================================================
-// Deployments
-// ============================================================
-
-async fn list_deployments(State(s): State<AppState>, Query(q): Query<PQ>) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return no_db().into_response();
+async fn delete_template(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
     };
-    match iac::list_deployments(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(r) => Json(serde_json::to_value(r).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+    match iac::delete_template(pool, &id).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => not_found("Template"),
+        Err(e) => internal_error(e),
     }
 }
 
-async fn get_deployment(
-    State(s): State<AppState>,
-    Path(deployment_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return no_db().into_response();
-    };
-    match iac::get_deployment(pool, &deployment_id).await {
-        Ok(Some(r)) => Json(serde_json::to_value(r).unwrap()).into_response(),
-        Ok(None) => not_found("Deployment not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+async fn no_repository() -> Response {
+    not_implemented("sy-core cannot read templates from a git repository yet")
+}
+
+async fn validate_template() -> Response {
+    not_implemented("sy-core has no template validator yet")
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CreateDeploymentRequest {
-    template_id: String,
-    #[serde(default = "empty_obj")]
-    config: serde_json::Value,
+struct DeploymentQuery {
+    template_name: Option<String>,
+    limit: Option<i64>,
 }
 
-fn empty_obj() -> serde_json::Value {
-    serde_json::json!({})
-}
-
-async fn create_deployment(
-    State(s): State<AppState>,
-    Json(body): Json<CreateDeploymentRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = s.db() else {
-        return no_db().into_response();
+/// GET /api/v1/iac/deployments — newest first; `{ deployments }`.
+async fn list_deployments(
+    State(state): State<AppState>,
+    Query(q): Query<DeploymentQuery>,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match iac::create_deployment(pool, &id, "default", &body.template_id, &body.config).await {
-        Ok(r) => (StatusCode::CREATED, Json(serde_json::to_value(r).unwrap())).into_response(),
-        Err(e) => db_err(e).into_response(),
+    match iac::list_deployments(pool, q.template_name.as_deref(), page_limit(q.limit)).await {
+        Ok(rows) => Json(serde_json::json!({ "deployments": rows })).into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
-// ============================================================
-// Repo config (stub)
-// ============================================================
+async fn get_deployment(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match iac::get_deployment(pool, &id).await {
+        Ok(Some(deployment)) => Json(deployment).into_response(),
+        Ok(None) => not_found("Deployment"),
+        Err(e) => internal_error(e),
+    }
+}
 
-async fn get_repo_config(State(_s): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "url": null,
-        "branch": "main",
-        "path": "iac/",
-        "stub": true
-    }))
+/// POST /api/v1/iac/deployments — record what a pipeline deployed, with the
+/// status it had; 201 `{ deployment }`.
+async fn record_deployment(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthContext>>,
+    Json(report): Json<DeploymentReport>,
+) -> Response {
+    if report.template_id.is_empty() || report.template_name.is_empty() || report.status.is_empty()
+    {
+        return bad_request("templateId, templateName, and status are required");
+    }
+    if !DEPLOYMENT_STATUSES.contains(&report.status.as_str()) {
+        return bad_request(format!(
+            "status must be one of: {}",
+            DEPLOYMENT_STATUSES.join(", ")
+        ));
+    }
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    let caller = auth.map(|Extension(auth)| auth.user_id);
+    let deployed_by = report
+        .deployed_by
+        .as_deref()
+        .or(caller.as_deref())
+        .unwrap_or("api");
+    match iac::record_deployment(pool, &report, deployed_by).await {
+        Ok(row) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "deployment": row })),
+        )
+            .into_response(),
+        Err(e) => internal_error(e),
+    }
 }

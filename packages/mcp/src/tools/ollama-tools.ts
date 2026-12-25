@@ -6,14 +6,53 @@
  *   ollama_rm    — Remove a locally downloaded Ollama model
  *
  * Both tools proxy through the core API's Ollama lifecycle endpoints.
- * They only work when the core is configured with provider = 'ollama'.
  */
 
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, errorResponse, pathSegment } from './tool-utils.js';
+
+/** A large model over a slow line; core sends no answer before the download ends. */
+const PULL_TIMEOUT_MS = 6 * 60 * 60_000;
+/** MCP clients give up on a call after 60 s unless told otherwise. */
+const ANSWER_WITHIN_MS = 50_000;
+
+/** Downloads that run or whose outcome no call has reported yet; all sessions share them. */
+const pulls = new Map<string, Promise<PullOutcome>>();
+
+interface PullOutcome {
+  /** Why the download failed; undefined when it succeeded. */
+  failure?: string;
+}
+
+async function pull(client: CoreApiClient, model: string): Promise<PullOutcome> {
+  try {
+    const stream = await client.post(
+      '/api/v1/model/ollama/pull',
+      { model },
+      { timeoutMs: PULL_TIMEOUT_MS }
+    );
+    return pullOutcome(String(stream));
+  } catch (err) {
+    return { failure: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Read the event stream of a finished pull: an error at any point, or success at the end. */
+function pullOutcome(stream: string): PullOutcome {
+  let status: string | undefined;
+  for (const line of stream.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    const progress = JSON.parse(line.slice('data:'.length)) as { status?: string; error?: string };
+    if (progress.error) return { failure: progress.error };
+    status = progress.status;
+  }
+  // Ollama ends with `success`; the TypeScript gateway adds `done`.
+  if (status === 'success' || status === 'done') return {};
+  return { failure: `the download ended early${status ? ` (last status: ${status})` : ''}` };
+}
 
 export function registerOllamaTools(
   server: McpServer,
@@ -26,8 +65,8 @@ export function registerOllamaTools(
     {
       description:
         'Pull (download) an Ollama model from the registry. ' +
-        'Streams progress and returns a summary when complete. ' +
-        'Only available when the core AI provider is set to ollama. ' +
+        'Large models take longer than one call: the answer then says that the download goes on, ' +
+        'and calling the tool again with the same model tells how it ended. ' +
         'Example model names: "llama3:8b", "mistral:7b-instruct-q4_K_M", "phi3:mini".',
       inputSchema: {
         model: z
@@ -36,27 +75,31 @@ export function registerOllamaTools(
           .describe('Model name with optional tag (e.g. "llama3:8b", "llama3:8b-instruct-q4_K_M")'),
       },
     },
-    wrapToolHandler('ollama_pull', middleware, async (args) => {
-      // Call the SSE pull endpoint and wait for completion
-      // CoreApiClient.post reads the full response body as JSON,
-      // so we just fire the request and let the server stream internally.
-      // For MCP we want a summary result, not a raw SSE stream.
-      const result = await client.post('/api/v1/model/ollama/pull', { model: args.model });
-      const summary = result as { success?: boolean; error?: string };
-      if (summary.error) {
-        return {
-          content: [{ type: 'text' as const, text: `Pull failed: ${summary.error}` }],
-          isError: true,
-        };
+    wrapToolHandler('ollama_pull', middleware, async ({ model }) => {
+      let running = pulls.get(model);
+      if (!running) {
+        running = pull(client, model);
+        pulls.set(model, running);
       }
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify({ success: true, model: args.model }, null, 2),
-          },
-        ],
-      };
+      let timer: NodeJS.Timeout | undefined;
+      const outcome = await Promise.race([
+        running,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(resolve, ANSWER_WITHIN_MS, null);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!outcome) {
+        return jsonResponse({
+          success: false,
+          status: 'downloading',
+          model,
+          message: 'The download is still running. Call ollama_pull again to learn how it ended.',
+        });
+      }
+      pulls.delete(model);
+      if (outcome.failure !== undefined) return errorResponse(`Pull failed: ${outcome.failure}`);
+      return jsonResponse({ success: true, model });
     })
   );
 
@@ -66,8 +109,7 @@ export function registerOllamaTools(
     {
       description:
         'Remove a locally downloaded Ollama model to free disk space. ' +
-        'Only available when the core AI provider is set to ollama. ' +
-        'Returns 404 if the model is not found locally.',
+        'Fails if the model is not found locally.',
       inputSchema: {
         model: z
           .string()
@@ -76,16 +118,8 @@ export function registerOllamaTools(
       },
     },
     wrapToolHandler('ollama_rm', middleware, async (args) => {
-      const encodedName = encodeURIComponent(args.model);
-      await client.delete(`/api/v1/model/ollama/${encodedName}`);
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify({ success: true, model: args.model }, null, 2),
-          },
-        ],
-      };
+      await client.delete(`/api/v1/model/ollama/${pathSegment(args.model)}`);
+      return jsonResponse({ success: true, model: args.model });
     })
   );
 }

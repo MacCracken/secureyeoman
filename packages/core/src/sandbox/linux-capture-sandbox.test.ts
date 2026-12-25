@@ -1,8 +1,12 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { getLogger } from '../logging/logger.js';
 
 // ─── Mock node:os (platform detection) ───────────────────────────────
 const mockPlatform = vi.fn().mockReturnValue('linux');
-vi.mock('node:os', () => ({
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
   platform: () => mockPlatform(),
 }));
 
@@ -123,7 +127,10 @@ describe('LinuxCaptureSandbox', () => {
       const result = await sandbox.run(async () => 42);
       expect(result.success).toBe(true);
       expect(result.result).toBe(42);
-      expect(result.violations).toEqual([]);
+      // Nothing confines the function, and the result must not look as if something did
+      expect(result.violations).toMatchObject([
+        { severity: 'high', description: expect.stringContaining('without isolation') },
+      ]);
     });
 
     it('returns failure when function throws', async () => {
@@ -154,7 +161,7 @@ describe('LinuxCaptureSandbox', () => {
         severity: 'low',
       });
       const result = await sandbox.run(async () => 'ok');
-      expect(result.violations).toEqual([]);
+      expect(result.violations.map((v) => v.description)).not.toContain('old');
     });
   });
 
@@ -192,6 +199,30 @@ describe('LinuxCaptureSandbox', () => {
       const allowed = sandbox.validatePath('/usr/lib/something.so', 'write');
       expect(allowed).toBe(false);
       expect(sandbox.getViolations()[0].description).toContain('non-temp path');
+    });
+
+    it.each([
+      ['/usr/lib/../../etc/shadow', 'read'],
+      ['/usr/library-of-secrets', 'read'],
+      ['/tmp/capture-x/../../etc/cron.d/job', 'write'],
+      ['/usr/share/../../etc/passwd', 'read'],
+    ] as const)('is not misled by %s', (file, mode) => {
+      expect(new LinuxCaptureSandbox().validatePath(file, mode)).toBe(false);
+    });
+
+    it('knows the home directory by its short name', () => {
+      const sandbox = new LinuxCaptureSandbox({ allowedPaths: ['/'] });
+      expect(sandbox.validatePath(join(homedir(), '.ssh', 'id_ed25519'), 'read')).toBe(false);
+      expect(sandbox.getViolations()[0]?.description).toContain('blocked path');
+      expect(sandbox.validatePath(join(homedir(), 'notes.txt'), 'read')).toBe(true);
+    });
+
+    it('writes a violation to the log', () => {
+      new LinuxCaptureSandbox().validatePath('/etc/passwd', 'read');
+      expect(getLogger().child({}).warn).toHaveBeenCalledWith(
+        expect.objectContaining({ path: '/etc/passwd' }),
+        'Sandbox violation'
+      );
     });
 
     it('exact path match for blocked path', () => {

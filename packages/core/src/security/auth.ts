@@ -19,7 +19,7 @@ import { TokenPayloadSchema, type Role } from '@secureyeoman/shared';
 import { generateTOTPSecret, verifyTOTP, generateRecoveryCodes, buildTOTPUri } from './totp.js';
 import type { AuthStorage, ApiKeyRow } from './auth-storage.js';
 import type { AuditChain } from '../logging/audit-chain.js';
-import type { RBAC } from './rbac.js';
+import { assignedRole, type RBAC } from './rbac.js';
 import type { RateLimiterLike } from './rate-limiter.js';
 import type { SecureLogger } from '../logging/logger.js';
 
@@ -80,6 +80,9 @@ export interface AuthServiceConfig {
   jwtIssuer?: string;
   /** JWT audience claim (default: 'secureyeoman-api') */
   jwtAudience?: string;
+  /** The MCP service's API key (`MCP_CORE_API_KEY`), set by the operator for
+   *  both services. One shorter than 32 characters is not accepted. */
+  mcpServiceKey?: string;
 }
 
 export interface AuthServiceDeps {
@@ -90,17 +93,55 @@ export interface AuthServiceDeps {
   logger: SecureLogger;
 }
 
+/** Says whether an emergency session is still open (see break-glass.ts). */
+export interface BreakGlassSessions {
+  isSessionActive(sessionId: string): Promise<boolean>;
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────
 
 const ADMIN_USER_ID = 'admin';
 const API_KEY_PREFIX = 'sck_';
+const MCP_SERVICE_USER_ID = 'mcp-service';
+const BREAK_GLASS_USER_ID = 'break_glass';
+const MCP_SERVICE_KEY_MIN_LENGTH = 32;
 const JWT_ISSUER_DEFAULT = 'secureyeoman';
 const JWT_AUDIENCE_DEFAULT = 'secureyeoman-api';
+
+/**
+ * Users who do not come from auth.users and whose role is fixed: neither the administrator nor
+ * emergency access can be locked out by an assignment.
+ */
+const FIXED_USER_IDS = new Set([ADMIN_USER_ID, BREAK_GLASS_USER_ID, MCP_SERVICE_USER_ID]);
+
+export function hasFixedRole(userId: string): boolean {
+  return FIXED_USER_IDS.has(userId);
+}
 
 function buildPermissionStrings(role: Role, rbac: RBAC): string[] {
   const roleDef = rbac.getRole(role);
   if (!roleDef) return [];
   return roleDef.permissions.map((p) => `${p.resource}:${p.actions.join(',')}`);
+}
+
+/** Roles by how much they may do. A role that is not here is one of the installation's own. */
+const KEY_ROLE_RANK: Record<string, number> = {
+  viewer: 0,
+  capture_operator: 1,
+  voice_operator: 1,
+  auditor: 2,
+  security_auditor: 2,
+  operator: 3,
+  admin: 4,
+  service: 5,
+};
+
+/** Whether somebody with the role `owner` may have an API key with `role`. */
+export function mayHaveKeyRole(owner: string, role: string): boolean {
+  if (owner === role) return true;
+  // What a role of the installation's own may do is unknown here: only an administrator has more.
+  const rank = KEY_ROLE_RANK[role] ?? KEY_ROLE_RANK.admin!;
+  return rank <= (KEY_ROLE_RANK[owner] ?? -1);
 }
 
 /** Hash a recovery code for storage (SHA-256). */
@@ -113,10 +154,14 @@ function hashRecoveryCode(code: string): string {
 export class AuthService {
   private secret: Uint8Array;
   private previousSecret: Uint8Array | null = null;
+  private previousSecretUntil = 0;
+  private findRotatedSecret: (() => Promise<void>) | null = null;
   private readonly config: AuthServiceConfig;
   private readonly deps: AuthServiceDeps;
   private readonly jwtIssuer: string;
   private readonly jwtAudience: string;
+  private readonly mcpServiceKeyHash: string | null;
+  private breakGlassSessions: BreakGlassSessions | null = null;
 
   // Auth stats
   private authAttemptsTotal = 0;
@@ -136,6 +181,15 @@ export class AuthService {
     this.deps = deps;
     this.jwtIssuer = config.jwtIssuer ?? JWT_ISSUER_DEFAULT;
     this.jwtAudience = config.jwtAudience ?? JWT_AUDIENCE_DEFAULT;
+
+    const mcpServiceKey = config.mcpServiceKey?.trim() ?? '';
+    const strong = mcpServiceKey.length >= MCP_SERVICE_KEY_MIN_LENGTH;
+    if (mcpServiceKey && !strong) {
+      deps.logger.warn(
+        `MCP_CORE_API_KEY is shorter than ${MCP_SERVICE_KEY_MIN_LENGTH} characters and is ignored; generate one with: openssl rand -hex 32`
+      );
+    }
+    this.mcpServiceKeyHash = strong ? sha256(mcpServiceKey) : null;
   }
 
   /**
@@ -180,8 +234,33 @@ export class AuthService {
    * the grace period.
    */
   updateTokenSecret(newSecret: string): void {
-    this.previousSecret = this.secret;
+    if (newSecret === this.getTokenSecret()) return;
+    this.keepPreviousSecret(this.getTokenSecret(), Date.now());
     this.secret = new TextEncoder().encode(newSecret);
+  }
+
+  /**
+   * Go on accepting tokens of the secret that was replaced at `rotatedAt`, as long as a
+   * session lives without being refreshed. Also called after a restart.
+   */
+  keepPreviousSecret(secret: string, rotatedAt: number): void {
+    this.previousSecret = new TextEncoder().encode(secret);
+    const { tokenExpirySeconds, refreshTokenExpirySeconds } = this.config;
+    this.previousSecretUntil =
+      rotatedAt + Math.max(tokenExpirySeconds, refreshTokenExpirySeconds) * 1000;
+  }
+
+  /** What tokens are signed with now. */
+  getTokenSecret(): string {
+    return new TextDecoder().decode(this.secret);
+  }
+
+  /**
+   * `find` calls updateTokenSecret() if another gateway on the same database has rotated
+   * the secret. It is called for tokens that no known secret has signed.
+   */
+  setRotatedSecretFinder(find: () => Promise<void>): void {
+    this.findRotatedSecret = find;
   }
 
   /**
@@ -200,7 +279,7 @@ export class AuthService {
     if (!rl.allowed) {
       this.authFailuresTotal++;
       await this.audit('auth_failure', 'Rate limit exceeded on login', { ip });
-      throw new AuthError('Too many login attempts. Try again later.', 429);
+      throw new AuthError('Too many login attempts. Try again later.', 429, rl.retryAfter);
     }
 
     // Password verification — supports both legacy SHA256 and scrypt
@@ -265,6 +344,7 @@ export class AuthService {
     if (payload.type !== 'refresh') {
       throw new AuthError('Invalid token type', 401);
     }
+    await this.requireStanding(payload.sub!);
 
     // Atomic revoke-and-check: single INSERT ... ON CONFLICT DO NOTHING RETURNING
     // eliminates the race where two concurrent refresh calls both pass isTokenRevoked()
@@ -321,11 +401,15 @@ export class AuthService {
   async validateToken(token: string): Promise<AuthUser> {
     const payload = await this.verifyTokenRaw(token);
 
-    if (payload.type !== 'access') {
+    if (payload.type !== 'access' && payload.type !== 'break_glass') {
       throw new AuthError('Invalid token type', 401);
     }
 
     const jti = payload.jti!;
+    // An emergency token is worth no more than its session, which an admin can revoke.
+    if (payload.type === 'break_glass' && !(await this.breakGlassSessions?.isSessionActive(jti))) {
+      throw new AuthError('Break-glass session has ended', 401);
+    }
     if (await this.deps.storage.isTokenRevoked(jti)) {
       throw new AuthError('Token has been revoked', 401);
     }
@@ -344,10 +428,18 @@ export class AuthService {
       throw new AuthError('Malformed token payload', 401);
     }
 
+    // The token says what its user was when it was issued. What an administrator or the
+    // identity provider has said about them since applies from the next request on.
+    const userId = parsed.data.sub;
+    await this.requireStanding(userId);
+    const assigned = hasFixedRole(userId) ? undefined : assignedRole(this.deps.rbac, userId);
+
     return {
-      userId: parsed.data.sub,
-      role: parsed.data.role,
-      permissions: parsed.data.permissions,
+      userId,
+      role: assigned ?? parsed.data.role,
+      permissions: assigned
+        ? buildPermissionStrings(assigned, this.deps.rbac)
+        : parsed.data.permissions,
       authMethod: 'jwt',
       jti,
       exp: parsed.data.exp,
@@ -412,6 +504,15 @@ export class AuthService {
 
   async validateApiKey(rawKey: string): Promise<AuthUser> {
     const keyHash = sha256(rawKey);
+    if (this.mcpServiceKeyHash && secureCompare(keyHash, this.mcpServiceKeyHash)) {
+      return {
+        userId: MCP_SERVICE_USER_ID,
+        role: 'service',
+        permissions: buildPermissionStrings('service', this.deps.rbac),
+        authMethod: 'api_key',
+      };
+    }
+
     const row = await this.deps.storage.findApiKeyByHash(keyHash);
 
     if (!row) {
@@ -420,9 +521,20 @@ export class AuthService {
       throw new AuthError('Invalid API key', 401);
     }
 
+    const role = row.role as Role;
+    // A key is worth no more than its owner by now is.
+    if (!hasFixedRole(row.user_id)) {
+      const assigned = assignedRole(this.deps.rbac, row.user_id);
+      if (assigned && !mayHaveKeyRole(assigned, role)) {
+        throw new AuthError('The owner of this API key no longer has its role', 401);
+      }
+      if (!(await this.deps.storage.getUserStanding(row.user_id)).active) {
+        throw new AuthError('This account has been deactivated', 401);
+      }
+    }
+
     await this.deps.storage.updateLastUsed(row.id, Date.now());
 
-    const role = row.role as Role;
     const permissions = buildPermissionStrings(role, this.deps.rbac);
 
     return {
@@ -446,6 +558,15 @@ export class AuthService {
     return ok;
   }
 
+  /** Revoke every API key a user made, when they lose the role they made them with. */
+  async revokeApiKeysOf(userId: string): Promise<number> {
+    const revoked = await this.deps.storage.revokeApiKeysOf(userId);
+    if (revoked > 0) {
+      await this.audit('auth_success', 'API keys revoked', { userId, revoked });
+    }
+    return revoked;
+  }
+
   async listApiKeys(userId?: string) {
     return await this.deps.storage.listApiKeys(userId);
   }
@@ -455,10 +576,64 @@ export class AuthService {
   }
 
   /**
-   * Issue access + refresh tokens for any user (used by SSO callback).
-   * The userId must correspond to a row in auth.users.
+   * Whether the user of an open connection may still do what they could when they opened it: they
+   * did not sign out, their account is there and their role is the same. That the token runs out
+   * is no reason to cut them off, as they can have a newer one.
    */
-  async createUserSession(userId: string, role: Role = 'viewer'): Promise<LoginResult> {
+  async isUnchanged({ userId, role, jti }: AuthUser): Promise<boolean> {
+    if (jti && (await this.deps.storage.isTokenRevoked(jti))) return false;
+    if (hasFixedRole(userId)) return true;
+    const { known, active } = await this.deps.storage.getUserStanding(userId);
+    return known && active && (assignedRole(this.deps.rbac, userId) ?? role) === role;
+  }
+
+  /** Refuses a user who has been deleted, or whom the identity provider deactivated. */
+  private async requireStanding(userId: string): Promise<void> {
+    if (hasFixedRole(userId)) return;
+    const { known, active } = await this.deps.storage.getUserStanding(userId);
+    if (!known) throw new AuthError('This account does not exist', 401);
+    if (!active) throw new AuthError('This account has been deactivated', 401);
+  }
+
+  /**
+   * Refuses work that a user set up earlier, say on a schedule, if they could not start it
+   * now. `roleThen` is the role they did it with, which can be the lesser one of an API key.
+   */
+  async requirePermission(
+    userId: string,
+    roleThen: string,
+    permission: { resource: string; action: string }
+  ): Promise<void> {
+    // Emergency access ends with its session
+    if (userId === BREAK_GLASS_USER_ID) throw new AuthError('Break-glass session has ended', 401);
+    await this.requireStanding(userId);
+    const roleNow = hasFixedRole(userId) ? undefined : assignedRole(this.deps.rbac, userId);
+    for (const role of new Set([roleThen, roleNow ?? roleThen])) {
+      if (!this.deps.rbac.checkPermission(role, permission, userId).granted) {
+        throw new AuthError(`The role ${role} does not allow it`, 403);
+      }
+    }
+  }
+
+  /**
+   * Issue access + refresh tokens for any user who has proved who they are without the
+   * administrator's password (single sign-on, passkey). The userId must be the administrator's
+   * or correspond to a row in auth.users. `role` is what they get until an administrator
+   * assigns them another one.
+   */
+  async createUserSession(userId: string, role: Role, method: string): Promise<LoginResult> {
+    this.authAttemptsTotal++;
+    try {
+      await this.requireStanding(userId);
+    } catch (err) {
+      this.authFailuresTotal++;
+      await this.audit('auth_failure', 'Sign-in refused', {
+        userId,
+        method,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
     const permissions = buildPermissionStrings(role, this.deps.rbac);
     const accessJti = uuidv7();
     const refreshJti = uuidv7();
@@ -471,6 +646,9 @@ export class AuthService {
       { sub: userId, role, permissions, jti: refreshJti, type: 'refresh' },
       this.config.refreshTokenExpirySeconds
     );
+
+    this.authSuccessTotal++;
+    await this.audit('auth_success', 'User signed in', { userId, method });
 
     return {
       accessToken,
@@ -497,7 +675,9 @@ export class AuthService {
     return this.deps.storage.updateUser(id, data);
   }
   async deleteUser(id: string) {
-    return this.deps.storage.deleteUser(id);
+    const deleted = await this.deps.storage.deleteUser(id);
+    if (deleted) await this.revokeApiKeysOf(id);
+    return deleted;
   }
 
   // ── Password Reset ──────────────────────────────────────────────
@@ -696,7 +876,42 @@ export class AuthService {
       .sign(this.secret);
   }
 
+  /** From now on, emergency tokens are accepted while `sessions` calls them active. */
+  setBreakGlassSessions(sessions: BreakGlassSessions): void {
+    this.breakGlassSessions = sessions;
+  }
+
+  /** Sign the admin token of an emergency session; the session id is the token id. */
+  async issueBreakGlassToken(sessionId: string, expiresAt: number): Promise<string> {
+    return new SignJWT({
+      role: 'admin',
+      type: 'break_glass',
+      permissions: buildPermissionStrings('admin', this.deps.rbac),
+    })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setSubject(BREAK_GLASS_USER_ID)
+      .setJti(sessionId)
+      .setIssuedAt()
+      .setIssuer(this.jwtIssuer)
+      .setAudience(this.jwtAudience)
+      .setExpirationTime(Math.floor(expiresAt / 1000))
+      .sign(this.secret);
+  }
+
   private async verifyTokenRaw(token: string): Promise<JWTPayload & Record<string, unknown>> {
+    if (Date.now() >= this.previousSecretUntil) this.previousSecret = null;
+    try {
+      return await this.verifyWithKnownSecrets(token);
+    } catch (err) {
+      if (!this.findRotatedSecret) throw err;
+      await this.findRotatedSecret();
+      return this.verifyWithKnownSecrets(token);
+    }
+  }
+
+  private async verifyWithKnownSecrets(
+    token: string
+  ): Promise<JWTPayload & Record<string, unknown>> {
     const verifyOpts: JWTVerifyOptions = {
       algorithms: ['HS256'],
       issuer: this.jwtIssuer,
@@ -770,10 +985,13 @@ export class AuthService {
 
 export class AuthError extends Error {
   public readonly statusCode: number;
+  /** Seconds to wait before the next attempt, for a 429. */
+  public readonly retryAfter?: number;
 
-  constructor(message: string, statusCode: number) {
+  constructor(message: string, statusCode: number, retryAfter?: number) {
     super(message);
     this.name = 'AuthError';
     this.statusCode = statusCode;
+    this.retryAfter = retryAfter;
   }
 }

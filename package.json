@@ -9,7 +9,7 @@
   ],
   "scripts": {
     "build": "npm run build -w @secureyeoman/shared && npm run build -w @secureyeoman/mcp && npm run build -w @secureyeoman/core -w @secureyeoman/dashboard",
-    "dev": "docker compose --env-file .env.dev up",
+    "dev": "docker compose --env-file .env.dev --profile dev up",
     "dev:dashboard": "npm run dev --workspace=@secureyeoman/dashboard",
     "dev:mcp": "npm run dev --workspace=@secureyeoman/mcp",
     "test": "npm run test --workspaces --if-present",
@@ -20,7 +20,7 @@
     "lint:fix": "NODE_OPTIONS='--max-old-space-size=8192' eslint packages/ --fix",
     "format": "prettier --write \"packages/**/*.{ts,tsx,json}\"",
     "format:check": "prettier --check \"packages/**/*.{ts,tsx,json}\"",
-    "typecheck": "NODE_OPTIONS='--max-old-space-size=8192' tsc --noEmit && NODE_OPTIONS='--max-old-space-size=8192' tsc --noEmit -p packages/dashboard/tsconfig.json",
+    "typecheck": "node node_modules/@typescript/native/bin/tsc --noEmit && node node_modules/@typescript/native/bin/tsc --noEmit -p packages/dashboard/tsconfig.json",
     "clean": "rm -rf node_modules packages/*/node_modules packages/*/dist",
     "security:audit": "npm audit --audit-level=moderate",
     "release-notes": "npx tsx scripts/generate-release-notes.ts",
@@ -29,16 +29,16 @@
     "stats:set": "bash scripts/update-stats.sh set",
     "stats:get": "bash scripts/update-stats.sh get",
     "build:rust": "cargo build --manifest-path crates/Cargo.toml --release",
-    "build:edge-rust": "cargo build --manifest-path crates/Cargo.toml --release -p sy-edge",
+    "build:edge-rust": "cargo build --manifest-path crates/Cargo.toml --release --bin sy-edge",
     "build:binary": "bash scripts/build-binary.sh",
     "build:binary:dev": "bash scripts/build-binary.sh --dev",
     "dev:desktop": "npm run dev --workspace=@secureyeoman/desktop",
     "build:desktop": "npm run build --workspace=@secureyeoman/desktop",
-    "db:create-test": "docker compose exec postgres createdb -U secureyeoman secureyeoman_test || true",
+    "db:create-test": "docker compose --env-file .env.dev --profile external-db exec sy-pg createdb -U secureyeoman secureyeoman_test || true",
     "prepare": "git config core.hooksPath .githooks"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.0.0"
   },
   "repository": {
     "type": "git",
@@ -54,51 +54,35 @@
     "claude",
     "assistant"
   ],
-  "overrides": {
-    "@discordjs/rest": {
-      "undici": "6.29.0"
-    },
-    "discord.js": {
-      "undici": "6.29.0"
-    },
-    "dompurify": "3.4.16",
-    "nanoid": "5.1.16",
-    "lodash-es": "4.18.1",
-    "protobufjs": "8.8.0",
-    "zod": "3.25.76",
-    "@excalidraw/mermaid-to-excalidraw": {
-      "dompurify": "3.4.16",
-      "nanoid": "5.1.16"
-    },
-    "serialize-javascript": "7.1.2",
-    "xcode": {
-      "uuid": "11.1.1"
-    },
-    "@qdrant/js-client-rest": {
-      "undici": "7.30.0"
-    },
-    "@excalidraw/excalidraw": {
-      "sass": "1.105.1"
-    }
-  },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "chevrotain": "^12.0.0",
-    "eslint": "^10.11.0",
-    "eslint-config-prettier": "^10.1.8",
-    "eslint-plugin-prettier": "^5.5.5",
-    "eslint-plugin-react-hooks": "^7.0.1",
-    "eslint-plugin-react-refresh": "^0.5.2",
-    "prettier": "^3.9.9",
-    "typescript-eslint": "^8.70.1"
+    "@typescript/native": "npm:typescript@^7.1.2",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "prettier": "^3.10.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0"
   },
-  "dependencies": {
-    "dompurify": "3.4.16"
-  },
-  "optionalDependencies": {
-    "@rollup/rollup-linux-x64-gnu": "^4.59.0",
-    "@rollup/rollup-linux-x64-musl": "^4.59.0",
-    "@rolldown/binding-linux-x64-gnu": "1.0.0-rc.15",
-    "@rolldown/binding-linux-x64-musl": "1.0.0-rc.15"
+  "overrides": {
+    "@excalidraw/excalidraw": {
+      "nanoid": "^3.3.20",
+      "sass": "^1.105.1"
+    },
+    "@excalidraw/mermaid-to-excalidraw": {
+      "nanoid": "^5.1.16"
+    },
+    "monaco-editor": {
+      "dompurify": "^3.5.2"
+    },
+    "katex": "^0.19.1",
+    "lodash-es": "^4.18.1",
+    "node-html-markdown": {
+      "node-html-parser": "^9.0.23"
+    },
+    "workbox-build": {
+      "glob": "^15.0.10"
+    }
   }
 }

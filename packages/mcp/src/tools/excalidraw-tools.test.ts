@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { registerExcalidrawTools } from './excalidraw-tools.js';
-import type { McpServiceConfig } from '@secureyeoman/shared';
+import type { ExcalidrawElement, McpServiceConfig } from '@secureyeoman/shared';
 
 // ─── Mocks ──────────────────────────────────────────────────────────────────
 
@@ -53,9 +53,40 @@ describe('registerExcalidrawTools', () => {
   beforeEach(() => {
     mockServer = createMockServer();
     mockMiddleware = createMockMiddleware();
-    const config = {} as McpServiceConfig;
+    const config = { exposeExcalidraw: true } as McpServiceConfig;
     registerExcalidrawTools(mockServer as never, config, mockMiddleware as never);
   });
+
+  it('registers only a stub that says how to enable the group while it is off', async () => {
+    const server = createMockServer();
+    const off = { exposeExcalidraw: false } as McpServiceConfig;
+    registerExcalidrawTools(server as never, off, mockMiddleware as never);
+    expect(server._tools.map((tool) => tool.name)).toEqual(['excalidraw_create']);
+    expect(await server._tools[0]!.handler({})).toMatchObject({
+      isError: true,
+      content: [{ text: expect.stringContaining('MCP_EXPOSE_EXCALIDRAW') }],
+    });
+  });
+
+  it.each(['architecture', 'sequence', 'network', 'mind_map', 'org_chart'])(
+    'draws the connectors of a %s diagram between its shapes',
+    async (diagramType) => {
+      const tool = mockServer._tools.find((t) => t.name === 'excalidraw_from_description')!;
+      const result = await tool.handler({ description: 'web, api, database', diagramType });
+      const { elements } = JSON.parse(result.content[0]!.text).scene as {
+        elements: ExcalidrawElement[];
+      };
+      const connectors = elements.filter((e) => e.type === 'arrow' || e.type === 'line');
+      expect(connectors).toHaveLength(2);
+      const lines = connectors.map((c) => JSON.stringify([c.x, c.y, c.points]));
+      expect(new Set(lines).size).toBe(2);
+      for (const connector of connectors) {
+        const shape = (id?: string) => elements.find((e) => e.id === id);
+        expect(shape(connector.startBinding?.elementId)).toBeDefined();
+        expect(shape(connector.endBinding?.elementId)).toBeDefined();
+      }
+    }
+  );
 
   it('registers exactly 6 tools', () => {
     expect(mockServer.registerTool).toHaveBeenCalledTimes(6);

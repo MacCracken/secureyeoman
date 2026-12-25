@@ -1,4 +1,7 @@
 import { ChevronDown } from 'lucide-react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { createAgentProfile } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 import type { WizardState } from './useWizardState';
 
 interface SubAgentStepProps {
@@ -6,16 +9,18 @@ interface SubAgentStepProps {
   setSubAgent: WizardState['setSubAgent'];
   goBack: () => void;
   handleClose: () => void;
-  navigateTo: (path: string) => void;
 }
 
-export function SubAgentStep({
-  subAgent,
-  setSubAgent,
-  goBack,
-  handleClose,
-  navigateTo,
-}: SubAgentStepProps) {
+export function SubAgentStep({ subAgent, setSubAgent, goBack, handleClose }: SubAgentStepProps) {
+  const queryClient = useQueryClient();
+  const createMut = useMutation({
+    mutationFn: createAgentProfile,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['agentProfiles'] });
+      handleClose();
+    },
+  });
+
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2">
@@ -48,23 +53,38 @@ export function SubAgentStep({
           placeholder="What this agent specialises in"
         />
       </div>
+      <div>
+        <label className="block text-sm font-medium mb-1">System Prompt *</label>
+        <textarea
+          value={subAgent.systemPrompt}
+          onChange={(e) => {
+            setSubAgent({ ...subAgent, systemPrompt: e.target.value });
+          }}
+          className="w-full px-3 py-2 rounded-sm border bg-background text-sm"
+          rows={3}
+          placeholder="You are a..."
+        />
+      </div>
       <p className="text-xs text-muted-foreground">
-        Opens the Agents page where you can configure the full agent profile.
+        Creates an agent profile with all tools and the default token budget.
       </p>
+      <ErrorNote error={createMut.error} />
       <div className="flex justify-end gap-2 pt-2">
         <button onClick={handleClose} className="btn btn-ghost">
           Cancel
         </button>
         <button
-          disabled={!subAgent.name.trim()}
+          disabled={!subAgent.name.trim() || !subAgent.systemPrompt.trim() || createMut.isPending}
           className="btn btn-ghost"
           onClick={() => {
-            navigateTo(
-              `/agents?create=true&tab=profiles&name=${encodeURIComponent(subAgent.name)}&description=${encodeURIComponent(subAgent.description)}`
-            );
+            createMut.mutate({
+              name: subAgent.name.trim(),
+              description: subAgent.description.trim(),
+              systemPrompt: subAgent.systemPrompt,
+            });
           }}
         >
-          Continue
+          Create
         </button>
       </div>
     </div>

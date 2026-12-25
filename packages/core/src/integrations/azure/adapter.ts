@@ -9,6 +9,7 @@
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { WebhookIntegration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
+import { secureCompare } from '../../utils/crypto.js';
 
 // ─── Config types ─────────────────────────────────────────
 
@@ -175,12 +176,11 @@ export class AzureDevOpsIntegration implements WebhookIntegration {
   }
 
   verifyWebhook(_payload: string, signature: string): boolean {
-    if (!this.webhookSecret) return true;
-    return signature === this.webhookSecret;
+    return !!this.webhookSecret && secureCompare(signature, this.webhookSecret);
   }
 
   async handleWebhook(eventName: string, payloadStr: string, token: string): Promise<void> {
-    if (this.webhookSecret && token !== this.webhookSecret) {
+    if (!this.verifyWebhook(payloadStr, token)) {
       throw new Error('Invalid webhook token');
     }
 

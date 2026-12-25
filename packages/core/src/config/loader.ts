@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
+import { defaultKeyEnv } from '../ai/provider-keys.js';
 import { isLoggerInitialized, getLogger } from '../logging/logger.js';
 import {
   ConfigSchema,
@@ -53,6 +54,26 @@ function isEncryptedConfig(path: string): boolean {
 }
 
 /**
+ * Validate the content of a config file (missing fields are allowed)
+ */
+function parseConfigFile(content: string, path: string): PartialConfig {
+  const parsed = parseYaml(content) as { model?: { apiKeyEnv?: unknown } } | null;
+  const result = PartialConfigSchema.safeParse(parsed);
+
+  if (!result.success) {
+    throw new Error(`Invalid configuration in ${path}: ${result.error.message}`);
+  }
+
+  const config = result.data;
+  if (config.model && !parsed?.model?.apiKeyEnv) {
+    // A section that is present comes with its defaults, but whose key is the default
+    // depends on the provider (see loadConfig).
+    delete (config.model as Partial<typeof config.model>).apiKeyEnv;
+  }
+  return config;
+}
+
+/**
  * Load and decrypt an encrypted config file
  */
 function loadEncryptedConfigFile(path: string, masterKey: string): PartialConfig {
@@ -63,14 +84,7 @@ function loadEncryptedConfigFile(path: string, masterKey: string): PartialConfig
   const yamlContent = decrypted.toString('utf-8');
   decrypted.fill(0);
 
-  const parsed = parseYaml(yamlContent) as unknown;
-  const result = PartialConfigSchema.safeParse(parsed);
-
-  if (!result.success) {
-    throw new Error(`Invalid configuration in ${expandedPath}: ${result.error.message}`);
-  }
-
-  return result.data;
+  return parseConfigFile(yamlContent, expandedPath);
 }
 
 /**
@@ -124,17 +138,7 @@ function loadConfigFile(path: string, masterKey?: string): PartialConfig | null 
   }
 
   try {
-    const content = readFileSync(expandedPath, 'utf-8');
-    const parsed = parseYaml(content) as unknown;
-
-    // Validate against partial schema (allows missing fields)
-    const result = PartialConfigSchema.safeParse(parsed);
-
-    if (!result.success) {
-      throw new Error(`Invalid configuration in ${expandedPath}: ${result.error.message}`);
-    }
-
-    return result.data;
+    return parseConfigFile(readFileSync(expandedPath, 'utf-8'), expandedPath);
   } catch (error) {
     if (error instanceof z.ZodError) {
       throw error;
@@ -485,11 +489,23 @@ export function loadConfig(options: LoadConfigOptions = {}): Config {
     mergedConfig = mergeConfigs(mergedConfig, options.overrides);
   }
 
+  // The schema's default is Anthropic's key, and the file may name the key of the provider
+  // that the environment replaces: another provider must get neither.
+  const { model } = mergedConfig;
+  if (model?.provider) {
+    const replaced = fileConfig.model?.provider && fileConfig.model.provider !== model.provider;
+    const chosen = options.overrides?.model?.apiKeyEnv ?? (replaced ? undefined : model.apiKeyEnv);
+    mergedConfig.model = {
+      ...model,
+      apiKeyEnv: chosen ?? defaultKeyEnv(model.provider) ?? model.apiKeyEnv,
+    };
+  }
+
   // Validate and apply defaults
   const result = ConfigSchema.safeParse(mergedConfig);
 
   if (!result.success) {
-    const errors = result.error.errors.map((e) => `  ${e.path.join('.')}: ${e.message}`).join('\n');
+    const errors = result.error.issues.map((e) => `  ${e.path.join('.')}: ${e.message}`).join('\n');
     throw new Error(`Invalid configuration:\n${errors}`);
   }
 
@@ -511,8 +527,8 @@ export function initializeKeyring(
   knownKeys: string[]
 ): KeyringManager {
   const manager = new KeyringManager();
-  // vault backend is handled by SecretsManager; fall back to env for keyring init
-  const keyringBackend = backend === 'vault' ? 'env' : backend;
+  // SecretsManager handles these two; a system keyring has no part in them
+  const keyringBackend = backend === 'vault' || backend === 'file' ? 'env' : backend;
   manager.initialize(keyringBackend, knownKeys);
   return manager;
 }
@@ -553,7 +569,7 @@ export function validateSecrets(config: Config): void {
   // Warn (don't fail) on missing AI provider API keys.
   // The server starts without them; chat is disabled in the dashboard until a key
   // is added via Administration > Secrets > AI Provider Keys.
-  if (config.model.provider !== 'ollama' && !getSecret(config.model.apiKeyEnv)) {
+  if (defaultKeyEnv(config.model.provider) && !getSecret(config.model.apiKeyEnv)) {
     const msg = `AI provider key not set (${config.model.apiKeyEnv}). Chat will be unavailable until a key is configured.`;
     if (isLoggerInitialized()) {
       getLogger().warn(msg);
@@ -565,7 +581,7 @@ export function validateSecrets(config: Config): void {
   // Warn on missing fallback API keys
   if (config.model.fallbacks) {
     for (const fb of config.model.fallbacks) {
-      if (fb.provider !== 'ollama' && !getSecret(fb.apiKeyEnv)) {
+      if (defaultKeyEnv(fb.provider) && !getSecret(fb.apiKeyEnv)) {
         if (isLoggerInitialized()) {
           getLogger().warn(`Fallback ${fb.provider}/${fb.model} API key not set: ${fb.apiKeyEnv}`);
         } else {

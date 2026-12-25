@@ -7,19 +7,26 @@
  *   3. Streams logs from the container
  *   4. On completion, records the adapter path and optionally registers with Ollama
  *
+ * With the backend `ifran` an Ifran instance does the training instead.
+ *
  * Jobs are stored in training.finetune_jobs (migration 061).
- * Docker is invoked via shell-out to `docker run` to avoid adding dockerode as a dependency.
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve, sep } from 'node:path';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import type { SecureLogger } from '../logging/logger.js';
 import type { AlertManager } from '../telemetry/alert-manager.js';
 import { emitJobCompletion } from '../telemetry/job-completion-events.js';
 import type { IfranManager } from '../integrations/ifran/ifran-manager.js';
+import { errorToString } from '../utils/errors.js';
+import { sleep } from '../utils/sleep.js';
+import { startContainer, stopContainer, type TrainingContainer } from './training-container.js';
+
+const IFRAN_POLL_INTERVAL_MS = 15_000;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -84,6 +91,13 @@ export interface FinetuneJob {
   ifranDelegatedJobId: string | null;
 }
 
+interface JobEnd {
+  status: 'complete' | 'failed' | 'cancelled';
+  error?: string;
+  /** Not with Ifran, which keeps the model. */
+  adapterPath?: string;
+}
+
 // ── Storage helpers ───────────────────────────────────────────────────────────
 
 function rowToJob(row: Record<string, unknown>): FinetuneJob {
@@ -124,6 +138,8 @@ function rowToJob(row: Record<string, unknown>): FinetuneJob {
 export class FinetuneManager {
   private readonly workDir: string;
   private readonly onJobComplete?: (jobId: string, job: FinetuneJob) => Promise<void>;
+  /** The containers that this process started. */
+  private readonly containers = new Map<string, TrainingContainer>();
 
   constructor(
     private readonly pool: Pool,
@@ -131,7 +147,9 @@ export class FinetuneManager {
     workDir = '/tmp/secureyeoman-finetune',
     onJobComplete?: (jobId: string, job: FinetuneJob) => Promise<void>,
     private readonly getAlertManager?: () => AlertManager | null,
-    private readonly getIfranManager?: () => IfranManager | null
+    private readonly getIfranManager?: () => IfranManager | null,
+    /** Where the data for the training may lie; a relative path starts in the first. */
+    private readonly dataDirs: string[] = []
   ) {
     this.workDir = workDir;
     this.onJobComplete = onJobComplete;
@@ -161,15 +179,19 @@ export class FinetuneManager {
       resumeFromCheckpoint,
       rewardModelPath,
       searchId,
+      backend = 'local',
     } = cfg;
+    if (backend !== 'local' && backend !== 'ifran') {
+      throw new Error(`Unknown training backend: ${String(backend)}`);
+    }
 
     const { rows } = await this.pool.query<Record<string, unknown>>(
       `INSERT INTO training.finetune_jobs
          (id, name, base_model, adapter_name, dataset_path,
           lora_rank, lora_alpha, batch_size, epochs, vram_budget_gb, image,
           training_method, parent_job_id, num_gpus, learning_rate, warmup_steps,
-          checkpoint_steps, resume_from_checkpoint, reward_model_path, search_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+          checkpoint_steps, resume_from_checkpoint, reward_model_path, search_id, backend)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
        RETURNING *`,
       [
         id,
@@ -192,6 +214,7 @@ export class FinetuneManager {
         resumeFromCheckpoint ?? null,
         rewardModelPath ?? null,
         searchId ?? null,
+        backend,
       ]
     );
     return rowToJob(rows[0]!);
@@ -213,27 +236,33 @@ export class FinetuneManager {
   }
 
   async cancelJob(id: string): Promise<boolean> {
-    const job = await this.getJob(id);
-    if (!job) return false;
-
-    // Stop Docker container if running
-    if (job.containerId) {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(job.containerId)) {
-        throw new Error(`Invalid container ID: ${job.containerId}`);
-      }
-      try {
-        execFileSync('docker', ['stop', job.containerId], { stdio: 'ignore' });
-      } catch {
-        /* container may already be stopped */
-      }
-    }
-
-    const { rowCount } = await this.pool.query(
+    // First, so that the end of the training is not taken for a failure. A job without a
+    // container is not begun, or just being started: `_recordStart` then ends it.
+    const { rows } = await this.pool.query<Record<string, unknown>>(
       `UPDATE training.finetune_jobs SET status='cancelled', completed_at=NOW()
-       WHERE id=$1 AND status IN ('pending','running')`,
+       WHERE id=$1 AND status IN ('pending','running')
+       RETURNING *`,
       [id]
     );
-    return (rowCount ?? 0) > 0;
+    if (!rows.length) return false;
+
+    const { backend, containerId } = rowToJob(rows[0]!);
+    const ifranJobId = backend === 'ifran' ? containerId?.replace(/^ifran:/, '') : undefined;
+    if (ifranJobId) {
+      await this.getIfranManager?.()
+        ?.getClient()
+        .cancelJob(ifranJobId)
+        .catch((err: unknown) => {
+          this.logger.warn({ jobId: id, error: errorToString(err) }, 'Ifran did not cancel');
+        });
+    } else if (containerId) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(containerId)) {
+        throw new Error(`Invalid container ID: ${containerId}`);
+      }
+      const container = this.containers.get(id);
+      await (container ? container.stop() : stopContainer(containerId));
+    }
+    return true;
   }
 
   async deleteJob(id: string): Promise<boolean> {
@@ -247,8 +276,8 @@ export class FinetuneManager {
   // ── Docker execution ───────────────────────────────────────────────────────
 
   /**
-   * Start a fine-tuning job. Writes config JSON, launches Docker container.
-   * Returns immediately; container runs in background.
+   * Start a fine-tuning job. Returns when the training has begun, which then goes on in the
+   * background; a job that cannot be started has failed.
    */
   async startJob(jobId: string): Promise<void> {
     const job = await this.getJob(jobId);
@@ -256,22 +285,43 @@ export class FinetuneManager {
     if (job.status !== 'pending') {
       throw new Error(`Job ${jobId} is not pending (status=${job.status})`);
     }
+    // Taken before anything is started, as its container can only be there once: a second start,
+    // perhaps by another gateway, would otherwise end the training of the first
+    const { rowCount } = await this.pool.query(
+      `UPDATE training.finetune_jobs SET status='running' WHERE id=$1 AND status='pending'`,
+      [jobId]
+    );
+    if (!rowCount) throw new Error(`Job ${jobId} is not pending, somebody has just started it`);
 
-    // ── Ifran backend delegation ──────────────────────────────────────
-    if (job.backend === 'ifran') {
-      await this._startIfranJob(job);
-      return;
+    try {
+      await (job.backend === 'ifran' ? this._startIfranJob(job) : this._startContainer(job));
+    } catch (err) {
+      await this._recordEnd(jobId, { status: 'failed', error: errorToString(err) });
+      throw err;
     }
+  }
 
+  private async _startContainer(job: FinetuneJob): Promise<void> {
+    const jobId = job.id;
     const jobDir = join(this.workDir, jobId);
     const adapterDir = join(jobDir, 'adapter');
     mkdirSync(adapterDir, { recursive: true, mode: 0o700 });
+
+    const inputs: { source: string; target: string }[] = [];
+    /** Where the container finds a file or directory. Its image, or a hub, can have others. */
+    const inContainer = (name: string, path: string): string => {
+      const source = this.findData(path);
+      if (!source) return path;
+      const target = `/inputs/${name}/${basename(source).replaceAll('"', '_')}`;
+      inputs.push({ source, target });
+      return target;
+    };
 
     const configPath = join(jobDir, 'config.json');
     const trainConfig: Record<string, unknown> = {
       base_model: job.baseModel,
       adapter_name: job.adapterName,
-      dataset_path: job.datasetPath,
+      dataset_path: inContainer('dataset', job.datasetPath),
       output_dir: '/workspace/adapter',
       lora_rank: job.loraRank,
       lora_alpha: job.loraAlpha,
@@ -283,129 +333,103 @@ export class FinetuneManager {
     if (job.learningRate != null) trainConfig.learning_rate = job.learningRate;
     if (job.warmupSteps != null) trainConfig.warmup_steps = job.warmupSteps;
     if (job.checkpointSteps != null) trainConfig.checkpoint_steps = job.checkpointSteps;
-    if (job.resumeFromCheckpoint) trainConfig.resume_from_checkpoint = job.resumeFromCheckpoint;
-    if (job.rewardModelPath) trainConfig.reward_model_path = job.rewardModelPath;
+    if (job.resumeFromCheckpoint) {
+      trainConfig.resume_from_checkpoint = inContainer('checkpoint', job.resumeFromCheckpoint);
+    }
+    if (job.rewardModelPath) {
+      trainConfig.reward_model_path = inContainer('reward_model', job.rewardModelPath);
+    }
     writeFileSync(configPath, JSON.stringify(trainConfig, null, 2));
 
     // Build GPU argument for multi-GPU support
-    const gpuArg =
+    const gpus =
       job.numGpus > 1
         ? `"device=${Array.from({ length: job.numGpus }, (_, i) => i).join(',')}"`
         : 'all';
 
-    // Select image based on training method
-    const image = this._selectImage(job);
-
-    // Launch Docker container
-    const dockerArgs = [
-      'run',
-      '--rm',
-      '--gpus',
-      gpuArg,
-      '-v',
-      `${jobDir}:/workspace`,
-      '--name',
-      `sy-finetune-${jobId}`,
-      image,
-    ];
-
-    const child = spawn('docker', dockerArgs, { detached: true, stdio: 'ignore' });
     const containerId = `sy-finetune-${jobId}`;
-    child.unref();
-
-    await this.pool.query(
-      `UPDATE training.finetune_jobs
-       SET status='running', container_id=$1
-       WHERE id=$2`,
-      [containerId, jobId]
-    );
-
-    this.logger.info({ jobId, containerId, image: job.image }, 'Finetune job started');
-
-    // Watch container completion in background
-    this._watchContainer(jobId, containerId, adapterDir).catch((err: unknown) => {
-      this.logger.error(
-        {
-          jobId,
-          error: err instanceof Error ? err.message : 'unknown',
-        },
-        'Finetune watcher error'
-      );
+    const image = this._selectImage(job);
+    const container = await startContainer({
+      name: containerId,
+      image,
+      gpus,
+      workspace: jobDir,
+      inputs,
+      logPath: `${jobDir}.log`,
     });
+    this.containers.set(jobId, container);
+    if (!(await this._recordStart(jobId, containerId))) await container.stop();
+    this.logger.info({ jobId, containerId, image }, 'Finetune job started');
+
+    this._watch(
+      jobId,
+      container.ended.then((error) => {
+        this.containers.delete(jobId);
+        return error
+          ? { status: 'failed', error }
+          : { status: 'complete', adapterPath: adapterDir };
+      })
+    );
   }
 
-  private async _watchContainer(
+  /** The place of a file or directory in one of the directories for training data, or null. */
+  findData(path: string): string | null {
+    const dirs = [...this.dataDirs, this.workDir];
+    try {
+      const real = realpathSync(resolve(dirs[0]!, path));
+      return dirs.some((dir) => real.startsWith(realpathSync(dir) + sep)) ? real : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** False if somebody has cancelled it meanwhile. */
+  private async _recordStart(
     jobId: string,
     containerId: string,
-    adapterDir: string
-  ): Promise<void> {
-    return new Promise((resolve) => {
-      const watcher = spawn('docker', ['wait', containerId]);
-      watcher.on('exit', (code) => {
-        void (async () => {
-          const exitCode = typeof code === 'number' ? code : -1;
-          const job = await this.getJob(jobId);
-          if (!job || job.status === 'cancelled') {
-            resolve();
-            return;
-          }
+    delegatedJobId?: string
+  ): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE training.finetune_jobs
+       SET container_id=$1, ifran_delegated_job_id=$2
+       WHERE id=$3 AND status='running'`,
+      [containerId, delegatedJobId ?? null, jobId]
+    );
+    return (rowCount ?? 0) > 0;
+  }
 
-          if (exitCode === 0) {
-            await this.pool.query(
-              `UPDATE training.finetune_jobs
-               SET status='complete', adapter_path=$1, completed_at=NOW()
-               WHERE id=$2`,
-              [adapterDir, jobId]
-            );
-            this.logger.info({ jobId }, 'Finetune job completed');
-
-            emitJobCompletion(
-              this.getAlertManager?.() ?? null,
-              {
-                jobType: 'finetune',
-                status: 'completed',
-                jobId,
-              },
-              this.logger
-            );
-
-            if (this.onJobComplete) {
-              const updatedJob = await this.getJob(jobId);
-              if (updatedJob) {
-                this.onJobComplete(jobId, updatedJob).catch((err: unknown) => {
-                  this.logger.error(
-                    {
-                      jobId,
-                      error: err instanceof Error ? err.message : 'unknown',
-                    },
-                    'onJobComplete callback failed'
-                  );
-                });
-              }
-            }
-          } else {
-            await this.pool.query(
-              `UPDATE training.finetune_jobs
-               SET status='failed', error_message=$1, completed_at=NOW()
-               WHERE id=$2`,
-              [`Container exited with code ${exitCode}`, jobId]
-            );
-            this.logger.error({ jobId, exitCode }, 'Finetune job failed');
-
-            emitJobCompletion(
-              this.getAlertManager?.() ?? null,
-              {
-                jobType: 'finetune',
-                status: 'failed',
-                jobId,
-              },
-              this.logger
-            );
-          }
-          resolve();
-        })();
+  /** Record how the training ends, in the background. */
+  private _watch(jobId: string, ended: Promise<JobEnd>): void {
+    ended
+      .then((end) => this._recordEnd(jobId, end))
+      .catch((err: unknown) => {
+        this.logger.error({ jobId, error: errorToString(err) }, 'Finetune watcher error');
       });
-    });
+  }
+
+  private async _recordEnd(jobId: string, { status, error, adapterPath }: JobEnd): Promise<void> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE training.finetune_jobs
+       SET status=$1, error_message=$2, adapter_path=$3, completed_at=NOW()
+       WHERE id=$4 AND status IN ('pending','running')`,
+      [status, error ?? null, adapterPath ?? null, jobId]
+    );
+    // Somebody has cancelled or deleted it
+    if (!rowCount || status === 'cancelled') return;
+
+    if (status === 'complete') this.logger.info({ jobId }, 'Finetune job completed');
+    else this.logger.error({ jobId, error }, 'Finetune job failed');
+    emitJobCompletion(
+      this.getAlertManager?.() ?? null,
+      { jobType: 'finetune', status: status === 'complete' ? 'completed' : 'failed', jobId },
+      this.logger
+    );
+    const job = status === 'complete' && this.onJobComplete ? await this.getJob(jobId) : null;
+    if (job) {
+      this.onJobComplete!(jobId, job).catch((err: unknown) => {
+        this.logger.error({ jobId, error: errorToString(err) }, 'onJobComplete callback failed');
+      });
+    }
   }
 
   /**
@@ -413,7 +437,7 @@ export class FinetuneManager {
    */
   async *streamLogs(jobId: string): AsyncGenerator<string> {
     const job = await this.getJob(jobId);
-    if (!job?.containerId) {
+    if (!job?.containerId || job.backend === 'ifran') {
       throw new Error(`No container for job ${jobId}`);
     }
 
@@ -422,6 +446,7 @@ export class FinetuneManager {
     const lines: string[] = [];
     let resolve: (() => void) | null = null;
     let done = false;
+    let failure: Error | null = null;
 
     function enqueue(data: Buffer) {
       for (const line of data.toString().split('\n')) {
@@ -432,8 +457,12 @@ export class FinetuneManager {
 
     child.stdout?.on('data', enqueue);
     child.stderr?.on('data', enqueue);
-    child.on('exit', () => {
+    child.on('close', () => {
       done = true;
+      resolve?.();
+    });
+    child.on('error', (err) => {
+      failure = new Error(`Docker cannot be started: ${err.message}`, { cause: err });
       resolve?.();
     });
 
@@ -442,6 +471,7 @@ export class FinetuneManager {
         while (lines.length > 0) {
           yield lines.shift()!;
         }
+        if (failure) throw failure as Error;
         if (done) break;
         await new Promise<void>((r) => {
           resolve = r;
@@ -450,7 +480,7 @@ export class FinetuneManager {
     } finally {
       child.stdout?.off('data', enqueue);
       child.stderr?.off('data', enqueue);
-      child.removeAllListeners('exit');
+      child.removeAllListeners('close');
       if (!child.killed) {
         child.kill();
       }
@@ -503,9 +533,6 @@ export class FinetuneManager {
   }
 
   /**
-   * Register a completed adapter with Ollama via `ollama create`.
-   */
-  /**
    * Delegate a job to a remote Ifran instance instead of running Docker locally.
    */
   private async _startIfranJob(job: FinetuneJob): Promise<void> {
@@ -531,19 +558,37 @@ export class FinetuneManager {
       { syJobId: job.id, syJobType: 'finetune' }
     );
 
-    await this.pool.query(
-      `UPDATE training.finetune_jobs
-       SET status='running', container_id=$1, ifran_delegated_job_id=$2
-       WHERE id=$3`,
-      [`ifran:${response.jobId}`, delegatedJob?.id ?? null, job.id]
-    );
-
+    if (!(await this._recordStart(job.id, `ifran:${response.jobId}`, delegatedJob?.id))) {
+      await ifran.getClient().cancelJob(response.jobId);
+    }
     this.logger.info(
       { jobId: job.id, ifranJobId: response.jobId },
       'Finetune job delegated to Ifran'
     );
+    this._watch(job.id, this._ifranJobEnd(job.id, response.jobId));
   }
 
+  private async _ifranJobEnd(jobId: string, ifranJobId: string): Promise<JobEnd> {
+    while (true) {
+      await sleep(IFRAN_POLL_INTERVAL_MS);
+      // Not if somebody has cancelled it, or if Ifran cannot be reached just now
+      if ((await this.getJob(jobId))?.status !== 'running') return { status: 'cancelled' };
+      const job = await this.getIfranManager?.()
+        ?.getClient()
+        .getJobStatus(ifranJobId)
+        .catch((err: unknown) => {
+          this.logger.warn({ jobId, error: errorToString(err) }, 'Ifran job status not read');
+        });
+      if (job?.status === 'completed') return { status: 'complete' };
+      if (job?.status === 'failed' || job?.status === 'cancelled') {
+        return { status: job.status, error: job.error ?? `Ifran job ${job.status}` };
+      }
+    }
+  }
+
+  /**
+   * Register a completed adapter with Ollama via `ollama create`.
+   */
   async registerWithOllama(jobId: string, ollamaBaseUrl: string): Promise<void> {
     const job = await this.getJob(jobId);
     if (!job) throw new Error(`Job ${jobId} not found`);
@@ -560,7 +605,7 @@ export class FinetuneManager {
     if (!/^[a-zA-Z0-9_-]+$/.test(job.adapterName)) {
       throw new Error(`Invalid adapter name: ${job.adapterName}`);
     }
-    execFileSync('ollama', ['create', job.adapterName, '-f', modelfilePath], {
+    await promisify(execFile)('ollama', ['create', job.adapterName, '-f', modelfilePath], {
       env: { ...process.env, OLLAMA_HOST: ollamaBaseUrl },
     });
 

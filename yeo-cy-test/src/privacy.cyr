@@ -1,0 +1,824 @@
+# privacy.cyr — finding sensitive text (the DLP classifier) and masking secrets in text and JSON.
+#
+# Port of crates/sy-core/src/privacy/mod.rs and privacy/redact.rs. Each of their regexes is a small
+# matcher here, written under the pattern it stands for: lib/regex.cyr cannot run them, as its \b,
+# \d and \s know only ASCII and it has no (?i), and in Rust's regex crate all four are Unicode. The
+# matchers give that crate's answers, leftmost-first, and look at a stretch of text a fixed number
+# of times whatever is in it. tests/privacy.tcyr holds them to the real Rust: tests/oracle/privacy.sh.
+#
+# Not ported: classify_batch, a loop over dlp_classify, and add_pattern, the caller's own regexes.
+# In sy-core only the module's own tests call either. lib/regex.cyr reads the same pattern differently
+# (above; its ^ and $ also match at every line and its . a newline), and a pattern sets the price of a
+# scan: with (?:a?a?a?a?){500}b it is over 100 microseconds a byte.
+#
+# What differs:
+# - JSON keeps the order of its keys, and a key set twice is kept and masked twice. serde_json's map
+#   sorts the keys and holds each once.
+# - A text is UTF-8, as a Rust &str is. A byte here that is not part of a character is taken for one
+#   that is no letter, digit, mark or space: it ends a word, and a masked password can hold it.
+#
+# What a call allocates stays on the heap: 1.3 KB for a dlp_classify, whatever the text's length, and
+# more for each rule found; for redact_json, the copy it returns.
+
+include "lib/unicode/utf8.cyr"
+include "lib/unicode/properties.cyr"
+include "lib/unicode/categories.cyr"
+
+enum DlpLevel { DLP_PUBLIC = 0; DLP_INTERNAL = 1; DLP_CONFIDENTIAL = 2; DLP_RESTRICTED = 3; }
+
+struct Classification {
+    level;                  # a DlpLevel; Rust's auto_level is always the same one
+    rules;                  # vecs of Str: "pii:ssn", "secret:jwt", "keyword:restricted:top secret"
+    pii;                    # the names of the patterns found, secrets too: "ssn", "jwt"
+    keywords;
+}
+
+# ── characters, as the regex crate sees them ──
+
+# First and last of the \w ranges in the stdlib's Unicode 18 that are not in Unicode 16, the version
+# regex 1.13.1 has. The only \d among them are 0x11DE0 to 0x11DE9.
+var PV_AFTER_16: u32[120] = {
+    0x558, 0x558, 0x58B, 0x58C, 0x5C8, 0x5C9, 0x88F, 0x88F, 0xB53, 0xB54, 0xC5C, 0xC5C,
+    0xCDC, 0xCDC, 0x1ACF, 0x1AF0, 0x208F, 0x208F, 0x209D, 0x209F, 0xA7CE, 0xA7CF, 0xA7D2, 0xA7D2,
+    0xA7D4, 0xA7D4, 0xA7DD, 0xA7DD, 0xA7E2, 0xA7E2, 0xA7F1, 0xA7F1, 0xAB6C, 0xAB6D,
+    0x107BB, 0x107BF, 0x10940, 0x10959, 0x10EC5, 0x10EC7, 0x10ECB, 0x10ECF, 0x10ED9, 0x10EEE,
+    0x10EF0, 0x10EFB, 0x11B0A, 0x11B0A, 0x11B60, 0x11B67, 0x11DB0, 0x11DDB, 0x11DE0, 0x11DE9,
+    0x11DF0, 0x11DF1, 0x1246F, 0x1246F, 0x12475, 0x1247F, 0x12550, 0x12686, 0x16EA0, 0x16EB8,
+    0x16EBB, 0x16ED3, 0x16FF2, 0x16FF6, 0x187F8, 0x187FF, 0x18CD6, 0x18CDA, 0x18D09, 0x18D20,
+    0x18D80, 0x18DF2, 0x18E00, 0x19191, 0x191A0, 0x191D2, 0x1B123, 0x1B128, 0x1B168, 0x1B168,
+    0x1D127, 0x1D128, 0x1D250, 0x1D252, 0x1D25B, 0x1D25C, 0x1D25F, 0x1D25F, 0x1D280, 0x1D281,
+    0x1D6A6, 0x1D6A6, 0x1DF1F, 0x1DF24, 0x1DF2B, 0x1DF81, 0x1DF90, 0x1DF96, 0x1DFCD, 0x1DFFF,
+    0x1E6C0, 0x1E6DE, 0x1E6E0, 0x1E6F5, 0x1E6FE, 0x1E6FF, 0x2B73A, 0x2B73F, 0x2B81E, 0x2B81E,
+    0x2CEA2, 0x2CEAD, 0x323B0, 0x33479, 0x3D000, 0x3FC3F
+};
+
+fn _pv_after_16(cp): i64 {
+    var i = 0;
+    while (i < 120) {
+        if (cp < PV_AFTER_16[i]) { return 0; }
+        if (cp <= PV_AFTER_16[i + 1]) { return 1; }
+        i = i + 2;
+    }
+    return 0;
+}
+
+fn _pv_alnum(c): i64 {
+    if (c >= '0' && c <= '9') { return 1; }
+    return (c | 32) >= 'a' && (c | 32) <= 'z';
+}
+
+fn _pv_lower(c): i64 {
+    if (c >= 'A' && c <= 'Z') { return c + 32; }
+    return c;
+}
+
+# \w: Alphabetic, a mark, a decimal digit, connector punctuation or a join control.
+fn _pv_cp_word(cp): i64 {
+    if (cp < 128) { return _pv_alnum(cp) || cp == '_'; }
+    if (cp == 0x200C || cp == 0x200D) { return 1; }
+    if (unicode_is_alphabetic(cp) == 0) {
+        var g = unicode_category(cp);
+        if (g != GC_ND && g != GC_MN && g != GC_MC && g != GC_ME && g != GC_PC) { return 0; }
+    }
+    return _pv_after_16(cp) == 0;
+}
+
+# Is the character at i, or the one that ends at i, a word character? \b is where the two differ.
+fn _pv_word_at(p, n, i): i64 {
+    if (i >= n) { return 0; }
+    if (load8(p + i) < 128) { return _pv_cp_word(load8(p + i)); }
+    var cp = 0;
+    if (unicode_decode_utf8(p, i, n, &cp) <= 0) { return 0; }
+    return _pv_cp_word(cp);
+}
+
+fn _pv_word_before(p, i): i64 {
+    if (i <= 0) { return 0; }
+    var j = i - 1;
+    if (load8(p + j) < 128) { return _pv_cp_word(load8(p + j)); }
+    while (j > 0 && i - j < 4 && (load8(p + j) & 0xC0) == 0x80) { j = j - 1; }
+    var cp = 0;
+    if (j + unicode_decode_utf8(p, j, i, &cp) != i) { return 0; }
+    return _pv_cp_word(cp);
+}
+
+# The bytes the \d at i takes, or 0.
+fn _pv_digit(p, n, i): i64 {
+    if (i >= n) { return 0; }
+    var c = load8(p + i);
+    if (c < 128) { return c >= '0' && c <= '9'; }
+    var cp = 0;
+    var w = unicode_decode_utf8(p, i, n, &cp);
+    if (w <= 0 || unicode_category(cp) != GC_ND || _pv_after_16(cp) != 0) { return 0; }
+    return w;
+}
+
+# The bytes the \s at i takes, or 0.
+fn _pv_space(p, n, i): i64 {
+    if (i >= n) { return 0; }
+    var c = load8(p + i);
+    if (c < 128) { return c == ' ' || (c >= 9 && c <= 13); }
+    var cp = 0;
+    var w = unicode_decode_utf8(p, i, n, &cp);
+    if (w <= 0 || unicode_is_whitespace(cp) == 0) { return 0; }
+    return w;
+}
+
+# The bytes of the ſ (2) or the K, the Kelvin sign (3), at i, or 0. Under (?i) they are an s and a k.
+fn _pv_folded(p, n, i): i64 {
+    if (i < 0 || i + 1 >= n) { return 0; }
+    if (load8(p + i) == 0xC5 && load8(p + i + 1) == 0xBF) { return 2; }
+    if (i + 2 >= n || load8(p + i) != 0xE2) { return 0; }
+    if (load8(p + i + 1) == 0x84 && load8(p + i + 2) == 0xAA) { return 3; }
+    return 0;
+}
+
+# ── pieces of a pattern ──
+
+# Is the C string `lit` at i?
+fn _pv_lit(p, n, i, lit): i64 {
+    var k = strlen(lit);
+    if (i + k > n) { return 0; }
+    return memeq(p + i, lit, k);
+}
+
+# Where `lit`, in lower case, ends when it starts at i under (?i), or -1.
+fn _pv_lit_ci(p, n, i, lit): i64 {
+    var j = 0;
+    while (load8(lit + j) != 0) {
+        if (i >= n) { return 0 - 1; }
+        var w = 1;
+        if (_pv_lower(load8(p + i)) != load8(lit + j)) {
+            w = _pv_folded(p, n, i);
+            var same = (w == 2 && load8(lit + j) == 's') || (w == 3 && load8(lit + j) == 'k');
+            if (same == 0) { return 0 - 1; }
+        }
+        i = i + w;
+        j = j + 1;
+    }
+    return i;
+}
+
+# The run of [A-Za-z0-9 and `extra`] from i, under (?i) with `fold`: its end and its characters.
+fn _pv_run(p, n, i, extra, fold): (i64, i64) {
+    var k = 0;
+    while (i < n) {
+        var c = load8(p + i);
+        var w = 1;
+        if (_pv_alnum(c) == 0) {
+            if (c < 128) { w = strchr(extra, c) >= 0; }
+            else { w = fold * _pv_folded(p, n, i); }
+        }
+        if (w == 0) { return (i, k); }
+        i = i + w;
+        k = k + 1;
+    }
+    return (i, k);
+}
+
+# Is there a \b somewhere in from..to?
+fn _pv_edge(p, n, from, to): i64 {
+    while (from <= to) {
+        if (_pv_word_before(p, from) != _pv_word_at(p, n, from)) { return 1; }
+        from = from + 1;
+    }
+    return 0;
+}
+
+# These two step over one piece from i and pass on a -1, the answer of an earlier piece.
+# \d{k}
+fn _pv_digits(p, n, i, k): i64 {
+    while (k > 0 && i >= 0) {
+        var w = _pv_digit(p, n, i);
+        if (w == 0) { return 0 - 1; }
+        i = i + w;
+        k = k - 1;
+    }
+    return i;
+}
+
+# [marks\s]?
+fn _pv_gap(p, n, i, marks): i64 {
+    if (i < 0 || i >= n) { return i; }
+    if (strchr(marks, load8(p + i)) >= 0) { return i + 1; }
+    return i + _pv_space(p, n, i);
+}
+
+# ── the classifier's patterns ──
+# Each answers for one place, or for the whole text (p, n): is the pattern in it?
+
+# (?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b
+# Before the @, one \b in the run that ends there; after it, a dot that is not first and then two
+# letters or more up to the end of their word.
+fn _pv_email_at(p, n, at): i64 {
+    var i = at;
+    var start = 0;
+    while (i > 0 && start == 0) {
+        var c = load8(p + i - 1);
+        var w = _pv_alnum(c);
+        if (w == 0 && strchr("._%+-", c) >= 0) { w = 1; }
+        if (_pv_folded(p, i, i - 2) == 2) { w = 2; }
+        if (_pv_folded(p, i, i - 3) == 3) { w = 3; }
+        if (w == 0) { return 0; }
+        i = i - w;
+        start = _pv_edge(p, n, i, i);
+    }
+    if (start == 0) { return 0; }
+    var end, k = _pv_run(p, n, at + 1, ".-", 1);
+    i = at + 2;
+    while (i < end) {
+        if (load8(p + i) == '.') {
+            var tld, letters = _pv_letters(p, n, i + 1);
+            if (letters >= 2 && _pv_word_at(p, n, tld) == 0) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# (?i)[A-Za-z]*
+fn _pv_letters(p, n, i): (i64, i64) {
+    var k = 0;
+    while (i < n) {
+        var w = _pv_folded(p, n, i);
+        if (w == 0 && load8(p + i) > '9') { w = _pv_alnum(load8(p + i)); }
+        if (w == 0) { return (i, k); }
+        i = i + w;
+        k = k + 1;
+    }
+    return (i, k);
+}
+
+fn _pv_has_email(p, n): i64 {
+    var at = memchr(p, '@', n);
+    while (at >= 0) {
+        if (_pv_email_at(p, n, at) != 0) { return 1; }
+        var hop = memchr(p + at + 1, '@', n - at - 1);
+        if (hop < 0) { return 0; }
+        at = at + 1 + hop;
+    }
+    return 0;
+}
+
+# The four number patterns below are asked at a digit that starts a word: their first \b holds.
+
+# \b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b
+# A +, a separator or a ( before the digits only adds matches that a later start has too, at the
+# digit after it. What is left is a 1 right before them.
+fn _pv_phone_at(p, n, i): i64 {
+    if (_pv_phone_rest(p, n, i) != 0) { return 1; }
+    return _pv_lit(p, n, i, "1") != 0 && _pv_phone_rest(p, n, i + 1) != 0;
+}
+
+# \d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b
+fn _pv_phone_rest(p, n, i): i64 {
+    i = _pv_digits(p, n, i, 3);
+    if (i > 0) { i = i + _pv_lit(p, n, i, ")"); }
+    i = _pv_digits(p, n, _pv_gap(p, n, i, "-."), 3);
+    i = _pv_digits(p, n, _pv_gap(p, n, i, "-."), 4);
+    return i >= 0 && _pv_word_at(p, n, i) == 0;
+}
+
+# \b\d{3}-\d{2}-\d{4}\b
+fn _pv_ssn_at(p, n, i): i64 {
+    i = _pv_digits(p, n, i, 3);
+    if (i < 0 || _pv_lit(p, n, i, "-") == 0) { return 0; }
+    i = _pv_digits(p, n, i + 1, 2);
+    if (i < 0 || _pv_lit(p, n, i, "-") == 0) { return 0; }
+    i = _pv_digits(p, n, i + 1, 4);
+    return i >= 0 && _pv_word_at(p, n, i) == 0;
+}
+
+# \b(?:\d{4}[-\s]?){3}\d{4}\b
+fn _pv_card_at(p, n, i): i64 {
+    var group = 0;
+    while (group < 3) {
+        i = _pv_gap(p, n, _pv_digits(p, n, i, 4), "-");
+        group = group + 1;
+    }
+    i = _pv_digits(p, n, i, 4);
+    return i >= 0 && _pv_word_at(p, n, i) == 0;
+}
+
+# \b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b
+# A dot or a \b follows every number, so each is a whole run of digits.
+fn _pv_ip_at(p, n, i): i64 {
+    var part = 0;
+    while (part < 4) {
+        if (part > 0) {
+            if (_pv_lit(p, n, i, ".") == 0) { return 0; }
+            i = i + 1;
+        }
+        var end = i;
+        var k = 0;
+        while (k < 4 && _pv_digit(p, n, end) != 0) {
+            end = end + _pv_digit(p, n, end);
+            k = k + 1;
+        }
+        if (k == 0 || k == 4) { return 0; }
+        if (k == 3 && load8(p + i) != '0' && load8(p + i) != '1') {
+            if (load8(p + i) != '2' || load8(p + i + 1) > '5') { return 0; }
+            if (load8(p + i + 1) == '5' && load8(p + i + 2) > '5') { return 0; }
+        }
+        i = end;
+        part = part + 1;
+    }
+    return _pv_word_at(p, n, i) == 0;
+}
+
+# The four above over the whole text: 2 a phone, 4 an SSN, 8 a card, 16 an IP address.
+fn _pv_numbers(p, n): i64 {
+    var found = 0;
+    var i = 0;
+    while (i < n) {
+        if (_pv_digit(p, n, i) != 0 && _pv_word_before(p, i) == 0) {
+            if (_pv_phone_at(p, n, i) != 0) { found = found | 2; }
+            if (_pv_ssn_at(p, n, i) != 0) { found = found | 4; }
+            if (_pv_card_at(p, n, i) != 0) { found = found | 8; }
+            if (_pv_ip_at(p, n, i) != 0) { found = found | 16; }
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+# The next offset from i, or n, where `lit` starts a word.
+fn _pv_next(p, n, i, lit): i64 {
+    while (i < n) {
+        var hop = memchr(p + i, load8(lit), n - i);
+        if (hop < 0) { return n; }
+        i = i + hop;
+        if (_pv_lit(p, n, i, lit) != 0 && _pv_word_before(p, i) == 0) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# \b(?:AKIA|ASIA|AGPA|AROA|AIDA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b
+fn _pv_has_aws_key(p, n): i64 {
+    var ids = "AKIA ASIA AGPA AROA AIDA ANPA ANVA AIPA";
+    var i = _pv_next(p, n, 0, "A");
+    while (i + 20 <= n) {
+        var id = 0;
+        while (id < 40) {
+            if (memeq(p + i, ids + id, 4) == 1) {
+                var j = i + 4;
+                while (j < i + 20 && _pv_alnum(load8(p + j)) != 0 && load8(p + j) < 'a') { j = j + 1; }
+                if (j == i + 20 && _pv_word_at(p, n, j) == 0) { return 1; }
+            }
+            id = id + 5;
+        }
+        i = _pv_next(p, n, i + 1, "A");
+    }
+    return 0;
+}
+
+# \bgh[poursa]_[A-Za-z0-9]{36,}\b
+fn _pv_has_github_token(p, n): i64 {
+    var i = _pv_next(p, n, 0, "gh");
+    while (i + 40 <= n) {
+        if (strchr("poursa", load8(p + i + 2)) >= 0 && load8(p + i + 3) == '_') {
+            var end, k = _pv_run(p, n, i + 4, "", 0);
+            if (k >= 36 && _pv_word_at(p, n, end) == 0) { return 1; }
+        }
+        i = _pv_next(p, n, i + 1, "gh");
+    }
+    return 0;
+}
+
+# In the next three, and in the masks below, a run that fails at its first start fails at the later
+# ones, which have less of the same run: the search goes on after it.
+
+# \beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b
+fn _pv_has_jwt(p, n): i64 {
+    var i = _pv_next(p, n, 0, "eyJ");
+    while (i < n) {
+        var head, k = _pv_run(p, n, i + 3, "_-", 0);
+        if (k >= 6 && _pv_lit(p, n, head, ".eyJ") != 0) {
+            var body, k2 = _pv_run(p, n, head + 4, "_-", 0);
+            if (k2 >= 6 && _pv_lit(p, n, body, ".") != 0) {
+                var sig, k3 = _pv_run(p, n, body + 1, "_-", 0);
+                if (_pv_edge(p, n, body + 7, sig) != 0) { return 1; }
+            }
+        }
+        i = _pv_next(p, n, head, "eyJ");
+    }
+    return 0;
+}
+
+# \bxox[baprs]-[A-Za-z0-9-]{10,}\b
+fn _pv_has_slack_token(p, n): i64 {
+    var i = _pv_next(p, n, 0, "xox");
+    while (i + 15 <= n) {
+        var end = i + 1;
+        if (strchr("baprs", load8(p + i + 3)) >= 0 && load8(p + i + 4) == '-') {
+            var run, k = _pv_run(p, n, i + 5, "-", 0);
+            if (_pv_edge(p, n, i + 15, run) != 0) { return 1; }
+            end = run;
+        }
+        i = _pv_next(p, n, end, "xox");
+    }
+    return 0;
+}
+
+# \bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b
+# What follows an ant- is in the class with it, so the option adds nothing.
+fn _pv_has_api_secret(p, n): i64 {
+    var i = _pv_next(p, n, 0, "sk-");
+    while (i < n) {
+        var end, k = _pv_run(p, n, i + 3, "_-", 0);
+        if (_pv_edge(p, n, i + 23, end) != 0) { return 1; }
+        i = _pv_next(p, n, end, "sk-");
+    }
+    return 0;
+}
+
+# -----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----
+fn _pv_has_private_key(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        if (load8(p + i) == '-' && _pv_lit(p, n, i, "-----BEGIN ") != 0) {
+            var q = i + 11;
+            if (_pv_lit(p, n, q, "RSA ") != 0 || _pv_lit(p, n, q, "DSA ") != 0) { q = q + 4; }
+            elif (_pv_lit(p, n, q, "PGP ") != 0) { q = q + 4; }
+            elif (_pv_lit(p, n, q, "EC ") != 0) { q = q + 3; }
+            elif (_pv_lit(p, n, q, "OPENSSH ") != 0) { q = q + 8; }
+            if (_pv_lit(p, n, q, "PRIVATE KEY-----") != 0) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# Are the k bytes at w, lower-case letters and spaces, in the text in any ASCII case? For a keyword Rust
+# reads the text's to_lowercase. Beyond A-Z that makes an ASCII letter only of K (k) and İ (i and a mark),
+# and no keyword has a k or ends in an i, so the answers are the same.
+fn _pv_has_word(p, n, w, k): i64 {
+    var last = n - k;
+    var i = 0;
+    while (i <= last) {
+        if ((load8(p + i) | 32) == load8(w)) {
+            var j = 1;
+            while (j < k && _pv_lower(load8(p + i + j)) == load8(w + j)) { j = j + 1; }
+            if (j == k) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# ── the classifier ──
+
+# Bit k of _pv_patterns is the k-th name. The first five are PII, the rest leaked secrets.
+var DLP_PATTERNS = "email,phone,ssn,credit_card,ip_address," +
+    "aws_access_key,jwt,private_key,github_token,slack_token,api_secret_key";
+var DLP_RESTRICTED_WORDS = "top secret,classified,restricted,secret clearance";
+var DLP_CONFIDENTIAL_WORDS = "confidential,proprietary,trade secret,internal only";
+
+fn _pv_patterns(p, n): i64 {
+    return _pv_has_email(p, n) | _pv_numbers(p, n)
+    | (_pv_has_aws_key(p, n) << 5) | (_pv_has_jwt(p, n) << 6) | (_pv_has_private_key(p, n) << 7)
+    | (_pv_has_github_token(p, n) << 8) | (_pv_has_slack_token(p, n) << 9)
+    | (_pv_has_api_secret(p, n) << 10);
+}
+
+fn _pv_found(c: *Classification, level, rule, name: Str, list): i64 {
+    vec_push(list, name);
+    vec_push(c.rules, str_cat(str_lit(rule), name));
+    if (level > c.level) { c.level = level; }
+    return 0;
+}
+
+fn _pv_words(c: *Classification, text: Str, words, level, rule): i64 {
+    var list = str_split(str_lit(words), ',');
+    var i = 0;
+    while (i < vec_len(list)) {
+        var word: Str = vec_get(list, i);
+        if (_pv_has_word(str_data(text), str_len(text), str_data(word), str_len(word)) != 0) {
+            _pv_found(c, level, rule, word, c.keywords);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+# What is sensitive in the text, and the highest level any of it has. Nothing found is "internal".
+fn dlp_classify(text: Str): *Classification {
+    var c: Classification = alloc(sizeof(Classification));
+    c.level = DLP_INTERNAL;
+    c.rules = vec_new();
+    c.pii = vec_new();
+    c.keywords = vec_new();
+    var found = _pv_patterns(str_data(text), str_len(text));
+    var names = str_split(str_lit(DLP_PATTERNS), ',');
+    var k = 0;
+    while (k < vec_len(names)) {
+        if (((found >> k) & 1) != 0) {
+            if (k < 5) { _pv_found(c, DLP_CONFIDENTIAL, "pii:", vec_get(names, k), c.pii); }
+            else { _pv_found(c, DLP_RESTRICTED, "secret:", vec_get(names, k), c.pii); }
+        }
+        k = k + 1;
+    }
+    _pv_words(c, text, DLP_RESTRICTED_WORDS, DLP_RESTRICTED, "keyword:restricted:");
+    _pv_words(c, text, DLP_CONFIDENTIAL_WORDS, DLP_CONFIDENTIAL, "keyword:confidential:");
+    return c;
+}
+
+fn dlp_level_name(level): Str {
+    if (level == DLP_PUBLIC) { return str_lit("public"); }
+    if (level == DLP_INTERNAL) { return str_lit("internal"); }
+    if (level == DLP_CONFIDENTIAL) { return str_lit("confidential"); }
+    return str_lit("restricted");
+}
+
+fn _pv_strs_json(list): i64 {
+    var arr = json_v_arr_new();
+    var i = 0;
+    while (i < vec_len(list)) { json_v_arr_push(arr, json_v_str_new(vec_get(list, i))); i = i + 1; }
+    return arr;
+}
+
+# As serde writes a ClassificationResult.
+fn dlp_json(c: *Classification): i64 {
+    var o = json_v_obj_new();
+    json_v_obj_set(o, str_lit("level"), json_v_str_new(dlp_level_name(c.level)));
+    json_v_obj_set(o, str_lit("autoLevel"), json_v_str_new(dlp_level_name(c.level)));
+    json_v_obj_set(o, str_lit("rulesTriggered"), _pv_strs_json(c.rules));
+    json_v_obj_set(o, str_lit("piiFound"), _pv_strs_json(c.pii));
+    json_v_obj_set(o, str_lit("keywordsFound"), _pv_strs_json(c.keywords));
+    return o;
+}
+
+# ── the shapes masked in text ──
+# Each answers (from, end) for a match that starts at i: what the mask replaces. An end of 0 is no
+# match, and none starts before `from` either.
+
+# sk-[a-zA-Z0-9_-]{20,}
+fn _pv_mask_sk(p, n, i): (i64, i64) {
+    if (_pv_lit(p, n, i, "sk-") == 0) { return (i + 1, 0); }
+    var end, k = _pv_run(p, n, i + 3, "_-", 0);
+    if (k < 20) { return (end, 0); }
+    return (i, end);
+}
+
+# ["\s:=]*
+fn _pv_assign(p, n, i): i64 {
+    while (i < n) {
+        var w = _pv_space(p, n, i);
+        if (w == 0) { w = strchr("\":=", load8(p + i)) >= 0; }
+        if (w == 0) { return i; }
+        i = i + w;
+    }
+    return i;
+}
+
+# ["']?
+fn _pv_quote(p, n, i): i64 {
+    if (i < n) { if (load8(p + i) == 34 || load8(p + i) == 39) { return i + 1; } }
+    return i;
+}
+
+# (?i)["\s:=]+["']?[a-zA-Z0-9 and `extra`]{least,}["']? from i: its end, or 0.
+# The value has none of the characters before it, so there is one way to divide them.
+fn _pv_value(p, n, i, extra, least): i64 {
+    var v = _pv_assign(p, n, i);
+    if (v == i) { return 0; }
+    var end, k = _pv_run(p, n, _pv_quote(p, n, v), extra, 1);
+    if (k < least) { return 0; }
+    return _pv_quote(p, n, end);
+}
+
+# (?i)api[_-]?key["\s:=]+["']?[a-zA-Z0-9_-]{16,}["']?
+fn _pv_mask_api_key(p, n, i): (i64, i64) {
+    var a = _pv_lit_ci(p, n, i, "api");
+    if (a < 0) { return (i + 1, 0); }
+    if (_pv_lit(p, n, a, "_") != 0 || _pv_lit(p, n, a, "-") != 0) { a = a + 1; }
+    a = _pv_lit_ci(p, n, a, "key");
+    if (a < 0) { return (i + 1, 0); }
+    var end = _pv_value(p, n, a, "_-", 16);
+    if (end == 0) { return (i + 1, 0); }
+    return (i, end);
+}
+
+# (?i)bearer\s+[a-zA-Z0-9._-]+
+fn _pv_mask_bearer(p, n, i): (i64, i64) {
+    var a = _pv_lit_ci(p, n, i, "bearer");
+    if (a < 0 || _pv_space(p, n, a) == 0) { return (i + 1, 0); }
+    while (_pv_space(p, n, a) != 0) { a = a + _pv_space(p, n, a); }
+    var end, k = _pv_run(p, n, a, "._-", 1);
+    if (k == 0) { return (i + 1, 0); }
+    return (i, end);
+}
+
+# (?i)token["\s:=]+["']?[a-zA-Z0-9._-]{20,}["']?
+fn _pv_mask_token(p, n, i): (i64, i64) {
+    var a = _pv_lit_ci(p, n, i, "token");
+    if (a < 0) { return (i + 1, 0); }
+    var end = _pv_value(p, n, a, "._-", 20);
+    if (end == 0) { return (i + 1, 0); }
+    return (i, end);
+}
+
+# The first offset from i, or n, that holds \s or a byte of `stops`.
+fn _pv_until(p, n, i, stops): i64 {
+    while (i < n) {
+        if (strchr(stops, load8(p + i)) >= 0 || _pv_space(p, n, i) != 0) { return i; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# (?i)password["\s:=]+["']?[^"'\s]+["']?
+# A `:` or `=` can also be the value. With nothing better after them the characters before the value
+# are given back from the last, as the regex does, until one opens a value: "password==" is masked.
+fn _pv_mask_password(p, n, i): (i64, i64) {
+    var a = _pv_lit_ci(p, n, i, "password");
+    if (a < 0) { return (i + 1, 0); }
+    var v = _pv_assign(p, n, a);
+    while (v > a) {
+        if (v == n || (load8(p + v) & 0xC0) != 0x80) {
+            var from = _pv_quote(p, n, v);
+            var end = _pv_until(p, n, from, "\"'");
+            if (end > from) { return (i, _pv_quote(p, n, end)); }
+        }
+        v = v - 1;
+    }
+    return (i + 1, 0);
+}
+
+# -----`what`[^-]+PRIVATE KEY----- from i: its end, or 0. The KEY is right before the next dash.
+fn _pv_pem_line(p, n, i, what): i64 {
+    if (_pv_lit(p, n, i, "-----") == 0 || _pv_lit(p, n, i + 5, what) == 0) { return 0; }
+    var name = i + 5 + strlen(what);
+    var dash = name + memchr(p + name, '-', n - name);
+    if (dash - 11 <= name || _pv_lit(p, n, dash - 11, "PRIVATE KEY-----") == 0) { return 0; }
+    return dash + 5;
+}
+
+# -----BEGIN[^-]+PRIVATE KEY-----[\s\S]*?-----END[^-]+PRIVATE KEY-----
+fn _pv_mask_pem(p, n, i): (i64, i64) {
+    var j = _pv_pem_line(p, n, i, "BEGIN");
+    if (j == 0) { return (i + 1, 0); }
+    while (j < n) {
+        var end = 0;
+        if (load8(p + j) == '-') { end = _pv_pem_line(p, n, j, "END"); }
+        if (end != 0) { return (i, end); }
+        j = j + 1;
+    }
+    return (n, 0);                      # nothing ends a later key either
+}
+
+# eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}
+fn _pv_mask_jwt(p, n, i): (i64, i64) {
+    if (_pv_lit(p, n, i, "eyJ") == 0) { return (i + 1, 0); }
+    var head, k = _pv_run(p, n, i + 3, "_-", 0);
+    if (k < 20 || _pv_lit(p, n, head, ".") == 0) { return (head, 0); }
+    var body, k2 = _pv_run(p, n, head + 1, "_-", 0);
+    if (k2 < 20 || _pv_lit(p, n, body, ".") == 0) { return (head, 0); }
+    var sig, k3 = _pv_run(p, n, body + 1, "_-", 0);
+    if (k3 < 20) { return (head, 0); }
+    return (i, sig);
+}
+
+# (?i)((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://)[^:/@\s]+:[^@\s]+@, keeping the group.
+fn _pv_mask_url(p, n, i): (i64, i64) {
+    var more = "ql";
+    var a = _pv_lit_ci(p, n, i, "postgres");
+    if (a < 0) { more = "+srv"; a = _pv_lit_ci(p, n, i, "mongodb"); }
+    if (a >= 0) {
+        var b = _pv_lit_ci(p, n, a, more);
+        if (b >= 0) { a = b; }
+    }
+    else { a = _pv_lit_ci(p, n, i, "mysql"); }
+    if (a < 0 || _pv_lit(p, n, a, "://") == 0) { return (i + 1, 0); }
+    a = a + 3;
+    var user = _pv_until(p, n, a, ":/@");
+    if (user == a || _pv_lit(p, n, user, ":") == 0) { return (i + 1, 0); }
+    var at = _pv_until(p, n, user + 1, "@");
+    if (_pv_lit(p, n, at, "@") == 0) { return (at, 0); }        # no @ for a later start either
+    if (at == user + 1) { return (i + 1, 0); }
+    return (a, at + 1);
+}
+
+enum PvMask { PV_SK; PV_API_KEY; PV_BEARER; PV_TOKEN; PV_PASSWORD; PV_PEM; PV_JWT; PV_URL; }
+
+fn _pv_mask_at(rule, p, n, i): (i64, i64) {
+    if (rule == PV_SK) { return _pv_mask_sk(p, n, i); }
+    if (rule == PV_API_KEY) { return _pv_mask_api_key(p, n, i); }
+    if (rule == PV_BEARER) { return _pv_mask_bearer(p, n, i); }
+    if (rule == PV_TOKEN) { return _pv_mask_token(p, n, i); }
+    if (rule == PV_PASSWORD) { return _pv_mask_password(p, n, i); }
+    if (rule == PV_PEM) { return _pv_mask_pem(p, n, i); }
+    if (rule == PV_JWT) { return _pv_mask_jwt(p, n, i); }
+    return _pv_mask_url(p, n, i);
+}
+
+# s with every match of one shape replaced by `mask`, or s itself when it has none. `leads` are the
+# bytes, in lower case, the shape can start with.
+fn _pv_mask(s: Str, rule, leads, mask): Str {
+    var p = str_data(s);
+    var n = str_len(s);
+    var sb = 0;
+    var kept = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) | 32;
+        if (c != load8(leads) && c != load8(leads + 1)) { i = i + 1; }
+        else {
+            var from, end = _pv_mask_at(rule, p, n, i);
+            i = from;
+            if (end != 0) {
+                if (sb == 0) { sb = str_builder_new(); }
+                str_builder_add(sb, str_sub(s, kept, from - kept));
+                str_builder_add_cstr(sb, mask);
+                kept = end;
+                i = end;
+            }
+        }
+    }
+    if (sb == 0) { return s; }
+    str_builder_add(sb, str_sub(s, kept, n - kept));
+    return str_builder_build(sb);
+}
+
+# The text with every secret shape masked, each shape in the text the one before left. A text with
+# none is returned as it is, the same Str.
+fn redact_string(s: Str): Str {
+    s = _pv_mask(s, PV_SK, "s", "[REDACTED_API_KEY]");
+    s = _pv_mask(s, PV_API_KEY, "a", "[REDACTED_API_KEY]");
+    s = _pv_mask(s, PV_BEARER, "b", "Bearer [REDACTED_TOKEN]");
+    s = _pv_mask(s, PV_TOKEN, "t", "[REDACTED_TOKEN]");
+    s = _pv_mask(s, PV_PASSWORD, "p", "[REDACTED_PASSWORD]");
+    s = _pv_mask(s, PV_PEM, "-", "[REDACTED_PRIVATE_KEY]");
+    s = _pv_mask(s, PV_JWT, "e", "[REDACTED_JWT]");
+    return _pv_mask(s, PV_URL, "pm", "[REDACTED]@");
+}
+
+# ── JSON ──
+
+var REDACTED = "[REDACTED]";
+
+# Does an object key name a credential? It has one of the five in it, in any ASCII case. Asked of every
+# key in a document, so it takes no memory.
+fn redact_key_is_sensitive(key: Str): i64 {
+    var p = str_data(key);
+    var n = str_len(key);
+    return _pv_has_word(p, n, "password", 8) || _pv_has_word(p, n, "secret", 6)
+    || _pv_has_word(p, n, "token", 5) || _pv_has_word(p, n, "key", 3) || _pv_has_word(p, n, "auth", 4);
+}
+
+# A redacted copy of a JSON value: what is under a credential's key is replaced whole, and other
+# strings have their secret shapes masked. null, "" and booleans stay under any key, as they hold no
+# secret and tell whether one is set. The copy shares the values it did not change.
+fn redact_json(v): i64 {
+    var i = 0;
+    if (bayan_json_v_is_str(v)) {
+        var masked = redact_string(bayan_json_v_str(v));
+        if (masked == bayan_json_v_str(v)) { return v; }
+        return json_v_str_new(masked);
+    }
+    if (bayan_json_v_is_arr(v)) {
+        var arr = json_v_arr_new();
+        while (i < bayan_json_v_arr_len(v)) {
+            json_v_arr_push(arr, redact_json(bayan_json_v_arr_get(v, i)));
+            i = i + 1;
+        }
+        return arr;
+    }
+    if (bayan_json_v_is_obj(v) == false) { return v; }
+    var o = json_v_obj_new();
+    while (i < bayan_json_v_obj_len(v)) {
+        var key = bayan_json_v_obj_key(v, i);
+        var val = bayan_json_v_obj_val(v, i);
+        if (redact_key_is_sensitive(key) == 0) { val = redact_json(val); }
+        elif (_pv_holds_nothing(val) == 0) { val = json_v_str_new(str_lit(REDACTED)); }
+        json_v_obj_set(o, key, val);
+        i = i + 1;
+    }
+    return o;
+}
+
+fn _pv_holds_nothing(v): i64 {
+    if (bayan_json_v_is_str(v)) { return str_len(bayan_json_v_str(v)) == 0; }
+    return bayan_json_v_is_null(v) || bayan_json_v_is_bool(v);
+}
+
+# An environment ({"NAME": "value"}) with its names kept and every value masked, whatever its name:
+# this is how commands get credentials. Absent (0) is null, and what is no object is masked whole.
+fn redact_env_json(env): i64 {
+    if (env == 0 || bayan_json_v_is_null(env)) { return json_v_null(); }
+    if (bayan_json_v_is_obj(env) == false) { return json_v_str_new(str_lit(REDACTED)); }
+    var o = json_v_obj_new();
+    var i = 0;
+    while (i < bayan_json_v_obj_len(env)) {
+        json_v_obj_set(o, bayan_json_v_obj_key(env, i), json_v_str_new(str_lit(REDACTED)));
+        i = i + 1;
+    }
+    return o;
+}
+
+# All a response may say of an optional secret (0 when absent): is one set?
+fn redact_is_set_json(value: Str): i64 {
+    if (value == 0) { return json_v_bool_new(0); }
+    return json_v_bool_new(str_len(value) != 0);
+}

@@ -1,9 +1,8 @@
-/* eslint-disable react-hooks/set-state-in-effect */
-import React, { useState, useEffect } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Bot, Store, Users, Download } from 'lucide-react';
 import { fetchSecurityPolicy } from '../api/client';
+import { useTabParam } from '../hooks/useTabParam';
 import { type TabType, type ContentType } from './catalog/shared';
 import { PersonalTab } from './catalog/PersonalTab';
 import { MarketplaceTab } from './catalog/MarketplaceTab';
@@ -11,9 +10,6 @@ import { CommunityTab } from './catalog/CommunityTab';
 import { InstalledTab } from './catalog/InstalledTab';
 
 export function SkillsPage() {
-  const location = useLocation();
-  const navigate = useNavigate();
-
   const { data: securityPolicy } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
@@ -23,17 +19,11 @@ export function SkillsPage() {
   const workflowsEnabled = securityPolicy?.allowWorkflows ?? false;
   const subAgentsEnabled = securityPolicy?.allowSubAgents ?? false;
 
-  const getInitialTab = (): TabType => {
-    const path = location.pathname;
-    if (path.includes('/community')) return 'community';
-    if (path.includes('/marketplace')) return 'marketplace';
-    if (path.includes('/installed')) return 'installed';
-    const stateTab = (location.state as { initialTab?: TabType } | null)?.initialTab;
-    if (stateTab) return stateTab;
-    return 'my-skills';
-  };
-
-  const [activeTab, setActiveTab] = useState<TabType>(getInitialTab);
+  const [openTab, setActiveTab] = useTabParam<TabType>(
+    ['my-skills', 'marketplace', 'community', 'installed'],
+    'my-skills'
+  );
+  const activeTab = openTab === 'community' && !communityEnabled ? 'my-skills' : openTab;
   const [marketplaceContentType, setMarketplaceContentType] = useState<ContentType | undefined>();
 
   const handleNavigateTab = (tab: TabType, contentType?: ContentType) => {
@@ -44,19 +34,6 @@ export function SkillsPage() {
       setMarketplaceContentType(undefined);
     }
   };
-
-  // If community is disabled while on that tab, fall back to Personal
-  useEffect(() => {
-    if (!communityEnabled && activeTab === 'community') {
-      setActiveTab('my-skills');
-    }
-  }, [communityEnabled, activeTab]);
-
-  useEffect(() => {
-    if ((location.state as { initialTab?: string } | null)?.initialTab) {
-      void navigate(location.pathname, { replace: true, state: null });
-    }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="space-y-6">
@@ -69,12 +46,12 @@ export function SkillsPage() {
         </div>
       </div>
 
-      <div className="flex gap-1 border-b border-border">
+      <div className="flex gap-1 border-b border-border overflow-x-auto scrollbar-hide">
         <button
           onClick={() => {
             setActiveTab('my-skills');
           }}
-          className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'my-skills'
               ? 'border-primary text-primary'
               : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -87,7 +64,7 @@ export function SkillsPage() {
           onClick={() => {
             setActiveTab('marketplace');
           }}
-          className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'marketplace'
               ? 'border-primary text-primary'
               : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -101,7 +78,7 @@ export function SkillsPage() {
             onClick={() => {
               setActiveTab('community');
             }}
-            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
               activeTab === 'community'
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -115,7 +92,7 @@ export function SkillsPage() {
           onClick={() => {
             setActiveTab('installed');
           }}
-          className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+          className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
             activeTab === 'installed'
               ? 'border-primary text-primary'
               : 'border-transparent text-muted-foreground hover:text-foreground'
@@ -134,7 +111,7 @@ export function SkillsPage() {
           initialContentType={marketplaceContentType}
         />
       )}
-      {activeTab === 'community' && communityEnabled && (
+      {activeTab === 'community' && (
         <CommunityTab workflowsEnabled={workflowsEnabled} subAgentsEnabled={subAgentsEnabled} />
       )}
       {activeTab === 'installed' && (

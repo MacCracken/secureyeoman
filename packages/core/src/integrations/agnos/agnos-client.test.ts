@@ -145,9 +145,16 @@ describe('AgnosClient', () => {
       })
     );
 
-    const results = await client.vectorSearch([0.1, 0.2], 5, 0.8);
+    const results = await client.vectorSearch('c', [0.1, 0.2], 5, 0.8);
     expect(results).toHaveLength(1);
     expect(results[0].id).toBe('v1');
+    // As the runtime of the container image wants it; it refuses other names
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]?.body as string)).toEqual({
+      collection: 'c',
+      embedding: [0.1, 0.2],
+      top_k: 5,
+      min_score: 0.8,
+    });
   });
 
   // ── Token Budget (gateway) ──────────────────────────────────

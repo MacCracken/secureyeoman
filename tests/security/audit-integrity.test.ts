@@ -6,10 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import {
-  AuditChain,
-  InMemoryAuditStorage,
-} from '../../packages/core/src/logging/audit-chain.js';
+import { AuditChain, InMemoryAuditStorage } from '../../packages/core/src/logging/audit-chain.js';
 import { TEST_SIGNING_KEY } from './helpers.js';
 
 describe('Audit Chain Integrity', () => {
@@ -73,7 +70,7 @@ describe('Audit Chain Integrity', () => {
         event: `concurrent_${i}`,
         level: 'info',
         message: `Concurrent entry ${i}`,
-      }),
+      })
     );
 
     await Promise.all(promises);

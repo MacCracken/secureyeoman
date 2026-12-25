@@ -1,5 +1,5 @@
 /**
- * WebAuthn/FIDO2 Routes — passwordless and second-factor authentication.
+ * WebAuthn/FIDO2 Routes — signing in with a passkey or security key instead of the password.
  *
  * Community tier — no license gate required.
  *
@@ -13,6 +13,7 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { WebAuthnManager } from './webauthn.js';
+import { AuthError, hasFixedRole, type AuthService } from './auth.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import type { SecureYeoman } from '../secureyeoman.js';
 
@@ -20,6 +21,7 @@ import type { SecureYeoman } from '../secureyeoman.js';
 
 export interface WebAuthnRoutesOptions {
   webAuthnManager: WebAuthnManager;
+  authService: Pick<AuthService, 'createUserSession'>;
   secureYeoman?: SecureYeoman;
 }
 
@@ -38,10 +40,21 @@ function getAuthUser(request: FastifyRequest): { userId: string; userName: strin
   };
 }
 
+/**
+ * Only somebody who has signed in may add a key, for themselves. An API key and an emergency
+ * session are worth less than their user or end soon, and a key would outlive them.
+ */
+function mayRegister(request: FastifyRequest): boolean {
+  const { authMethod, userId = '' } = request.authUser ?? {};
+  return authMethod === 'jwt' && (userId === 'admin' || !hasFixedRole(userId));
+}
+
+const REGISTER_REFUSED = 'A passkey can only be added by a user who has signed in';
+
 // ── Registration ─────────────────────────────────────────────────────
 
 export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoutesOptions): void {
-  const { webAuthnManager: mgr } = opts;
+  const { webAuthnManager: mgr, authService } = opts;
 
   // ── POST /api/v1/auth/webauthn/register/options ─────────────────
   // Requires authentication — generates registration challenge for current user.
@@ -53,6 +66,7 @@ export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoute
       if (!user) {
         return sendError(reply, 401, 'Authentication required');
       }
+      if (!mayRegister(request)) return sendError(reply, 403, REGISTER_REFUSED);
 
       try {
         const body = request.body as
@@ -79,6 +93,7 @@ export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoute
       if (!user) {
         return sendError(reply, 401, 'Authentication required');
       }
+      if (!mayRegister(request)) return sendError(reply, 403, REGISTER_REFUSED);
 
       const body = request.body as
         | {
@@ -97,7 +112,7 @@ export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoute
       }
 
       try {
-        const result = await mgr.verifyRegistration(body.challenge, body.response);
+        const result = await mgr.verifyRegistration(user.userId, body.challenge, body.response);
         if (!result.verified) {
           return sendError(reply, 400, 'Registration verification failed');
         }
@@ -113,6 +128,7 @@ export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoute
 
   app.post(
     '/api/v1/auth/webauthn/authenticate/options',
+    { config: { access: 'public' } },
     async (request: FastifyRequest, reply: FastifyReply) => {
       try {
         const body = request.body as { userId?: string } | undefined;
@@ -129,6 +145,7 @@ export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoute
 
   app.post(
     '/api/v1/auth/webauthn/authenticate/verify',
+    { config: { access: 'public' } },
     async (request: FastifyRequest, reply: FastifyReply) => {
       const body = request.body as
         | {
@@ -148,11 +165,18 @@ export function registerWebAuthnRoutes(app: FastifyInstance, opts: WebAuthnRoute
 
       try {
         const result = await mgr.verifyAuthentication(body.challenge, body.response);
-        if (!result.verified) {
+        if (!result.verified || !result.userId) {
           return sendError(reply, 401, 'Authentication failed');
         }
-        return reply.send({ verified: true, credentialId: result.credentialId });
+        // Everybody but the administrator acts with the role assigned to them, if there is one
+        const session = await authService.createUserSession(
+          result.userId,
+          result.userId === 'admin' ? 'admin' : 'viewer',
+          'webauthn'
+        );
+        return reply.send({ verified: true, credentialId: result.credentialId, ...session });
       } catch (err) {
+        if (err instanceof AuthError) return sendError(reply, err.statusCode, err.message);
         return sendError(reply, 500, toErrorMessage(err));
       }
     }

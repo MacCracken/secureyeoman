@@ -4,7 +4,6 @@ import type {
   CohortAnalysis,
   FairnessReport,
   ShapExplanation,
-  ProvenanceEntry,
   ModelCard,
 } from '@secureyeoman/shared';
 
@@ -184,85 +183,6 @@ describe('ResponsibleAiStorage', () => {
     });
   });
 
-  // ── Provenance ─────────────────────────────────────────────
-
-  describe('provenance', () => {
-    it('inserts provenance batch', async () => {
-      mockQuery.mockResolvedValue({ rows: [], rowCount: 2 });
-      const entries: ProvenanceEntry[] = [
-        {
-          id: 'p-1',
-          datasetId: 'ds-1',
-          status: 'included',
-          sourceType: 'conversation',
-          recordedAt: Date.now(),
-        },
-        {
-          id: 'p-2',
-          datasetId: 'ds-1',
-          status: 'filtered',
-          filterReason: 'quality',
-          sourceType: 'conversation',
-          recordedAt: Date.now(),
-        },
-      ];
-      await storage.insertProvenanceBatch(entries);
-      expect(mockQuery).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO responsible_ai.provenance_entries'),
-        expect.any(Array)
-      );
-    });
-
-    it('handles empty batch', async () => {
-      await storage.insertProvenanceBatch([]);
-      expect(mockQuery).not.toHaveBeenCalled();
-    });
-
-    it('queries provenance with filters', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 });
-      await storage.queryProvenance({ datasetId: 'ds-1', status: 'filtered', limit: 50 });
-      expect(mockQuery).toHaveBeenCalledWith(
-        expect.stringContaining('dataset_id'),
-        expect.arrayContaining(['ds-1', 'filtered', 50, 0])
-      );
-    });
-
-    it('computes provenance summary', async () => {
-      mockQuery
-        .mockResolvedValueOnce({
-          rows: [
-            { status: 'included', cnt: '10' },
-            { status: 'filtered', cnt: '5' },
-          ],
-          rowCount: 2,
-        })
-        .mockResolvedValueOnce({
-          rows: [{ users: '3', convs: '7' }],
-          rowCount: 1,
-        })
-        .mockResolvedValueOnce({
-          rows: [{ filter_reason: 'quality', cnt: '5' }],
-          rowCount: 1,
-        });
-
-      const summary = await storage.getProvenanceSummary('ds-1');
-      expect(summary.totalEntries).toBe(15);
-      expect(summary.included).toBe(10);
-      expect(summary.filtered).toBe(5);
-      expect(summary.uniqueUsers).toBe(3);
-      expect(summary.filterReasons['quality']).toBe(5);
-    });
-
-    it('redacts user data', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 3 });
-      const count = await storage.redactUserData('user-1');
-      expect(count).toBe(3);
-      expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining("status = 'redacted'"), [
-        'user-1',
-      ]);
-    });
-  });
-
   // ── Model Cards ────────────────────────────────────────────
 
   describe('model cards', () => {
@@ -319,7 +239,7 @@ describe('ResponsibleAiStorage', () => {
       const result = await storage.getModelCard('mc-1');
       expect(result).not.toBeNull();
       expect(result!.personalityId).toBe('p-1');
-      expect(result!.trainingDataSummary.sampleCount).toBe(100);
+      expect(result!.trainingDataSummary!.sampleCount).toBe(100);
       expect(result!.riskClassification).toBe('limited');
     });
 

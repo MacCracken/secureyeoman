@@ -4,25 +4,20 @@
  */
 
 import type { Pool } from 'pg';
+import type { EngagementMetrics } from '@secureyeoman/shared';
 
-export interface EngagementResult {
-  personalityId: string | null;
-  periodDays: number;
-  avgConversationLength: number;
-  followUpRate: number;
-  abandonmentRate: number;
-  toolCallSuccessRate: number;
-  totalConversations: number;
-}
-
-const _ABANDONMENT_STALE_HOURS = 24;
+const DAY_MS = 86_400_000;
+/** A short conversation that rests this long was abandoned. */
+const ABANDONMENT_STALE_MS = DAY_MS;
 
 export class EngagementMetricsService {
   constructor(private readonly pool: Pool) {}
 
-  async getMetrics(personalityId: string | null, periodDays: number): Promise<EngagementResult> {
+  async getMetrics(personalityId: string | null, periodDays: number): Promise<EngagementMetrics> {
     const personalityFilter = personalityId ? `AND c.personality_id = $2` : '';
-    const params: unknown[] = [periodDays];
+    // Chat timestamps are Unix milliseconds
+    const now = Date.now();
+    const params: unknown[] = [now - periodDays * DAY_MS];
     if (personalityId) params.push(personalityId);
 
     // Avg message count per conversation
@@ -32,7 +27,7 @@ export class EngagementMetricsService {
          SELECT c.id, COUNT(m.id)::int AS msg_count
          FROM   chat.conversations c
          JOIN   chat.messages m ON m.conversation_id = c.id
-         WHERE  c.created_at >= NOW() - ($1 || ' days')::interval
+         WHERE  c.created_at >= $1
            ${personalityFilter}
          GROUP BY c.id
        ) sub`,
@@ -48,7 +43,7 @@ export class EngagementMetricsService {
          SELECT c.id
          FROM   chat.conversations c
          JOIN   chat.messages m ON m.conversation_id = c.id
-         WHERE  c.created_at >= NOW() - ($1 || ' days')::interval
+         WHERE  c.created_at >= $1
            ${personalityFilter}
          GROUP BY c.id
          HAVING COUNT(m.id) > 2
@@ -65,35 +60,36 @@ export class EngagementMetricsService {
          SELECT c.id
          FROM   chat.conversations c
          JOIN   chat.messages m ON m.conversation_id = c.id
-         WHERE  c.created_at >= NOW() - ($1 || ' days')::interval
-           AND  c.updated_at < NOW() - interval '24 hours'
+         WHERE  c.created_at >= $1
+           AND  c.updated_at < $${params.length + 1}
            ${personalityFilter}
          GROUP BY c.id, c.updated_at
          HAVING COUNT(m.id) <= 2
        ) sub`,
-      params
+      [...params, now - ABANDONMENT_STALE_MS]
     );
     const abandoned = Number(abandonResult.rows[0]?.abandoned ?? 0);
     const abandonmentRate = totalConversations > 0 ? abandoned / totalConversations : 0;
 
-    // Tool call success rate from messages with tool_calls_json
+    // Success rate of the tool calls that say how they ended. The chat routes do
+    // not record that yet, and "unknown" must not read as "failed".
     const toolResult = await this.pool.query<{ total_calls: string; successful: string }>(
       `SELECT
          COUNT(*)::text AS total_calls,
-         COUNT(*) FILTER (WHERE (tc->>'success')::boolean = true)::text AS successful
+         COUNT(*) FILTER (WHERE tc->'success' = 'true'::jsonb)::text AS successful
        FROM   chat.messages m
        JOIN   chat.conversations c ON c.id = m.conversation_id,
               jsonb_array_elements(
-                CASE WHEN m.tool_calls_json IS NOT NULL AND m.tool_calls_json != 'null'
+                CASE WHEN jsonb_typeof(m.tool_calls_json) = 'array'
                      THEN m.tool_calls_json ELSE '[]'::jsonb END
               ) AS tc
-       WHERE  c.created_at >= NOW() - ($1 || ' days')::interval
+       WHERE  c.created_at >= $1
+         AND  tc ? 'success'
          ${personalityFilter}`,
       params
     );
     const totalCalls = Number(toolResult.rows[0]?.total_calls ?? 0);
     const successful = Number(toolResult.rows[0]?.successful ?? 0);
-    const toolCallSuccessRate = totalCalls > 0 ? successful / totalCalls : 0;
 
     return {
       personalityId,
@@ -101,7 +97,8 @@ export class EngagementMetricsService {
       avgConversationLength: Math.round(avgConversationLength * 100) / 100,
       followUpRate: Math.round(followUpRate * 10000) / 10000,
       abandonmentRate: Math.round(abandonmentRate * 10000) / 10000,
-      toolCallSuccessRate: Math.round(toolCallSuccessRate * 10000) / 10000,
+      toolCallSuccessRate:
+        totalCalls > 0 ? Math.round((successful / totalCalls) * 10000) / 10000 : null,
       totalConversations,
     };
   }

@@ -45,6 +45,7 @@ function makeReportRow(overrides: Record<string, unknown> = {}) {
 function makeArchiveRow(overrides: Record<string, unknown> = {}) {
   return {
     id: 'arc-1',
+    personality_id: 'pers-1',
     original_memory_id: 'mem-1',
     original_content: 'some memory content',
     original_importance: 0.8,
@@ -335,6 +336,7 @@ describe('MemoryAuditStorage', () => {
 
       const result = await storage.archiveMemory({
         originalMemoryId: 'mem-1',
+        personalityId: 'pers-1',
         originalContent: 'some memory content',
         originalImportance: 0.8,
         transformType: 'compressed',
@@ -358,6 +360,7 @@ describe('MemoryAuditStorage', () => {
 
       await storage.archiveMemory({
         originalMemoryId: 'mem-2',
+        personalityId: null,
         originalContent: 'content',
         originalImportance: 0.5,
         transformType: 'merged',
@@ -437,6 +440,7 @@ describe('MemoryAuditStorage', () => {
         expiringCount?: string;
         lowCount?: string;
         lastAudit?: { started_at: number; scope: string } | null;
+        duplicateCount?: string;
         archiveCount?: string;
       } = {}
     ) {
@@ -477,7 +481,12 @@ describe('MemoryAuditStorage', () => {
         rows: lastAudit ? [lastAudit] : [],
         rowCount: lastAudit ? 1 : 0,
       });
-      // 7. compression savings (archived count)
+      // 7. memories held more than once
+      mockQuery.mockResolvedValueOnce({
+        rows: [{ count: overrides.duplicateCount ?? '3' }],
+        rowCount: 1,
+      });
+      // 8. compression savings (archived count)
       mockQuery.mockResolvedValueOnce({
         rows: [{ count: overrides.archiveCount ?? '15' }],
         rowCount: 1,
@@ -494,10 +503,10 @@ describe('MemoryAuditStorage', () => {
       expect(metrics.avgImportance).toBe(0.65);
       expect(metrics.expiringWithin7Days).toBe(5);
       expect(metrics.compressionSavings).toBe(15);
-      expect(metrics.duplicateEstimate).toBe(0);
+      expect(metrics.duplicateEstimate).toBe(3);
       expect(metrics.lastAuditAt).toBeTypeOf('number');
       expect(metrics.lastAuditScope).toBe('daily');
-      expect(mockQuery).toHaveBeenCalledTimes(7);
+      expect(mockQuery).toHaveBeenCalledTimes(8);
     });
 
     it('passes personalityId filter when provided', async () => {
@@ -505,9 +514,7 @@ describe('MemoryAuditStorage', () => {
 
       await storage.getHealthMetrics('pers-42');
 
-      // Queries that accept personalityId filter (1st, 2nd, 3rd, 4th, 5th calls)
-      for (let i = 0; i < 5; i++) {
-        const params = mockQuery.mock.calls[i][1];
+      for (const [, params] of mockQuery.mock.calls) {
         expect(params[0]).toBe('pers-42');
       }
     });

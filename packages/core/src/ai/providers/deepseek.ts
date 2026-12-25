@@ -18,6 +18,7 @@ import type {
   AIProviderName,
 } from '@secureyeoman/shared';
 import { BaseProvider, type ProviderConfig } from './base.js';
+import { mapOAIStream, parseArguments } from './oai-compat.js';
 import {
   RateLimitError,
   TokenLimitError,
@@ -32,6 +33,12 @@ export interface DeepSeekModelInfo {
   id: string;
   ownedBy: string;
 }
+
+/**
+ * With tools, a thinking model wants its reasoning back for every earlier turn and answers
+ * 400 without it. The history of a conversation does not hold it, so thinking stays off.
+ */
+const NO_THINKING = { thinking: { type: 'disabled' } };
 
 export class DeepSeekProvider extends BaseProvider {
   readonly name: AIProviderName = 'deepseek';
@@ -94,7 +101,7 @@ export class DeepSeekProvider extends BaseProvider {
         messages,
         max_tokens: this.resolveMaxTokens(request),
         temperature: this.resolveTemperature(request),
-        ...(request.tools?.length ? { tools: this.mapTools(request.tools) } : {}),
+        ...(request.tools?.length ? { tools: this.mapTools(request.tools), ...NO_THINKING } : {}),
         ...(request.stopSequences?.length ? { stop: request.stopSequences } : {}),
       };
 
@@ -116,47 +123,15 @@ export class DeepSeekProvider extends BaseProvider {
       temperature: this.resolveTemperature(request),
       stream: true,
       stream_options: { include_usage: true },
-      ...(request.tools?.length ? { tools: this.mapTools(request.tools) } : {}),
+      ...(request.tools?.length ? { tools: this.mapTools(request.tools), ...NO_THINKING } : {}),
       ...(request.stopSequences?.length ? { stop: request.stopSequences } : {}),
     };
 
     try {
       const stream = await this.client.chat.completions.create(params);
 
-      let currentToolId = '';
-      let currentToolName = '';
-
       try {
-        for await (const chunk of stream as AsyncIterable<OpenAI.ChatCompletionChunk>) {
-          const delta = chunk.choices[0]?.delta;
-
-          if (delta?.content) {
-            yield { type: 'content_delta', content: delta.content };
-          }
-
-          if (delta?.tool_calls?.length) {
-            for (const tc of delta.tool_calls) {
-              if (tc.id) currentToolId = tc.id;
-              if (tc.function?.name) currentToolName = tc.function.name;
-              yield {
-                type: 'tool_call_delta',
-                toolCall: { id: currentToolId, name: currentToolName },
-              };
-            }
-          }
-
-          if (chunk.usage) {
-            const usage = this.mapChunkUsage(chunk.usage);
-            yield { type: 'usage', usage };
-          }
-
-          if (chunk.choices[0]?.finish_reason) {
-            yield {
-              type: 'done',
-              stopReason: this.mapStopReason(chunk.choices[0].finish_reason),
-            };
-          }
-        }
+        yield* mapOAIStream(stream as AsyncIterable<OpenAI.ChatCompletionChunk>);
       } finally {
         // Cleanup: abort the OpenAI SDK stream if the consumer stopped iterating early
         stream.controller?.abort();
@@ -221,16 +196,10 @@ export class DeepSeekProvider extends BaseProvider {
     if (choice?.message.tool_calls) {
       for (const tc of choice.message.tool_calls) {
         if ('function' in tc) {
-          let args: Record<string, unknown>;
-          try {
-            args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-          } catch {
-            args = { _raw: tc.function.arguments };
-          }
           toolCalls.push({
             id: tc.id,
             name: tc.function.name,
-            arguments: args,
+            arguments: parseArguments(tc.function.arguments),
           });
         }
       }
@@ -253,16 +222,6 @@ export class DeepSeekProvider extends BaseProvider {
       stopReason: this.mapStopReason(choice?.finish_reason),
       model,
       provider: 'deepseek',
-    };
-  }
-
-  private mapChunkUsage(usage: OpenAI.CompletionUsage): TokenUsage {
-    return {
-      inputTokens: usage.prompt_tokens ?? 0,
-      outputTokens: usage.completion_tokens ?? 0,
-      cachedTokens: 0,
-      totalTokens: usage.total_tokens ?? 0,
-      thinkingTokens: 0,
     };
   }
 

@@ -5,19 +5,25 @@ import {
   fetchExecutionSessions,
   terminateExecutionSession,
   fetchExecutionHistory,
-  approveExecution,
-  rejectExecution,
   fetchExecutionConfig,
   fetchSecurityPolicy,
 } from '../../api/client';
 import { formatDuration, SESSION_STATUS_ICONS, SESSION_STATUS_COLORS } from './shared';
+
+function PanelError({ error }: { error: Error }) {
+  return (
+    <p role="alert" className="px-2 py-1.5 text-xs text-destructive">
+      {error.message}
+    </p>
+  );
+}
 
 // ── Bottom Tab: Sessions ─────────────────────────────────────────
 
 export function SessionsPanel() {
   const queryClient = useQueryClient();
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['executionSessions'],
     queryFn: fetchExecutionSessions,
     refetchInterval: 5000,
@@ -40,6 +46,8 @@ export function SessionsPanel() {
     );
   }
 
+  if (error) return <PanelError error={error} />;
+
   if (sessions.length === 0) {
     return (
       <div className="py-4 text-center">
@@ -50,6 +58,7 @@ export function SessionsPanel() {
 
   return (
     <div className="space-y-1.5 p-2 overflow-y-auto">
+      {terminateMut.error && <PanelError error={terminateMut.error} />}
       {sessions.map((session) => (
         <div
           key={session.id}
@@ -93,11 +102,10 @@ export function SessionsPanel() {
 // ── Bottom Tab: History ──────────────────────────────────────────
 
 export function HistoryPanel() {
-  const queryClient = useQueryClient();
   const [sessionFilter, setSessionFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['executionHistory', sessionFilter],
     queryFn: () =>
       fetchExecutionHistory({
@@ -105,20 +113,6 @@ export function HistoryPanel() {
         limit: 50,
       }),
     refetchInterval: 5000,
-  });
-
-  const approveMut = useMutation({
-    mutationFn: approveExecution,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['executionHistory'] });
-    },
-  });
-
-  const rejectMut = useMutation({
-    mutationFn: rejectExecution,
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['executionHistory'] });
-    },
   });
 
   const executions = data?.executions ?? [];
@@ -143,7 +137,9 @@ export function HistoryPanel() {
           </div>
         )}
 
-        {!isLoading && executions.length === 0 && (
+        {error && <PanelError error={error} />}
+
+        {!isLoading && !error && executions.length === 0 && (
           <div className="py-4 text-center">
             <p className="text-muted-foreground text-xs">No execution history</p>
           </div>
@@ -158,7 +154,6 @@ export function HistoryPanel() {
                 <th className="px-2 py-1.5 font-medium text-muted-foreground">Exit</th>
                 <th className="px-2 py-1.5 font-medium text-muted-foreground">Duration</th>
                 <th className="px-2 py-1.5 font-medium text-muted-foreground">Time</th>
-                <th className="px-2 py-1.5 font-medium text-muted-foreground">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -194,35 +189,6 @@ export function HistoryPanel() {
                   </td>
                   <td className="px-2 py-1.5 text-muted-foreground">
                     {new Date(exec.createdAt).toLocaleTimeString()}
-                  </td>
-                  <td className="px-2 py-1.5">
-                    <div
-                      className="flex items-center gap-1"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                      }}
-                    >
-                      <button
-                        onClick={() => {
-                          approveMut.mutate(exec.id);
-                        }}
-                        className="btn-ghost p-0.5 rounded-sm text-green-500 hover:bg-green-500/10"
-                        title="Approve"
-                        aria-label="Approve"
-                      >
-                        <CheckCircle className="w-3 h-3" />
-                      </button>
-                      <button
-                        onClick={() => {
-                          rejectMut.mutate(exec.id);
-                        }}
-                        className="btn-ghost p-0.5 rounded-sm text-red-500 hover:bg-red-500/10"
-                        title="Reject"
-                        aria-label="Reject"
-                      >
-                        <XCircle className="w-3 h-3" />
-                      </button>
-                    </div>
                   </td>
                 </tr>
               ))}
@@ -261,12 +227,12 @@ export function HistoryPanel() {
 // ── Execution gate wrapper ───────────────────────────────────────
 
 export function ExecutionGated({ children }: { children: React.ReactNode }) {
-  const { data: configData } = useQuery({
+  const { data: configData, error: configError } = useQuery({
     queryKey: ['executionConfig'],
     queryFn: fetchExecutionConfig,
   });
 
-  const { data: securityPolicy } = useQuery({
+  const { data: securityPolicy, error: policyError } = useQuery({
     queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
     staleTime: 30000,
@@ -275,12 +241,22 @@ export function ExecutionGated({ children }: { children: React.ReactNode }) {
   const enabled = configData?.config?.enabled === true || securityPolicy?.allowExecution === true;
 
   if (!enabled) {
+    if (!configData || !securityPolicy) {
+      const error = configError ?? policyError;
+      return error ? (
+        <PanelError error={error} />
+      ) : (
+        <div className="flex justify-center py-4">
+          <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
+        </div>
+      );
+    }
     return (
       <div className="flex flex-col items-center justify-center h-full py-4">
         <Terminal className="w-8 h-8 text-muted-foreground mb-2" />
         <p className="text-xs font-medium">Code Execution Not Enabled</p>
         <p className="text-[10px] text-muted-foreground mt-1">
-          Enable sandboxed execution in Security settings.
+          Enable code execution in Security settings.
         </p>
       </div>
     );

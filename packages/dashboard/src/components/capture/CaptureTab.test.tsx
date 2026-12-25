@@ -60,21 +60,6 @@ describe('CaptureTab', () => {
     expect(await screen.findByText('No pending consent requests')).toBeInTheDocument();
   });
 
-  // ── Capture Settings ────────────────────────────────────────
-
-  it('shows capture settings section', async () => {
-    render(<CaptureTab />);
-    expect(await screen.findByText('Capture Settings')).toBeInTheDocument();
-    expect(screen.getByText('Default Timeout')).toBeInTheDocument();
-    expect(screen.getByText('30s')).toBeInTheDocument();
-    expect(screen.getByText('Max Duration')).toBeInTheDocument();
-    expect(screen.getByText('600s')).toBeInTheDocument();
-    expect(screen.getByText('Max Active Recordings')).toBeInTheDocument();
-    expect(screen.getByText('3')).toBeInTheDocument();
-    expect(screen.getByText('Consent Required')).toBeInTheDocument();
-    expect(screen.getByText('Yes')).toBeInTheDocument();
-  });
-
   // ── Recording entries ───────────────────────────────────────
 
   it('renders recording entries when data available', async () => {
@@ -258,10 +243,54 @@ describe('CaptureTab', () => {
     render(<CaptureTab />);
     expect(await screen.findByText('Active Captures')).toBeInTheDocument();
     expect(screen.getByText('Pending Consents')).toBeInTheDocument();
-    expect(screen.getByText('Capture Settings')).toBeInTheDocument();
+    // The server names no limits for captures, so none are claimed.
+    expect(screen.queryByText('Capture Settings')).not.toBeInTheDocument();
   });
 
   // ── Error handling ──────────────────────────────────────────
+
+  it('does not say that there is nothing when it could not be loaded', async () => {
+    mockFetchPendingConsents.mockRejectedValue(new Error('Database not available'));
+    mockFetchActiveRecordings.mockRejectedValue(new Error('Failed to fetch'));
+    render(<CaptureTab />);
+    expect(
+      await screen.findByText('Could not load the consent requests: Database not available')
+    ).toBeInTheDocument();
+    expect(screen.getByText('Could not load the recordings: Failed to fetch')).toBeInTheDocument();
+    expect(screen.queryByText('No pending consent requests')).not.toBeInTheDocument();
+    expect(screen.queryByText('No active recordings')).not.toBeInTheDocument();
+
+    mockFetchPendingConsents.mockResolvedValue({ consents: [] });
+    vi.advanceTimersByTime(5000);
+    expect(await screen.findByText('No pending consent requests')).toBeInTheDocument();
+    expect(screen.queryByText(/Could not load the consent requests/)).not.toBeInTheDocument();
+  });
+
+  it('says why a consent was not granted, also after the lists are loaded again', async () => {
+    mockFetchPendingConsents.mockResolvedValue({
+      consents: [
+        {
+          id: 'consent-1',
+          requestedBy: 'agent-a',
+          userId: 'user-1',
+          scope: { resource: 'capture.screen', duration: 60, purpose: 'UI testing' },
+          status: 'pending' as const,
+          expiresAt: Date.now() + 60000,
+          requestedAt: Date.now() - 5000,
+        },
+      ],
+    });
+    mockGrantConsent.mockRejectedValue(new Error('Consent is expired, not pending'));
+    render(<CaptureTab />);
+    fireEvent.click(await screen.findByText('Approve'));
+    const refusal = 'The consent was not granted: Consent is expired, not pending';
+    expect(await screen.findByText(refusal)).toBeInTheDocument();
+
+    mockFetchPendingConsents.mockResolvedValue({ consents: [] });
+    vi.advanceTimersByTime(5000);
+    expect(await screen.findByText('No pending consent requests')).toBeInTheDocument();
+    expect(screen.getByText(refusal)).toBeInTheDocument();
+  });
 
   it('shows error when stopRecording fails', async () => {
     mockFetchActiveRecordings.mockResolvedValue({
@@ -282,6 +311,8 @@ describe('CaptureTab', () => {
     const stopBtn = await screen.findByText('Stop');
     fireEvent.click(stopBtn);
 
-    expect(await screen.findByText('Failed to stop recording')).toBeInTheDocument();
+    expect(
+      await screen.findByText('The recording was not stopped: Network error')
+    ).toBeInTheDocument();
   });
 });

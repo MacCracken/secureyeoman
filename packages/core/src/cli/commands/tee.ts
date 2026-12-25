@@ -5,19 +5,27 @@
  */
 
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, apiCall, colorContext } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+  colorContext,
+  handleLicenseError,
+} from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman tee <subcommand> [options]
 
 Subcommands:
   status                 Show TEE config, hardware, and provider status
-  verify <provider>      Force re-verify attestation for a provider
+  verify <provider>      Force re-verify attestation for a provider (exit code 1 if it is not
+                         allowed)
   hardware               Detect local TEE hardware capabilities
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
@@ -53,7 +61,7 @@ export const teeCommand: Command = {
         case 'hardware':
           return await runHardware(ctx, baseUrl, token, jsonOutput);
         default:
-          ctx.stderr.write(`Unknown subcommand: ${sub}\n${USAGE}\n`);
+          ctx.stderr.write(`Unknown subcommand: ${sub ?? '(none)'}\n${USAGE}\n`);
           return 1;
       }
     } catch (err) {
@@ -70,8 +78,8 @@ async function runStatus(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/tee/providers', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch TEE status\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch TEE status: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
@@ -81,7 +89,10 @@ async function runStatus(
 
   const c = colorContext(ctx.stdout);
   const data = res.data as any;
-  const providers: string[] = data?.providers ?? [];
+  // sy-core sends objects instead of the names.
+  const providers: string[] = (data?.providers ?? []).map((p: string | { id: string }) =>
+    typeof p === 'string' ? p : p.id
+  );
   const hw = data?.hardware ?? {};
   const cache = data?.cache ?? {};
 
@@ -131,19 +142,21 @@ async function runVerify(
       token,
     }
   );
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to verify provider: ${provider}\n`);
+  if (!res.ok) {
+    if (handleLicenseError(res, ctx.stderr)) return 1;
+    ctx.stderr.write(`Failed to verify provider ${provider}: ${apiErrorMessage(res)}\n`);
     return 1;
   }
-  if (jsonOutput) {
-    ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
-    return 0;
-  }
-
-  const c = colorContext(ctx.stdout);
   const data = res.data as any;
   const result = data?.result;
   const allowed = data?.allowed;
+  const exitCode = allowed ? 0 : 1;
+  if (jsonOutput) {
+    ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
+    return exitCode;
+  }
+
+  const c = colorContext(ctx.stdout);
 
   ctx.stdout.write(`\n  ${c.bold('TEE Verification:')} ${provider}\n\n`);
   ctx.stdout.write(`  Allowed:    ${allowed ? c.green('yes') : c.red('no')}\n`);
@@ -153,7 +166,7 @@ async function runVerify(
     ctx.stdout.write(`  Details:    ${result.details}\n`);
   }
   ctx.stdout.write('\n');
-  return 0;
+  return exitCode;
 }
 
 async function runHardware(
@@ -163,8 +176,8 @@ async function runHardware(
   jsonOutput: boolean
 ): Promise<number> {
   const res = await apiCall(baseUrl, '/api/v1/security/tee/providers', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to detect hardware\n');
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to detect hardware: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {

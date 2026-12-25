@@ -20,6 +20,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { Cpu, HardDrive, Zap, DollarSign } from 'lucide-react';
 import type { MetricsSnapshot } from '../types';
+import { above, figure } from '../utils/figure';
 
 interface ResourceMonitorProps {
   metrics?: MetricsSnapshot;
@@ -31,6 +32,8 @@ interface HistoryPoint {
 }
 
 const MAX_HISTORY_POINTS = 30;
+
+const usd = (value: number) => `$${value.toFixed(2)}`;
 
 export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
   const navigate = useNavigate();
@@ -50,11 +53,12 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
     setMemoryHistory([...historyRef.current]);
   }, [metrics?.resources?.memoryUsedMb]);
 
+  const resources = metrics?.resources;
   const tokenData = [
-    { name: 'Input', value: metrics?.resources?.inputTokensToday ?? 0, color: '#0ea5e9' },
-    { name: 'Output', value: metrics?.resources?.outputTokensToday ?? 0, color: '#f59e0b' },
-    { name: 'Cached', value: metrics?.resources?.tokensCachedToday ?? 0, color: '#22c55e' },
-  ];
+    { name: 'Input', value: resources?.inputTokensToday, color: '#0ea5e9' },
+    { name: 'Output', value: resources?.outputTokensToday, color: '#f59e0b' },
+    { name: 'Cached', value: resources?.tokensCachedToday, color: '#22c55e' },
+  ].filter((slice) => above(slice.value, 0));
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -80,7 +84,8 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
                   tick={{ fontSize: 10 }}
                   tickLine={false}
                   axisLine={false}
-                  tickFormatter={(value) => `${value.toFixed(0)} MB`}
+                  // No-break space: Recharts 3 wraps tick labels at ordinary spaces
+                  tickFormatter={(value) => `${value.toFixed(0)}\u00a0MB`}
                 />
                 <Tooltip
                   contentStyle={{
@@ -88,7 +93,7 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
                     border: '1px solid hsl(var(--border))',
                     borderRadius: '8px',
                   }}
-                  formatter={(value: number) => [`${value.toFixed(1)} MB`, 'Memory']}
+                  formatter={(value) => [`${Number(value).toFixed(1)} MB`, 'Memory']}
                 />
                 <Area
                   type="monotone"
@@ -113,7 +118,7 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
         <ResourceBar
           icon={<Cpu className="w-4 h-4" />}
           label="CPU Usage"
-          value={metrics?.resources?.cpuPercent ?? 0}
+          value={resources?.cpuPercent}
           max={100}
           unit="%"
           color="bg-primary"
@@ -123,8 +128,8 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
         <ResourceBar
           icon={<HardDrive className="w-4 h-4" />}
           label="Memory"
-          value={metrics?.resources?.memoryUsedMb ?? 0}
-          max={metrics?.resources?.memoryLimitMb || 1024}
+          value={resources?.memoryUsedMb}
+          max={resources?.memoryLimitMb}
           unit="MB"
           color="bg-success"
         />
@@ -137,41 +142,45 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
           </div>
           <div className="flex items-center justify-between">
             <div>
-              <p className="text-2xl font-bold">
-                {(metrics?.resources?.tokensUsedToday ?? 0).toLocaleString()}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {(metrics?.resources?.inputTokensToday ?? 0).toLocaleString()} in /{' '}
-                {(metrics?.resources?.outputTokensToday ?? 0).toLocaleString()} out
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {metrics?.resources?.tokensCachedToday ?? 0} cached
-              </p>
+              <p className="text-2xl font-bold">{figure(resources?.tokensUsedToday)}</p>
+              {resources?.tokensUsedToday != null && (
+                <>
+                  <p className="text-xs text-muted-foreground">
+                    {figure(resources.inputTokensToday)} in / {figure(resources.outputTokensToday)}{' '}
+                    out
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {figure(resources.tokensCachedToday)} cached
+                  </p>
+                </>
+              )}
             </div>
-            <div className="w-20 h-20">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={tokenData}
-                    innerRadius={25}
-                    outerRadius={35}
-                    paddingAngle={2}
-                    dataKey="value"
-                  >
-                    {tokenData.map((entry, index) => (
-                      <Cell key={index} fill={entry.color} />
-                    ))}
-                  </Pie>
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
+            {tokenData.length > 0 && (
+              <div className="w-20 h-20">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={tokenData}
+                      innerRadius={25}
+                      outerRadius={35}
+                      paddingAngle={2}
+                      dataKey="value"
+                    >
+                      {tokenData.map((entry) => (
+                        <Cell key={entry.name} fill={entry.color} />
+                      ))}
+                    </Pie>
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </div>
         </div>
 
         {/* Cost */}
         <div
           className="p-4 rounded-lg bg-muted/30 cursor-pointer hover:bg-muted/50 transition-colors"
-          onClick={() => void navigate('/metrics')}
+          onClick={() => void navigate('/mission-control')}
           title="View cost analytics"
         >
           <div className="flex items-center gap-2 mb-2">
@@ -180,15 +189,11 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
           </div>
           <div className="flex items-baseline gap-4">
             <div>
-              <p className="text-lg font-bold">
-                ${(metrics?.resources?.costUsdToday ?? 0).toFixed(2)}
-              </p>
+              <p className="text-lg font-bold">{figure(resources?.costUsdToday, usd)}</p>
               <p className="text-xs text-muted-foreground">Today</p>
             </div>
             <div>
-              <p className="text-lg font-bold">
-                ${(metrics?.resources?.costUsdMonth ?? 0).toFixed(2)}
-              </p>
+              <p className="text-lg font-bold">{figure(resources?.costUsdMonth, usd)}</p>
               <p className="text-xs text-muted-foreground">This Month</p>
             </div>
           </div>
@@ -201,16 +206,16 @@ export function ResourceMonitor({ metrics }: ResourceMonitorProps) {
 interface ResourceBarProps {
   icon: React.ReactNode;
   label: string;
-  value: number;
-  max: number;
+  value: number | null | undefined;
+  max: number | null | undefined;
   unit: string;
   color: string;
 }
 
 function ResourceBar({ icon, label, value, max, unit, color }: ResourceBarProps) {
-  const percent = Math.min((value / max) * 100, 100);
-  const isWarning = percent > 80;
-  const isCritical = percent > 95;
+  const percent = value != null && max ? Math.min((value / max) * 100, 100) : null;
+  const isWarning = above(percent, 80);
+  const isCritical = above(percent, 95);
 
   return (
     <div className="p-4 rounded-lg bg-muted/30">
@@ -222,19 +227,20 @@ function ResourceBar({ icon, label, value, max, unit, color }: ResourceBarProps)
         <span
           className={`text-sm font-mono ${isCritical ? 'text-destructive' : isWarning ? 'text-warning' : ''}`}
         >
-          {value.toFixed(1)}
-          {unit} / {max}
-          {unit}
+          {figure(value, (v) => `${v.toFixed(1)}${unit}`)}
+          {percent !== null && ` / ${max}${unit}`}
         </span>
       </div>
-      <div className="h-2 bg-muted rounded-full overflow-hidden">
-        <div
-          className={`h-full transition-all ${
-            isCritical ? 'bg-destructive' : isWarning ? 'bg-warning' : color
-          }`}
-          style={{ width: `${percent}%` }}
-        />
-      </div>
+      {percent !== null && (
+        <div className="h-2 bg-muted rounded-full overflow-hidden">
+          <div
+            className={`h-full transition-all ${
+              isCritical ? 'bg-destructive' : isWarning ? 'bg-warning' : color
+            }`}
+            style={{ width: `${percent}%` }}
+          />
+        </div>
+      )}
     </div>
   );
 }

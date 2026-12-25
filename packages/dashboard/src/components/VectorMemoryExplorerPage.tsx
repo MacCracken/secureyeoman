@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Search,
@@ -22,19 +22,30 @@ import {
   fetchMemories,
   fetchKnowledge,
   fetchPersonalities,
-  searchSimilar,
+  searchMemories,
   addMemory,
   deleteMemory,
   deleteKnowledge,
   reindexBrain,
 } from '../api/client';
 import type { Memory, KnowledgeEntry } from '../types';
+import { ErrorNote } from './common/ErrorNote';
 
-interface VectorResult {
+interface SearchHit {
   id: string;
-  score: number;
-  metadata?: Record<string, unknown>;
+  kind: string;
+  content: string;
+  foundBy: string;
 }
+
+/** The list requests ask for the newest entries only; this is the most the server sends. */
+const LIST_LIMIT = 100;
+const SEARCH_LIMIT = 20;
+
+const FOUND_BY: Record<string, string> = {
+  Vector: 'Meaning',
+  Hybrid: 'Meaning and words',
+};
 
 const MEMORY_TYPE_LABELS: Record<string, string> = {
   episodic: 'Episodic',
@@ -49,11 +60,12 @@ const ALL_PERSONALITIES = '__all__';
 export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = {}) {
   const queryClient = useQueryClient();
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchThreshold, setSearchThreshold] = useState(0.7);
   const [searchType, setSearchType] = useState<'all' | 'memories' | 'knowledge'>('all');
-  const [searchResults, setSearchResults] = useState<VectorResult[] | null>(null);
+  const [searchResults, setSearchResults] = useState<SearchHit[] | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  /** Counts the searches: only the answer to the last one is shown. */
+  const lastSearch = useRef(0);
   const [activeTab, setActiveTab] = useState<
     'search' | 'memories' | 'knowledge' | 'add' | 'documents' | 'memory-health'
   >('search');
@@ -82,15 +94,23 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
   const filterPersonalityId =
     selectedPersonalityId === ALL_PERSONALITIES ? undefined : selectedPersonalityId;
 
-  const { data: memoriesData, isLoading: memoriesLoading } = useQuery({
+  const {
+    data: memoriesData,
+    isLoading: memoriesLoading,
+    error: memoriesError,
+  } = useQuery({
     queryKey: ['memories', filterPersonalityId],
-    queryFn: () => fetchMemories({ personalityId: filterPersonalityId }),
+    queryFn: () => fetchMemories({ personalityId: filterPersonalityId, limit: LIST_LIMIT }),
     refetchInterval: 10000,
   });
 
-  const { data: knowledgeData, isLoading: knowledgeLoading } = useQuery({
-    queryKey: ['knowledge', filterPersonalityId],
-    queryFn: () => fetchKnowledge({ personalityId: filterPersonalityId }),
+  const {
+    data: knowledgeData,
+    isLoading: knowledgeLoading,
+    error: knowledgeError,
+  } = useQuery({
+    queryKey: ['knowledge', filterPersonalityId, LIST_LIMIT],
+    queryFn: () => fetchKnowledge({ personalityId: filterPersonalityId, limit: LIST_LIMIT }),
     refetchInterval: 10000,
   });
 
@@ -116,9 +136,13 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
   });
 
   const reindexMutation = useMutation({ mutationFn: reindexBrain });
+  const waiting =
+    (reindexMutation.data?.memoriesCount ?? 0) + (reindexMutation.data?.knowledgeCount ?? 0);
 
   const memories = memoriesData?.memories ?? [];
   const knowledge = knowledgeData?.knowledge ?? [];
+  const count = (rows?: unknown[]) =>
+    !rows ? '-' : rows.length < LIST_LIMIT ? String(rows.length) : `${LIST_LIMIT}+`;
 
   /** Name of the currently selected personality (for display) */
   const selectedPersonalityName =
@@ -128,26 +152,42 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
 
   async function handleSearch() {
     if (!searchQuery.trim()) return;
+    const thisSearch = ++lastSearch.current;
     setIsSearching(true);
     setSearchError(null);
     try {
-      const result = await searchSimilar({
-        query: searchQuery,
-        threshold: searchThreshold,
-        type: searchType === 'all' ? undefined : searchType,
-        limit: 20,
+      const wanted = {
+        query: searchQuery.trim(),
         personalityId: filterPersonalityId,
-      });
-      setSearchResults(result.results);
+        limit: SEARCH_LIMIT,
+      };
+      const [memoryHits, knowledgeHits] = await Promise.all([
+        searchType === 'knowledge' ? [] : searchMemories(wanted),
+        searchType === 'memories'
+          ? []
+          : fetchKnowledge({ ...wanted, search: wanted.query }).then((found) => found.knowledge),
+      ]);
+      if (thisSearch !== lastSearch.current) return;
+      setSearchResults([
+        ...memoryHits.map((hit) => ({
+          id: hit.id,
+          kind: MEMORY_TYPE_LABELS[hit.type] ?? hit.type,
+          content: hit.content,
+          foundBy: FOUND_BY[hit._matchSource ?? ''] ?? 'Words',
+        })),
+        ...knowledgeHits.map((hit) => ({
+          id: hit.id,
+          kind: `Knowledge: ${hit.topic}`,
+          content: hit.content,
+          foundBy: 'Words',
+        })),
+      ]);
     } catch (err) {
-      setSearchError(
-        err instanceof Error
-          ? err.message
-          : 'Semantic search failed. Ensure vector memory is enabled.'
-      );
+      if (thisSearch !== lastSearch.current) return;
+      setSearchError(err instanceof Error ? err.message : String(err));
       setSearchResults(null);
     } finally {
-      setIsSearching(false);
+      if (thisSearch === lastSearch.current) setIsSearching(false);
     }
   }
 
@@ -165,12 +205,12 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
     { id: 'search' as const, label: 'Semantic Search', icon: <Search className="w-4 h-4" /> },
     {
       id: 'memories' as const,
-      label: `Memories (${memories.length})`,
+      label: `Memories (${count(memoriesData?.memories)})`,
       icon: <Brain className="w-4 h-4" />,
     },
     {
       id: 'knowledge' as const,
-      label: `Knowledge (${knowledge.length})`,
+      label: `Knowledge (${count(knowledgeData?.knowledge)})`,
       icon: <BookOpen className="w-4 h-4" />,
     },
     { id: 'add' as const, label: 'Add Entry', icon: <Plus className="w-4 h-4" /> },
@@ -184,7 +224,7 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight">Vector Memory Explorer</h1>
           <p className="text-xs sm:text-sm text-muted-foreground mt-1">
-            Semantic search, similarity scores, and manual memory management
+            Search by meaning and words, and manual memory management
           </p>
         </div>
       )}
@@ -197,6 +237,9 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
           value={selectedPersonalityId}
           onChange={(e) => {
             setSelectedPersonalityId(e.target.value);
+            lastSearch.current++;
+            setIsSearching(false);
+            setSearchError(null);
             setSearchResults(null);
           }}
           className="bg-card border border-border rounded-lg text-sm py-1 px-2 min-w-[160px]"
@@ -218,11 +261,11 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
 
       {/* Stats */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
-        <StatCard label="Memories" value={memories.length} />
-        <StatCard label="Knowledge" value={knowledge.length} />
+        <StatCard label="Memories" value={count(memoriesData?.memories)} />
+        <StatCard label="Knowledge" value={count(knowledgeData?.knowledge)} />
         <StatCard label="Search Results" value={searchResults?.length ?? '-'} />
         <div className="card p-3 sm:p-4">
-          <p className="text-xs text-muted-foreground">Reindex</p>
+          <p className="text-xs text-muted-foreground">Entries without a vector</p>
           <button
             className="text-xs mt-1 text-primary hover:underline disabled:opacity-50"
             onClick={() => {
@@ -230,9 +273,15 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
             }}
             disabled={reindexMutation.isPending}
           >
-            {reindexMutation.isPending ? 'Reindexing...' : 'Reindex All'}
+            {reindexMutation.isPending ? 'Reindexing...' : 'Reindex'}
           </button>
-          {reindexMutation.isSuccess && <p className="text-xs text-green-500 mt-0.5">Done</p>}
+          {reindexMutation.data && (
+            <p role="status" className="text-xs text-muted-foreground mt-0.5">
+              {reindexMutation.data.message}
+              {waiting > 0 && ` (${waiting} waiting)`}
+            </p>
+          )}
+          <ErrorNote error={reindexMutation.error} />
         </div>
       </div>
 
@@ -276,7 +325,7 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
                 }}
-                placeholder="Search for similar memories..."
+                placeholder="Search memories and knowledge..."
                 className="w-full sm:flex-1 bg-card border border-border rounded-lg text-sm py-1.5 px-3"
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleSearch();
@@ -293,20 +342,6 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                 <option value="memories">Memories</option>
                 <option value="knowledge">Knowledge</option>
               </select>
-              <div className="flex items-center gap-1 w-full sm:w-auto">
-                <label className="text-xs text-muted-foreground">Min:</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={searchThreshold}
-                  onChange={(e) => {
-                    setSearchThreshold(parseFloat(e.target.value) || 0.7);
-                  }}
-                  className="bg-card border border-border rounded-lg text-sm py-1.5 px-2 w-16"
-                />
-              </div>
               <button
                 className="btn-ghost text-xs px-3 py-1.5 flex items-center justify-center gap-1 bg-primary/10 text-primary w-full sm:w-auto"
                 onClick={() => void handleSearch()}
@@ -322,14 +357,17 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
             </div>
 
             {searchError && (
-              <div className="border border-destructive/30 bg-destructive/10 rounded-lg p-3 text-sm text-destructive">
+              <div
+                role="alert"
+                className="border border-destructive/30 bg-destructive/10 rounded-lg p-3 text-sm text-destructive"
+              >
                 {searchError}
               </div>
             )}
 
             {searchResults?.length === 0 && (
               <div className="text-center py-8 text-muted-foreground text-sm">
-                No similar entries found above threshold {searchThreshold}.
+                No similar entries found.
               </div>
             )}
 
@@ -338,23 +376,17 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b text-left text-muted-foreground">
-                      <th className="py-2 pr-3">ID</th>
-                      <th className="py-2 pr-3">Similarity</th>
-                      <th className="py-2">Details</th>
+                      <th className="py-2 pr-3">Type</th>
+                      <th className="py-2 pr-3">Content</th>
+                      <th className="py-2">Found by</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {searchResults.map((result) => (
-                      <tr key={result.id} className="border-b hover:bg-muted/30">
-                        <td className="py-2 pr-3 font-mono text-xs">
-                          {result.id.length > 12 ? `${result.id.slice(0, 12)}...` : result.id}
-                        </td>
-                        <td className="py-2 pr-3">
-                          <SimilarityBar score={result.score} />
-                        </td>
-                        <td className="py-2 text-xs text-muted-foreground">
-                          {result.metadata ? JSON.stringify(result.metadata).slice(0, 100) : '-'}
-                        </td>
+                    {searchResults.map((hit) => (
+                      <tr key={hit.id} className="border-b hover:bg-muted/30">
+                        <td className="py-2 pr-3 text-xs">{hit.kind}</td>
+                        <td className="py-2 pr-3 wrap-break-word">{hit.content.slice(0, 200)}</td>
+                        <td className="py-2 text-xs text-muted-foreground">{hit.foundBy}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -382,6 +414,8 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
               </div>
+            ) : memoriesError ? (
+              <FailureNote text={`The memories could not be loaded: ${memoriesError.message}`} />
             ) : memories.length === 0 ? (
               <div className="text-center py-12 text-muted-foreground text-sm">
                 No memories stored
@@ -392,7 +426,10 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
               </div>
             ) : (
               <div className="space-y-0">
-                {memories.slice(0, 50).map((mem: Memory) => {
+                {deleteMutation.error && (
+                  <FailureNote text={`Not deleted: ${deleteMutation.error.message}`} />
+                )}
+                {memories.map((mem: Memory) => {
                   const expanded = expandedId === mem.id;
                   const memPersonalityName =
                     mem.personalityId == null
@@ -464,9 +501,9 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                     </React.Fragment>
                   );
                 })}
-                {memories.length > 50 && (
+                {memories.length === LIST_LIMIT && (
                   <div className="text-center py-2 text-xs text-muted-foreground">
-                    Showing 50 of {memories.length} memories
+                    Only the {LIST_LIMIT} newest are listed. The search looks through all of them.
                   </div>
                 )}
               </div>
@@ -492,6 +529,8 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
               </div>
+            ) : knowledgeError ? (
+              <FailureNote text={`The knowledge could not be loaded: ${knowledgeError.message}`} />
             ) : knowledge.length === 0 ? (
               <div className="text-center py-12 text-muted-foreground text-sm">
                 No knowledge entries stored
@@ -502,7 +541,10 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
               </div>
             ) : (
               <div className="space-y-0">
-                {knowledge.slice(0, 50).map((entry: KnowledgeEntry) => {
+                {deleteKnowledgeMutation.error && (
+                  <FailureNote text={`Not deleted: ${deleteKnowledgeMutation.error.message}`} />
+                )}
+                {knowledge.map((entry: KnowledgeEntry) => {
                   const expanded = expandedId === entry.id;
                   const entryPersonalityName =
                     entry.personalityId == null
@@ -576,9 +618,9 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                     </React.Fragment>
                   );
                 })}
-                {knowledge.length > 50 && (
+                {knowledge.length === LIST_LIMIT && (
                   <div className="text-center py-2 text-xs text-muted-foreground">
-                    Showing 50 of {knowledge.length} knowledge entries
+                    Only {LIST_LIMIT} entries are listed. The search looks through all of them.
                   </div>
                 )}
               </div>
@@ -619,6 +661,7 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                   onChange={(e) => {
                     setNewSource(e.target.value);
                   }}
+                  aria-label="Source"
                   className="bg-card border border-border rounded-lg text-sm py-1.5 px-3 w-full"
                 />
               </div>
@@ -633,6 +676,7 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
                   onChange={(e) => {
                     setNewImportance(parseFloat(e.target.value) || 0.5);
                   }}
+                  aria-label="Importance (0-1)"
                   className="bg-card border border-border rounded-lg text-sm py-1.5 px-3 w-full"
                 />
               </div>
@@ -686,23 +730,11 @@ export function VectorMemoryExplorerPage({ embedded }: { embedded?: boolean } = 
   );
 }
 
-function SimilarityBar({ score }: { score: number }) {
-  const pct = Math.round(score * 100);
-  const color =
-    score >= 0.9
-      ? 'bg-green-500'
-      : score >= 0.7
-        ? 'bg-blue-500'
-        : score >= 0.5
-          ? 'bg-yellow-500'
-          : 'bg-muted-foreground';
+function FailureNote({ text }: { text: string }) {
   return (
-    <div className="flex items-center gap-2">
-      <div className="w-16 h-2 bg-muted rounded-full overflow-hidden">
-        <div className={`h-full ${color} rounded-full`} style={{ width: `${pct}%` }} />
-      </div>
-      <span className="text-xs font-mono">{score.toFixed(3)}</span>
-    </div>
+    <p role="alert" className="py-4 text-center text-sm text-destructive">
+      {text}
+    </p>
   );
 }
 

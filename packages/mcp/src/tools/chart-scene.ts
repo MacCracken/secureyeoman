@@ -601,29 +601,18 @@ export function renderPieChart(slices: PieSliceInput[], cfg?: PieChartConfig): s
   slices.forEach((slice, i) => {
     const sweep = (slice.value / total) * 2 * Math.PI;
     const endAngle = angle + sweep;
-    const largeArc = sweep > Math.PI ? 1 : 0;
-
-    const x1o = cx + outerR * Math.cos(angle);
-    const y1o = cy + outerR * Math.sin(angle);
-    const x2o = cx + outerR * Math.cos(endAngle);
-    const y2o = cy + outerR * Math.sin(endAngle);
-    const x1i = cx + innerR * Math.cos(endAngle);
-    const y1i = cy + innerR * Math.sin(endAngle);
-    const x2i = cx + innerR * Math.cos(angle);
-    const y2i = cy + innerR * Math.sin(angle);
-
-    let d: string;
-    if (donut) {
-      d = `M${x1o},${y1o} A${outerR},${outerR} 0 ${largeArc} 1 ${x2o},${y2o} L${x1i},${y1i} A${innerR},${innerR} 0 ${largeArc} 0 ${x2i},${y2i} Z`;
-    } else {
-      d = `M${cx},${cy} L${x1o},${y1o} A${outerR},${outerR} 0 ${largeArc} 1 ${x2o},${y2o} Z`;
-    }
+    const midAngle = angle + sweep / 2;
+    const at = (radius: number, a: number) =>
+      `${cx + radius * Math.cos(a)},${cy + radius * Math.sin(a)}`;
+    // Two arcs, since one arc cannot go round: it ends where it starts, and is not drawn.
+    const outer = `${at(outerR, angle)} A${outerR},${outerR} 0 0 1 ${at(outerR, midAngle)} A${outerR},${outerR} 0 0 1 ${at(outerR, endAngle)}`;
+    const inner = `${at(innerR, endAngle)} A${innerR},${innerR} 0 0 0 ${at(innerR, midAngle)} A${innerR},${innerR} 0 0 0 ${at(innerR, angle)}`;
+    const d = donut ? `M${outer} L${inner} Z` : `M${cx},${cy} L${outer} Z`;
 
     const color = slice.color ?? colors[i % colors.length];
     parts.push(`<path d="${d}" fill="${color}" stroke="${bg}" stroke-width="2"/>`);
 
     // Label
-    const midAngle = angle + sweep / 2;
     const labelR = donut ? outerR + 20 : outerR * 0.65;
     const lx = cx + labelR * Math.cos(midAngle);
     const ly = cy + labelR * Math.sin(midAngle);

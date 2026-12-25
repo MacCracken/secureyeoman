@@ -103,6 +103,13 @@ export async function verifyChecksum(
   };
 }
 
+export interface CosignOptions {
+  /** Defaults to `<artifact>.sigstore.json`, the name in the release. */
+  bundle?: string;
+  certificateIdentity?: string;
+  certificateOidcIssuer?: string;
+}
+
 /**
  * Check if cosign CLI is available.
  */
@@ -116,17 +123,13 @@ export async function isCosignAvailable(): Promise<boolean> {
 }
 
 /**
- * Verify a Sigstore cosign signature on a binary or container image.
- *
- * Uses keyless verification with the Sigstore public good infrastructure.
+ * Verify the keyless Sigstore signature of a release binary against its bundle,
+ * which the release publishes next to it as `<binary>.sigstore.json`.
  * Requires cosign CLI to be installed.
  */
 export async function verifyCosignSignature(
   artifact: string,
-  options: {
-    certificateIdentity?: string;
-    certificateOidcIssuer?: string;
-  } = {}
+  options: CosignOptions = {}
 ): Promise<CosignResult> {
   const available = await isCosignAvailable();
   if (!available) {
@@ -137,7 +140,7 @@ export async function verifyCosignSignature(
     };
   }
 
-  const args = ['verify-blob', '--experimental'];
+  const args = ['verify-blob', '--bundle', options.bundle ?? `${artifact}.sigstore.json`];
 
   if (options.certificateIdentity) {
     args.push('--certificate-identity', options.certificateIdentity);
@@ -163,10 +166,7 @@ export async function verifyCosignSignature(
 export async function verifyRelease(
   binaryPath: string,
   sha256sumsPath: string,
-  cosignOptions?: {
-    certificateIdentity?: string;
-    certificateOidcIssuer?: string;
-  }
+  cosignOptions?: CosignOptions
 ): Promise<VerifyResult> {
   let checksum: ChecksumResult | null;
   let cosign: CosignResult | null = null;

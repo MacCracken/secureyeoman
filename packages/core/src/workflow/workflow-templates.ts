@@ -172,7 +172,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
   {
     name: 'code-review-webhook',
     description:
-      'Runs the code-review swarm, checks the result, and notifies a webhook with pass/fail.',
+      'Runs the code-review swarm, has an analyst judge the review, and notifies a webhook with pass/fail.',
     steps: [
       swarmStep(
         {
@@ -186,18 +186,28 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
         '{{input.code}}',
         'PR: {{input.prTitle}}'
       ),
+      agentStep(
+        {
+          id: 'verdict',
+          name: 'Verdict',
+          description: 'Say in one word whether the review passed',
+          dependsOn: ['review'],
+          onError: 'continue',
+        },
+        'analyst',
+        'Below is a code review. Answer with exactly one word and nothing else: PASS if it asks for no change before merging, FAIL otherwise.\n\n{{steps.review.output}}'
+      ),
       {
         id: 'check',
         type: 'condition' as const,
         name: 'Check Result',
         description: 'Branch based on whether review passed',
         config: {
-          expression:
-            'steps.review.output && steps.review.output.includes && steps.review.output.includes("LGTM")',
+          expression: "steps.verdict.output == 'PASS'",
           trueBranchStepId: 'notify-pass',
           falseBranchStepId: 'notify-fail',
         },
-        dependsOn: ['review'],
+        dependsOn: ['verdict'],
         onError: 'continue' as const,
       },
       webhookStep(
@@ -224,7 +234,8 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
       ),
     ],
     edges: [
-      { source: 'review', target: 'check' },
+      { source: 'review', target: 'verdict' },
+      { source: 'verdict', target: 'check' },
       { source: 'check', target: 'notify-pass', label: 'pass' },
       { source: 'check', target: 'notify-fail', label: 'fail' },
     ],
@@ -291,7 +302,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
           url: '{{input.webhookUrl}}',
           method: 'POST',
           bodyTemplate:
-            '{"pipeline":"distill-and-eval","jobId":"{{input.distillationJobId}}","metrics":{{steps.eval.output.metrics}},"deployed":{{steps.deploy.output.deployed}}}',
+            '{"pipeline":"distill-and-eval","jobId":"{{input.distillationJobId}}","metrics":{{steps.eval.output.metrics}}}',
         },
         dependsOn: ['eval'],
         onError: 'continue',
@@ -629,7 +640,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
         name: 'Analyse Failure',
         description: 'Read the log URL and produce a concise diagnosis with suggested fixes',
         config: {
-          profile: 'default',
+          profile: 'analyst',
           taskTemplate:
             'The GitHub Actions workflow run {{steps.wait.output.runId}} for {{input.owner}}/{{input.repo}} on ref {{input.ref}} failed.\n\nLogs URL: {{steps.wait.output.logs_url}}\n\nPlease analyse the likely failure cause and suggest a fix.',
         },
@@ -731,18 +742,17 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
         id: 'list-prs',
         type: 'tool',
         name: 'List Open PRs',
-        description: 'Use the github_list_issues MCP tool to fetch open pull requests',
+        description: 'Use the github_list_prs MCP tool to fetch open pull requests',
         config: {
-          toolName: 'github_list_issues',
+          toolName: 'github_list_prs',
           toolArgs: {
             owner: '{{input.owner}}',
             repo: '{{input.repo}}',
             state: 'open',
-            labels: '',
           },
         },
         dependsOn: [],
-        onError: 'continue',
+        onError: 'fail',
       },
       {
         id: 'summarise',
@@ -750,7 +760,7 @@ export const BUILTIN_WORKFLOW_TEMPLATES: WorkflowDefinitionCreateInput[] = [
         name: 'Summarise PRs',
         description: 'Summarise open PRs with CI status highlights',
         config: {
-          profile: 'default',
+          profile: 'summarizer',
           taskTemplate:
             'You are a daily PR digest assistant for {{input.owner}}/{{input.repo}}.\n\nHere are the open pull requests:\n\n{{steps.list-prs.output}}\n\nProduce a concise daily digest in markdown: PR title, author, CI status (if visible), and any action needed. Sort by urgency.',
         },

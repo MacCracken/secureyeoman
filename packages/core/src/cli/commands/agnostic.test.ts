@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { runCommand } from '../__tests__/run-command.js';
 import { agnosticCommand } from './agnostic.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -125,6 +126,46 @@ describe('agnostic command', () => {
       });
       expect(code).toBe(0);
       expect(getStdout()).toContain('started');
+    });
+
+    it('never falls back to another directory than the given one', async () => {
+      const fs = await getFsMock();
+      // Another stack is found by auto-detection, and "stop" would take it down.
+      fs.mockImplementation(
+        (p) => String(p).endsWith('docker-compose.yml') && !String(p).includes('wrong')
+      );
+      const execFile = await getExecFileMock();
+
+      const byFlag = await runCommand(agnosticCommand, ['stop', '--path=/wrong']);
+      vi.stubEnv('AGNOSTIC_PATH', '/wrong');
+      const byEnv = await runCommand(agnosticCommand, ['stop']);
+      vi.unstubAllEnvs();
+
+      for (const { code, err } of [byFlag, byEnv]) {
+        expect(code).toBe(1);
+        expect(err).toContain('no docker-compose.yml');
+      }
+      expect(execFile).not.toHaveBeenCalled();
+    });
+
+    it('says why docker did not run', async () => {
+      const fs = await getFsMock();
+      fs.mockReturnValue(true);
+      const execFile = await getExecFileMock();
+      execFile.mockImplementation(((
+        _cmd: string,
+        _args: string[],
+        _opts: unknown,
+        cb: (err: Error, stdout: string, stderr: string) => void
+      ) => {
+        cb(Object.assign(new Error('spawn docker ENOENT'), { code: 'ENOENT' }), '', '');
+      }) as unknown as typeof execFile);
+
+      for (const subcommand of ['start', 'status', 'logs']) {
+        const { code, out, err } = await runCommand(agnosticCommand, [subcommand]);
+        expect(code, subcommand).toBe(1);
+        expect(out + err, subcommand).toContain('spawn docker ENOENT');
+      }
     });
   });
 

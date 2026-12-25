@@ -3,6 +3,7 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { gatewayError, runCommand } from '../__tests__/run-command.js';
 import { teeCommand } from './tee.js';
 
 function createStreams() {
@@ -131,6 +132,53 @@ describe('tee command', () => {
     expect(code).toBe(0);
     const parsed = JSON.parse(getStdout().trim());
     expect(parsed.allowed).toBe(true);
+  });
+
+  it.each([[['verify', 'groq']], [['verify', 'groq', '--json']]])(
+    'fails with %j when the provider is not allowed',
+    async (argv) => {
+      const answer = {
+        allowed: false,
+        result: {
+          provider: 'groq',
+          verified: false,
+          technology: null,
+          attestationTime: 1,
+          expiresAt: 2,
+          details: 'Provider does not support TEE',
+        },
+      };
+      const { code, out } = await runCommand(teeCommand, argv, () => answer);
+      expect(code).toBe(1);
+      expect(out).toContain('Provider does not support TEE');
+    }
+  );
+
+  it('says that verify needs a license', async () => {
+    const { code, err } = await runCommand(teeCommand, ['verify', 'openai'], () =>
+      Response.json({ error: 'x', feature: 'confidential_computing' }, { status: 402 })
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('requires an Enterprise license (feature: confidential_computing)');
+  });
+
+  it.each([[['status']], [['hardware']], [['verify', 'openai']]])(
+    'prints why the server refused %j',
+    async (argv) => {
+      const { code, err } = await runCommand(teeCommand, argv, () =>
+        gatewayError(403, 'Forbidden', 'Missing permission security:read')
+      );
+      expect(code).toBe(1);
+      expect(err).toContain('Missing permission security:read (HTTP 403)');
+    }
+  );
+
+  it('names the providers of sy-core', async () => {
+    const { out } = await runCommand(teeCommand, ['status'], () => ({
+      providers: [{ id: 'sgx', name: 'Intel SGX', available: false }],
+    }));
+    expect(out).toContain('sgx');
+    expect(out).not.toContain('[object Object]');
   });
 
   it('verify handles API failure', async () => {

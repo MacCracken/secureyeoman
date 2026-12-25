@@ -2,12 +2,17 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 
-use crate::db::federation;
+use crate::crypto;
+use crate::db::federation::{self, FederatedSessionRow, PeerFeatures};
+use crate::routes::Page;
+use crate::routes::respond::{db_unavailable, error, internal_error, not_implemented};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -86,485 +91,462 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-async fn list_peers(State(state): State<AppState>) -> impl IntoResponse {
+/// GET /api/v1/federation/peers — `{ peers }`, never with their secrets.
+async fn list_peers(State(state): State<AppState>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
     match federation::list_peers(pool).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(peers) => Json(serde_json::json!({ "peers": peers })).into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Peer secrets are stored as the TS gateway stored them, so peers added
+/// there keep working: AES-256-GCM under a key derived from the token secret,
+/// base64 of iv (12 bytes), tag (16 bytes) and ciphertext.
+const IV_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+
+fn secret_key(token_secret: &str) -> Result<Vec<u8>, String> {
+    crypto::hkdf_sha256(
+        token_secret.as_bytes(),
+        b"secureyeoman-federation-v1",
+        b"federation-peer-secret-v1",
+        32,
+    )
+}
+
+fn encrypt_secret(secret: &str, token_secret: &str) -> Result<String, String> {
+    let iv = crypto::random_bytes(IV_LEN);
+    let key = secret_key(token_secret)?;
+    let sealed = crypto::aes_256_gcm_encrypt(secret.as_bytes(), &key, &iv)?;
+    // Ours appends the tag; the stored format has it in front.
+    let (ciphertext, tag) = sealed.split_at(sealed.len() - TAG_LEN);
+    Ok(BASE64.encode([iv.as_slice(), tag, ciphertext].concat()))
+}
+
+fn decrypt_secret(stored: &str, token_secret: &str) -> Result<String, String> {
+    let bytes = BASE64.decode(stored).map_err(|e| e.to_string())?;
+    if bytes.len() < IV_LEN + TAG_LEN {
+        return Err("stored peer secret is too short".to_string());
+    }
+    let (iv, rest) = bytes.split_at(IV_LEN);
+    let (tag, ciphertext) = rest.split_at(TAG_LEN);
+    let key = secret_key(token_secret)?;
+    let plain = crypto::aes_256_gcm_decrypt(&[ciphertext, tag].concat(), &key, iv)?;
+    String::from_utf8(plain).map_err(|e| e.to_string())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct CreatePeerRequest {
+    url: String,
     name: String,
-    endpoint: String,
-    #[serde(default = "default_trust_level")]
-    trust_level: String,
+    shared_secret: String,
 }
 
-fn default_trust_level() -> String {
-    "untrusted".to_string()
-}
-
+/// POST /api/v1/federation/peers — 201 `{ peer }`; its status is `unknown`
+/// until a health check.
 async fn create_peer(
     State(state): State<AppState>,
     Json(body): Json<CreatePeerRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let (url, name) = (body.url.trim(), body.name.trim());
+    if url.is_empty() || name.is_empty() || body.shared_secret.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "url, name and sharedSecret are required",
+        );
+    }
+    if !crate::net::is_public_http_url(url) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "url must be an http(s) URL that does not point to a private or loopback address",
+        );
+    }
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
+    };
+    let encrypted = match encrypt_secret(&body.shared_secret, &state.jwt_config().secret) {
+        Ok(encrypted) => encrypted,
+        Err(e) => {
+            tracing::error!(error = %e, "encrypting a federation peer secret failed");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error");
+        }
     };
     let id = uuid::Uuid::now_v7().to_string();
-    match federation::create_peer(pool, &id, &body.name, &body.endpoint, &body.trust_level).await {
-        Ok(row) => (
+    let hash = crypto::sha256(body.shared_secret.as_bytes());
+    match federation::create_peer(pool, &id, name, url, &hash, &encrypted).await {
+        Ok(peer) => (
             StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
+            Json(serde_json::json!({ "peer": peer })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            error(StatusCode::CONFLICT, "A peer with this url already exists")
+        }
+        Err(e) => internal_error(e),
     }
 }
 
-async fn delete_peer(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+async fn delete_peer(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return db_unavailable();
     };
     match federation::delete_peer(pool, &id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Peer not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(false) => peer_not_found(),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-struct UpdateFeaturesRequest {
-    features: serde_json::Value,
+fn peer_not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "Peer not found")
 }
 
+/// PUT /api/v1/federation/peers/{id}/features — the flags to change, bare:
+/// `{ knowledge?, marketplace?, personalities? }`; `{ ok: true }`.
 async fn update_peer_features(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(body): Json<UpdateFeaturesRequest>,
-) -> impl IntoResponse {
+    Json(features): Json<PeerFeatures>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match federation::update_peer_features(pool, &id, &body.features).await {
-        Ok(true) => Json(serde_json::json!({"id": id, "features": body.features})).into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Peer not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match federation::update_peer_features(pool, &id, &features).await {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => peer_not_found(),
+        Err(e) => internal_error(e),
     }
 }
 
-async fn peer_health_check(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+/// How long a peer may take to answer a health check.
+const HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the peer at `url` answers `/health` (which both gateways serve).
+async fn peer_answers(url: &str, secret: &str) -> bool {
+    let Some(client) = crate::net::public_client() else {
+        return false;
     };
-    match federation::update_peer_health(pool, &id).await {
-        Ok(true) => Json(serde_json::json!({"id": id, "status": "healthy"})).into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Peer not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    client
+        .get(format!("{}/health", url.trim_end_matches('/')))
+        .bearer_auth(secret)
+        .timeout(HEALTH_TIMEOUT)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// POST /api/v1/federation/peers/{id}/health — call the peer and record what
+/// came of it; `{ status: "online" | "offline" }`.
+async fn peer_health_check(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    let (url, encrypted) = match federation::peer_credentials(pool, &id).await {
+        Ok(Some(credentials)) => credentials,
+        Ok(None) => return peer_not_found(),
+        Err(e) => return internal_error(e),
+    };
+    // Without its secret a peer is of no use: offline, as in TS.
+    let online = match decrypt_secret(&encrypted, &state.jwt_config().secret) {
+        Ok(secret) => peer_answers(&url, &secret).await,
+        Err(e) => {
+            tracing::error!(peer = %id, error = %e, "cannot decrypt the federation peer secret");
+            false
+        }
+    };
+    match federation::record_peer_health(pool, &id, online).await {
+        Ok(()) => {
+            let status = if online { "online" } else { "offline" };
+            Json(serde_json::json!({ "status": status })).into_response()
+        }
+        Err(e) => internal_error(e),
     }
 }
 
 // ============================================================
-// Shared helpers
+// Federated learning (TS `federated-routes.ts`). sy-core stores its
+// sessions, participants and rounds but has nothing that trains or
+// aggregates, so what would start such work answers 501.
 // ============================================================
+
+/// `{ items, total }`, the shape of every federated list.
+fn items<T: serde::Serialize>(rows: &[T], total: i64) -> Response {
+    Json(serde_json::json!({ "items": rows, "total": total })).into_response()
+}
+
+/// The row, or 404 with `missing`.
+fn one<T: serde::Serialize>(row: Result<Option<T>, sqlx::Error>, missing: &str) -> Response {
+    match row {
+        Ok(Some(row)) => Json(row).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, missing),
+        Err(e) => internal_error(e),
+    }
+}
+
+const NO_SESSION: &str = "Session not found";
 
 #[derive(Deserialize)]
-struct ListQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
+struct StatusQuery {
+    status: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
-fn default_limit() -> i64 {
-    20
+impl StatusQuery {
+    fn page(&self) -> Page {
+        Page {
+            limit: self.limit,
+            offset: self.offset,
+        }
+    }
 }
-
-fn no_db() -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
-    )
-}
-
-fn db_err(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": e.to_string()})),
-    )
-}
-
-fn not_found(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({"error": msg})),
-    )
-}
-
-fn empty_obj() -> serde_json::Value {
-    serde_json::json!({})
-}
-
-// ============================================================
-// Federated learning — sessions
-// ============================================================
 
 async fn list_federated_sessions(
     State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
+    Query(q): Query<StatusQuery>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    match federation::list_federated_sessions(pool, "default", q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+    let page = q.page();
+    match federation::list_federated_sessions(
+        pool,
+        q.status.as_deref(),
+        page.limit(50),
+        page.offset(),
+    )
+    .await
+    {
+        Ok((rows, total)) => items(&rows, total),
+        Err(e) => internal_error(e),
     }
 }
 
 async fn get_federated_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    match federation::get_federated_session(pool, &session_id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Federated session not found").into_response(),
-        Err(e) => db_err(e).into_response(),
+    one(
+        federation::get_federated_session(pool, &session_id).await,
+        NO_SESSION,
+    )
+}
+
+async fn create_federated_session() -> Response {
+    not_implemented("Federated sessions cannot be created: this server does not run training")
+}
+
+/// Move a session from one of `from` to `status`: 404 when it does not
+/// exist, 409 when it is in another state.
+async fn move_session(
+    state: &AppState,
+    session_id: &str,
+    from: &[&str],
+    status: &str,
+    done: impl FnOnce(FederatedSessionRow) -> Response,
+) -> Response {
+    let Some(pool) = state.db() else {
+        return db_unavailable();
+    };
+    match federation::set_federated_session_status(pool, session_id, from, status).await {
+        Ok(Some(session)) => return done(session),
+        Ok(None) => {}
+        Err(e) => return internal_error(e),
+    }
+    match federation::get_federated_session(pool, session_id).await {
+        Ok(Some(session)) => error(
+            StatusCode::CONFLICT,
+            format!("The session is {}", session.status),
+        ),
+        Ok(None) => error(StatusCode::NOT_FOUND, NO_SESSION),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateFederatedSessionRequest {
-    name: String,
-    #[serde(default = "empty_obj")]
-    config: serde_json::Value,
-}
-
-async fn create_federated_session(
-    State(state): State<AppState>,
-    Json(body): Json<CreateFederatedSessionRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match federation::create_federated_session(pool, &id, "default", &body.name, &body.config).await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
+/// POST …/pause — the session, bare.
 async fn pause_federated_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match federation::update_federated_session_status(pool, &session_id, "paused").await {
-        Ok(true) => Json(serde_json::json!({"id": session_id, "status": "paused"})).into_response(),
-        Ok(false) => not_found("Federated session not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+) -> Response {
+    let session = |s: FederatedSessionRow| Json(s).into_response();
+    move_session(
+        &state,
+        &session_id,
+        &["active", "paused"],
+        "paused",
+        session,
+    )
+    .await
 }
 
+/// POST …/resume — the session, bare.
 async fn resume_federated_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match federation::update_federated_session_status(pool, &session_id, "running").await {
-        Ok(true) => {
-            Json(serde_json::json!({"id": session_id, "status": "running"})).into_response()
-        }
-        Ok(false) => not_found("Federated session not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+) -> Response {
+    let session = |s: FederatedSessionRow| Json(s).into_response();
+    move_session(&state, &session_id, &["paused"], "active", session).await
 }
 
+/// POST …/cancel — `{ ok: true }`.
 async fn cancel_federated_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match federation::update_federated_session_status(pool, &session_id, "cancelled").await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => not_found("Federated session not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+) -> Response {
+    let ok = |_| Json(serde_json::json!({ "ok": true })).into_response();
+    let from = ["active", "paused", "cancelled"];
+    move_session(&state, &session_id, &from, "cancelled", ok).await
 }
-
-// ============================================================
-// Federated learning — participants
-// ============================================================
 
 async fn list_federated_participants(
     State(state): State<AppState>,
-    Query(q): Query<ListQuery>,
-) -> impl IntoResponse {
+    Query(q): Query<StatusQuery>,
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    match federation::list_federated_participants(pool, "default", q.limit.min(100), q.offset).await
+    let page = q.page();
+    match federation::list_federated_participants(
+        pool,
+        q.status.as_deref(),
+        page.limit(100),
+        page.offset(),
+    )
+    .await
     {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+        Ok((rows, total)) => items(&rows, total),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct RegisterParticipantRequest {
+    peer_id: String,
     name: String,
-    #[serde(default = "empty_obj")]
-    metadata: serde_json::Value,
+    dataset_size: i32,
 }
 
 async fn register_federated_participant(
     State(state): State<AppState>,
     Json(body): Json<RegisterParticipantRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let (peer_id, name) = (body.peer_id.trim(), body.name.trim());
+    if peer_id.is_empty() || name.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "peerId and name are required");
+    }
+    if body.dataset_size < 0 {
+        return error(StatusCode::BAD_REQUEST, "datasetSize must not be negative");
+    }
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match federation::register_federated_participant(
-        pool,
-        &id,
-        "default",
-        &body.name,
-        &body.metadata,
-    )
-    .await
+    let id = format!("fp-{}", uuid::Uuid::now_v7());
+    match federation::register_federated_participant(pool, &id, peer_id, name, body.dataset_size)
+        .await
     {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
+        Ok(participant) => (StatusCode::CREATED, Json(participant)).into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
 async fn participant_heartbeat(
     State(state): State<AppState>,
     Path(participant_id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return db_unavailable();
     };
     match federation::participant_heartbeat(pool, &participant_id).await {
-        Ok(true) => {
-            Json(serde_json::json!({"id": participant_id, "status": "active"})).into_response()
-        }
-        Ok(false) => not_found("Participant not found").into_response(),
-        Err(e) => db_err(e).into_response(),
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "Participant not found"),
+        Err(e) => internal_error(e),
     }
 }
-
-// ============================================================
-// Federated learning — rounds
-// ============================================================
 
 async fn list_session_rounds(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
     match federation::list_session_rounds(pool, &session_id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+        Ok(rounds) => items(&rounds, rounds.len() as i64),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CreateRoundRequest {
-    round_number: i32,
-    #[serde(default = "empty_obj")]
-    config: serde_json::Value,
+async fn create_session_round() -> Response {
+    not_implemented("Rounds cannot be started: this server does not run training")
 }
 
-async fn create_session_round(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    Json(body): Json<CreateRoundRequest>,
-) -> impl IntoResponse {
+async fn get_round(State(state): State<AppState>, Path(round_id): Path<String>) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match federation::create_session_round(pool, &id, &session_id, body.round_number, &body.config)
-        .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-async fn get_round(
-    State(state): State<AppState>,
-    Path(round_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    match federation::get_round(pool, &round_id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => not_found("Round not found").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
-}
-
-// ============================================================
-// Federated learning — model updates
-// ============================================================
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SubmitUpdateRequest {
-    participant_id: String,
-    #[serde(default = "empty_obj")]
-    update_data: serde_json::Value,
-}
-
-async fn submit_model_update(
-    State(state): State<AppState>,
-    Path(round_id): Path<String>,
-    Json(body): Json<SubmitUpdateRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return no_db().into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    match federation::submit_model_update(
-        pool,
-        &id,
-        &round_id,
-        &body.participant_id,
-        &body.update_data,
+    one(
+        federation::get_round(pool, &round_id).await,
+        "Round not found",
     )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+}
+
+async fn submit_model_update() -> Response {
+    not_implemented("Model updates are not accepted: this server cannot aggregate them")
 }
 
 async fn list_round_updates(
     State(state): State<AppState>,
     Path(round_id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let Some(pool) = state.db() else {
-        return no_db().into_response();
+        return db_unavailable();
     };
     match federation::list_round_updates(pool, &round_id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => db_err(e).into_response(),
+        Ok(updates) => items(&updates, updates.len() as i64),
+        Err(e) => internal_error(e),
     }
 }
 
-async fn aggregate_round(
-    State(state): State<AppState>,
-    Path(round_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    match federation::aggregate_round(pool, &round_id).await {
-        Ok(true) => {
-            Json(serde_json::json!({"roundId": round_id, "status": "aggregated"})).into_response()
-        }
-        Ok(false) => not_found("Round not found or not aggregatable").into_response(),
-        Err(e) => db_err(e).into_response(),
-    }
+async fn aggregate_round() -> Response {
+    not_implemented("Rounds cannot be aggregated: this server has no aggregator for model updates")
 }
 
-async fn import_personality(
-    State(_state): State<AppState>,
-    Json(_body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "queued",
-        "message": "Personality import queued for processing",
-    }))
+/// Bundles are encrypted by the exporting peer, and nothing here can open or
+/// create one yet.
+async fn import_personality() -> impl IntoResponse {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "error": "Importing a personality bundle is not supported by this server yet",
+        })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_secrets_round_trip_and_need_the_token_secret() {
+        let stored = encrypt_secret("s3cret", "token-secret").unwrap();
+        assert_eq!(decrypt_secret(&stored, "token-secret").unwrap(), "s3cret");
+        assert!(decrypt_secret(&stored, "another").is_err());
+        assert!(decrypt_secret("AAAA", "token-secret").is_err());
+        assert_ne!(stored, encrypt_secret("s3cret", "token-secret").unwrap());
+    }
+
+    /// Made by the TS gateway's `encryptSecret('shared', 'token-secret')`.
+    #[test]
+    fn peer_secrets_stored_by_the_ts_gateway_decrypt() {
+        let stored = "SUZp0WJqRF6w0kY6x4CAkU1pxnLLu9wsNE1UWulJdFXgfA==";
+        assert_eq!(decrypt_secret(stored, "token-secret").unwrap(), "shared");
+    }
 }

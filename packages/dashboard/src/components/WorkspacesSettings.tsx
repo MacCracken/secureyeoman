@@ -27,6 +27,7 @@ import {
   fetchUsers,
   type Workspace,
 } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 const ROLES = ['owner', 'admin', 'member', 'viewer'] as const;
 type WorkspaceRole = (typeof ROLES)[number];
@@ -55,18 +56,27 @@ function formatDate(ts: number) {
 function MembersPanel({ workspaceId }: { workspaceId: string }) {
   const queryClient = useQueryClient();
   const key = ['workspace-members', workspaceId];
-  const invalidate = () => void queryClient.invalidateQueries({ queryKey: key });
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: key });
+    // The list shows the number of members
+    void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+  };
 
   const [showAdd, setShowAdd] = useState(false);
   const [addUserId, setAddUserId] = useState('');
   const [addRole, setAddRole] = useState<WorkspaceRole>('member');
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: membersError,
+  } = useQuery({
     queryKey: key,
-    queryFn: () => fetchWorkspaceMembers(workspaceId),
+    // Without a limit the server returns 20; 100 is its most
+    queryFn: () => fetchWorkspaceMembers(workspaceId, { limit: 100 }),
   });
 
-  const { data: usersData } = useQuery({
+  const { data: usersData, error: usersError } = useQuery({
     queryKey: ['auth-users'],
     queryFn: fetchUsers,
   });
@@ -113,10 +123,11 @@ function MembersPanel({ workspaceId }: { workspaceId: string }) {
     <div className="border-t pt-3 mt-1 space-y-2 px-4 pb-3">
       <div className="flex items-center justify-between">
         <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-          Members ({members.length})
+          Members{data && ` (${data.total})`}
         </p>
         <button
           onClick={() => {
+            addMut.reset();
             setShowAdd((v) => !v);
           }}
           className="flex items-center gap-1 text-xs px-2 py-1 rounded-sm border hover:bg-muted/50 transition-colors"
@@ -181,8 +192,14 @@ function MembersPanel({ workspaceId }: { workspaceId: string }) {
         </div>
       )}
 
+      {showAdd && <ErrorNote error={usersError} prefix="Could not load the users" />}
+      <ErrorNote error={addMut.error} prefix="Could not add the member" />
+      <ErrorNote error={roleMut.error} prefix="Could not change the role" />
+      <ErrorNote error={removeMut.error} prefix="Could not remove the member" />
+      <ErrorNote error={membersError} prefix="Could not load the members" />
+
       {members.length === 0 ? (
-        <p className="text-xs text-muted-foreground py-1">No members yet.</p>
+        data && <p className="text-xs text-muted-foreground py-1">No members yet.</p>
       ) : (
         <div className="space-y-1">
           {members.map((m) => {
@@ -246,9 +263,13 @@ export function WorkspacesSettings() {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    error: workspacesError,
+  } = useQuery({
     queryKey: ['workspaces'],
-    queryFn: () => fetchWorkspaces(),
+    queryFn: () => fetchWorkspaces({ limit: 100 }),
   });
 
   const workspaces: Workspace[] = data?.workspaces ?? [];
@@ -265,9 +286,10 @@ export function WorkspacesSettings() {
   const updateMut = useMutation({
     mutationFn: ({ id, ...d }: { id: string; name?: string; description?: string }) =>
       updateWorkspace(id, d),
-    onSuccess: () => {
+    onSuccess: (_, { id }) => {
       invalidate();
-      setEditingId(null);
+      // Unless another one was opened for editing meanwhile
+      setEditingId((open) => (open === id ? null : open));
     },
   });
 
@@ -281,8 +303,9 @@ export function WorkspacesSettings() {
   });
 
   const startEdit = (ws: Workspace) => {
+    updateMut.reset();
     setEditingId(ws.id);
-    setEditForm({ name: ws.name, description: ws.description ?? '' });
+    setEditForm({ name: ws.name, description: ws.description });
   };
 
   return (
@@ -300,6 +323,7 @@ export function WorkspacesSettings() {
         </div>
         <button
           onClick={() => {
+            createMut.reset();
             setShowCreate((v) => !v);
           }}
           className="btn btn-ghost text-sm flex items-center gap-1"
@@ -347,6 +371,7 @@ export function WorkspacesSettings() {
               placeholder="Optional description"
             />
           </div>
+          <ErrorNote error={createMut.error} />
           <div className="flex justify-end gap-2">
             <button
               onClick={() => {
@@ -378,6 +403,8 @@ export function WorkspacesSettings() {
           <Loader2 className="w-5 h-5 animate-spin" />
           <span className="text-sm">Loading workspaces…</span>
         </div>
+      ) : workspacesError ? (
+        <ErrorNote error={workspacesError} prefix="Could not load the workspaces" />
       ) : workspaces.length === 0 ? (
         <div className="card p-8 text-center text-muted-foreground text-sm">
           No workspaces yet. Create one to get started.
@@ -423,7 +450,8 @@ export function WorkspacesSettings() {
                           updateMut.mutate({
                             id: ws.id,
                             name: editForm.name.trim(),
-                            description: editForm.description.trim() || undefined,
+                            // Empty when the user has removed it
+                            description: editForm.description.trim(),
                           });
                         }}
                         className="btn btn-ghost text-xs px-2 py-1"
@@ -472,6 +500,7 @@ export function WorkspacesSettings() {
                       </button>
                       <button
                         onClick={() => {
+                          deleteMut.reset();
                           setConfirmDeleteId(ws.id);
                         }}
                         className="p-1.5 rounded-sm hover:bg-destructive/10 text-destructive transition-colors"
@@ -494,6 +523,21 @@ export function WorkspacesSettings() {
                     </div>
                   )}
                 </div>
+
+                {isEditing && (
+                  <ErrorNote
+                    error={updateMut.error}
+                    prefix="Could not save the workspace"
+                    className="px-4 pb-3"
+                  />
+                )}
+                {isConfirmingDelete && (
+                  <ErrorNote
+                    error={deleteMut.error}
+                    prefix="Could not delete the workspace"
+                    className="px-4 pb-3"
+                  />
+                )}
 
                 {/* Delete confirmation */}
                 {isConfirmingDelete && (

@@ -13,6 +13,21 @@ import {
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
 
+// ─── Mocks ───────────────────────────────────────────────────────────────────
+
+type ExecFileCallback = (err: Error | null, stdout: string, stderr: string) => void;
+
+// execFile is mocked so tests never spawn real processes
+const mockExecFile = vi.hoisted(() => vi.fn());
+vi.mock('node:child_process', () => ({ execFile: mockExecFile }));
+
+function execFileYields(err: Error | null, stdout: string, stderr: string): void {
+  // The callback comes last, with or without an options argument before it.
+  mockExecFile.mockImplementation((...args: unknown[]) => {
+    (args.at(-1) as ExecFileCallback)(err, stdout, stderr);
+  });
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function noopMiddleware(): ToolMiddleware {
@@ -64,19 +79,7 @@ function makeConfig(overrides?: Partial<McpServiceConfig>): McpServiceConfig {
 
 describe('security-tools', () => {
   beforeEach(() => {
-    // Mock child_process.execFile so tests never spawn real processes
-    vi.mock('node:child_process', () => ({
-      execFile: vi.fn(
-        (
-          _cmd: string,
-          _args: string[],
-          _opts: unknown,
-          cb: (err: null, stdout: string, stderr: string) => void
-        ) => {
-          cb(null, 'mock-stdout', '');
-        }
-      ),
-    }));
+    execFileYields(null, 'mock-stdout', '');
   });
 
   afterEach(() => {
@@ -233,6 +236,19 @@ describe('security-tools', () => {
 
     it('domain suffix with leading dot rejects unrelated domain', () => {
       expect(matchesScope('other.com', '.example.com')).toBe(false);
+    });
+  });
+
+  describe('matchesScope — ranges, octal octets and URL entries', () => {
+    it.each([
+      ['10.10.10.0/25', '10.10.10.0/24', true],
+      ['10.10.10.0/23', '10.10.10.0/24', false],
+      ['010.0.0.5', '10.0.0.0/8', false],
+      ['CTF.example.com', 'ctf.example.com', true],
+      ['example.com', 'https://example.com/', true],
+      ['example.com', 'https://example.com/app', false],
+    ])('%s in %s: %s', (target, entry, expected) => {
+      expect(matchesScope(target, entry)).toBe(expected);
     });
   });
 

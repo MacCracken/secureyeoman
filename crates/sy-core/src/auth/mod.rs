@@ -7,3 +7,4 @@ pub mod middleware;
 pub mod oidc;
 pub mod ownership;
 pub mod permissions;
+pub mod principal;

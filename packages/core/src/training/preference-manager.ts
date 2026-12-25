@@ -6,7 +6,8 @@
  * Supports JSONL export for DPO fine-tuning pipelines.
  */
 
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Pool } from 'pg';
 import type { SecureLogger } from '../logging/logger.js';
 import type {
@@ -14,10 +15,13 @@ import type {
   PreferencePairCreate,
   PreferencePairSource,
 } from '@secureyeoman/shared';
+import { pathInside } from './output-path.js';
 
 export interface PreferenceManagerDeps {
   pool: Pool;
   logger: SecureLogger;
+  /** The directory that files are written to, and that training containers get their data from. */
+  outputRoot: string;
 }
 
 export class PreferenceManager {
@@ -129,11 +133,13 @@ export class PreferenceManager {
       if (rows.length === 0) break;
 
       for (const row of rows) {
-        yield JSON.stringify({
-          prompt: row.prompt,
-          chosen: row.chosen,
-          rejected: row.rejected,
-        }) + '\n';
+        yield (
+          JSON.stringify({
+            prompt: row.prompt,
+            chosen: row.chosen,
+            rejected: row.rejected,
+          }) + '\n'
+        );
       }
 
       offset += BATCH;
@@ -142,18 +148,20 @@ export class PreferenceManager {
   }
 
   /**
-   * Export preference pairs to a JSONL file on disk for container mount.
+   * Export preference pairs to a JSONL file in the training directory, for a training container.
    */
   async exportAsJsonlFile(
     path: string,
     opts?: { personalityId?: string; source?: PreferencePairSource }
-  ): Promise<number> {
+  ): Promise<{ path: string; count: number }> {
+    const file = pathInside(this.deps.outputRoot, path);
     const lines: string[] = [];
     for await (const line of this.exportAsDpo(opts)) {
       lines.push(line);
     }
-    writeFileSync(path, lines.join(''));
-    return lines.length;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, lines.join(''));
+    return { path: file, count: lines.length };
   }
 
   private mapRow(r: Record<string, unknown>): PreferencePair {

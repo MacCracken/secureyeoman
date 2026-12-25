@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { ProxyAuth, canExecuteTools } from './proxy-auth.js';
+import { ProxyAuth, toolRefusal } from './proxy-auth.js';
 import type { CoreApiClient } from '../core-client.js';
 
 function mockClient(response: unknown, shouldThrow = false): CoreApiClient {
@@ -46,12 +46,20 @@ describe('ProxyAuth', () => {
       expect(result.valid).toBe(false);
     });
 
-    it('should return invalid on network error', async () => {
+    it('should not call a token invalid that core could not be asked about', async () => {
+      const log = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
       const client = mockClient(null, true);
       auth = new ProxyAuth(client);
 
       const result = await auth.verify('some-token');
-      expect(result.valid).toBe(false);
+      expect(result).toEqual({ valid: false, unanswered: true });
+      expect(toolRefusal(result)?.status).toBe(503);
+      expect(log.mock.calls.join()).toContain('Network error');
+      expect(log.mock.calls.join()).not.toContain('some-token');
+      log.mockRestore();
+      // Nor is that remembered.
+      await auth.verify('some-token');
+      expect(client.post).toHaveBeenCalledTimes(2);
     });
 
     it('should cache successful verifications', async () => {
@@ -87,13 +95,13 @@ describe('ProxyAuth', () => {
     });
   });
 
-  describe('canExecuteTools', () => {
+  describe('toolRefusal', () => {
     it('requires a valid token whose principal holds mcp:execute', () => {
-      expect(canExecuteTools({ valid: true, authorized: true })).toBe(true);
-      expect(canExecuteTools({ valid: true, authorized: false })).toBe(false);
+      expect(toolRefusal({ valid: true, authorized: true })).toBeUndefined();
+      expect(toolRefusal({ valid: true, authorized: false })?.status).toBe(403);
       // A core that does not answer the question fails closed.
-      expect(canExecuteTools({ valid: true })).toBe(false);
-      expect(canExecuteTools({ valid: false, authorized: true })).toBe(false);
+      expect(toolRefusal({ valid: true })?.status).toBe(403);
+      expect(toolRefusal({ valid: false, authorized: true })?.status).toBe(401);
     });
   });
 

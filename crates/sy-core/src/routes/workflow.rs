@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::db::workflow::{self, NewWorkflow, WorkflowRow, WorkflowUpdate};
-use crate::orchestration::workflow_versions as versions;
+use crate::orchestration::{running, workflow_versions as versions};
 use crate::routes::Page;
 use crate::state::AppState;
 
@@ -232,7 +232,7 @@ async fn update_workflow(
 }
 
 /// DELETE /api/v1/workflows/{id} — 204; its runs go with it, and any still
-/// executing on this instance is stopped.
+/// executing is stopped.
 async fn delete_workflow(State(state): State<AppState>, Path(id): Path<uuid::Uuid>) -> Response {
     let Some(pool) = state.db() else {
         return db_unavailable();
@@ -240,9 +240,7 @@ async fn delete_workflow(State(state): State<AppState>, Path(id): Path<uuid::Uui
     match workflow::active_run_ids(pool, id).await {
         Ok(runs) => {
             for run in runs {
-                if let Some((_, cancel)) = RUNNING.remove(&run) {
-                    cancel.notify_one();
-                }
+                running::stop(pool, &run.to_string()).await;
             }
         }
         Err(e) => return internal(e),
@@ -402,17 +400,8 @@ struct RunWorkflowRequest {
     triggered_by: String,
 }
 
-/// Runs executing on this instance, so cancelling one stops it: its task is
-/// dropped at the next await (an agent call, a delay) instead of running on
-/// and spending tokens after the run reads "cancelled". (A run on another
-/// instance keeps its cancelled status but runs to its end.)
-static RUNNING: std::sync::LazyLock<
-    dashmap::DashMap<uuid::Uuid, std::sync::Arc<tokio::sync::Notify>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
-
 /// Emergency stop (autonomy): disable a workflow and cancel its pending and
-/// running runs, stopping those executing on this instance. `false` when
-/// the workflow does not exist.
+/// running runs. `false` when the workflow does not exist.
 pub(crate) async fn emergency_stop_workflow(
     pool: &sqlx::PgPool,
     id: uuid::Uuid,
@@ -439,9 +428,7 @@ pub(crate) async fn emergency_stop_workflow(
     .fetch_all(pool)
     .await?;
     for run in cancelled {
-        if let Some((_, cancel)) = RUNNING.remove(&run) {
-            cancel.notify_one();
-        }
+        running::stop(pool, &run.to_string()).await;
     }
     Ok(true)
 }
@@ -457,16 +444,8 @@ fn spawn_execution(
     let wf_id = wf.id.to_string();
     let wf_name = wf.name.clone();
     let steps_json = wf.steps_json.clone();
-    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
-    RUNNING.insert(run_id, cancel.clone());
-    tokio::spawn(async move {
-        tokio::select! {
-            () = execute_run(&pool, run_id, wf_id, wf_name, steps_json, input) => {}
-            () = cancel.notified() => {
-                tracing::info!(run_id = %run_id, "workflow run cancelled");
-            }
-        }
-        RUNNING.remove(&run_id);
+    running::spawn(pool.clone(), run_id.to_string(), async move {
+        execute_run(&pool, run_id, wf_id, wf_name, steps_json, input).await;
     });
 }
 
@@ -672,10 +651,8 @@ async fn cancel_run(State(state): State<AppState>, Path(id): Path<uuid::Uuid>) -
     };
     match workflow::cancel_run(pool, id).await {
         Ok(Some(run)) => {
-            if run.status == "cancelled"
-                && let Some((_, cancel)) = RUNNING.remove(&id)
-            {
-                cancel.notify_one();
+            if run.status == "cancelled" {
+                running::stop(pool, &id.to_string()).await;
             }
             Json(serde_json::json!({ "run": run.to_json() })).into_response()
         }

@@ -1,324 +1,155 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import Fastify from 'fastify';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MarketplaceManager } from '../../marketplace/manager.js';
+import { registerMarketplaceRoutes } from '../../marketplace/marketplace-routes.js';
+import { gatewayError, runCommand, servedBy, type Answer } from '../__tests__/run-command.js';
 import { skillCommand } from './skill.js';
-import type { CommandContext } from '../router.js';
 
-// Mock apiCall
-vi.mock('../utils.js', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../utils.js')>();
-  return {
-    ...mod,
-    apiCall: vi.fn(),
-  };
+const skill = {
+  id: 'sk-1',
+  name: 'Code Review',
+  source: 'community',
+  category: 'dev',
+  version: '1.2.0',
+  description: 'Automated code review skill',
+};
+const synced = {
+  added: 2,
+  updated: 1,
+  skipped: 4,
+  removed: 0,
+  errors: [] as string[],
+  workflowsAdded: 0,
+};
+
+const manager = {
+  search: vi.fn(async () => ({
+    skills: [
+      skill,
+      { id: 'sk-2', name: 'Scan', source: 'builtin', category: 'security' },
+      { id: 'sk-3', name: 'Custom Tool', source: 'user', category: 'custom' },
+    ],
+    total: 140,
+  })),
+  getSkill: vi.fn(async (id: string) => (id === 'sk-1' ? skill : null)),
+  install: vi.fn(async (id: string) => id === 'sk-1'),
+  uninstall: vi.fn(async (id: string) => id === 'sk-1'),
+  syncFromCommunity: vi.fn(async () => synced),
+};
+
+let server: Answer;
+beforeEach(async () => {
+  vi.clearAllMocks();
+  const app = Fastify();
+  registerMarketplaceRoutes(app, {
+    marketplaceManager: manager as unknown as MarketplaceManager,
+  });
+  await app.ready();
+  server = servedBy(app);
 });
 
-import { apiCall } from '../utils.js';
-const mockApiCall = vi.mocked(apiCall);
+const skillCli = (...argv: string[]) => runCommand(skillCommand, argv, server);
 
-function makeCtx(argv: string[]): CommandContext & { out: string; err: string } {
-  const ctx = {
-    argv,
-    out: '',
-    err: '',
-    stdout: {
-      write: (s: string) => {
-        ctx.out += s;
-        return true;
-      },
-      isTTY: true,
-    } as any,
-    stderr: {
-      write: (s: string) => {
-        ctx.err += s;
-        return true;
-      },
-    } as any,
-  };
-  return ctx;
-}
-
-describe('skill CLI command', () => {
-  beforeEach(() => {
-    mockApiCall.mockReset();
-  });
-
-  it('shows help with -h', async () => {
-    const ctx = makeCtx(['-h']);
-    const code = await skillCommand.run(ctx);
+describe('skill', () => {
+  it.each(['--help', '-h'])('shows help with %s', async (flag) => {
+    const { code, out } = await skillCli(flag);
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
-    expect(ctx.out).toContain('list');
-    expect(ctx.out).toContain('install');
+    expect(out).toContain('Usage:');
+    expect(out).toContain('install');
   });
 
-  it('shows help with --help', async () => {
-    const ctx = makeCtx(['--help']);
-    const code = await skillCommand.run(ctx);
+  it.each([[], ['unknown']])('refuses an unknown subcommand: %s', async (...argv) => {
+    const { code, err } = await skillCli(...argv);
+    expect(code).toBe(1);
+    expect(err).toContain('Unknown subcommand');
+  });
+
+  it('lists skills and says when there are more', async () => {
+    const { code, out } = await skillCli('list', '--query', 'a&b', '--category', 'dev');
+    expect(manager.search).toHaveBeenCalledWith('a&b', 'dev', 100, 0, undefined, undefined);
     expect(code).toBe(0);
-    expect(ctx.out).toContain('Usage:');
+    expect(out).toContain('Marketplace Skills (3 of 140)');
+    expect(out).toContain('Code Review');
+    expect(out).toContain('Custom Tool');
   });
 
-  it('returns error for unknown subcommand', async () => {
-    const ctx = makeCtx(['unknown']);
-    const code = await skillCommand.run(ctx);
+  it('says that there are no skills', async () => {
+    manager.search.mockResolvedValueOnce({ skills: [], total: 0 });
+    expect((await skillCli('list')).out).toContain('No skills found');
+  });
+
+  it('shows a skill of the gateway and of sy-core', async () => {
+    const { code, out } = await skillCli('show', 'sk-1');
+    expect(code).toBe(0);
+    expect(out).toContain('Code Review');
+    expect(out).toContain('1.2.0');
+    expect(out).toContain('Automated code review skill');
+    expect((await runCommand(skillCommand, ['show', 'sk-1'], () => skill)).out).toBe(out);
+  });
+
+  it('installs and uninstalls', async () => {
+    expect((await skillCli('install', 'sk-1')).out).toContain('Installed skill sk-1');
+    expect(manager.install).toHaveBeenCalledWith('sk-1', undefined);
+    expect((await skillCli('uninstall', 'sk-1')).out).toContain('Uninstalled skill sk-1');
+    expect(manager.uninstall).toHaveBeenCalledWith('sk-1', undefined);
+  });
+
+  it.each(['show', 'install', 'uninstall'])('%s needs the ID', async (sub) => {
+    const { code, err } = await skillCli(sub);
     expect(code).toBe(1);
-    expect(ctx.err).toContain('Unknown subcommand');
+    expect(err).toContain(`Usage: secureyeoman skill ${sub} <id>`);
   });
 
-  it('returns error for no subcommand', async () => {
-    const ctx = makeCtx([]);
-    const code = await skillCommand.run(ctx);
+  it.each(['show', 'install', 'uninstall'])('%s shows why the server refuses', async (sub) => {
+    const { code, err, requests } = await skillCli(sub, 'a/b');
+    expect(requests[0]!.path).toContain('/api/v1/marketplace/a%2Fb');
     expect(code).toBe(1);
+    expect(err).toContain('skill: Skill not found (HTTP 404)');
   });
 
-  // ── list ────────────────────────────────────────────────────────────────
+  it('says what a sync changed', async () => {
+    const { code, out } = await skillCli('sync');
+    expect(code).toBe(0);
+    expect(out).toContain('2 added, 1 updated, 0 removed, 4 skipped');
+  });
 
-  describe('list', () => {
-    it('displays skills', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          skills: [
-            { id: 'sk-1', name: 'Code Review', source: 'builtin', category: 'dev' },
-            { id: 'sk-2', name: 'Security Scan', source: 'community', category: 'security' },
-            { id: 'sk-3', name: 'Custom Tool', source: 'user', category: 'custom' },
-          ],
-        },
-      } as any);
-      const ctx = makeCtx(['list']);
-      const code = await skillCommand.run(ctx);
+  it('fails when the sync failed', async () => {
+    const failed = { ...synced, errors: ['Path not found: /srv/community'] };
+    manager.syncFromCommunity.mockResolvedValue(failed);
+    const { code, err } = await skillCli('sync');
+    expect(code).toBe(1);
+    expect(err).toContain('Path not found: /srv/community');
+    const json = await skillCli('sync', '--json');
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out)).toEqual(failed);
+    manager.syncFromCommunity.mockResolvedValue(synced);
+  });
+
+  it.each([['list'], ['show', 'sk-1'], ['install', 'sk-1'], ['uninstall', 'sk-1'], ['sync']])(
+    'prints JSON and sends the token: %s',
+    async (...argv) => {
+      const { code, out, requests } = await skillCli('--json', ...argv, '--token', 'jwt');
       expect(code).toBe(0);
-      expect(ctx.out).toContain('Marketplace Skills');
-      expect(ctx.out).toContain('Code Review');
-      expect(ctx.out).toContain('Security Scan');
-      expect(ctx.out).toContain('Custom Tool');
-    });
+      expect(() => JSON.parse(out)).not.toThrow();
+      expect(requests[0]!.headers.Authorization).toBe('Bearer jwt');
+    }
+  );
 
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { skills: [{ id: 'sk-1', name: 'Test' }] },
-      } as any);
-      const ctx = makeCtx(['--json', 'list']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ skills: [{ id: 'sk-1', name: 'Test' }] });
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['list']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch skills');
-    });
-
-    it('shows empty state', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { skills: [] },
-      } as any);
-      const ctx = makeCtx(['list']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('No skills found');
-    });
-
-    it('passes query and category params', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { skills: [] },
-      } as any);
-      const ctx = makeCtx(['list', '--query', 'security', '--category', 'tools']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(mockApiCall).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.stringContaining('query=security'),
-        expect.any(Object)
+  it('shows why list and sync are refused', async () => {
+    for (const sub of ['list', 'sync']) {
+      const { code, err } = await runCommand(skillCommand, [sub], () =>
+        gatewayError(403, 'Forbidden', 'No access')
       );
-      expect(mockApiCall).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.stringContaining('category=tools'),
-        expect.any(Object)
-      );
-    });
+      expect(code).toBe(1);
+      expect(err).toContain('No access (HTTP 403)');
+    }
   });
 
-  // ── show ────────────────────────────────────────────────────────────────
-
-  describe('show', () => {
-    it('displays skill details', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: {
-          skill: {
-            id: 'sk-1',
-            name: 'Code Review',
-            source: 'community',
-            category: 'dev',
-            version: '1.2.0',
-            description: 'Automated code review skill',
-          },
-        },
-      } as any);
-      const ctx = makeCtx(['show', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Skill Details');
-      expect(ctx.out).toContain('Code Review');
-      expect(ctx.out).toContain('1.2.0');
-      expect(ctx.out).toContain('Automated code review skill');
+  it('shows a network error', async () => {
+    const { code, err } = await runCommand(skillCommand, ['list'], () => {
+      throw new Error('Network error');
     });
-
-    it('requires id', async () => {
-      const ctx = makeCtx(['show']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'not found' } } as any);
-      const ctx = makeCtx(['show', 'bad-id']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch skill');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { skill: { id: 'sk-1', name: 'Test' } },
-      } as any);
-      const ctx = makeCtx(['--json', 'show', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ skill: { id: 'sk-1', name: 'Test' } });
-    });
-  });
-
-  // ── install ─────────────────────────────────────────────────────────────
-
-  describe('install', () => {
-    it('installs a skill', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: { installed: true } } as any);
-      const ctx = makeCtx(['install', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Installed skill sk-1');
-    });
-
-    it('requires id', async () => {
-      const ctx = makeCtx(['install']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'conflict' } } as any);
-      const ctx = makeCtx(['install', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to install skill');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: { installed: true } } as any);
-      const ctx = makeCtx(['--json', 'install', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ installed: true });
-    });
-  });
-
-  // ── uninstall ───────────────────────────────────────────────────────────
-
-  describe('uninstall', () => {
-    it('uninstalls a skill', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: { uninstalled: true } } as any);
-      const ctx = makeCtx(['uninstall', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Uninstalled skill sk-1');
-    });
-
-    it('requires id', async () => {
-      const ctx = makeCtx(['uninstall']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Usage');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'not found' } } as any);
-      const ctx = makeCtx(['uninstall', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to uninstall skill');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: { uninstalled: true } } as any);
-      const ctx = makeCtx(['--json', 'uninstall', 'sk-1']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ uninstalled: true });
-    });
-  });
-
-  // ── sync ────────────────────────────────────────────────────────────────
-
-  describe('sync', () => {
-    it('syncs community repository', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { synced: 12 },
-      } as any);
-      const ctx = makeCtx(['sync']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(ctx.out).toContain('Community repository synced');
-      expect(ctx.out).toContain('12 skills updated');
-    });
-
-    it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
-      const ctx = makeCtx(['sync']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to sync community repository');
-    });
-
-    it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { synced: 5 },
-      } as any);
-      const ctx = makeCtx(['--json', 'sync']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ synced: 5 });
-    });
-  });
-
-  // ── error catch block ─────────────────────────────────────────────────
-
-  describe('error handling', () => {
-    it('catches thrown errors', async () => {
-      mockApiCall.mockRejectedValue(new Error('Network error'));
-      const ctx = makeCtx(['list']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('Network error');
-    });
-
-    it('catches non-Error thrown values', async () => {
-      mockApiCall.mockRejectedValue('string error');
-      const ctx = makeCtx(['list']);
-      const code = await skillCommand.run(ctx);
-      expect(code).toBe(1);
-      expect(ctx.err).toContain('string error');
-    });
+    expect(code).toBe(1);
+    expect(err).toContain('Network error');
   });
 });

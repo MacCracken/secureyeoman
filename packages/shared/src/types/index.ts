@@ -15,6 +15,9 @@ export const ApiErrorResponseSchema = z.object({
 });
 export type ApiErrorResponse = z.infer<typeof ApiErrorResponseSchema>;
 
+// Partial schemas
+export { deepPartial, partialWithoutDefaults } from './deep-partial.js';
+
 // Task types
 export {
   TaskStatus,
@@ -304,6 +307,7 @@ export {
 
 // MCP types
 export {
+  ACTING_PERSONALITY_HEADER,
   McpTransportSchema,
   McpServerConfigSchema,
   McpServerCreateSchema,

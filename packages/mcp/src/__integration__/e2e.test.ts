@@ -47,8 +47,9 @@ beforeAll(async () => {
     return { valid: false };
   });
 
-  mockCore.get('/api/v1/brain/knowledge', async () => ({
+  mockCore.get('/api/v1/brain/knowledge', async (request) => ({
     entries: [{ id: '1', content: 'Test knowledge', type: 'fact' }],
+    query: request.query,
   }));
 
   mockCore.get('/api/v1/tasks', async () => ({
@@ -59,6 +60,24 @@ beforeAll(async () => {
     uptime: 3600,
     tasksCompleted: 42,
   }));
+
+  mockCore.post('/api/v1/workflows/:id/run', async (request) => {
+    return { actingPersonality: request.headers['x-acting-personality'] ?? null };
+  });
+
+  // p1 may use the knowledge, and the operator everything but the workflows
+  mockCore.get('/api/v1/mcp/tools', async (request) => {
+    const names =
+      request.headers['x-acting-personality'] === 'p1'
+        ? ['knowledge_search']
+        : ['knowledge_search', 'task_list'];
+    return {
+      tools: [
+        ...names.map((name) => ({ name, serverName: 'YEOMAN MCP' })),
+        { name: 'workflow_run', serverName: 'Another server' },
+      ],
+    };
+  });
 
   mockCore.get('/api/v1/audit', async () => ({
     entries: [{ event: 'test', level: 'info', message: 'Test event' }],
@@ -123,41 +142,73 @@ describe('e2e integration', () => {
     expect(res.statusCode).toBe(401);
   });
 
-  it('should require auth on dashboard routes', async () => {
-    const res = await mcpServer.getApp().inject({
-      method: 'GET',
-      url: '/dashboard',
-    });
-    expect(res.statusCode).toBe(401);
+  it('checks the arguments of direct tool calls and fills in defaults', async () => {
+    const call = (args: unknown) =>
+      mcpServer.getApp().inject({
+        method: 'POST',
+        url: '/api/v1/internal/tool-call',
+        headers: { authorization: 'Bearer valid-user-token' },
+        payload: { name: 'knowledge_search', arguments: args },
+      });
+
+    const answer = JSON.parse((await call({ query: 'x' })).json().content[0].text);
+    expect(answer.query).toMatchObject({ search: 'x', limit: '10' });
+
+    for (const args of [{}, { query: 7 }, { query: 'x', limit: 5000 }, 'x']) {
+      const refused = (await call(args)).json();
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0].text).toContain('Invalid arguments for tool "knowledge_search"');
+    }
   });
 
-  it('should serve dashboard with valid auth', async () => {
-    const res = await mcpServer.getApp().inject({
-      method: 'GET',
-      url: '/dashboard',
-      headers: { authorization: 'Bearer valid-user-token' },
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().service).toBe('secureyeoman-mcp');
+  it('names to core the personality that core calls a tool for, and only that one', async () => {
+    const runWorkflow = async (headers: Record<string, string>) => {
+      const res = await mcpServer.getApp().inject({
+        method: 'POST',
+        url: '/api/v1/internal/tool-call',
+        headers: { authorization: 'Bearer valid-user-token', ...headers },
+        payload: { name: 'workflow_run', arguments: { id: 'w1' } },
+      });
+      return JSON.parse(res.json().content[0].text).actingPersonality;
+    };
+    const signed = (name: string) => ({ 'x-acting-personality': name });
+    expect(
+      await Promise.all([runWorkflow(signed('p1')), runWorkflow({}), runWorkflow(signed('p2'))])
+    ).toEqual(['p1', null, 'p2']);
   });
 
-  it('should serve dashboard tools with valid auth', async () => {
-    const res = await mcpServer.getApp().inject({
-      method: 'GET',
-      url: '/dashboard/tools',
-      headers: { authorization: 'Bearer valid-user-token' },
+  it('does not run a tool through the AGNOS bridge that core would not run itself', async () => {
+    const bridge = new McpServiceServer({
+      config: makeConfig({
+        exposeAgnosTools: true,
+        agnosBridgeProfile: 'full',
+        agnosRuntimeUrl: mockCoreUrl,
+        agnosGatewayUrl: mockCoreUrl,
+      }),
+      coreClient: new CoreApiClient({ coreUrl: mockCoreUrl, apiKey: 'sck_test-service-token' }),
     });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().tools).toBeDefined();
-  });
-
-  it('should serve dashboard logs with valid auth', async () => {
-    const res = await mcpServer.getApp().inject({
-      method: 'GET',
-      url: '/dashboard/logs',
-      headers: { authorization: 'Bearer valid-user-token' },
-    });
-    expect(res.statusCode).toBe(200);
+    await bridge.start();
+    const call = async (name: string, args: unknown, headers = {}) => {
+      const res = await bridge.getApp().inject({
+        method: 'POST',
+        url: '/api/v1/internal/tool-call',
+        headers: { authorization: 'Bearer valid-user-token', ...headers },
+        payload: { name: 'agnos_bridge_call', arguments: { tool_name: name, arguments: args } },
+      });
+      return res.json();
+    };
+    const p1 = { 'x-acting-personality': 'p1' };
+    expect((await call('knowledge_search', { query: 'x' }, p1)).isError).toBeUndefined();
+    expect((await call('task_list', {})).isError).toBeUndefined();
+    for (const refused of [
+      await call('task_list', {}, p1),
+      await call('workflow_run', { id: 'w1' }, p1),
+      await call('workflow_run', { id: 'w1' }),
+    ]) {
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0].text).toContain('switched off');
+    }
+    await bridge.stop();
   });
 
   it('should auto-register with core when enabled', async () => {

@@ -138,8 +138,8 @@ export type AthiRiskMatrixCell = z.infer<typeof AthiRiskMatrixCellSchema>;
 
 export const AthiExecutiveSummarySchema = z.object({
   totalScenarios: z.number().int(),
-  byStatus: z.record(z.number().int()),
-  byActor: z.record(z.number().int()),
+  byStatus: z.record(z.string(), z.number().int()),
+  byActor: z.record(z.string(), z.number().int()),
   topRisks: z.array(AthiScenarioSchema),
   averageRiskScore: z.number(),
   mitigationCoverage: z.number().min(0).max(100),

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, writeResponse, pathSegment } from './tool-utils.js';
 
 export function registerIntegrationTools(
   server: McpServer,
@@ -38,11 +38,14 @@ export function registerIntegrationTools(
       },
     },
     wrapToolHandler('integration_send', middleware, async (args) => {
-      const result = await client.post(`/api/v1/integrations/${args.integrationId}/messages`, {
-        chatId: args.chatId,
-        text: args.text,
-      });
-      return jsonResponse(result);
+      const result = await client.post(
+        `/api/v1/integrations/${pathSegment(args.integrationId)}/messages`,
+        {
+          chatId: args.chatId,
+          text: args.text,
+        }
+      );
+      return writeResponse(result);
     })
   );
 
@@ -53,7 +56,7 @@ export function registerIntegrationTools(
       inputSchema: { id: z.string().describe('Integration ID') },
     },
     wrapToolHandler('integration_status', middleware, async (args) => {
-      const result = await client.get(`/api/v1/integrations/${args.id}`);
+      const result = await client.get(`/api/v1/integrations/${pathSegment(args.id)}`);
       return jsonResponse(result);
     })
   );

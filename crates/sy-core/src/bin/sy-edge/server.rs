@@ -5,7 +5,7 @@ use axum::{
     extract::{ConnectInfo, Path, Query, State},
     http::StatusCode,
     middleware,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -247,25 +247,37 @@ async fn memory_put(
     Path((namespace, key)): Path<(String, String)>,
     Json(body): Json<MemoryPutBody>,
 ) -> impl IntoResponse {
-    match state
-        .memory
-        .put(&namespace, &key, body.value, body.ttl_seconds)
-    {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
-    }
+    let saved = tokio::task::spawn_blocking(move || {
+        state
+            .memory
+            .put(&namespace, &key, body.value, body.ttl_seconds)
+    })
+    .await;
+    memory_write_response(saved, StatusCode::OK)
 }
 
 async fn memory_delete(
     State(state): State<SharedState>,
     Path((namespace, key)): Path<(String, String)>,
-) -> StatusCode {
-    state.memory.delete(&namespace, &key);
-    StatusCode::NO_CONTENT
+) -> impl IntoResponse {
+    let deleted = tokio::task::spawn_blocking(move || state.memory.delete(&namespace, &key)).await;
+    memory_write_response(deleted, StatusCode::NO_CONTENT)
+}
+
+fn memory_write_response(
+    outcome: Result<Result<(), memory::StoreError>, tokio::task::JoinError>,
+    success: StatusCode,
+) -> Response {
+    let (status, error) = match outcome {
+        Ok(Ok(())) => return success.into_response(),
+        Ok(Err(e @ memory::StoreError::Rejected(_))) => (StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(e @ memory::StoreError::NotSaved(_))) => {
+            tracing::error!("memory write failed: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 
 // ── Exec ────────────────────────────────────────────────────────────────────
@@ -447,16 +459,23 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    /// A directory per state, never the developer's own `~/.secureyeoman-edge`.
+    fn memory_dir() -> std::path::PathBuf {
+        static ROOT: std::sync::LazyLock<tempfile::TempDir> =
+            std::sync::LazyLock::new(|| tempfile::tempdir().unwrap());
+        ROOT.path().join(uuid::Uuid::now_v7().to_string())
+    }
+
     fn test_state() -> AppState {
         AppState {
             capabilities: crate::capabilities::detect(),
             metrics: crate::metrics::MetricsCollector::new(),
-            memory: crate::memory::MemoryStore::new(),
+            memory: crate::memory::MemoryStore::open(&memory_dir()),
             sandbox: crate::sandbox::SandboxManager::new(),
             llm: crate::llm::LlmClient::from_env(),
             messenger: crate::messaging::Messenger::from_env(),
             scheduler: crate::scheduler::Scheduler::new(),
-            a2a: crate::a2a::A2AManager::new(crate::capabilities::detect()),
+            a2a: crate::a2a::A2AManager::new(),
             rate_limiter: crate::ratelimit::RateLimiter::new(100.0, 200),
             auth: EdgeAuth {
                 token: None,

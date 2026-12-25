@@ -223,6 +223,6 @@ export const AgentReplayConfigSchema = z
     /** Maximum concurrent replays */
     maxConcurrentReplays: z.number().int().min(1).max(5).default(2),
   })
-  .default({});
+  .prefault({});
 
 export type AgentReplayConfig = z.infer<typeof AgentReplayConfigSchema>;

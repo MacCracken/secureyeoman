@@ -6,12 +6,13 @@ import {
   deletePreferencePair,
   exportPreferencesAsDpo,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 export function PreferencesTab() {
   const queryClient = useQueryClient();
   const [sourceFilter, setSourceFilter] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['preference-pairs', sourceFilter],
     queryFn: () => fetchPreferencePairs({ source: sourceFilter || undefined, limit: 200 }),
   });
@@ -21,8 +22,8 @@ export function PreferencesTab() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['preference-pairs'] }),
   });
 
-  const handleExport = async () => {
-    try {
+  const exportMutation = useMutation({
+    mutationFn: async () => {
       const response = await exportPreferencesAsDpo({ source: sourceFilter || undefined });
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
@@ -31,10 +32,8 @@ export function PreferencesTab() {
       a.download = `dpo-export-${new Date().toISOString().slice(0, 10)}.jsonl`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch {
-      // silent
-    }
-  };
+    },
+  });
 
   const pairs = data?.pairs ?? [];
   const sourceCounts = pairs.reduce<Record<string, number>>((acc, p) => {
@@ -72,8 +71,11 @@ export function PreferencesTab() {
             </select>
           </div>
           <button
-            onClick={() => void handleExport()}
-            className="flex items-center gap-1.5 text-xs px-3 py-1.5 bg-primary text-primary-foreground rounded-md hover:bg-primary/90"
+            onClick={() => {
+              exportMutation.mutate();
+            }}
+            disabled={exportMutation.isPending}
+            className="flex items-center gap-1.5 text-xs px-3 py-1.5 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" />
             Export DPO
@@ -81,10 +83,15 @@ export function PreferencesTab() {
         </div>
       </div>
 
+      <ErrorNote prefix="The pairs were not exported" error={exportMutation.error} />
+      <ErrorNote prefix="The pair was not deleted" error={deleteMutation.error} />
+
       {isLoading ? (
         <div className="flex items-center gap-2 text-sm text-muted-foreground py-4">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading preferences...
         </div>
+      ) : !data ? (
+        <ErrorNote prefix="Could not load the preference pairs" error={error} />
       ) : pairs.length === 0 ? (
         <p className="text-sm text-muted-foreground py-4">
           No preference pairs recorded yet. Use the side-by-side rating or annotation API.

@@ -76,11 +76,19 @@ export interface VerifyRegistrationResult {
 export interface VerifyAuthenticationResult {
   verified: boolean;
   credentialId?: string;
+  /** Whose key it is. */
+  userId?: string;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+/**
+ * The user was there, and proved to the authenticator who they are (PIN, fingerprint). A key
+ * signs in without a password, so whoever finds one must not be able to use it.
+ */
+const USER_PRESENT_AND_VERIFIED = 0x01 | 0x04;
 
 function base64urlEncode(buf: Buffer): string {
   return buf.toString('base64url');
@@ -208,6 +216,27 @@ function parseAuthenticatorData(authData: Buffer): {
   return { rpIdHash, flags, counter, attestedCredentialData };
 }
 
+/** The type of a CBOR item with its number: the value of an integer, the length of the others. */
+function readCborHead(buf: Buffer, offset: number): { major: number; value: number; next: number } {
+  const first = buf.readUInt8(offset);
+  const major = first >> 5;
+  const info = first & 0x1f;
+  const next = offset + 1;
+  if (info < 24) return { major, value: info, next };
+  if (info === 24) return { major, value: buf.readUInt8(next), next: next + 1 };
+  if (info === 25) return { major, value: buf.readUInt16BE(next), next: next + 2 };
+  throw new Error(`Unsupported CBOR length ${info} in COSE key`);
+}
+
+/** What `read` returns, or null for data from the client that it cannot read. */
+function parsed<T>(read: () => T): T | null {
+  try {
+    return read();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Extract a PEM public key from COSE-encoded public key bytes.
  * Supports EC2 (kty=2, alg=-7/ES256) and RSA (kty=3, alg=-257/RS256).
@@ -215,94 +244,44 @@ function parseAuthenticatorData(authData: Buffer): {
  */
 function coseToPublicKeyPem(coseBytes: Buffer): { pem: string; alg: number } {
   // Minimal CBOR map parser for COSE_Key
-  let offset = 0;
-  const firstByte = coseBytes[offset]!;
-  const mapLen = firstByte & 0x1f;
-  offset += 1;
+  let { value: mapLen, next: offset } = readCborHead(coseBytes, 0);
 
-  const entries = new Map<number, Buffer>();
+  const numbers = new Map<number, number>();
+  const strings = new Map<number, Buffer>();
 
-  for (let i = 0; i < mapLen; i++) {
-    // Read integer key (could be positive or negative)
-    const keyByte = coseBytes[offset]!;
-    const keyMajor = keyByte >> 5;
-    let keyVal: number;
-
-    if (keyMajor === 0) {
-      // Positive integer
-      keyVal = keyByte & 0x1f;
-      offset += 1;
-    } else if (keyMajor === 1) {
-      // Negative integer: -1 - n
-      keyVal = -1 - (keyByte & 0x1f);
-      offset += 1;
-    } else {
-      throw new Error(`Unexpected CBOR major type ${keyMajor} for COSE key`);
+  for (; mapLen > 0; mapLen--) {
+    const key = readCborHead(coseBytes, offset);
+    if (key.major > 1) {
+      throw new Error(`Unexpected CBOR major type ${key.major} for COSE key`);
     }
+    const label = key.major === 0 ? key.value : -1 - key.value;
 
-    // Read value — could be integer or byte string
-    const valByte = coseBytes[offset]!;
-    const valMajor = valByte >> 5;
-
-    if (valMajor === 0) {
-      // Positive integer
-      const val = valByte & 0x1f;
-      offset += 1;
-      const buf = Buffer.alloc(1);
-      buf[0] = val;
-      entries.set(keyVal, buf);
-    } else if (valMajor === 1) {
-      // Negative integer
-      const val = -1 - (valByte & 0x1f);
-      offset += 1;
-      const buf = Buffer.alloc(4);
-      buf.writeInt32BE(val);
-      entries.set(keyVal, buf);
-    } else if (valMajor === 2) {
-      // Byte string
-      let bLen = valByte & 0x1f;
-      offset += 1;
-      if (bLen === 24) {
-        bLen = coseBytes[offset]!;
-        offset += 1;
-      } else if (bLen === 25) {
-        bLen = coseBytes.readUInt16BE(offset);
-        offset += 2;
-      }
-      const bData = Buffer.from(coseBytes.subarray(offset, offset + bLen));
-      offset += bLen;
-      entries.set(keyVal, bData);
-    } else if (valMajor === 3) {
-      // Text string — skip
-      let tLen = valByte & 0x1f;
-      offset += 1;
-      if (tLen === 24) {
-        tLen = coseBytes[offset]!;
-        offset += 1;
-      }
-      offset += tLen;
-      entries.set(keyVal, Buffer.alloc(0));
+    const val = readCborHead(coseBytes, key.next);
+    offset = val.next;
+    if (val.major <= 1) {
+      numbers.set(label, val.major === 0 ? val.value : -1 - val.value);
+    } else if (val.major <= 3) {
+      // Byte string, or a text string that nothing here needs
+      strings.set(label, Buffer.from(coseBytes.subarray(offset, offset + val.value)));
+      offset += val.value;
     } else {
-      throw new Error(`Unsupported CBOR value type ${valMajor} in COSE key`);
+      throw new Error(`Unsupported CBOR value type ${val.major} in COSE key`);
     }
   }
 
   // COSE key type: 1 = kty, 3 = alg
-  const ktyBuf = entries.get(1);
-  const algBuf = entries.get(3);
+  const kty = numbers.get(1);
+  const alg = numbers.get(3);
 
-  if (!ktyBuf || !algBuf) {
+  if (kty === undefined || alg === undefined) {
     throw new Error('Missing kty or alg in COSE key');
   }
-
-  const kty = ktyBuf[0]!;
-  const alg = algBuf.readInt32BE(0);
 
   if (kty === 2 && alg === -7) {
     // EC2 / ES256 (P-256)
     // -1 = crv (1 = P-256), -2 = x, -3 = y
-    const x = entries.get(-2);
-    const y = entries.get(-3);
+    const x = strings.get(-2);
+    const y = strings.get(-3);
     if (!x || !y) throw new Error('Missing x or y in EC2 COSE key');
 
     // Build uncompressed point: 0x04 || x || y
@@ -329,8 +308,8 @@ function coseToPublicKeyPem(coseBytes: Buffer): { pem: string; alg: number } {
   if (kty === 3 && alg === -257) {
     // RSA / RS256
     // -1 = n (modulus), -2 = e (exponent)
-    const n = entries.get(-1);
-    const e = entries.get(-2);
+    const n = strings.get(-1);
+    const e = strings.get(-2);
     if (!n || !e) throw new Error('Missing n or e in RSA COSE key');
 
     // Build RSA SubjectPublicKeyInfo DER
@@ -402,6 +381,7 @@ export class WebAuthnManager {
     const challenge = base64urlEncode(randomBytes(32));
     const id = uuidv7();
 
+    await this.storage.cleanExpiredChallenges();
     await this.storage.storeChallenge(
       id,
       challenge,
@@ -425,33 +405,31 @@ export class WebAuthnManager {
       })),
       authenticatorSelection: {
         residentKey: 'preferred',
-        userVerification: 'preferred',
+        userVerification: 'required',
       },
       attestation: 'none',
     };
   }
 
   async verifyRegistration(
+    userId: string,
     challenge: string,
     response: RegistrationResponse
   ): Promise<VerifyRegistrationResult> {
-    // 1. Look up and validate the challenge
-    const stored = await this.storage.getChallenge(challenge);
-    if (!stored) {
+    // 1. Use up the challenge. It has to be one that this user asked for: the key will sign
+    // in as whoever it is stored for.
+    const stored = await this.storage.takeChallenge(challenge, 'registration');
+    if (!stored || stored.expires_at < Date.now() || stored.user_id !== userId) {
       return { verified: false };
     }
-
-    if (stored.expires_at < Date.now()) {
-      await this.storage.deleteChallenge(stored.id);
-      return { verified: false };
-    }
-
-    // Clean up challenge (single-use)
-    await this.storage.deleteChallenge(stored.id);
 
     // 2. Decode and validate clientDataJSON
-    const clientDataJSON = base64urlDecode(response.response.clientDataJSON);
-    const clientData = JSON.parse(clientDataJSON.toString('utf-8'));
+    const clientData = parsed(() =>
+      JSON.parse(base64urlDecode(response.response.clientDataJSON).toString('utf-8'))
+    );
+    if (!clientData) {
+      return { verified: false };
+    }
 
     if (clientData.type !== 'webauthn.create') {
       return { verified: false };
@@ -465,41 +443,49 @@ export class WebAuthnManager {
       return { verified: false };
     }
 
-    // 3. Decode attestation object
-    const attObjBuf = base64urlDecode(response.response.attestationObject);
-    const { authData } = parseCborAttestationObject(attObjBuf);
-
-    // 4. Parse authenticator data
-    const parsed = parseAuthenticatorData(authData);
-
-    // 5. Verify RP ID hash
-    const expectedRpIdHash = createHash('sha256').update(this.rpId).digest();
-    if (!parsed.rpIdHash.equals(expectedRpIdHash)) {
+    // 3. Decode the attestation object and the authenticator data in it
+    const data = parsed(() =>
+      parseAuthenticatorData(
+        parseCborAttestationObject(base64urlDecode(response.response.attestationObject)).authData
+      )
+    );
+    if (!data) {
       return { verified: false };
     }
 
-    // 6. Check user-present flag
-    if ((parsed.flags & 0x01) === 0) {
+    // 5. Verify RP ID hash
+    const expectedRpIdHash = createHash('sha256').update(this.rpId).digest();
+    if (!data.rpIdHash.equals(expectedRpIdHash)) {
+      return { verified: false };
+    }
+
+    // 6. Check the user-present and user-verified flags
+    if ((data.flags & USER_PRESENT_AND_VERIFIED) !== USER_PRESENT_AND_VERIFIED) {
       return { verified: false };
     }
 
     // 7. Extract credential data
-    if (!parsed.attestedCredentialData) {
+    const attested = data.attestedCredentialData;
+    if (!attested) {
       return { verified: false };
     }
 
-    const credentialId = base64urlEncode(parsed.attestedCredentialData.credentialId);
-    const { pem } = coseToPublicKeyPem(parsed.attestedCredentialData.publicKeyBytes);
+    const credentialId = base64urlEncode(attested.credentialId);
+    const key = parsed(() => coseToPublicKeyPem(attested.publicKeyBytes));
+    if (!key) {
+      return { verified: false };
+    }
+    const { pem } = key;
 
     // 8. Store the credential
     const credRow: WebAuthnCredentialRow = {
       id: uuidv7(),
-      user_id: stored.user_id ?? '',
+      user_id: userId,
       credential_id: credentialId,
       public_key: pem,
-      counter: parsed.counter,
+      counter: data.counter,
       device_type: null,
-      backed_up: (parsed.flags & 0x10) !== 0,
+      backed_up: (data.flags & 0x10) !== 0,
       transports: null,
       display_name: null,
       created_at: Date.now(),
@@ -513,7 +499,7 @@ export class WebAuthnManager {
       credential: {
         credentialId,
         publicKey: pem,
-        counter: parsed.counter,
+        counter: data.counter,
       },
     };
   }
@@ -524,6 +510,7 @@ export class WebAuthnManager {
     const challenge = base64urlEncode(randomBytes(32));
     const id = uuidv7();
 
+    await this.storage.cleanExpiredChallenges();
     await this.storage.storeChallenge(
       id,
       challenge,
@@ -548,7 +535,7 @@ export class WebAuthnManager {
       timeout: 60000,
       rpId: this.rpId,
       allowCredentials,
-      userVerification: 'preferred',
+      userVerification: 'required',
     };
   }
 
@@ -556,22 +543,28 @@ export class WebAuthnManager {
     challenge: string,
     response: AuthenticationResponse
   ): Promise<VerifyAuthenticationResult> {
-    // 1. Look up and validate the challenge
-    const stored = await this.storage.getChallenge(challenge);
-    if (!stored) {
+    // 1. Use up the challenge
+    const stored = await this.storage.takeChallenge(challenge, 'authentication');
+    if (!stored || stored.expires_at < Date.now()) {
       return { verified: false };
     }
 
-    if (stored.expires_at < Date.now()) {
-      await this.storage.deleteChallenge(stored.id);
+    // 2. Decode clientDataJSON and the authenticator data
+    const answer = parsed(() => {
+      const clientDataJSON = base64urlDecode(response.response.clientDataJSON);
+      const authDataBuf = base64urlDecode(response.response.authenticatorData);
+      return {
+        clientDataJSON,
+        clientData: JSON.parse(clientDataJSON.toString('utf-8')),
+        authDataBuf,
+        data: parseAuthenticatorData(authDataBuf),
+        signature: base64urlDecode(response.response.signature),
+      };
+    });
+    if (!answer?.clientData) {
       return { verified: false };
     }
-
-    await this.storage.deleteChallenge(stored.id);
-
-    // 2. Decode and validate clientDataJSON
-    const clientDataJSON = base64urlDecode(response.response.clientDataJSON);
-    const clientData = JSON.parse(clientDataJSON.toString('utf-8'));
+    const { clientDataJSON, clientData, authDataBuf, data } = answer;
 
     if (clientData.type !== 'webauthn.get') {
       return { verified: false };
@@ -592,24 +585,25 @@ export class WebAuthnManager {
       return { verified: false };
     }
 
-    // 4. Parse authenticator data
-    const authDataBuf = base64urlDecode(response.response.authenticatorData);
-    const parsed = parseAuthenticatorData(authDataBuf);
-
-    // 5. Verify RP ID hash
-    const expectedRpIdHash = createHash('sha256').update(this.rpId).digest();
-    if (!parsed.rpIdHash.equals(expectedRpIdHash)) {
+    // 4. A challenge that was made for one user is not answered with the key of another
+    if (stored.user_id && stored.user_id !== credential.user_id) {
       return { verified: false };
     }
 
-    // 6. Check user-present flag
-    if ((parsed.flags & 0x01) === 0) {
+    // 5. Verify RP ID hash
+    const expectedRpIdHash = createHash('sha256').update(this.rpId).digest();
+    if (!data.rpIdHash.equals(expectedRpIdHash)) {
+      return { verified: false };
+    }
+
+    // 6. Check the user-present and user-verified flags
+    if ((data.flags & USER_PRESENT_AND_VERIFIED) !== USER_PRESENT_AND_VERIFIED) {
       return { verified: false };
     }
 
     // 7. Counter validation (replay protection)
-    if (parsed.counter > 0 || credential.counter > 0) {
-      if (parsed.counter <= credential.counter) {
+    if (data.counter > 0 || credential.counter > 0) {
+      if (data.counter <= credential.counter) {
         return { verified: false };
       }
     }
@@ -618,7 +612,6 @@ export class WebAuthnManager {
     // signatureBase = authenticatorData || SHA-256(clientDataJSON)
     const clientDataHash = createHash('sha256').update(clientDataJSON).digest();
     const signatureBase = Buffer.concat([authDataBuf, clientDataHash]);
-    const signatureBuf = base64urlDecode(response.response.signature);
 
     // Determine algorithm from stored key
     const isEc =
@@ -627,16 +620,16 @@ export class WebAuthnManager {
     const verifier = createVerify(algorithm);
     verifier.update(signatureBase);
 
-    const signatureValid = verifier.verify(credential.public_key, signatureBuf);
+    const signatureValid = verifier.verify(credential.public_key, answer.signature);
     if (!signatureValid) {
       return { verified: false };
     }
 
     // 9. Update counter and last used
-    await this.storage.updateCounter(credentialId, parsed.counter);
+    await this.storage.updateCounter(credentialId, data.counter);
     await this.storage.updateLastUsed(credentialId);
 
-    return { verified: true, credentialId };
+    return { verified: true, credentialId, userId: credential.user_id };
   }
 
   // ── Credential management ───────────────────────────────────────

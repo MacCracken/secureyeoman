@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { buildQueryFromArgs, registerApiProxyTool } from './tool-utils.js';
+import { buildQueryFromArgs, registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerLinearTools(
   server: McpServer,
@@ -44,8 +44,7 @@ export function registerLinearTools(
     inputSchema: {
       issueId: z.string().describe('Linear issue ID (e.g. "ABC-123")'),
     },
-    buildPath: (args) =>
-      `/api/v1/integrations/linear/issues/${encodeURIComponent(args.issueId as string)}`,
+    buildPath: (args) => `/api/v1/integrations/linear/issues/${pathSegment(args.issueId)}`,
   });
 
   // ── linear_create_issue ─────────────────────────────────────────
@@ -102,8 +101,7 @@ export function registerLinearTools(
       assigneeId: z.string().optional().describe('New assignee user ID'),
     },
     method: 'put',
-    buildPath: (args) =>
-      `/api/v1/integrations/linear/issues/${encodeURIComponent(args.issueId as string)}`,
+    buildPath: (args) => `/api/v1/integrations/linear/issues/${pathSegment(args.issueId)}`,
     buildBody: (args) => {
       const body: Record<string, unknown> = {};
       if (args.title !== undefined) body.title = args.title;
@@ -125,8 +123,7 @@ export function registerLinearTools(
       body: z.string().describe('Comment text (supports markdown)'),
     },
     method: 'post',
-    buildPath: (args) =>
-      `/api/v1/integrations/linear/issues/${encodeURIComponent(args.issueId as string)}/comments`,
+    buildPath: (args) => `/api/v1/integrations/linear/issues/${pathSegment(args.issueId)}/comments`,
     buildBody: (args) => ({
       body: args.body,
     }),

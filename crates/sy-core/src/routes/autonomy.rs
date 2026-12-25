@@ -1,8 +1,9 @@
-//! Autonomy routes — audit management and emergency stop.
+//! Autonomy routes — level overview, audit runs and emergency stop, as the TS
+//! `security/autonomy-routes.ts`.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -24,180 +25,143 @@ pub fn router() -> Router<AppState> {
             "/api/v1/autonomy/audits/{id}/items/{itemId}",
             put(update_audit_item),
         )
-        // Unmapped in RBAC, so admin only (as TS required).
+        // The whole prefix is unmapped in RBAC, so admin only (as TS required).
         .route(
             "/api/v1/autonomy/emergency-stop/{type}/{id}",
             post(emergency_stop),
         )
 }
 
-#[derive(Deserialize)]
-struct PaginationQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
-    #[serde(default)]
-    offset: i64,
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
-fn default_limit() -> i64 {
-    20
+fn no_database() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, "Database not available")
 }
 
-/// GET /api/v1/autonomy/overview — autonomy module overview.
-async fn overview(State(state): State<AppState>) -> impl IntoResponse {
-    let db_available = state.db().is_some();
-    Json(serde_json::json!({
-        "enabled": true,
-        "dbConnected": db_available,
-        "pendingAudits": 0,
-    }))
-    .into_response()
+fn internal(e: sqlx::Error) -> Response {
+    tracing::error!(error = %e, "autonomy query failed");
+    error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
-async fn list_audits(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match autonomy::list_audits(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+/// `{ run }`, or 404 with `missing`.
+fn run_or_404(
+    result: Result<Option<autonomy::AuditRunRow>, sqlx::Error>,
+    missing: &str,
+) -> Response {
+    match result {
+        Ok(Some(run)) => Json(serde_json::json!({ "run": run })).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, missing),
+        Err(e) => internal(e),
     }
 }
 
-async fn get_audit(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+/// GET /api/v1/autonomy/overview — the enabled skills and workflows by
+/// autonomy level; `{ overview: { byLevel, totals } }`.
+async fn overview(State(state): State<AppState>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return no_database();
     };
-    match autonomy::get_audit(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Audit not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    let items = match autonomy::overview_items(pool).await {
+        Ok(items) => items,
+        Err(e) => return internal(e),
+    };
+    let mut by_level = serde_json::Map::new();
+    let mut totals = serde_json::Map::new();
+    for level in ["L1", "L2", "L3", "L4", "L5"] {
+        let of_level: Vec<_> = items.iter().filter(|i| i.autonomy_level == level).collect();
+        totals.insert(level.into(), serde_json::json!(of_level.len()));
+        by_level.insert(level.into(), serde_json::json!(of_level));
+    }
+    Json(serde_json::json!({ "overview": { "byLevel": by_level, "totals": totals } }))
+        .into_response()
+}
+
+/// GET /api/v1/autonomy/audits — `{ runs }`, newest first.
+async fn list_audits(State(state): State<AppState>) -> Response {
+    let Some(pool) = state.db() else {
+        return no_database();
+    };
+    match autonomy::list_audits(pool).await {
+        Ok(runs) => Json(serde_json::json!({ "runs": runs })).into_response(),
+        Err(e) => internal(e),
     }
 }
 
-/// POST /api/v1/autonomy/audits/{id}/finalize — finalize an audit.
-async fn finalize_audit(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
+/// GET /api/v1/autonomy/audits/{id} — `{ run }`.
+async fn get_audit(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return no_database();
     };
-    match autonomy::finalize_audit(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Audit not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
+    run_or_404(autonomy::get_audit(pool, &id).await, "Audit run not found")
+}
+
+/// POST /api/v1/autonomy/audits/{id}/finalize — complete a run and write its
+/// report; `{ run }`.
+async fn finalize_audit(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(pool) = state.db() else {
+        return no_database();
+    };
+    run_or_404(
+        autonomy::finalize_audit(pool, &id).await,
+        "Audit run not found",
+    )
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CreateAuditRequest {
-    agent_id: String,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct UpdateAuditItemRequest {
     status: String,
-    notes: Option<String>,
+    #[serde(default)]
+    note: String,
 }
 
-/// PUT /api/v1/autonomy/audits/{id}/items/{itemId} — update an audit item.
+/// PUT /api/v1/autonomy/audits/{id}/items/{itemId} — answer one checklist
+/// item; `{ run }`.
 async fn update_audit_item(
     State(state): State<AppState>,
     Path((id, item_id)): Path<(String, String)>,
     Json(body): Json<UpdateAuditItemRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match autonomy::update_audit_item(pool, &id, &item_id, &body.status, body.notes.as_deref())
-        .await
-    {
-        Ok(true) => Json(serde_json::json!({
-            "auditId": id,
-            "itemId": item_id,
-            "status": body.status,
-            "updated": true,
-        }))
-        .into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Audit item not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+) -> Response {
+    if !autonomy::ITEM_STATUSES.contains(&body.status.as_str()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "status must be pending, pass, fail or deferred",
+        );
     }
+    let Some(pool) = state.db() else {
+        return no_database();
+    };
+    run_or_404(
+        autonomy::update_audit_item(pool, &id, &item_id, &body.status, &body.note).await,
+        "Audit run or item not found",
+    )
 }
 
-/// POST /api/v1/autonomy/audits — create a new audit run.
+/// POST /api/v1/autonomy/audits — start an audit run; `201 { run }`.
 async fn create_audit(
     State(state): State<AppState>,
+    auth: Option<axum::Extension<crate::auth::middleware::AuthContext>>,
     Json(body): Json<CreateAuditRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "name is required");
+    }
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return no_database();
     };
     let id = uuid::Uuid::now_v7().to_string();
-    match autonomy::create_audit(pool, &id, &body.agent_id).await {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    let actor = auth.map(|axum::Extension(a)| a.user_id);
+    match autonomy::create_audit(pool, &id, name, actor.as_deref()).await {
+        Ok(run) => (StatusCode::CREATED, Json(serde_json::json!({ "run": run }))).into_response(),
+        Err(e) => internal(e),
     }
 }
 
@@ -219,11 +183,9 @@ async fn emergency_stop(
             .into_response();
     };
     let stopped = match kind.as_str() {
-        "skill" => sqlx::query("UPDATE soul.skills SET enabled = false WHERE id = $1")
-            .bind(&id)
-            .execute(pool)
+        "skill" => crate::db::skills::set_enabled(pool, &id, false)
             .await
-            .map(|r| r.rows_affected() > 0),
+            .map(|row| row.is_some()),
         "workflow" => match uuid::Uuid::parse_str(&id) {
             Ok(workflow_id) => {
                 crate::routes::workflow::emergency_stop_workflow(pool, workflow_id).await

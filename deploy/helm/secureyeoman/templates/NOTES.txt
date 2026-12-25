@@ -8,9 +8,6 @@ Components:
 {{- if .Values.mcp.enabled }}
   - MCP Server:   {{ include "secureyeoman.fullname" . }}-mcp:{{ .Values.mcp.port }}
 {{- end }}
-{{- if .Values.dashboard.enabled }}
-  - Dashboard:    {{ include "secureyeoman.fullname" . }}-dashboard:{{ .Values.dashboard.port }}
-{{- end }}
 
 {{- if .Values.ingress.enabled }}
 
@@ -22,9 +19,6 @@ Ingress:
   TLS is enabled.
 {{- end }}
 {{- else }}
-
-To access the dashboard, run:
-  kubectl port-forward svc/{{ include "secureyeoman.fullname" . }}-dashboard {{ .Values.dashboard.port }}:{{ .Values.dashboard.port }}
 
 To access the core API, run:
   kubectl port-forward svc/{{ include "secureyeoman.fullname" . }}-core {{ .Values.core.port }}:{{ .Values.core.port }}

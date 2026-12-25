@@ -41,7 +41,7 @@ Custom MCP tools, MCP context optimization, network tools.
 
 ## Reference
 
-- [API Specification](openapi.yaml)
+- [API Specification](api/openapi.yaml)
 - [API Documentation](api/)
 - [Security Model](guides/security/security-model.md)
 - [Features Overview](features.md)

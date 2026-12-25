@@ -11,6 +11,7 @@ mod mdns;
 mod memory;
 mod messaging;
 mod metrics;
+mod parent;
 mod ratelimit;
 mod sandbox;
 mod scheduler;
@@ -22,6 +23,24 @@ use std::net::{IpAddr, SocketAddr};
 use tracing::{info, warn};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_PORT: u16 = 18891;
+const DEFAULT_HOST: &str = "0.0.0.0";
+
+/// The value of an environment variable, unless it is empty, as a compose file
+/// passes on a setting that nobody made.
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Port and address to listen on, as far as the environment says.
+fn listen_from_env() -> (u16, String) {
+    let port = env_value("SECUREYEOMAN_EDGE_PORT").and_then(|s| s.parse().ok());
+    let host = env_value("SECUREYEOMAN_EDGE_HOST");
+    (
+        port.unwrap_or(DEFAULT_PORT),
+        host.unwrap_or_else(|| DEFAULT_HOST.to_string()),
+    )
+}
 
 #[derive(Parser)]
 #[command(name = "sy-edge", version = VERSION, about = "SecureYeoman Edge Runtime")]
@@ -35,11 +54,11 @@ enum Commands {
     /// Start the edge runtime
     Start {
         /// HTTP port (default: 18891)
-        #[arg(short, long, default_value_t = 18891)]
+        #[arg(short, long, default_value_t = DEFAULT_PORT)]
         port: u16,
 
         /// Bind address
-        #[arg(short = 'H', long, default_value = "0.0.0.0")]
+        #[arg(short = 'H', long, default_value = DEFAULT_HOST)]
         host: String,
 
         /// Log level (debug, info, warn, error)
@@ -57,7 +76,7 @@ enum Commands {
         #[arg(long)]
         parent: String,
 
-        /// Registration token
+        /// API key or login token of the parent (default: SECUREYEOMAN_EDGE_TOKEN)
         #[arg(long)]
         token: Option<String>,
     },
@@ -83,25 +102,19 @@ async fn main() {
         }
         Some(Commands::Register { parent, token }) => {
             init_tracing("info");
-            run_register(&parent, token.as_deref()).await;
+            run_register(&parent, token).await;
         }
         Some(Commands::Status) => {
             run_status();
         }
         None => {
             // Default: start with env-based config
-            let port = std::env::var("SECUREYEOMAN_EDGE_PORT")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(18891);
-            let host =
-                std::env::var("SECUREYEOMAN_EDGE_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-            let parent = std::env::var("SECUREYEOMAN_PARENT_URL").ok();
+            let (port, host) = listen_from_env();
             let log_level =
-                std::env::var("SECUREYEOMAN_EDGE_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
+                env_value("SECUREYEOMAN_EDGE_LOG_LEVEL").unwrap_or_else(|| "info".to_string());
 
             init_tracing(&log_level);
-            run_start(port, host, parent).await;
+            run_start(port, host, None).await;
         }
     }
 }
@@ -158,15 +171,13 @@ async fn run_start(port: u16, host: String, parent_url: Option<String>) {
     let llm_client = llm::LlmClient::from_env();
     let messenger = messaging::Messenger::from_env();
     let scheduler = scheduler::Scheduler::new();
-    let a2a_manager = a2a::A2AManager::new(caps.clone());
+    let a2a_manager = a2a::A2AManager::new();
     let rate_limiter = ratelimit::RateLimiter::new(100.0, 200);
 
     // Resolve edge API authentication and fail closed on exposed binds. The edge
     // API exposes command execution, so an unauthenticated, internet-reachable
     // instance is a remote-code-execution surface.
-    let api_token = std::env::var("SECUREYEOMAN_EDGE_API_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
+    let api_token = env_value("SECUREYEOMAN_EDGE_API_TOKEN");
     let dev_mode = std::env::var("SY_EDGE_DEV_MODE").is_ok_and(|v| v == "true" || v == "1");
     let bind_is_loopback = host
         .parse::<IpAddr>()
@@ -197,15 +208,16 @@ async fn run_start(port: u16, host: String, parent_url: Option<String>) {
     let scheduler_handle = scheduler.start(llm_client.clone(), messenger.clone());
 
     // Register with parent if configured
-    let parent = parent_url.or_else(|| std::env::var("SECUREYEOMAN_PARENT_URL").ok());
+    let parent = parent_url.or_else(|| env_value("SECUREYEOMAN_PARENT_URL"));
     if let Some(ref url) = parent {
-        let token = std::env::var("SECUREYEOMAN_EDGE_TOKEN").ok();
-        match a2a_manager
-            .register_with_parent(url, token.as_deref())
-            .await
-        {
-            Ok(peer_id) => info!(parent_url = %url, peer_id, "Registered with parent"),
-            Err(e) => warn!(parent_url = %url, error = %e, "Failed to register with parent"),
+        let token = env_value("SECUREYEOMAN_EDGE_TOKEN");
+        match parent::Parent::new(url, token, &host, port, &caps) {
+            Ok(parent) => {
+                tokio::spawn(parent.keep_in_touch(parent::HEARTBEAT));
+            }
+            Err(e) => {
+                tracing::error!(parent_url = %url, error = %e, "Not registering with the parent");
+            }
         }
 
         // Start mDNS advertising
@@ -250,6 +262,22 @@ async fn run_start(port: u16, host: String, parent_url: Option<String>) {
 
     // Graceful shutdown on SIGINT/SIGTERM
     let shutdown = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // systemd and Docker stop a service with SIGTERM.
+            match signal(SignalKind::terminate()) {
+                Ok(mut term) => tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                },
+                Err(e) => {
+                    warn!("cannot listen for SIGTERM: {e}");
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
         info!("Shutdown signal received");
     };
@@ -270,14 +298,19 @@ async fn run_start(port: u16, host: String, parent_url: Option<String>) {
     info!("SecureYeoman Edge shutdown complete");
 }
 
-async fn run_register(parent_url: &str, token: Option<&str>) {
+async fn run_register(parent_url: &str, token: Option<String>) {
+    let token = token.or_else(|| env_value("SECUREYEOMAN_EDGE_TOKEN"));
+    let (port, host) = listen_from_env();
     let caps = capabilities::detect();
-    let a2a = a2a::A2AManager::new(caps);
 
-    match a2a.register_with_parent(parent_url, token).await {
-        Ok(peer_id) => {
-            info!(parent_url, peer_id, "Registration successful");
-            println!("Registered with {parent_url} as peer {peer_id}");
+    let registered = match parent::Parent::new(parent_url, token, &host, port, &caps) {
+        Ok(parent) => parent.register().await,
+        Err(e) => Err(e),
+    };
+    match registered {
+        Ok(registered) => {
+            info!(parent_url, peer_id = %registered.peer, "Registration successful");
+            println!("Registered with {parent_url} as peer {}", registered.peer);
         }
         Err(e) => {
             tracing::error!(parent_url, error = %e, "Registration failed");

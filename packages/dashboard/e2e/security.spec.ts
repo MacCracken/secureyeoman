@@ -1,40 +1,40 @@
-/**
- * E2E: Security Page
- *
- * Tests the security dashboard, event log, and tab navigation.
- */
+/** The security page. */
 
-import { test, expect } from '@playwright/test';
-import { loginViaUI, waitForDashboard } from './helpers';
+import { test, expect } from './helpers';
 
-test.describe('Security page', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginViaUI(page);
-    await waitForDashboard(page);
+test('the audit log shows what has happened, and can be limited to a level', async ({
+  dashboard,
+  api,
+}) => {
+  // Something of our own to find: a role that is made and removed again
+  const { role } = await api<{ role: { id: string } }>('POST', '/auth/roles', {
+    name: 'E2E audit',
+    permissions: [{ resource: 'chat', action: 'read' }],
   });
+  await api('DELETE', `/auth/roles/${encodeURIComponent(role.id)}`);
+  const { entries } = await api<{ entries: { message: string }[] }>('GET', '/audit?limit=1');
 
-  test('navigates to security page', async ({ page }) => {
-    await page.goto('/security');
-    await expect(page).toHaveURL(/\/security/);
-    await expect(page.locator('main, [role="main"]').first()).toBeVisible();
-  });
+  await dashboard.goto('/security?tab=reports-logs');
+  const page = dashboard.locator('main');
+  await expect(page.getByText(/^\d+ total entries/)).toBeVisible();
+  await expect(page.getByText(entries[0].message).first()).toBeVisible();
 
-  test('displays security tabs', async ({ page }) => {
-    await page.goto('/security');
-    // Security page should have multiple tabs
-    const tabs = page.getByRole('button').filter({
-      hasText: /overview|nodes|automations|autonomy|reports|risk|scope|capture/i,
-    });
-    const count = await tabs.count();
-    expect(count).toBeGreaterThanOrEqual(2);
-  });
+  await page.getByLabel('Level').selectOption('warn');
+  const limited = await api<{ total: number }>('GET', '/audit?level=warn');
+  await expect(page.getByText(entries[0].message)).toHaveCount(0);
+  await expect(
+    page.getByText(
+      limited.total
+        ? new RegExp(`^${limited.total} total entries`)
+        : 'View and verify audit chain entries'
+    )
+  ).toBeVisible();
+});
 
-  test('overview tab shows event list or empty state', async ({ page }) => {
-    await page.goto('/security');
-    // The default tab (overview) should show events or an empty state
-    const content = page
-      .locator('table, [data-testid="event-list"], [class*="empty"], .card')
-      .first();
-    await expect(content).toBeVisible({ timeout: 10000 });
-  });
+test('says what this server cannot do, and claims no clean result for it', async ({
+  dashboard,
+}) => {
+  await dashboard.goto('/security?tab=risk');
+  await dashboard.locator('main').getByRole('button', { name: 'Sandbox Scanning' }).click();
+  await expect(dashboard.locator('main').getByRole('alert').first()).toBeVisible();
 });

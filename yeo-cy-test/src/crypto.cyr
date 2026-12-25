@@ -1,26 +1,12 @@
-# src/crypto.cyr — SecureYeoman `crypto` module, ported onto sigil.
+# src/crypto.cyr — SecureYeoman's `crypto` module (crates/sy-core/src/crypto/mod.rs) on sigil,
+# plus the server's own Ed25519 identity.
 #
-# The third sy-core module grown into the probe, and the first SERVER-SIDE use of
-# sigil beyond TLS. sy-core's crypto module (crates/sy-core/src/crypto/mod.rs) is
-# the primitive layer — AES-GCM, X25519, Ed25519, SHA-2, HMAC, HKDF — that
-# audit/auth/tee all lean on. Its Cyrius target is **sigil** (already Cyrius, and
-# already linked here for TLS). This bite exposes the Ed25519 + SHA-256 primitives
-# and puts them to work: the server holds an Ed25519 identity keypair, publishes its
-# public key at GET /api/pubkey, and SIGNS the audit chain's head hash so a client
-# can cryptographically verify the audit log came from this server (authenticity on
-# top of libro's tamper-evidence).
-#
-# Keys are generated once at startup and are READ-ONLY thereafter, so signing is
-# thread-safe (per-call signature buffer; no shared mutable state) — sigil's crypto
-# is per-thread-banked (3.9.7+), the same path TLS exercises concurrently. The audit
-# head is signed inside audit_json under g_audit_lock, so that path is serialized too.
-#
-# LIMITATION (future bite): the identity key is EPHEMERAL — regenerated each process
-# start, so the published pubkey changes on restart. A persistent key (seed sealed at
-# rest, à la sy-core's tee) is the natural follow-on.
+# The identity key signs the audit chain's head (GET /api/audit) and its public half is served at
+# GET /api/pubkey, so a client can check that a head came from this server. It is loaded, or made
+# on the first start, before the workers run and is read-only afterwards.
 #
 # sigil API used (grounded against lib/sigil.cyr): ed25519_init();
-#   ed25519_generate_keypair(sk_out[64], pk_out[32]); ed25519_sign(sk, msg, len, sig_out[64]);
+#   ed25519_keypair(seed[32], sk_out[64], pk_out[32]); ed25519_sign(sk, msg, len, sig_out[64]);
 #   ed25519_verify(pk, msg, len, sig) -> 1 ok / 0 fail; sha256_hex(data, len) -> hex str;
 #   hex_encode(bytes, len) -> hex str.
 
@@ -31,45 +17,65 @@ var g_identity_path = "yeo-identity.key";   # persisted 32-byte Ed25519 seed (06
 # ── key material at rest (shared by crypto + auth) ──
 # Sealed with AES-256-GCM via the `tee` module (src/tee.cyr) and written owner-only
 # (0600). On disk the file is [12 IV | n ciphertext | 16 tag] = n+28 bytes — never the
-# raw key. (The KEK is a `SY_SEAL_KEY`-derived secret, not yet hardware-backed — see
-# tee.cyr / FINDINGS.)
+# raw key. (The KEK is derived from `SY_SEAL_KEY`, not held in hardware: see tee.cyr and
+# FINDINGS.)
 
-# Load an `n`-byte key from `path`: read the sealed blob (n+28 bytes) and unseal it
-# into `dst`. Returns 1 on success, 0 if the file is absent/wrong-size or the GCM tag
-# fails (tampered blob or wrong KEK).
+# Loads an `n`-byte key from `path` into `dst`. 1 when loaded, 0 when there is no such file, -1 when it
+# cannot be unsealed (another size, or not sealed under this SY_SEAL_KEY), -2 when it cannot be read.
 fn crypto_key_load(path, dst, n): i64 {
-    var buf = alloc(n + 28);
-    var got = file_read_all(path, buf, n + 28);
-    if (got != (n + 28)) { return 0; }
-    var pt = tee_unseal(buf, got);
-    if (pt == 0) { return 0; }
+    var len = 0;
+    var blob = file_read_whole_max(path, n + 28, &len);
+    if (blob == 0) {
+        if (len == 0 - 2) { return 0; }                # ENOENT
+        if (len != 0 - 27) { return 0 - 2; }           # EFBIG, a longer file, is one of another size
+    }
+    if (len != n + 28) { return 0 - 1; }
+    var pt = tee_unseal(blob, len);
+    if (pt == 0) { return 0 - 1; }
     memcpy(dst, pt, n);
     return 1;
 }
 
-# Seal `n` bytes and persist to `path`, created owner-only (0600 = 384). Returns 1 on
-# success.
+# Seals `n` bytes into a new owner-only (0600 = 384) file. 0 when `path` exists or cannot be written.
 fn crypto_key_save(path, src, n): i64 {
-    var blob = tee_seal(src, n);
-    var fd = file_open(path, (O_CREAT | O_WRONLY | O_TRUNC), 384);
+    var fd = file_open(path, (O_CREAT | O_EXCL | O_WRONLY), 384);
     if (fd < 0) { return 0; }
-    var w = file_write(fd, blob, n + 28);
+    var w = file_write(fd, tee_seal(src, n), n + 28);
+    var synced = sys_fsync(fd);
     file_close(fd);
-    return w == (n + 28);
+    if ((w == n + 28) && (synced == 0)) { return 1; }
+    sys_unlink(path);
+    return 0;
 }
 
-# One-time init on the main thread, before any worker spawns. Loads the PERSISTED
-# 32-byte Ed25519 SEED (re-deriving the keypair) so the published pubkey + the signed
-# audit head stay stable across restarts; on first run, generates + persists a seed.
+# A key the server keeps: the one in `path`, or a new random one stored there on the first start. 0,
+# with the reason printed, when the file cannot be used or made. It is never replaced: a new identity
+# or signing key would end every session and break the audit chain for good.
+fn crypto_server_key(path, dst, n): i64 {
+    var got = crypto_key_load(path, dst, n);
+    if (got == 0 - 2) { error_line("cannot read the key file ", path); return 0; }
+    if (got < 0) {
+        error_line("this key file cannot be unsealed: it is damaged, or it was made under another SY_SEAL_KEY or "
+          + "under none. README.md says how to change that key. It was left as it is: ", path);
+        return 0;
+    }
+    if (got == 0) {
+        crypto_fill_random(dst, n);
+        if (crypto_key_save(path, dst, n) == 0) { error_line("cannot write the key file ", path); return 0; }
+        return 1;
+    }
+    if (sys_chmod(path, 384) < 0) { println("warning: a key file could not be made private to its owner"); }
+    return 1;
+}
+
+# One-time init on the main thread, before any worker spawns: the Ed25519 keypair of the stored seed.
+# 0 when crypto_server_key could not supply one.
 fn crypto_init(): i64 {
     ed25519_init();
     g_crypto_sk = alloc(64);
     g_crypto_pk = alloc(32);
     var seed = alloc(32);
-    if (crypto_key_load(g_identity_path, seed, 32) == 0) {
-        random_bytes(seed, 32);
-        crypto_key_save(g_identity_path, seed, 32);
-    }
+    if (crypto_server_key(g_identity_path, seed, 32) == 0) { return 0; }
     ed25519_keypair(seed, g_crypto_sk, g_crypto_pk);
     return 1;
 }
@@ -93,6 +99,281 @@ fn crypto_sign_hex(msg_ptr, msg_len): i64 {
 # Returns 1 on a valid signature, 0 otherwise.
 fn crypto_verify(msg_ptr, msg_len, sig_ptr): i64 {
     return ed25519_verify(g_crypto_pk, msg_ptr, msg_len, sig_ptr);
+}
+
+# ── the sy-core `crypto` public surface ──
+#
+# The 13 public functions of crates/sy-core/src/crypto/mod.rs, same names behind a
+# `crypto_` prefix (sigil owns the bare ones), same argument order, same error texts except for a
+# public key that is not a curve point.
+# Byte slices are `Str` (ptr + length, binary-safe). Where Rust returns
+# `Result<T, String>` these return a value-form Result whose Err is a message `Str`:
+#     var t, v = crypto_hkdf_sha256(ikm, salt, info, 32);
+# All of them use per-call buffers only, so any worker may call any of them.
+# tests/crypto.tcyr checks them against the Rust tests' vectors and the RFC / NIST ones.
+#
+# Stricter than Rust in three places, because sigil fails closed where dalek does not:
+#   * crypto_x25519_diffie_hellman refuses a small-order peer key (RFC 7748 §6.1); dalek
+#     answers 32 zero bytes, a "shared secret" every eavesdropper knows.
+#   * crypto_ed25519_verify refuses a non-canonical public key encoding (RFC 8032 §5.1.3);
+#   * and it answers "not valid" for a small-order public key, under which dalek accepts a signature
+#     that anyone can write.
+
+# Fill `dst` with `n` random bytes or end the process. Rust's thread_rng panics when the
+# OS cannot supply entropy; the stdlib's random_bytes reports it as a short count, and a
+# caller that ignores that count gets an all-zero key or a repeated GCM nonce.
+fn crypto_fill_random(dst, n): i64 {
+    if (random_bytes(dst, n) != n) {
+        syscall(SYS_WRITE, 2, "fatal: the system random source failed\n", 39);
+        sys_exit_group(1);
+    }
+    return n;
+}
+
+# "<before><n><after>" as a Str: the length errors below.
+fn _crypto_len_err(before, n): Str {
+    var sb = str_builder_new();
+    str_builder_add_cstr(sb, before);
+    str_builder_add_int(sb, n);
+    return str_builder_build(sb);
+}
+
+# SHA-256, as lowercase hex.
+fn crypto_sha256(data: Str): Str {
+    var out[32];
+    sha256(str_data(data), str_len(data), &out);
+    return str_from(hex_encode(&out, 32));
+}
+
+# The 64 round constants of RFC 1321 §3.4, floor(2^32 * abs(sin(i + 1))), 8 hex digits each.
+var CRYPTO_MD5_K =
+"d76aa478e8c7b756242070dbc1bdceeef57c0faf4787c62aa8304613fd469501"
+    + "698098d88b44f7afffff5bb1895cd7be6b901122fd987193a679438e49b40821"
+    + "f61e2562c040b340265e5a51e9b6c7aad62f105d02441453d8a1e681e7d3fbc8"
+    + "21e1cde6c33707d6f4d50d87455a14eda9e3e905fcefa3f8676f02d98d2a4c8a"
+    + "fffa39428771f6816d9d6122fde5380ca4beea444bdecfa9f6bb4b60bebfbc70"
+    + "289b7ec6eaa127fad4ef308504881d05d9d4d039e6db99e51fa27cf8c4ac5665"
+    + "f4292244432aff97ab9423a7fc93a039655b59c38f0ccc92ffeff47d85845dd1"
+    + "6fa87e4ffe2ce6e0a30143144e0811a1f7537e82bd3af2352ad7d2bbeb86d391";
+
+# Rotation for round step i: four amounts per round of 16 (RFC 1321 §3.4).
+fn _md5_rot(i): i64 {
+    var r = i / 16;
+    var c = i % 4;
+    if (r == 0) { return 7 + c * 5; }
+    if (r == 1) {
+        if (c == 0) { return 5; }
+        if (c == 1) { return 9; }
+        if (c == 2) { return 14; }
+        return 20;
+    }
+    if (r == 2) {
+        if (c == 0) { return 4; }
+        if (c == 1) { return 11; }
+        if (c == 2) { return 16; }
+        return 23;
+    }
+    if (c == 0) { return 6; }
+    if (c == 1) { return 10; }
+    if (c == 2) { return 15; }
+    return 21;
+}
+
+fn _md5_le32(p): i64 {
+    return load8(p) | (load8(p + 1) << 8) | (load8(p + 2) << 16) | (load8(p + 3) << 24);
+}
+
+# One 64-byte block into the four 32-bit words at `st` (i64 slots); `kb` = 256 bytes of K.
+fn _md5_block(st, blk, kb): i64 {
+    var M32 = 0xFFFFFFFF;
+    var a = load64(st);
+    var b = load64(st + 8);
+    var c = load64(st + 16);
+    var d = load64(st + 24);
+    var i = 0;
+    while (i < 64) {
+        var f = 0;
+        var g = 0;
+        var round = i / 16;
+        if (round == 0) { f = (b & c) | ((b ^ M32) & d); g = i; }
+        if (round == 1) { f = (d & b) | ((d ^ M32) & c); g = (5 * i + 1) % 16; }
+        if (round == 2) { f = b ^ c ^ d;                 g = (3 * i + 5) % 16; }
+        if (round == 3) { f = c ^ (b | (d ^ M32));       g = (7 * i) % 16; }
+        # K is stored big-endian (hex text order); message words are little-endian.
+        var k = (load8(kb + i * 4) << 24) | (load8(kb + i * 4 + 1) << 16)
+        | (load8(kb + i * 4 + 2) << 8) | load8(kb + i * 4 + 3);
+        var x = (a + f + k + _md5_le32(blk + g * 4)) & M32;
+        var s = _md5_rot(i);
+        a = d;
+        d = c;
+        c = b;
+        b = (b + (((x << s) | (x >> (32 - s))) & M32)) & M32;
+        i = i + 1;
+    }
+    store64(st,      (load64(st) + a) & M32);
+    store64(st + 8,  (load64(st + 8) + b) & M32);
+    store64(st + 16, (load64(st + 16) + c) & M32);
+    store64(st + 24, (load64(st + 24) + d) & M32);
+    return 0;
+}
+
+# MD5 (RFC 1321), as lowercase hex. For non-security cache keys only, as in Rust. In the
+# probe because no Cyrius library ships MD5.
+fn crypto_md5(data: Str): Str {
+    var p = str_data(data);
+    var n = str_len(data);
+    var kb[256];
+    hex_decode_into(CRYPTO_MD5_K, 512, &kb);
+    var st: i64[4];
+    store64(&st, 0x67452301);
+    store64(&st + 8, 0xefcdab89);
+    store64(&st + 16, 0x98badcfe);
+    store64(&st + 24, 0x10325476);
+    var off = 0;
+    while (off + 64 <= n) { _md5_block(&st, p + off, &kb); off = off + 64; }
+    # The tail, 0x80, zeros, and the bit length as 8 little-endian bytes: one block, or two
+    # when fewer than 8 bytes are left after the 0x80.
+    var tail[128];
+    memset(&tail, 0, 128);
+    var rem = n - off;
+    if (rem > 0) { memcpy(&tail, p + off, rem); }
+    store8(&tail + rem, 0x80);
+    var tl = 64;
+    if (rem >= 56) { tl = 128; }
+    store64(&tail + tl - 8, n * 8);
+    _md5_block(&st, &tail, &kb);
+    if (tl == 128) { _md5_block(&st, &tail + 64, &kb); }
+    var out[16];
+    var i = 0;
+    while (i < 16) {
+        store8(&out + i, (load64(&st + (i / 4) * 8) >> ((i % 4) * 8)) & 0xFF);
+        i = i + 1;
+    }
+    return str_from(hex_encode(&out, 16));
+}
+
+# HMAC-SHA256 over `data` under `key` (any length), as lowercase hex.
+fn crypto_hmac_sha256(data: Str, key: Str): Str {
+    var out[32];
+    hmac_sha256(str_data(key), str_len(key), str_data(data), str_len(data), &out);
+    return str_from(hex_encode(&out, 32));
+}
+
+# 1 when `a` and `b` hold the same bytes. Constant-time in the contents, not in the length.
+fn crypto_secure_compare(a: Str, b: Str): i64 {
+    if (str_len(a) != str_len(b)) { return 0; }
+    return ct_eq_bytes(str_data(a), str_data(b), str_len(a));
+}
+
+# AES-256-GCM encrypt: Ok(ciphertext with the 16-byte tag appended). Key 32 bytes, IV 12.
+fn crypto_aes_256_gcm_encrypt(plaintext: Str, key: Str, iv: Str): Result {
+    if (str_len(key) != 32) { return Err(_crypto_len_err("AES-256-GCM key must be 32 bytes, got ", str_len(key))); }
+    if (str_len(iv) != 12) { return Err(_crypto_len_err("AES-256-GCM IV must be 12 bytes, got ", str_len(iv))); }
+    var n = str_len(plaintext);
+    var out = alloc(n + 16);
+    if (out == 0) { return Err(str_from("AES-256-GCM encryption failed: out of memory")); }
+    aes_gcm_encrypt(str_data(key), str_data(iv), 0, 0, str_data(plaintext), n, out, out + n);
+    return Ok(str_new(out, n + 16));
+}
+
+# AES-256-GCM decrypt of ciphertext-with-tag: Ok(plaintext), or Err when the tag does not
+# verify (tampered, wrong key or IV, or shorter than a tag). No plaintext leaves on Err.
+fn crypto_aes_256_gcm_decrypt(ciphertext: Str, key: Str, iv: Str): Result {
+    if (str_len(key) != 32) { return Err(_crypto_len_err("AES-256-GCM key must be 32 bytes, got ", str_len(key))); }
+    if (str_len(iv) != 12) { return Err(_crypto_len_err("AES-256-GCM IV must be 12 bytes, got ", str_len(iv))); }
+    var n = str_len(ciphertext) - 16;
+    if (n < 0) { return Err(str_from("AES-256-GCM decryption failed: aead::Error")); }
+    var out = alloc(n + 1);
+    if (out == 0) { return Err(str_from("AES-256-GCM decryption failed: out of memory")); }
+    var ct = str_data(ciphertext);
+    # SIGIL_ERR_NONE is 0: 0 = verified (the opposite of ed25519_verify's 1).
+    if (aes_gcm_decrypt(str_data(key), str_data(iv), 0, 0, ct, n, ct + n, out) != SIGIL_ERR_NONE) {
+        return Err(str_from("AES-256-GCM decryption failed: aead::Error"));
+    }
+    store8(out + n, 0);
+    return Ok(str_new(out, n));
+}
+
+# A fresh X25519 keypair: (private 32 bytes, public 32 bytes).
+fn crypto_x25519_keypair() {
+    var sk = alloc(32);
+    var pk = alloc(32);
+    crypto_fill_random(sk, 32);
+    x25519_base(sk, pk);
+    return (str_new(sk, 32), str_new(pk, 32));
+}
+
+# X25519 shared secret from our private key and their public key: Ok(32 bytes).
+fn crypto_x25519_diffie_hellman(private_key: Str, public_key: Str): Result {
+    if (str_len(private_key) != 32) {
+        return Err(_crypto_len_err("X25519 private key must be 32 bytes, got ", str_len(private_key)));
+    }
+    if (str_len(public_key) != 32) {
+        return Err(_crypto_len_err("X25519 public key must be 32 bytes, got ", str_len(public_key)));
+    }
+    var out = alloc(32);
+    if (x25519(str_data(private_key), str_data(public_key), out) != 0) {
+        return Err(str_from("X25519 public key has small order"));
+    }
+    return Ok(str_new(out, 32));
+}
+
+# A fresh Ed25519 keypair: (32-byte signing key, 32-byte verifying key).
+fn crypto_ed25519_keypair() {
+    var seed = alloc(32);
+    var pk = alloc(32);
+    secret var sk[64];
+    crypto_fill_random(seed, 32);
+    ed25519_keypair(seed, &sk, pk);
+    return (str_new(seed, 32), str_new(pk, 32));
+}
+
+# Ed25519 signature over `data` with a 32-byte signing key: Ok(64 bytes).
+fn crypto_ed25519_sign(data: Str, private_key: Str): Result {
+    if (str_len(private_key) != 32) {
+        return Err(_crypto_len_err("Ed25519 private key must be 32 bytes, got ", str_len(private_key)));
+    }
+    secret var sk[64];
+    var pk[32];
+    ed25519_keypair(str_data(private_key), &sk, &pk);
+    var sig = alloc(64);
+    ed25519_sign(&sk, str_data(data), str_len(data), sig);
+    return Ok(str_new(sig, 64));
+}
+
+# Ed25519 verify: Ok(1) valid, Ok(0) not, Err when an input cannot be a key or a signature.
+fn crypto_ed25519_verify(data: Str, signature: Str, public_key: Str): Result {
+    if (str_len(public_key) != 32) {
+        return Err(_crypto_len_err("Ed25519 public key must be 32 bytes, got ", str_len(public_key)));
+    }
+    if (str_len(signature) != 64) {
+        return Err(_crypto_len_err("Ed25519 signature must be 64 bytes, got ", str_len(signature)));
+    }
+    var point[128];
+    if (ge_from_bytes(&point, str_data(public_key)) != 0) {
+        return Err(str_from("Invalid public key: not a curve point"));
+    }
+    return Ok(ed25519_verify(str_data(public_key), str_data(data), str_len(data), str_data(signature)));
+}
+
+# HKDF-SHA256 (RFC 5869): Ok(`length` bytes). An empty salt means no salt. 8160 bytes at most.
+fn crypto_hkdf_sha256(ikm: Str, salt: Str, info: Str, length): Result {
+    if (length < 0) { return Err(str_from("HKDF expand failed: negative length")); }
+    if (length > 8160) { return Err(str_from("HKDF expand failed: invalid number of blocks, too large output")); }
+    var out = alloc(length + 1);
+    if (out == 0) { return Err(str_from("HKDF expand failed: out of memory")); }
+    if (hkdf(str_data(salt), str_len(salt), str_data(ikm), str_len(ikm), str_data(info), str_len(info), out,
+        length) != 0) {
+        return Err(str_from("HKDF expand failed"));
+    }
+    return Ok(str_new(out, length));
+}
+
+# `length` random bytes from the system source.
+fn crypto_random_bytes(length): Str {
+    var out = alloc(length + 1);
+    crypto_fill_random(out, length);
+    return str_new(out, length);
 }
 
 # GET /api/pubkey — the server's Ed25519 identity public key (hex), so a client can

@@ -36,6 +36,24 @@ function makeCtx(argv: string[]): CommandContext & { out: string; err: string } 
   return ctx;
 }
 
+const RULE = {
+  id: 'r1',
+  name: 'High CPU',
+  description: 'Too busy',
+  metricPath: 'resources.cpuPercent',
+  operator: 'gt',
+  threshold: 80,
+  channels: [
+    { type: 'slack', url: 'https://hooks.example/T0/SECRET' },
+    { type: 'pagerduty', routingKey: 'ROUTING-KEY' },
+  ],
+  enabled: true,
+  cooldownSeconds: 300,
+  lastFiredAt: Date.UTC(2026, 0, 31),
+  createdAt: 1,
+  updatedAt: 1,
+};
+
 describe('alert CLI command', () => {
   beforeEach(() => {
     mockApiCall.mockReset();
@@ -81,6 +99,7 @@ describe('alert CLI command', () => {
             { id: 'r1', name: 'High CPU', enabled: true },
             { id: 'r2', name: 'Disk Full', enabled: false },
           ],
+          total: 1200,
         },
       } as any);
       const ctx = makeCtx(['rules']);
@@ -91,6 +110,8 @@ describe('alert CLI command', () => {
       expect(ctx.out).toContain('High CPU');
       expect(ctx.out).toContain('enabled');
       expect(ctx.out).toContain('disabled');
+      expect(ctx.out).toContain('(2 of 1200)');
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/alerts/rules?limit=1000');
     });
 
     it('shows empty message when no rules', async () => {
@@ -116,11 +137,15 @@ describe('alert CLI command', () => {
     });
 
     it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: null } as any);
+      mockApiCall.mockResolvedValue({
+        ok: false,
+        status: 401,
+        data: { error: 'Unauthorized', message: 'Missing authentication credentials' },
+      });
       const ctx = makeCtx(['rules']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to fetch alert rules');
+      expect(ctx.err).toContain('Failed to fetch alert rules: Missing authentication credentials');
     });
   });
 
@@ -130,15 +155,7 @@ describe('alert CLI command', () => {
     it('displays alert rule details', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
-        data: {
-          rule: {
-            id: 'r1',
-            name: 'High CPU',
-            enabled: true,
-            severity: 'critical',
-            channel: 'slack',
-          },
-        },
+        data: { rule: RULE },
       } as any);
       const ctx = makeCtx(['show', 'r1']);
       const code = await alertCommand.run(ctx);
@@ -147,21 +164,31 @@ describe('alert CLI command', () => {
       expect(ctx.out).toContain('r1');
       expect(ctx.out).toContain('High CPU');
       expect(ctx.out).toContain('yes');
-      expect(ctx.out).toContain('critical');
-      expect(ctx.out).toContain('slack');
+      expect(ctx.out).toContain('resources.cpuPercent gt 80');
+      expect(ctx.out).toContain('slack, pagerduty');
+      expect(ctx.out).toContain('2026-01-31');
+      expect(ctx.out).not.toMatch(/Severity|undefined|SECRET|ROUTING-KEY/);
+    });
+
+    it('encodes the ID', async () => {
+      mockApiCall.mockResolvedValue({ ok: false, status: 404, data: null });
+      await alertCommand.run(makeCtx(['show', 'a/b']));
+      expect(mockApiCall.mock.calls[0]?.[1]).toBe('/api/v1/alerts/rules/a%2Fb');
     });
 
     it('shows disabled rule status', async () => {
       mockApiCall.mockResolvedValue({
         ok: true,
         data: {
-          rule: { id: 'r2', name: 'Disk', enabled: false, severity: 'low', channel: 'email' },
+          rule: { ...RULE, enabled: false, channels: [], lastFiredAt: undefined },
         },
       } as any);
       const ctx = makeCtx(['show', 'r2']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(0);
-      expect(ctx.out).toContain('no');
+      expect(ctx.out).toMatch(/Enabled: .*no/);
+      expect(ctx.out).toMatch(/Channels: +none/);
+      expect(ctx.out).toMatch(/Last fired: +n\/a/);
     });
 
     it('requires id argument', async () => {
@@ -194,25 +221,50 @@ describe('alert CLI command', () => {
   // ── test ────────────────────────────────────────────────────────────────
 
   describe('test', () => {
-    it('test-fires an alert rule', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { result: { fired: true, message: 'Alert triggered' } },
-      } as any);
-      const ctx = makeCtx(['test', 'r1']);
+    const metrics = { resources: { cpuPercent: 93 } };
+    const answers = (result: object) =>
+      mockApiCall
+        .mockResolvedValueOnce({ ok: true, status: 200, data: metrics })
+        .mockResolvedValueOnce({ ok: true, status: 200, data: result });
+
+    it('tests an alert rule against the current metrics', async () => {
+      answers({ fired: true, value: 93 });
+      const ctx = makeCtx(['test', 'r1', '--token', 'tok']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Test Result');
       expect(ctx.out).toContain('r1');
       expect(ctx.out).toContain('fired');
-      expect(ctx.out).toContain('Alert triggered');
+      expect(ctx.out).not.toContain('not fired');
+      expect(ctx.out).toContain('93');
+      expect(mockApiCall).toHaveBeenNthCalledWith(1, expect.any(String), '/api/v1/metrics', {
+        token: 'tok',
+      });
+      expect(mockApiCall).toHaveBeenNthCalledWith(
+        2,
+        expect.any(String),
+        '/api/v1/alerts/rules/r1/test',
+        { method: 'POST', token: 'tok', body: metrics }
+      );
+    });
+
+    it('says when the metrics have no value for the rule', async () => {
+      answers({ fired: false, value: null });
+      const ctx = makeCtx(['test', 'r1']);
+      expect(await alertCommand.run(ctx)).toBe(0);
+      expect(ctx.out).toContain('Value:   none');
+    });
+
+    it('fails without the metrics', async () => {
+      mockApiCall.mockResolvedValue({ ok: false, status: 403, data: { message: 'Forbidden' } });
+      const ctx = makeCtx(['test', 'r1']);
+      expect(await alertCommand.run(ctx)).toBe(1);
+      expect(ctx.err).toContain('Failed to fetch the metrics: Forbidden');
+      expect(mockApiCall).toHaveBeenCalledTimes(1);
     });
 
     it('displays not fired status', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { result: { fired: false } },
-      } as any);
+      answers({ fired: false, value: 12 });
       const ctx = makeCtx(['test', 'r1']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(0);
@@ -227,22 +279,25 @@ describe('alert CLI command', () => {
     });
 
     it('handles API error', async () => {
-      mockApiCall.mockResolvedValue({ ok: false, data: { error: 'rule not found' } } as any);
+      mockApiCall
+        .mockResolvedValueOnce({ ok: true, status: 200, data: metrics })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          data: { error: 'Not Found', message: 'Alert rule not found' },
+        });
       const ctx = makeCtx(['test', 'bad-id']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(1);
-      expect(ctx.err).toContain('Failed to test alert rule');
+      expect(ctx.err).toContain('Failed to test alert rule: Alert rule not found');
     });
 
     it('outputs JSON with --json', async () => {
-      mockApiCall.mockResolvedValue({
-        ok: true,
-        data: { result: { fired: true } },
-      } as any);
+      answers({ fired: true, value: 93 });
       const ctx = makeCtx(['--json', 'test', 'r1']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(0);
-      expect(JSON.parse(ctx.out)).toEqual({ result: { fired: true } });
+      expect(JSON.parse(ctx.out)).toEqual({ fired: true, value: 93 });
     });
   });
 
@@ -250,11 +305,18 @@ describe('alert CLI command', () => {
 
   describe('delete', () => {
     it('deletes an alert rule', async () => {
-      mockApiCall.mockResolvedValue({ ok: true, data: {} } as any);
+      mockApiCall.mockResolvedValue({ ok: true, status: 204, data: '' });
       const ctx = makeCtx(['delete', 'r1']);
       const code = await alertCommand.run(ctx);
       expect(code).toBe(0);
       expect(ctx.out).toContain('Deleted alert rule r1');
+    });
+
+    it('outputs JSON with --json', async () => {
+      mockApiCall.mockResolvedValue({ ok: true, status: 204, data: '' });
+      const ctx = makeCtx(['delete', 'r1', '--json']);
+      expect(await alertCommand.run(ctx)).toBe(0);
+      expect(JSON.parse(ctx.out)).toEqual({ deleted: true });
     });
 
     it('requires id argument', async () => {

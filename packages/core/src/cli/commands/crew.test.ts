@@ -1,8 +1,15 @@
 /**
  * Crew command tests
  */
+import Fastify from 'fastify';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import type { TeamManager } from '../../agents/team-manager.js';
+import { registerTeamRoutes } from '../../agents/team-routes.js';
+import type { WorkflowManager } from '../../workflow/workflow-manager.js';
+import { registerWorkflowRoutes } from '../../workflow/workflow-routes.js';
+import type { WorkflowVersionManager } from '../../workflow/workflow-version-manager.js';
+import { runCommand, servedBy } from '../__tests__/run-command.js';
 import { crewCommand } from './crew.js';
 
 // Mock node:fs at module level — hoisted by Vitest before imports.
@@ -313,38 +320,6 @@ describe('crew show — JSON output branch', () => {
     expect(getStdout()).not.toContain('Coordinator');
   });
 
-  it('shows recent runs when runsRes is ok', async () => {
-    mockFetch([
-      { ok: true, status: 200, data: { team: TEAM } },
-      {
-        ok: true,
-        status: 200,
-        data: {
-          runs: [
-            { id: 'run-1', status: 'completed', task: 'Research AI', createdAt: Date.now() },
-            { id: 'run-2', status: 'failed', task: 'Analyze data', createdAt: Date.now() },
-          ],
-        },
-      },
-    ]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['show', 'team-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Recent runs');
-    expect(getStdout()).toContain('run-1');
-  });
-
-  it('does not crash when runsRes is not ok', async () => {
-    mockFetch([
-      { ok: true, status: 200, data: { team: TEAM } },
-      { ok: false, status: 500, data: {} },
-    ]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['show', 'team-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).not.toContain('Recent runs');
-  });
-
   it('shows member without description', async () => {
     const teamMemberNoDesc = {
       ...TEAM,
@@ -550,121 +525,6 @@ describe('crew run — error and timeout branches', () => {
     const code = await crewCommand.run({ argv: ['run'], stdout, stderr });
     expect(code).toBe(1);
     expect(getStderr()).toContain('Usage');
-  });
-});
-
-describe('crew runs — various branches', () => {
-  it('lists runs for a specific team', async () => {
-    mockFetch([
-      {
-        ok: true,
-        status: 200,
-        data: {
-          runs: [
-            {
-              id: 'r-1',
-              teamName: 'Team A',
-              status: 'completed',
-              task: 'task1',
-              createdAt: Date.now(),
-            },
-          ],
-        },
-      },
-    ]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['runs', 'team-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Team A');
-  });
-
-  it('returns JSON when --json is set', async () => {
-    mockFetch([
-      {
-        ok: true,
-        status: 200,
-        data: {
-          runs: [
-            {
-              id: 'r-1',
-              teamName: 'Team A',
-              status: 'completed',
-              task: 'task1',
-              createdAt: Date.now(),
-            },
-          ],
-        },
-      },
-    ]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['runs', 'team-1', '--json'], stdout, stderr });
-    expect(code).toBe(0);
-    const parsed = JSON.parse(getStdout());
-    expect(Array.isArray(parsed)).toBe(true);
-  });
-
-  it('shows "No runs found" when empty', async () => {
-    mockFetch([{ ok: true, status: 200, data: { runs: [] } }]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['runs', 'team-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No runs found');
-  });
-
-  it('lists runs for all teams when no teamId specified', async () => {
-    mockFetch([
-      // First call: list teams
-      {
-        ok: true,
-        status: 200,
-        data: { teams: [{ id: 'team-1' }, { id: 'team-2' }] },
-      },
-      // Second call: runs for team-1
-      {
-        ok: true,
-        status: 200,
-        data: {
-          runs: [
-            {
-              id: 'r-1',
-              teamName: 'Team 1',
-              status: 'completed',
-              task: 'task1',
-              createdAt: Date.now(),
-            },
-          ],
-        },
-      },
-      // Third call: runs for team-2
-      {
-        ok: true,
-        status: 200,
-        data: {
-          runs: [
-            {
-              id: 'r-2',
-              teamName: 'Team 2',
-              status: 'pending',
-              task: 'task2',
-              createdAt: Date.now(),
-            },
-          ],
-        },
-      },
-    ]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['runs'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('Team 1');
-    expect(getStdout()).toContain('Team 2');
-  });
-
-  it('handles failed run fetch for specific team gracefully', async () => {
-    mockFetch([{ ok: false, status: 500, data: {} }]);
-    const { stdout, stderr, getStdout } = createStreams();
-    const code = await crewCommand.run({ argv: ['runs', 'team-1'], stdout, stderr });
-    expect(code).toBe(0);
-    expect(getStdout()).toContain('No runs found');
   });
 });
 
@@ -1047,5 +907,126 @@ describe('crew show — builtin team', () => {
     const code = await crewCommand.run({ argv: ['show', 'team-1'], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('builtin');
+  });
+});
+
+// ── against the routes of the gateway ─────────────────────────────────────────
+
+describe('crew against the gateway', () => {
+  const VERSION = {
+    id: '019a0000-0000-7000-8000-00000000000a',
+    versionTag: null,
+    changedFields: ['name'],
+    author: 'admin',
+    createdAt: 1000,
+  };
+  const finished: Record<string, unknown> = { ...RUN, status: 'completed', result: 'Done' };
+  const teams = {
+    listTeams: vi.fn(async () => ({ teams: [TEAM], total: 101 })),
+    getTeam: vi.fn(async (id: string) => (id === 'team-1' ? TEAM : null)),
+    createTeam: vi.fn(async (data: object) => ({ ...TEAM, ...data, id: 'team-new' })),
+    run: vi.fn(async () => RUN),
+    getRun: vi.fn(async (): Promise<typeof finished | null> => finished),
+  };
+  const versions = {
+    listVersions: vi.fn(async () => ({ versions: [VERSION], total: 120 })),
+    rollback: vi.fn(async () => VERSION),
+  };
+  const crew = async (...argv: string[]) => {
+    const app = Fastify();
+    registerTeamRoutes(app, { teamManager: teams as unknown as TeamManager });
+    registerWorkflowRoutes(app, {
+      workflowManager: {} as unknown as WorkflowManager,
+      workflowVersionManager: versions as unknown as WorkflowVersionManager,
+    });
+    await app.ready();
+    return runCommand(crewCommand, argv, servedBy(app));
+  };
+
+  it('says when there are more teams than it shows', async () => {
+    const { out } = await crew('list');
+    expect(teams.listTeams).toHaveBeenCalledWith({ limit: 100, offset: 0 });
+    expect(out).toContain('Teams: 1 of 101');
+  });
+
+  it('shows a team with one request; there is no route for the runs of a team', async () => {
+    const { code, out, requests } = await crew('show', 'team-1');
+    expect(code).toBe(0);
+    expect(out).toContain('Research Team');
+    expect(requests.map((r) => r.path)).toEqual(['/api/v1/agents/teams/team-1']);
+    expect((await crew('runs')).err).toContain('Unknown subcommand: runs');
+  });
+
+  it('shows why the server refuses', async () => {
+    for (const argv of [
+      ['show', 'a/b'],
+      ['export', 'a/b'],
+    ]) {
+      const { code, err, requests } = await crew(...argv);
+      expect(requests[0]!.path).toBe('/api/v1/agents/teams/a%2Fb');
+      expect(code).toBe(1);
+      expect(err).toBe('Error: Team not found (HTTP 404)\n');
+    }
+  });
+
+  it('prints nothing but JSON with --json', async () => {
+    vi.mocked(readFileSync).mockReturnValue(
+      'name: Research Team\nmembers:\n  - role: Researcher\n    profileName: researcher\n'
+    );
+    for (const argv of [
+      ['list'],
+      ['show', 'team-1'],
+      ['export', 'team-1'],
+      ['import', 'team.yaml'],
+      ['run', 'team-1', 'Research AI trends'],
+    ]) {
+      const { code, out } = await crew(...argv, '--json');
+      expect(code, argv[0]).toBe(0);
+      expect(() => JSON.parse(out), argv[0]).not.toThrow();
+    }
+  });
+
+  it('writes an export that import reads', async () => {
+    await crew('export', 'team-1', '--out', 'team.yaml');
+    vi.mocked(readFileSync).mockReturnValue(vi.mocked(writeFileSync).mock.calls[0]![1] as string);
+    const { code, out } = await crew('import', 'team.yaml');
+    expect(code).toBe(0);
+    expect(out).toContain('Imported team Research Team (team-new)');
+    expect(teams.createTeam).toHaveBeenCalledWith(
+      expect.objectContaining({ members: TEAM.members, coordinatorProfileName: 'researcher' })
+    );
+  });
+
+  it('refuses a timeout that is no number before it starts the run', async () => {
+    const { code, err, requests } = await crew('run', 'team-1', 'x', '--timeout', '2m');
+    expect(code).toBe(1);
+    expect(err).toContain('--timeout');
+    expect(requests).toEqual([]);
+  });
+
+  it('names the run it stopped waiting for', async () => {
+    teams.getRun.mockResolvedValueOnce(RUN);
+    const { code, err } = await crew('run', 'team-1', 'x', '--timeout', '1');
+    expect(code).toBe(1);
+    expect(err).toContain('Timed out waiting for run run-1');
+  });
+
+  it('says why it cannot follow the run', async () => {
+    teams.getRun.mockResolvedValueOnce(null);
+    const { code, err } = await crew('run', 'team-1', 'x');
+    expect(code).toBe(1);
+    expect(err).toContain('Cannot follow run run-1: ');
+    expect(err).toContain('(HTTP 404)');
+    expect(err).not.toContain('Timed out');
+  });
+
+  it('lists the version IDs that rollback needs', async () => {
+    const { out } = await crew('wf:versions', 'wf-1');
+    expect(versions.listVersions).toHaveBeenCalledWith('wf-1', { limit: 100, offset: 0 });
+    expect(out).toContain('(1 of 120)');
+    expect(out).toContain(VERSION.id);
+    await crew('wf:rollback', 'wf-1', VERSION.id);
+    // Nobody is signed in here: no author, and nobody whose rights a schedule could have
+    expect(versions.rollback).toHaveBeenCalledWith('wf-1', VERSION.id, undefined, undefined);
   });
 });

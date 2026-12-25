@@ -2,12 +2,10 @@ import { X } from 'lucide-react';
 import { useWizardState } from './useWizardState';
 import { SelectStep } from './SelectStep';
 import { PersonalityStep } from './PersonalityStep';
-import { TaskStep } from './TaskStep';
 import { SkillStep } from './SkillStep';
 import { ExperimentStep } from './ExperimentStep';
 import { SubAgentStep } from './SubAgentStep';
 import { CustomRoleStep } from './CustomRoleStep';
-import { ProactiveStep } from './ProactiveStep';
 import { ExtensionStep } from './ExtensionStep';
 import { UserStep } from './UserStep';
 import { WorkspaceStep } from './WorkspaceStep';
@@ -33,16 +31,6 @@ export function NewEntityDialog({ open, onClose }: NewEntityDialogProps) {
             navigateTo={w.navigateTo}
           />
         );
-      case 'task':
-        return (
-          <TaskStep
-            task={w.task}
-            setTask={w.setTask}
-            goBack={w.goBack}
-            handleClose={w.handleClose}
-            navigateTo={w.navigateTo}
-          />
-        );
       case 'skill':
         return (
           <SkillStep
@@ -50,7 +38,6 @@ export function NewEntityDialog({ open, onClose }: NewEntityDialogProps) {
             setSkill={w.setSkill}
             goBack={w.goBack}
             handleClose={w.handleClose}
-            navigateTo={w.navigateTo}
           />
         );
       case 'experiment':
@@ -60,7 +47,6 @@ export function NewEntityDialog({ open, onClose }: NewEntityDialogProps) {
             setExperiment={w.setExperiment}
             goBack={w.goBack}
             handleClose={w.handleClose}
-            navigateTo={w.navigateTo}
           />
         );
       case 'sub-agent':
@@ -70,7 +56,6 @@ export function NewEntityDialog({ open, onClose }: NewEntityDialogProps) {
             setSubAgent={w.setSubAgent}
             goBack={w.goBack}
             handleClose={w.handleClose}
-            navigateTo={w.navigateTo}
           />
         );
       case 'custom-role':
@@ -81,16 +66,6 @@ export function NewEntityDialog({ open, onClose }: NewEntityDialogProps) {
             goBack={w.goBack}
             handleClose={w.handleClose}
             navigateTo={w.navigateTo}
-          />
-        );
-      case 'proactive':
-        return (
-          <ProactiveStep
-            proactive={w.proactive}
-            setProactive={w.setProactive}
-            createTriggerMut={w.createTriggerMut}
-            goBack={w.goBack}
-            handleClose={w.handleClose}
           />
         );
       case 'extension':

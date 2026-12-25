@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { fetchBrowserSessions, closeBrowserSession, fetchMcpConfig } from '../api/client';
+import { ErrorNote } from './common/ErrorNote';
 
 type SessionStatus = 'active' | 'closed' | 'failed';
 
@@ -77,13 +78,15 @@ export function BrowserAutomationPage({ embedded }: { embedded?: boolean } = {})
 
   const queryClient = useQueryClient();
 
-  const { data: mcpConfig } = useQuery({
+  const { data: mcpConfig, error: configError } = useQuery({
     queryKey: ['mcpConfig'],
     queryFn: fetchMcpConfig,
     staleTime: 30000,
   });
 
-  const { data, isLoading } = useQuery({
+  const enabled = mcpConfig?.exposeBrowser ?? false;
+
+  const { data, isLoading, error } = useQuery({
     queryKey: ['browserSessions', statusFilter, toolFilter, page],
     queryFn: () =>
       fetchBrowserSessions({
@@ -92,6 +95,8 @@ export function BrowserAutomationPage({ embedded }: { embedded?: boolean } = {})
         limit: PAGE_SIZE,
         offset: page * PAGE_SIZE,
       }),
+    // The server refuses to show them while browser automation is off
+    enabled,
     refetchInterval: 5000,
   });
 
@@ -106,12 +111,22 @@ export function BrowserAutomationPage({ embedded }: { embedded?: boolean } = {})
   const total = data?.total ?? 0;
   const totalPages = Math.ceil(total / PAGE_SIZE);
 
-  const enabled = mcpConfig?.exposeBrowser ?? false;
-
   // Stats from current page data
   const activeCount = sessions.filter((s) => s.status === 'active').length;
   const closedCount = sessions.filter((s) => s.status === 'closed').length;
   const failedCount = sessions.filter((s) => s.status === 'failed').length;
+
+  if (!mcpConfig) {
+    return configError ? (
+      <p role="alert" className="py-12 text-center text-sm text-destructive">
+        Whether browser automation is enabled could not be loaded: {configError.message}
+      </p>
+    ) : (
+      <div className="flex justify-center py-12">
+        <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
 
   if (!enabled) {
     return (
@@ -125,8 +140,8 @@ export function BrowserAutomationPage({ embedded }: { embedded?: boolean } = {})
           </div>
         )}
         <div className="border border-yellow-500/30 bg-yellow-500/10 rounded-lg p-3 text-xs sm:text-sm text-yellow-600 dark:text-yellow-400">
-          Browser automation is currently disabled. Set MCP_EXPOSE_BROWSER=true to enable browser
-          tools.
+          Browser automation is currently disabled. Turn on “Browser Automation” on the MCP tab of
+          Connections; the MCP service also needs MCP_EXPOSE_BROWSER=true in its environment.
         </div>
       </div>
     );
@@ -146,10 +161,10 @@ export function BrowserAutomationPage({ embedded }: { embedded?: boolean } = {})
 
       {/* Stats Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-4">
-        <StatCard label="Total Sessions" value={total} />
-        <StatCard label="Active" value={activeCount} color="text-blue-500" />
-        <StatCard label="Completed" value={closedCount} color="text-green-500" />
-        <StatCard label="Failed" value={failedCount} color="text-destructive" />
+        <StatCard label="Total Sessions" value={data ? total : '-'} />
+        <StatCard label="Active" value={data ? activeCount : '-'} color="text-blue-500" />
+        <StatCard label="Completed" value={data ? closedCount : '-'} color="text-green-500" />
+        <StatCard label="Failed" value={data ? failedCount : '-'} color="text-destructive" />
       </div>
 
       {/* Filters & Table */}
@@ -192,12 +207,15 @@ export function BrowserAutomationPage({ embedded }: { embedded?: boolean } = {})
             </select>
           </div>
 
+          <ErrorNote error={error} prefix="The sessions could not be loaded" />
+          <ErrorNote error={closeMutation.error} prefix="The session was not closed" />
+
           {/* Table */}
           {isLoading ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
             </div>
-          ) : sessions.length === 0 ? (
+          ) : !data ? null : sessions.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground text-sm">
               No browser sessions found.
             </div>

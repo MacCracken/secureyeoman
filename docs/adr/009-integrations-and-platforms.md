@@ -25,7 +25,7 @@ SecureYeoman connects to 32 external platforms spanning messaging, email, calend
 **Core Messaging.** All adapters implement the `Integration` interface with platform-native interaction patterns:
 - **Telegram** (`grammy`): Inline keyboards, file attachments, reply markup
 - **Discord** (`discord.js v14`): Slash commands, modal dialogs, thread awareness
-- **Slack** (`@slack/bolt`): Block Kit actions, modal dialogs, Workflow Builder
+- **Slack** (`@slack/bolt`): Block Kit actions, modal dialogs, Workflow Builder through the custom function `friday_process` (input `task`), which replaced the retired "steps from apps" and is declared in the Slack app's manifest (see the [integrations guide](../guides/integrations/integrations.md#slack))
 - **GitHub** (`@octokit/rest`): PR/issue events, auto-labeling, code search, review creation
 
 **Services & Productivity.** Figma (polling), Stripe (webhook with HMAC verification), Zapier (bidirectional webhook), Linear (webhook + GraphQL). All also available as MCP Featured Servers.

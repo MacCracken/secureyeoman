@@ -57,6 +57,33 @@ app.kubernetes.io/instance: {{ .context.Release.Name }}
 {{- end }}
 
 {{/*
+Pod labels: the selector labels plus those that `kubectl -l` and other policies
+select pods by. Kept out of the Deployment selectors, which are immutable.
+*/}}
+{{- define "secureyeoman.podLabels" -}}
+{{ include "secureyeoman.selectorLabels" . }}
+app.kubernetes.io/component: {{ .component }}
+app.kubernetes.io/part-of: secureyeoman
+{{- end }}
+
+{{/*
+One ExternalSecret data entry — call with (dict "context" $ "key" "POSTGRES_PASSWORD").
+On AWS and GCP all keys are properties of one JSON secret. Azure Key Vault has one
+secret per key, and allows no underscore in its name.
+*/}}
+{{- define "secureyeoman.externalSecretEntry" -}}
+{{- $es := .context.Values.externalSecrets -}}
+- secretKey: {{ .key }}
+  remoteRef:
+    {{- if eq $es.provider "azure" }}
+    key: {{ .key | replace "_" "-" }}
+    {{- else }}
+    key: {{ (index $es $es.provider).secretName }}
+    property: {{ .key }}
+    {{- end }}
+{{- end }}
+
+{{/*
 Service account name
 */}}
 {{- define "secureyeoman.serviceAccountName" -}}

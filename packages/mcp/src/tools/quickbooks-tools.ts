@@ -24,7 +24,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, jsonResponse, errorResponse } from './tool-utils.js';
+import { wrapToolHandler, jsonResponse, errorResponse, pathSegment } from './tool-utils.js';
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 
@@ -277,7 +277,10 @@ function registerEntityTools(
       inputSchema: { id: idSchema },
     },
     wrapToolHandler(`qbo_get_${eLower}`, middleware, async (args: { id: string }) => {
-      const result = await qboFetch(config, companyPath(realmId, `${eLower}/${args.id}`));
+      const result = await qboFetch(
+        config,
+        companyPath(realmId, `${eLower}/${pathSegment(args.id)}`)
+      );
       return txt(result);
     })
   );
@@ -408,28 +411,8 @@ export function registerQuickBooksTools(
     })
   );
 
-  if (!config.exposeQuickBooksTools) {
-    // Register disabled stubs for all entity tools so MCP clients can discover them
-    for (const ec of ENTITIES) {
-      const eLower = ec.entity.toLowerCase();
-      const disabledHandler = wrapToolHandler(`qbo_${eLower}_disabled`, middleware, async () =>
-        errorResponse(
-          'QuickBooks tools are disabled. Set MCP_EXPOSE_QUICKBOOKS_TOOLS=true and provide credentials.'
-        )
-      );
-      for (const op of ['create', 'get', 'search', 'update', ...(ec.deletable ? ['delete'] : [])]) {
-        server.registerTool(
-          `qbo_${op}_${eLower}`,
-          {
-            description: `[Disabled] ${op} QuickBooks ${ec.blurb}. Enable with MCP_EXPOSE_QUICKBOOKS_TOOLS=true.`,
-            inputSchema: {},
-          },
-          disabledHandler
-        );
-      }
-    }
-    return;
-  }
+  // qbo_health says how to switch the group on; 50 tools that only fail would crowd every request to a model.
+  if (!config.exposeQuickBooksTools) return;
 
   // ── Register all entity tools ─────────────────────────────────────────────
   for (const ec of ENTITIES) {
@@ -460,8 +443,8 @@ export function registerQuickBooksTools(
         'Generate a Profit & Loss report for the specified date range. ' +
         'Returns income, cost of goods, gross profit, expenses, and net income.',
       inputSchema: {
-        start_date: z.string().describe('Report start date in YYYY-MM-DD format'),
-        end_date: z.string().describe('Report end date in YYYY-MM-DD format'),
+        start_date: z.iso.date().describe('Report start date in YYYY-MM-DD format'),
+        end_date: z.iso.date().describe('Report end date in YYYY-MM-DD format'),
         accounting_method: z
           .enum(['Cash', 'Accrual'])
           .default('Accrual')
@@ -490,7 +473,7 @@ export function registerQuickBooksTools(
         'Generate a Balance Sheet report as of the specified date. ' +
         'Returns assets, liabilities, and equity.',
       inputSchema: {
-        as_of_date: z.string().describe('Report as-of date in YYYY-MM-DD format'),
+        as_of_date: z.iso.date().describe('Report as-of date in YYYY-MM-DD format'),
         accounting_method: z
           .enum(['Cash', 'Accrual'])
           .default('Accrual')

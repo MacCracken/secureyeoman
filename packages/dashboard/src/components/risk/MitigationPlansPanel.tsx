@@ -75,6 +75,7 @@ function formatDate(d: string): string {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
+    timeZone: 'UTC', // a calendar day, read as midnight UTC
   });
 }
 

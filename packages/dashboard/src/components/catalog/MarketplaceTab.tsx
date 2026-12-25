@@ -17,9 +17,18 @@ import {
   getThemeCategory,
   type ContentType,
 } from './shared';
+import { FailureNote } from '../personality/shared';
 import { useCatalogInstall, usePersonalityInit } from './hooks';
 
-const MARKETPLACE_INVALIDATE_KEYS = [['marketplace'], ['skills']];
+const MARKETPLACE_INVALIDATE_KEYS = [
+  ['marketplace'],
+  ['marketplace-themes'],
+  ['marketplace-system-items'],
+  ['skills'],
+];
+
+/** The whole catalog in one page: this tab groups and counts it by category. The server's maximum. */
+const CATALOG_LIMIT = 1000;
 
 export function MarketplaceTab({
   workflowsEnabled = false,
@@ -54,7 +63,7 @@ export function MarketplaceTab({
   const personalities = personalitiesData?.personalities ?? [];
   const [selectedPersonalityId, setSelectedPersonalityId] = usePersonalityInit(personalities);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['marketplace', query, selectedPersonalityId],
     queryFn: () =>
       fetchMarketplaceSkills(
@@ -62,7 +71,7 @@ export function MarketplaceTab({
         undefined,
         selectedPersonalityId,
         'marketplace',
-        200,
+        CATALOG_LIMIT,
         undefined,
         undefined
       ),
@@ -108,18 +117,10 @@ export function MarketplaceTab({
         setPreviewSkill(skill);
       }}
       onInstall={() => {
-        catalog.setInstallingId(skill.id);
-        catalog.installMut.mutate({
-          id: skill.id,
-          personalityId: selectedPersonalityId || undefined,
-        });
+        catalog.install(skill, selectedPersonalityId || undefined);
       }}
       onUninstall={() => {
-        catalog.setUninstallingId(skill.id);
-        catalog.uninstallMut.mutate({
-          id: skill.id,
-          personalityId: selectedPersonalityId || undefined,
-        });
+        catalog.uninstall(skill, selectedPersonalityId || undefined);
       }}
     />
   );
@@ -154,19 +155,11 @@ export function MarketplaceTab({
           installing={catalog.isInstalling(previewSkill.id)}
           uninstalling={catalog.isUninstalling(previewSkill.id)}
           onInstall={() => {
-            catalog.setInstallingId(previewSkill.id);
-            catalog.installMut.mutate({
-              id: previewSkill.id,
-              personalityId: selectedPersonalityId || undefined,
-            });
+            catalog.install(previewSkill, selectedPersonalityId || undefined);
             setPreviewSkill(null);
           }}
           onUninstall={() => {
-            catalog.setUninstallingId(previewSkill.id);
-            catalog.uninstallMut.mutate({
-              id: previewSkill.id,
-              personalityId: selectedPersonalityId || undefined,
-            });
+            catalog.uninstall(previewSkill, selectedPersonalityId || undefined);
             setPreviewSkill(null);
           }}
         />
@@ -179,6 +172,8 @@ export function MarketplaceTab({
           }}
           hiddenTypes={hiddenTypes}
         />
+
+        <FailureNote errors={[error, catalog.error]} />
 
         {contentType === 'workflows' && (
           <ContentSuspense>
@@ -216,7 +211,7 @@ export function MarketplaceTab({
               <div className="flex justify-center py-12">
                 <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
               </div>
-            ) : filteredThemes.length === 0 ? (
+            ) : error ? null : filteredThemes.length === 0 ? (
               <div className="card p-12 text-center">
                 <Palette className="w-12 h-12 mx-auto text-muted-foreground mb-3" />
                 <p className="text-muted-foreground">No themes found</p>
@@ -258,7 +253,7 @@ export function MarketplaceTab({
               <div className="flex justify-center py-12">
                 <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
               </div>
-            ) : personalitySkills.length === 0 ? (
+            ) : error ? null : personalitySkills.length === 0 ? (
               <div className="card p-12 text-center">
                 <UserCircle className="w-12 h-12 mx-auto text-muted-foreground mb-3" />
                 <p className="text-muted-foreground">No personalities found</p>
@@ -311,7 +306,7 @@ export function MarketplaceTab({
               <div className="flex justify-center py-12">
                 <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
               </div>
-            ) : filteredSkills.length === 0 ? (
+            ) : error ? null : filteredSkills.length === 0 ? (
               <div className="card p-12 text-center">
                 <Store className="w-12 h-12 mx-auto text-muted-foreground mb-3" />
                 <p className="text-muted-foreground">

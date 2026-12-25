@@ -162,10 +162,13 @@ export class AlertStorage extends PgBaseStorage {
     return { rules: rows.map(rowToRule), total };
   }
 
-  async markFired(id: string, firedAt: number): Promise<void> {
-    await this.execute('UPDATE telemetry.alert_rules SET last_fired_at=$2 WHERE id=$1', [
-      id,
-      firedAt,
-    ]);
+  /** False if the rule fired after `cooledDownAt`: another server was faster. */
+  async markFired(id: string, firedAt: number, cooledDownAt = firedAt): Promise<boolean> {
+    const count = await this.execute(
+      `UPDATE telemetry.alert_rules SET last_fired_at=$2
+       WHERE id=$1 AND (last_fired_at IS NULL OR last_fired_at <= $3)`,
+      [id, firedAt, cooledDownAt]
+    );
+    return count > 0;
   }
 }

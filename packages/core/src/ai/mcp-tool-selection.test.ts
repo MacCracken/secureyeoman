@@ -6,8 +6,9 @@
  * so the full Fastify request pipeline is not involved.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { filterMcpTools, selectMcpToolSchemas, buildMcpToolCatalog } from './chat-routes.js';
+import { fitTools } from './mcp-tool-selection.js';
 import type { McpToolDef, McpFeatures } from '@secureyeoman/shared';
 import type { McpFeatureConfig } from '../mcp/storage.js';
 
@@ -213,6 +214,27 @@ describe('filterMcpTools — git/github split (Phase 72 bug fix)', () => {
     expect(result).toHaveLength(3);
   });
 
+  it('leaves out the groups that are switched off in the MCP settings', () => {
+    const tools = [
+      'docker_exec',
+      'sec_nmap',
+      'desktop_screenshot',
+      'gha_list_runs',
+      'market_quote',
+    ];
+    const names = (config: McpFeatureConfig) =>
+      filterMcpTools(
+        tools.map((name) => makeTool(name)),
+        [],
+        config,
+        { ...ALL_PERSONALITY, exposeDocker: true, exposeCicd: true, exposeBullshift: true }
+      ).map(({ name }) => name);
+
+    expect(names(BASE_CONFIG)).toEqual([]);
+    expect(names({ ...BASE_CONFIG, exposeDockerTools: true })).toEqual(['docker_exec']);
+    expect(names({ ...BASE_CONFIG, exposeBullshiftTools: true })).toEqual(['market_quote']);
+  });
+
   it('passes custom server tools when serverName is in selectedServers', () => {
     const tools = [makeTool('custom_tool', 'my-server')];
     const result = filterMcpTools(tools, ['my-server'], BASE_CONFIG, {});
@@ -373,6 +395,82 @@ describe('selectMcpToolSchemas — relevance filter (Phase 72)', () => {
 });
 
 // ─── buildMcpToolCatalog ──────────────────────────────────────────────────────
+
+describe('a tool that is named', () => {
+  const tools = [makeTool('gmail_send_email'), makeTool('git_log'), makeTool('brain_search')];
+  const schemas = (message: string, prompt?: string) =>
+    selectMcpToolSchemas(
+      tools,
+      [],
+      ALL_ON_CONFIG,
+      ALL_PERSONALITY,
+      message,
+      [],
+      prompt
+    ).schemasToSend.map(({ name }) => name);
+
+  it('has its schema in the request, whoever names it', () => {
+    expect(schemas('hello')).toEqual(['brain_search']);
+    expect(schemas('run git_log')).toContain('git_log');
+    expect(schemas('hello', 'You report with `gmail_send_email`.')).toContain('gmail_send_email');
+  });
+
+  it('stays in a full request under the name that its server has for it, too', () => {
+    // The first two have the same words in their names
+    const offered = ['files_a_read', 'files_read', 'a_tool'];
+    const kept = fitTools(
+      offered.map((name) => ({ name, parameters: { type: 'object', properties: {} } })),
+      1,
+      { message: 'Please use files.read.' },
+      () => true,
+      { info: vi.fn() } as any
+    );
+    expect(kept.map(({ name }) => name)).toEqual(['files_read']);
+  });
+});
+
+describe('fitTools', () => {
+  const many = Array.from({ length: 30 }, (_, i) => ({ name: `knowledge_${i}`, parameters: {} }));
+  const extra = ['calendar_add', 'weather_today', 'plugin_x', 'recipe_find'].map((name) => ({
+    name,
+    parameters: {},
+  }));
+  const logger = { info: vi.fn() };
+  const fit = (limit: number, tools = [...many, ...extra]) =>
+    fitTools(
+      tools,
+      limit,
+      {
+        message: 'Run recipe_find, and what will the weather be?',
+        personalityPrompt: 'You keep the calendar with calendar_add.',
+      },
+      (name) => name === 'plugin_x',
+      logger as any
+    ).map(({ name }) => name);
+
+  it('keeps what is named, then what the message is about, then what was chosen', () => {
+    expect(fit(1)).toEqual(['recipe_find']);
+    expect(fit(2)).toEqual(['calendar_add', 'recipe_find']);
+    expect(fit(3)).toEqual(['calendar_add', 'weather_today', 'recipe_find']);
+    expect(fit(4)).toEqual(['calendar_add', 'weather_today', 'plugin_x', 'recipe_find']);
+    expect(fit(5)).toEqual(['knowledge_0', ...fit(4)]);
+  });
+
+  it('gives the same tools for the same input, and says how many it left out', () => {
+    logger.info.mockClear();
+    expect(fit(20)).toEqual(fit(20));
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 20, leftOut: 14 }),
+      expect.stringContaining('Left 14 tools out')
+    );
+    logger.info.mockClear();
+    // The database gives the tools of a server back in any order
+    expect(fit(20, [...extra, ...many].reverse()).sort()).toEqual(fit(20).sort());
+    logger.info.mockClear();
+    expect(fit(34)).toHaveLength(34);
+    expect(logger.info).not.toHaveBeenCalled();
+  });
+});
 
 describe('buildMcpToolCatalog (Phase 72)', () => {
   it('returns empty string for empty tool list', () => {

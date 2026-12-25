@@ -9,7 +9,9 @@
  */
 
 import * as http from 'http';
+import * as https from 'https';
 import * as net from 'net';
+import { pipeline } from 'stream';
 import type { IncomingMessage, ServerResponse } from 'http';
 
 export interface CredentialRule {
@@ -79,7 +81,9 @@ export class CredentialProxy {
       }
 
       // Build outgoing headers: copy incoming, inject credential if known host
-      const outgoing: http.OutgoingHttpHeaders = { ...req.headers };
+      // The Host header names the checked target, not one of the client's choice: a server that
+      // hosts several sites would give the credential to another of them.
+      const outgoing: http.OutgoingHttpHeaders = { ...req.headers, host: targetUrl.host };
       const cred = credMap.get(host);
       if (cred) {
         outgoing[cred.headerName.toLowerCase()] = cred.headerValue;
@@ -88,10 +92,13 @@ export class CredentialProxy {
       delete outgoing['proxy-connection'];
       delete outgoing['proxy-authorization'];
 
-      const port = targetUrl.port ? parseInt(targetUrl.port, 10) : 80;
+      // Some clients send https:// addresses here instead of opening a tunnel. The credential
+      // must not leave in the clear for them.
+      const secure = targetUrl.protocol === 'https:';
+      const port = targetUrl.port ? parseInt(targetUrl.port, 10) : secure ? 443 : 80;
       const path = (targetUrl.pathname || '/') + targetUrl.search;
 
-      const proxyReq = http.request(
+      const proxyReq = (secure ? https : http).request(
         {
           hostname: targetUrl.hostname,
           port,
@@ -102,21 +109,32 @@ export class CredentialProxy {
         },
         (proxyRes) => {
           res.writeHead(proxyRes.statusCode ?? 200, proxyRes.headers);
-          proxyRes.pipe(res, { end: true });
+          // Unlike pipe() this ends the answer when the target breaks off in the middle of it
+          pipeline(proxyRes, res, () => {});
         }
       );
 
+      let timedOut = false;
+      proxyReq.on('timeout', () => {
+        timedOut = true;
+        proxyReq.destroy(new Error('Upstream timeout'));
+      });
       proxyReq.on('error', () => {
-        if (!res.headersSent) {
-          res.writeHead(502);
-          res.end('Bad Gateway');
+        if (res.headersSent) {
+          // Without this the client would wait for the rest of the answer
+          res.destroy();
+          return;
         }
+        res.writeHead(timedOut ? 504 : 502);
+        res.end(timedOut ? 'Gateway Timeout' : 'Bad Gateway');
       });
 
       req.pipe(proxyReq, { end: true });
     });
 
     // ── CONNECT (HTTPS tunnel) handler ────────────────────────────────
+    // The server no longer knows a connection once it is a tunnel, so stop() needs this list
+    const tunnels = new Set<net.Socket>();
     server.on('connect', (req: IncomingMessage, clientSocket: net.Socket, head: Buffer) => {
       const authority = req.url ?? '';
       const colonIdx = authority.lastIndexOf(':');
@@ -138,6 +156,10 @@ export class CredentialProxy {
         serverSocket.pipe(clientSocket, { end: true });
         clientSocket.pipe(serverSocket, { end: true });
       });
+      for (const socket of [clientSocket, serverSocket]) {
+        tunnels.add(socket);
+        socket.on('close', () => tunnels.delete(socket));
+      }
 
       serverSocket.on('error', () => {
         if (!clientSocket.destroyed) {
@@ -172,6 +194,8 @@ export class CredentialProxy {
             if (err) reject(err);
             else resolve();
           });
+          server.closeAllConnections();
+          for (const socket of tunnels) socket.destroy();
         });
       },
     };

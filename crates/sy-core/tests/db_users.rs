@@ -207,3 +207,109 @@ async fn users_and_their_notification_prefs() {
         .await
         .unwrap();
 }
+
+/// The settings page's contract: create with an email, partial updates,
+/// delete. A password is optional and stored only as an Argon2 hash.
+#[tokio::test]
+async fn user_accounts_are_managed_under_auth_users() {
+    let Some(state) = common::db_state().await else {
+        return;
+    };
+    let pool = state.db().unwrap().clone();
+    let app = build_router(state);
+    let admin = common::test_token("admin");
+    const USERS: &str = "/api/v1/auth/users";
+    let email = format!("carol-{}@example.com", uuid::Uuid::now_v7());
+
+    for bad in [
+        r#"{"displayName":"x","password":"long enough"}"#,
+        r#"{"email":"not-an-email","password":"long enough"}"#,
+        r#"{"email":"a@b.c","password":"short"}"#,
+    ] {
+        let (status, _) = call(&app, &admin, "POST", USERS, Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let body = serde_json::json!({
+        "email": email, "displayName": "Carol", "password": "correct horse", "isAdmin": false,
+    })
+    .to_string();
+    let (status, created) = call(&app, &admin, "POST", USERS, Some(&body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    // The login takes the admin password only: the answer must not suggest
+    // that this one opens anything.
+    assert_eq!(created["canSignIn"], false);
+    assert!(created["notice"].as_str().unwrap().contains("SSO"));
+    let user = &created["user"];
+    assert_eq!(user["email"], email.as_str());
+    assert_eq!(user["displayName"], "Carol");
+    assert_eq!(user["isAdmin"], false);
+    assert_eq!(user["isBuiltin"], false);
+    assert!(!created.to_string().contains("argon2"), "{created}");
+    let id = user["id"].as_str().unwrap().to_string();
+    let hash: String = sqlx::query_scalar("SELECT hashed_password FROM auth.users WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(hash.starts_with("$argon2id$"), "{hash}");
+    let (status, _) = call(&app, &admin, "POST", USERS, Some(&body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let without = serde_json::json!({ "email": format!("no-{email}"), "displayName": "Dan" });
+    let (status, dan) = call(&app, &admin, "POST", USERS, Some(&without.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{dan}");
+    let hash: Option<String> =
+        sqlx::query_scalar("DELETE FROM auth.users WHERE id = $1 RETURNING hashed_password")
+            .bind(dan["user"]["id"].as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hash, None);
+
+    let (status, list) = call(&app, &admin, "GET", USERS, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(list["users"].is_array());
+    assert!(!list.to_string().contains("argon2"));
+
+    let path = format!("{USERS}/{id}");
+    let (status, updated) = call(&app, &admin, "PUT", &path, Some(r#"{"isAdmin":true}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["user"]["isAdmin"], true);
+    assert_eq!(updated["user"]["displayName"], "Carol");
+
+    // Only somebody who may write auth manages accounts.
+    let operator = common::test_token("operator");
+    for (method, path, body) in [
+        ("POST", USERS, Some(body.as_str())),
+        ("PUT", path.as_str(), Some(r#"{"isAdmin":true}"#)),
+        ("DELETE", path.as_str(), None),
+    ] {
+        let (status, _) = call(&app, &operator, method, path, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+    }
+
+    // The built-in admin is marked as such and cannot be deleted.
+    sqlx::query(
+        "INSERT INTO auth.users (id, email, display_name, is_admin, created_at, updated_at)
+         VALUES ('admin', 'admin@localhost', 'Admin', true, 1, 1) ON CONFLICT DO NOTHING",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, _) = call(&app, &admin, "DELETE", &format!("{USERS}/admin"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, builtin) = call(&app, &admin, "GET", "/api/v1/users/admin", None).await;
+    assert_eq!(status, StatusCode::OK, "{builtin}");
+    assert_eq!(builtin["user"]["isBuiltin"], true);
+    sqlx::query("DELETE FROM auth.users WHERE id = 'admin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, gone) = call(&app, &admin, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert!(gone["message"].is_string());
+    let (status, _) = call(&app, &admin, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, &admin, "PUT", &path, Some("{}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

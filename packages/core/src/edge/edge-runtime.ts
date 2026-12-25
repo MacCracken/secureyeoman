@@ -1,22 +1,29 @@
 /**
  * EdgeRuntime — Minimal headless SecureYeoman runtime for edge/IoT devices.
  *
- * Runs only: config, logging, auth, A2A transport, task execution, health endpoint.
- * Skips: brain, soul, spirit, marketplace, dashboard, training, analytics, integrations.
+ * Runs only: config, logging, registration with a parent, health and A2A endpoints.
+ * Skips: database, brain, soul, spirit, marketplace, dashboard, training, analytics, integrations.
  *
  * Designed for <128 MB RAM and <5s boot on constrained hardware.
  */
 
-import { loadConfig, getSecret, type LoadConfigOptions } from '../config/loader.js';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readlinkSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import { join } from 'node:path';
+import {
+  peerIdOf,
+  registerWithParent,
+  type ParentRegistration,
+} from '../a2a/parent-registration.js';
+import { TASKS_NOT_ACCEPTED } from '../a2a/types.js';
+import { loadConfig, type LoadConfigOptions } from '../config/loader.js';
 import { initializeLogger, type SecureLogger } from '../logging/logger.js';
-import { AuditChain, InMemoryAuditStorage } from '../logging/audit-chain.js';
-import { A2AManager } from '../a2a/manager.js';
-import { A2AStorage } from '../a2a/storage.js';
-import { RemoteDelegationTransport } from '../a2a/transport.js';
-import { initPoolFromConfig, closePool } from '../storage/pg-pool.js';
-import { runMigrations } from '../storage/migrations/runner.js';
 import type { Config } from '@secureyeoman/shared';
 import { VERSION } from '../version.js';
+import { closeServer } from './close-server.js';
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -27,6 +34,8 @@ export interface EdgeRuntimeOptions {
   parentUrl?: string;
   /** Registration token for authenticating with parent */
   registrationToken?: string;
+  /** Address at which the parent reaches this node (default: SECUREYEOMAN_EDGE_URL) */
+  publicUrl?: string;
   /** Port override for edge health/A2A endpoints */
   port?: number;
   /** Host override */
@@ -62,14 +71,14 @@ export interface EdgeCapabilities {
   wireguardPubkey?: string;
 }
 
+const MAX_BODY_BYTES = 1_048_576;
+
 // ─── EdgeRuntime Class ──────────────────────────────────────────────────────
 
 export class EdgeRuntime {
   private config: Config | null = null;
   private logger: SecureLogger | null = null;
-  private auditChain: AuditChain | null = null;
-  private a2aManager: A2AManager | null = null;
-  private server: import('node:http').Server | null = null;
+  private server: Server | null = null;
   private readonly options: EdgeRuntimeOptions;
   private startedAt: number | null = null;
   private shutdownRequested = false;
@@ -84,11 +93,7 @@ export class EdgeRuntime {
     const initStart = performance.now();
 
     // Step 1: Load config (edge-minimal subset)
-    this.config = loadConfig(this.options.config);
-
-    // Apply port/host overrides
-    if (this.options.port) this.config.gateway.port = this.options.port;
-    if (this.options.host) this.config.gateway.host = this.options.host;
+    this.config = this.loadConfig();
 
     // Step 2: Logger
     this.logger = initializeLogger(
@@ -101,52 +106,7 @@ export class EdgeRuntime {
     );
     this.logger.info({ version: VERSION }, 'SecureYeoman Edge starting');
 
-    // Step 3: Database (if configured — edge can run SQLite-only)
-    const dbConfig = this.config.core?.database;
-    if (dbConfig?.host && dbConfig?.database) {
-      initPoolFromConfig(dbConfig);
-      await runMigrations();
-      this.logger.debug('Database initialized');
-    }
-
-    // Step 4: Audit chain (in-memory for edge — lightweight)
-    const auditStorage = new InMemoryAuditStorage();
-    const configuredKey = getSecret('SECUREYEOMAN_SIGNING_KEY');
-    if (!configuredKey) {
-      this.logger.warn(
-        'No SECUREYEOMAN_SIGNING_KEY configured — using random key (audit chain non-persistent)'
-      );
-    }
-    const signingKey = configuredKey ?? crypto.randomUUID();
-    this.auditChain = new AuditChain({ storage: auditStorage, signingKey });
-    await this.auditChain.initialize();
-
-    // Step 5: A2A transport (the core of edge functionality)
-    if (this.config.a2a?.enabled) {
-      const a2aConfig = this.config.a2a ?? {
-        enabled: true,
-        discoveryMethod: 'manual' as const,
-        trustedPeers: [],
-        port: this.config.gateway.port,
-        maxPeers: 10,
-      };
-
-      const a2aStorage = new A2AStorage();
-      const transport = new RemoteDelegationTransport({
-        logger: this.logger.child({ component: 'A2ATransport' }),
-      });
-
-      this.a2aManager = new A2AManager(a2aConfig, {
-        storage: a2aStorage,
-        transport,
-        logger: this.logger.child({ component: 'A2AManager' }),
-        auditChain: this.auditChain,
-      });
-      await this.a2aManager.initialize();
-      this.logger.debug('A2A manager initialized');
-    }
-
-    // Step 6: Start HTTP server (health + A2A endpoints only)
+    // Step 3: Start HTTP server (health + A2A endpoints only)
     await this.startServer();
 
     this.startedAt = Date.now();
@@ -157,145 +117,127 @@ export class EdgeRuntime {
     );
   }
 
+  private loadConfig(): Config {
+    const config = loadConfig(this.options.config);
+    if (this.options.port !== undefined) config.gateway.port = this.options.port;
+    if (this.options.host) config.gateway.host = this.options.host;
+    return config;
+  }
+
   // ── HTTP Server (minimal) ─────────────────────────────────────────────
 
   private async startServer(): Promise<void> {
-    const { createServer } = await import('node:http');
-    const host = this.config!.gateway.host;
-    const port = this.config!.gateway.port;
+    const { host, port } = this.config!.gateway;
 
-    this.server = createServer((req, res) => {
-      void (async () => {
-        const url = req.url ?? '/';
+    const server = createServer((req, res) => {
+      const route = `${req.method} ${req.url}`;
 
-        // Health endpoint
-        if (url === '/health' && req.method === 'GET') {
-          const body = JSON.stringify({
-            status: 'ok',
-            mode: 'edge',
-            version: VERSION,
-            uptime: this.startedAt ? Date.now() - this.startedAt : 0,
-            capabilities: this.getCapabilities(),
-          });
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(body);
-          return;
-        }
-
-        // A2A receive endpoint
-        if (url === '/api/v1/a2a/receive' && req.method === 'POST') {
-          await this.handleA2AReceive(req, res);
-          return;
-        }
-
-        // A2A capabilities endpoint
-        if (url === '/api/v1/a2a/capabilities' && req.method === 'GET') {
-          const body = JSON.stringify({ capabilities: this.getCapabilities() });
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(body);
-          return;
-        }
-
-        // 404 for everything else
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Not found' }));
-      })();
+      if (route === 'GET /health') {
+        this.sendJson(res, 200, {
+          status: 'ok',
+          mode: 'edge',
+          version: VERSION,
+          uptime: this.startedAt ? Date.now() - this.startedAt : 0,
+          capabilities: this.getCapabilities(),
+        });
+      } else if (route === 'GET /.well-known/a2a-agent') {
+        // The parent asks this when the node registers
+        this.sendJson(res, 200, {
+          id: this.getPeerId(),
+          name: os.hostname(),
+          publicKey: '',
+          capabilities: [],
+        });
+      } else if (route === 'GET /api/v1/a2a/capabilities') {
+        this.sendJson(res, 200, { capabilities: this.getCapabilities() });
+      } else if (route === 'POST /api/v1/a2a/receive') {
+        void this.handleA2AReceive(req, res);
+      } else {
+        this.sendJson(res, 404, { error: 'Not found' });
+      }
     });
+    this.server = server;
 
-    return new Promise<void>((resolve, reject) => {
-      this.server!.listen(port, host, () => {
-        resolve();
-      });
-      this.server!.once('error', reject);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, resolve);
     });
+    // Port 0 asks for any free one.
+    this.config!.gateway.port = (server.address() as AddressInfo).port;
+  }
+
+  private sendJson(res: ServerResponse, status: number, body: unknown): void {
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
   }
 
   // ── A2A Message Handler ───────────────────────────────────────────────
 
-  private async handleA2AReceive(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse
-  ): Promise<void> {
+  private async handleA2AReceive(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const chunks: Buffer[] = [];
-      let totalSize = 0;
-      const MAX_BODY = 1_048_576; // 1 MB
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length;
-        if (totalSize > MAX_BODY) {
-          req.destroy();
-          res.writeHead(413, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Request body too large' }));
-          return;
-        }
-        chunks.push(chunk as Buffer);
+      let size = 0;
+      // Read to the end in any case: whoever still sends does not see an answer.
+      for await (const chunk of req as AsyncIterable<Buffer>) {
+        size += chunk.length;
+        if (size <= MAX_BODY_BYTES) chunks.push(chunk);
+      }
+      if (size > MAX_BODY_BYTES) {
+        this.sendJson(res, 413, { error: 'Request body too large' });
+        return;
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
 
-      if (!this.a2aManager) {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'A2A not initialized' }));
+      if (!this.config?.a2a?.enabled) {
+        this.sendJson(res, 503, { error: 'A2A not initialized' });
         return;
       }
 
-      // Log the incoming A2A message — actual delegation handling is wired
-      // through the A2AManager's transport layer. For now, acknowledge receipt.
       this.logger?.debug({ type: body.type, from: body.fromPeerId }, 'A2A message received');
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, received: body.type }));
+      if (body.type === 'a2a:delegate') {
+        this.sendJson(res, 501, { error: TASKS_NOT_ACCEPTED });
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, received: body.type });
     } catch (err) {
       this.logger?.error({ err }, 'A2A receive error');
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Bad request' }));
+      this.sendJson(res, 400, { error: err instanceof Error ? err.message : 'Bad request' });
     }
   }
 
   // ── Registration ──────────────────────────────────────────────────────
 
   /**
-   * Register this edge node with a parent SecureYeoman instance.
-   * Sends capabilities and receives peer identity.
+   * Registers the edge node that listens on this port with a parent. That can be another process:
+   * this runtime need not be initialized.
    */
-  async registerWithParent(parentUrl: string, token?: string): Promise<{ peerId: string }> {
-    const capabilities = this.getCapabilities();
-    const port = this.config?.gateway.port ?? 18789;
-    const host = this.config?.gateway.host ?? '0.0.0.0';
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-
-    const response = await fetch(`${parentUrl}/api/v1/a2a/peers/local`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        url: `http://${host}:${port}`,
-        name: capabilities.hostname,
-        capabilities,
-        mode: 'edge',
-      }),
-      signal: AbortSignal.timeout(10_000),
+  async registerWithParent(parentUrl: string, token?: string): Promise<ParentRegistration> {
+    this.config ??= this.loadConfig();
+    const registration = await registerWithParent({
+      parentUrl,
+      token,
+      publicUrl: this.getPublicUrl(),
+      publicUrlEnv: 'SECUREYEOMAN_EDGE_URL',
+      host: this.config.gateway.host,
+      port: this.config.gateway.port,
+      peerId: this.getPeerId(),
+      node: { capabilities: this.getCapabilities(), version: VERSION },
     });
+    this.logger?.info({ parentUrl, ...registration }, 'Registered with parent instance');
+    return registration;
+  }
 
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Registration failed (${response.status}): ${text}`);
-    }
+  private getPublicUrl(): string | undefined {
+    return (this.options.publicUrl ?? process.env.SECUREYEOMAN_EDGE_URL) || undefined;
+  }
 
-    const data = (await response.json()) as { peer?: { id: string } };
-    const peerId = data.peer?.id ?? 'unknown';
-
-    this.logger?.info({ parentUrl, peerId }, 'Registered with parent instance');
-    return { peerId };
+  private getPeerId(): string {
+    return peerIdOf(this.getPublicUrl(), this.getNodeId(), this.config!.gateway.port);
   }
 
   // ── Capabilities ──────────────────────────────────────────────────────
 
   getCapabilities(): EdgeCapabilities {
-    const os = require('node:os') as typeof import('node:os');
     const hasGpu = this.detectGpu();
     const hasTpu = this.detectTpu();
     const hasNpu = this.detectNpu();
@@ -315,8 +257,6 @@ export class EdgeRuntime {
 
   private getNodeId(): string {
     // Stable node ID from hostname + MAC address
-    const os = require('node:os') as typeof import('node:os');
-    const crypto = require('node:crypto') as typeof import('node:crypto');
     const interfaces = os.networkInterfaces();
     let mac = '';
     for (const ifaces of Object.values(interfaces)) {
@@ -328,11 +268,10 @@ export class EdgeRuntime {
       }
       if (mac) break;
     }
-    return crypto.createHash('sha256').update(`${os.hostname()}:${mac}`).digest('hex').slice(0, 16);
+    return createHash('sha256').update(`${os.hostname()}:${mac}`).digest('hex').slice(0, 16);
   }
 
   private detectGpu(): boolean {
-    const { existsSync } = require('node:fs') as typeof import('node:fs');
     // NVIDIA GPU
     if (existsSync('/dev/nvidia0')) return true;
     // AMD GPU via DRI
@@ -341,9 +280,6 @@ export class EdgeRuntime {
   }
 
   private detectTpu(): boolean {
-    const { existsSync, readdirSync, readlinkSync } =
-      require('node:fs') as typeof import('node:fs');
-    const { join } = require('node:path') as typeof import('node:path');
     // Google TPU via /dev/accel* (matching ai-hwaccel/Ifran detection)
     if (!existsSync('/sys/class/accel')) return false;
     try {
@@ -366,9 +302,6 @@ export class EdgeRuntime {
   }
 
   private detectNpu(): boolean {
-    const { existsSync, readdirSync, readlinkSync } =
-      require('node:fs') as typeof import('node:fs');
-    const { join } = require('node:path') as typeof import('node:path');
     // Intel NPU (Meteor Lake+)
     if (existsSync('/sys/class/misc/intel_npu')) return true;
     // AMD XDNA NPU
@@ -392,7 +325,6 @@ export class EdgeRuntime {
 
   private getCapabilityTags(): string[] {
     const tags: string[] = [];
-    const os = require('node:os') as typeof import('node:os');
 
     if (os.arch() === 'arm64') tags.push('arm64');
     if (os.arch() === 'x64') tags.push('x64');
@@ -419,26 +351,7 @@ export class EdgeRuntime {
 
     this.logger?.info('SecureYeoman Edge shutting down');
 
-    // Stop A2A heartbeats
-    if (this.a2aManager) {
-      await this.a2aManager.cleanup();
-    }
-
-    // Close HTTP server
-    if (this.server) {
-      await new Promise<void>((resolve) => {
-        this.server!.close(() => {
-          resolve();
-        });
-      });
-    }
-
-    // Close database pool
-    try {
-      await closePool();
-    } catch {
-      // Pool may not have been initialized
-    }
+    if (this.server) await closeServer(this.server);
 
     this.logger?.info('SecureYeoman Edge shutdown complete');
   }

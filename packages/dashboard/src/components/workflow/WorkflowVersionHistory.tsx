@@ -26,7 +26,14 @@ interface DriftInfo {
   diffSummary: string;
 }
 
-export default function WorkflowVersionHistory({ workflowId }: { workflowId: string }) {
+export default function WorkflowVersionHistory({
+  workflowId,
+  onRollback,
+}: {
+  workflowId: string;
+  /** The stored definition was replaced: whoever shows it has to load it again. */
+  onRollback?: () => void;
+}) {
   const [versions, setVersions] = useState<VersionEntry[]>([]);
   const [total, setTotal] = useState(0);
   const [drift, setDrift] = useState<DriftInfo | null>(null);
@@ -68,9 +75,15 @@ export default function WorkflowVersionHistory({ workflowId }: { workflowId: str
   };
 
   const handleRollback = async (versionId: string) => {
-    if (!window.confirm('Are you sure you want to rollback to this version?')) return;
+    if (
+      !window.confirm(
+        'Are you sure you want to rollback to this version? Changes you have not saved are lost.'
+      )
+    )
+      return;
     try {
       await rollbackWorkflow(workflowId, versionId);
+      onRollback?.();
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Rollback failed');

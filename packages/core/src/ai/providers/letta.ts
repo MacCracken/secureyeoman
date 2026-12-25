@@ -23,6 +23,7 @@ import type {
   AIProviderName,
 } from '@secureyeoman/shared';
 import { BaseProvider, type ProviderConfig } from './base.js';
+import { parseArguments } from './oai-compat.js';
 import {
   RateLimitError,
   TokenLimitError,
@@ -315,8 +316,8 @@ export class LettaProvider extends BaseProvider {
     return [
       { id: 'openai/gpt-4o', contextWindowSize: 128000 },
       { id: 'openai/gpt-4o-mini', contextWindowSize: 128000 },
-      { id: 'anthropic/claude-sonnet-4-20250514', contextWindowSize: 200000 },
-      { id: 'anthropic/claude-haiku-3-5-20241022', contextWindowSize: 200000 },
+      { id: 'anthropic/claude-sonnet-4-6', contextWindowSize: 1000000 },
+      { id: 'anthropic/claude-haiku-4-5-20251001', contextWindowSize: 200000 },
     ];
   }
 
@@ -383,15 +384,11 @@ export class LettaProvider extends BaseProvider {
 
   private extractToolCalls(msg: LettaMessage | undefined): ToolCall[] {
     if (!msg?.tool_calls?.length) return [];
-    return msg.tool_calls.map((tc) => {
-      let args: Record<string, unknown>;
-      try {
-        args = JSON.parse(tc.function.arguments) as Record<string, unknown>;
-      } catch {
-        args = { _raw: tc.function.arguments };
-      }
-      return { id: tc.id, name: tc.function.name, arguments: args };
-    });
+    return msg.tool_calls.map((tc) => ({
+      id: tc.id,
+      name: tc.function.name,
+      arguments: parseArguments(tc.function.arguments),
+    }));
   }
 
   private mapUsage(usage: LettaUsage | undefined): TokenUsage {

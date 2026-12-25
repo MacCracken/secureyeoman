@@ -12,6 +12,10 @@
 //! 3. Custom regex patterns
 
 pub mod redact;
+pub mod watermark;
+
+use std::ops::Range;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -35,8 +39,61 @@ pub struct ClassificationResult {
     pub keywords_found: Vec<String>,
 }
 
+/// Personal data that is known by its shape.
+static PII_PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    [
+        (
+            "email",
+            r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        ),
+        (
+            "phone",
+            r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
+        ),
+        ("ssn", r"\b\d{3}-\d{2}-\d{4}\b"),
+        ("credit_card", r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),
+        (
+            "ip_address",
+            r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, pattern)| (name, Regex::new(pattern).expect("a valid pattern")))
+    .collect()
+});
+
+/// Most characters a find of [`find_pii`] has, e-mail addresses apart: those
+/// can be of any length, but consist of [`in_email`] characters.
+pub const MAX_PII_CHARS: usize = 19;
+
+/// Whether an e-mail address can hold this character.
+pub fn in_email(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._%+-@".contains(c)
+}
+
+/// Where `text` holds personal data from the byte `start` on, and of which
+/// kind. Finds that overlap are one, of the kind that begins first.
+pub fn find_pii(text: &str, start: usize) -> Vec<(Range<usize>, &'static str)> {
+    let mut found = Vec::new();
+    for (name, pattern) in PII_PATTERNS.iter() {
+        let mut at = start;
+        while let Some(m) = pattern.find_at(text, at) {
+            found.push((m.range(), *name));
+            at = m.end();
+        }
+    }
+    found.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    found.dedup_by(|next, kept| {
+        let overlap = next.0.start < kept.0.end;
+        if overlap {
+            kept.0.end = kept.0.end.max(next.0.end);
+        }
+        overlap
+    });
+    found
+}
+
 pub struct ClassificationEngine {
-    pii_patterns: Vec<(&'static str, Regex)>,
     /// High-value leaked-credential patterns. A match is treated as Restricted —
     /// these are the secrets a local-first assistant most needs to keep local.
     secret_patterns: Vec<(&'static str, Regex)>,
@@ -55,32 +112,49 @@ impl Default for ClassificationEngine {
 impl ClassificationEngine {
     pub fn new() -> Self {
         Self {
-            pii_patterns: vec![
-                ("email", Regex::new(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").unwrap()),
-                ("phone", Regex::new(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b").unwrap()),
-                ("ssn", Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").unwrap()),
-                ("credit_card", Regex::new(r"\b(?:\d{4}[-\s]?){3}\d{4}\b").unwrap()),
-                ("ip_address", Regex::new(r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b").unwrap()),
-            ],
             secret_patterns: vec![
                 // AWS access key IDs (AKIA…, ASIA…, etc. — 20 chars total).
-                ("aws_access_key", Regex::new(r"\b(?:AKIA|ASIA|AGPA|AROA|AIDA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b").unwrap()),
+                (
+                    "aws_access_key",
+                    Regex::new(r"\b(?:AKIA|ASIA|AGPA|AROA|AIDA|ANPA|ANVA|AIPA)[A-Z0-9]{16}\b")
+                        .unwrap(),
+                ),
                 // JSON Web Tokens (header.payload.signature; header & payload start "eyJ").
-                ("jwt", Regex::new(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b").unwrap()),
-                // PEM private-key blocks (RSA/EC/DSA/OpenSSH/PGP).
-                ("private_key", Regex::new(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----").unwrap()),
+                (
+                    "jwt",
+                    Regex::new(
+                        r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b",
+                    )
+                    .unwrap(),
+                ),
+                // PEM and PGP private-key blocks: bare, or with any label (RSA, EC,
+                // OPENSSH, ENCRYPTED, …) before "PRIVATE KEY".
+                (
+                    "private_key",
+                    Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----").unwrap(),
+                ),
                 // GitHub personal/OAuth/app tokens (ghp_, gho_, ghu_, ghs_, ghr_, gha_).
-                ("github_token", Regex::new(r"\bgh[poursa]_[A-Za-z0-9]{36,}\b").unwrap()),
+                (
+                    "github_token",
+                    Regex::new(r"\bgh[poursa]_[A-Za-z0-9]{36,}\b").unwrap(),
+                ),
                 // Slack tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-).
-                ("slack_token", Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap()),
+                (
+                    "slack_token",
+                    Regex::new(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b").unwrap(),
+                ),
                 // OpenAI / Anthropic-style secret keys (sk-…, sk-ant-…).
-                ("api_secret_key", Regex::new(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b").unwrap()),
+                (
+                    "api_secret_key",
+                    Regex::new(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b").unwrap(),
+                ),
             ],
-            restricted_keywords: vec![
-                "top secret", "classified", "restricted", "secret clearance",
-            ],
+            restricted_keywords: vec!["top secret", "classified", "restricted", "secret clearance"],
             confidential_keywords: vec![
-                "confidential", "proprietary", "trade secret", "internal only",
+                "confidential",
+                "proprietary",
+                "trade secret",
+                "internal only",
             ],
             custom_patterns: Vec::new(),
             pii_as_confidential: true,
@@ -107,7 +181,7 @@ impl ClassificationEngine {
         let mut keywords_found = Vec::new();
 
         // Layer 1: PII detection
-        for (name, re) in &self.pii_patterns {
+        for (name, re) in PII_PATTERNS.iter() {
             if re.is_match(text) {
                 pii_found.push(name.to_string());
                 rules_triggered.push(format!("pii:{name}"));
@@ -241,6 +315,35 @@ mod tests {
             .unwrap();
         let result = engine.classify("See PROJECT-X-42 for details");
         assert_eq!(result.level, ClassificationLevel::Restricted);
+    }
+
+    #[test]
+    fn personal_data_is_found_where_it_stands() {
+        let found = |text: &str, start| {
+            find_pii(text, start)
+                .into_iter()
+                .map(|(range, kind)| format!("{kind}:{}", &text[range]))
+                .collect::<Vec<_>>()
+        };
+        let text = "ann@example.org, 555-123-4567, 078-05-1120, 4111 1111 1111 1111, 10.0.0.1";
+        assert_eq!(
+            found(text, 0),
+            [
+                "email:ann@example.org",
+                "phone:555-123-4567",
+                "ssn:078-05-1120",
+                "credit_card:4111 1111 1111 1111",
+                "ip_address:10.0.0.1",
+            ]
+        );
+        assert_eq!(found(text, 44).len(), 2);
+        // A phone number in an address is a part of the address.
+        assert_eq!(
+            found("555-123-4567@example.org", 0),
+            ["email:555-123-4567@example.org"]
+        );
+        // The digit before `start` still belongs to the number.
+        assert_eq!(found("1555-123-4567", 1), Vec::<String>::new());
     }
 
     #[test]
@@ -459,9 +562,22 @@ mod tests {
     #[test]
     fn detects_private_key_block() {
         let engine = ClassificationEngine::new();
-        let result = engine.classify("-----BEGIN OPENSSH PRIVATE KEY-----\nMIIE...");
-        assert!(result.pii_found.contains(&"private_key".to_string()));
-        assert_eq!(result.level, ClassificationLevel::Restricted);
+        for header in [
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        ] {
+            let result = engine.classify(&format!("{header}\nMIIE..."));
+            assert!(
+                result.pii_found.contains(&"private_key".to_string()),
+                "{header}"
+            );
+            assert_eq!(result.level, ClassificationLevel::Restricted, "{header}");
+        }
+        let public = engine.classify("-----BEGIN PUBLIC KEY-----\nMIIB...");
+        assert!(!public.pii_found.contains(&"private_key".to_string()));
     }
 
     #[test]

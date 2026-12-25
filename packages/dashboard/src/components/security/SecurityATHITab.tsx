@@ -25,8 +25,8 @@ import {
   createAthiScenario,
   updateAthiScenario,
   deleteAthiScenario,
-  linkEventsToAthiScenario,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -116,11 +116,15 @@ function ScenarioModal({
   open,
   onClose,
   onSubmit,
+  saving,
+  error,
   initial,
 }: {
   open: boolean;
   onClose: () => void;
   onSubmit: (data: ScenarioFormData) => void;
+  saving: boolean;
+  error: Error | null;
   initial?: ScenarioFormData;
 }) {
   const [form, setForm] = useState(
@@ -142,6 +146,11 @@ function ScenarioModal({
     arr.includes(item) ? arr.filter((x) => x !== item) : [...arr, item];
 
   if (!open) return null;
+
+  // The server refuses a scenario without a title or with an empty list
+  const complete = Boolean(
+    form.title.trim() && form.techniques.length && form.harms.length && form.impacts.length
+  );
 
   return (
     <div
@@ -169,8 +178,7 @@ function ScenarioModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (!form.title.trim() || form.techniques.length === 0) return;
-            onSubmit(form);
+            if (complete) onSubmit(form);
           }}
           className="px-6 py-4 space-y-4"
         >
@@ -411,6 +419,8 @@ function ScenarioModal({
             ))}
           </div>
 
+          <ErrorNote prefix="The scenario was not saved" error={error} />
+
           {/* Actions */}
           <div className="flex justify-end gap-3 pt-2 border-t border-border">
             <button
@@ -423,7 +433,7 @@ function ScenarioModal({
             <button
               type="submit"
               className="px-4 py-2 text-sm font-medium text-white bg-primary rounded-sm hover:bg-primary/90 disabled:opacity-50"
-              disabled={!form.title.trim() || form.techniques.length === 0}
+              disabled={!complete || saving}
             >
               {initial ? 'Save' : 'Create'}
             </button>
@@ -448,7 +458,11 @@ export function ATHITab() {
   }, [qc]);
 
   // Queries
-  const { data: scenariosData, isLoading: loadingScenarios } = useQuery({
+  const {
+    data: scenariosData,
+    isLoading: loadingScenarios,
+    error: scenariosError,
+  } = useQuery({
     queryKey: ['athi', 'scenarios', actorFilter, statusFilter],
     queryFn: () =>
       fetchAthiScenarios({
@@ -458,12 +472,12 @@ export function ATHITab() {
       }),
   });
 
-  const { data: matrixData } = useQuery({
+  const { data: matrixData, error: matrixError } = useQuery({
     queryKey: ['athi', 'matrix'],
     queryFn: () => fetchAthiMatrix(),
   });
 
-  const { data: summaryData } = useQuery({
+  const { data: summaryData, error: summaryError } = useQuery({
     queryKey: ['athi', 'summary'],
     queryFn: () => fetchAthiSummary(),
   });
@@ -490,18 +504,17 @@ export function ATHITab() {
     onSuccess: invalidate,
   });
 
-  const _linkEventsMut = useMutation({
-    mutationFn: ({ id, eventIds }: { id: string; eventIds: string[] }) =>
-      linkEventsToAthiScenario(id, eventIds),
-    onSuccess: invalidate,
-  });
-
   const scenarios = scenariosData?.items ?? [];
   const matrix = matrixData?.matrix ?? [];
   const summary = summaryData?.summary;
 
   return (
     <div className="space-y-6" data-testid="athi-tab">
+      {!summaryData && <ErrorNote prefix="The summary could not be loaded" error={summaryError} />}
+      {!matrixData && (
+        <ErrorNote prefix="The risk matrix could not be loaded" error={matrixError} />
+      )}
+
       {/* Summary Strip */}
       {summary && (
         <div className="grid grid-cols-4 gap-4">
@@ -510,11 +523,16 @@ export function ATHITab() {
             <div className="text-xs text-muted-foreground">Total Scenarios</div>
           </div>
           <div className="bg-background border border-border rounded-lg p-4 text-center">
-            <div className="text-2xl font-bold">{summary.averageRiskScore}</div>
+            <div className="text-2xl font-bold">
+              {summary.totalScenarios ? summary.averageRiskScore : '-'}
+            </div>
             <div className="text-xs text-muted-foreground">Avg Risk Score</div>
           </div>
           <div className="bg-background border border-border rounded-lg p-4 text-center">
-            <div className="text-2xl font-bold">{summary.mitigationCoverage}%</div>
+            {/* Of no scenarios all are covered: that is not a sign of safety */}
+            <div className="text-2xl font-bold">
+              {summary.totalScenarios ? `${summary.mitigationCoverage}%` : '-'}
+            </div>
             <div className="text-xs text-muted-foreground">Mitigation Coverage</div>
           </div>
           <div className="bg-background border border-border rounded-lg p-4">
@@ -585,12 +603,12 @@ export function ATHITab() {
 
       {/* Scenarios List */}
       <div className="bg-background border border-border rounded-lg p-4">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <h3 className="text-sm font-semibold flex items-center gap-2">
             <AlertTriangle className="w-4 h-4" />
-            Threat Scenarios ({scenariosData?.total ?? 0})
+            Threat Scenarios{scenariosData && ` (${scenariosData.total})`}
           </h3>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               className="border border-border rounded-sm px-2 py-1 text-xs bg-background"
               value={actorFilter}
@@ -622,6 +640,7 @@ export function ATHITab() {
             <button
               className="flex items-center gap-1 px-3 py-1 text-xs font-medium text-white bg-primary rounded-sm hover:bg-primary/90"
               onClick={() => {
+                createMut.reset();
                 setShowModal(true);
               }}
             >
@@ -631,7 +650,11 @@ export function ATHITab() {
           </div>
         </div>
 
-        {loadingScenarios ? (
+        <ErrorNote prefix="The scenario was not deleted" error={deleteMut.error} />
+
+        {!scenariosData && scenariosError ? (
+          <ErrorNote prefix="The scenarios could not be loaded" error={scenariosError} />
+        ) : loadingScenarios ? (
           <div className="flex justify-center py-8">
             <Loader2 className="w-5 h-5 animate-spin" />
           </div>
@@ -700,6 +723,7 @@ export function ATHITab() {
                         <button
                           className="p-1 text-muted-foreground hover:text-foreground"
                           onClick={() => {
+                            updateMut.reset();
                             setEditingScenario({
                               id: s.id,
                               title: s.title ?? s.name ?? '',
@@ -749,6 +773,8 @@ export function ATHITab() {
           onSubmit={(data) => {
             createMut.mutate(data);
           }}
+          saving={createMut.isPending}
+          error={createMut.error}
         />
       )}
 
@@ -762,6 +788,8 @@ export function ATHITab() {
           onSubmit={(data) => {
             updateMut.mutate({ id: editingScenario.id, data });
           }}
+          saving={updateMut.isPending}
+          error={updateMut.error}
           initial={editingScenario}
         />
       )}

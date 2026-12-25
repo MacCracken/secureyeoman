@@ -4,27 +4,24 @@
 //! which agents should handle which parts of a task. The coordinator sees
 //! member descriptions and dynamically assigns work.
 
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::{debug, warn};
 
-use crate::db::agents;
-use crate::orchestration::delegation::{AgentDelegate, DelegationError, DelegationParams};
+use crate::db::agents::{self, TeamRow, TeamRunRow};
+use crate::orchestration::delegation::{AgentDelegate, RunAgents, json_object};
+use crate::orchestration::swarm::share;
 
-/// Team member definition.
-#[derive(Debug, Clone)]
+/// Who coordinates a team that names nobody: an agent without a profile.
+const DEFAULT_COORDINATOR: &str = "coordinator";
+
+/// A team member definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TeamMember {
-    pub profile_name: String,
     pub role: String,
-    pub description: String,
-}
-
-/// Result from a team execution.
-#[derive(Debug, Clone)]
-pub struct TeamResult {
-    pub result: String,
-    pub assigned_to: Vec<String>,
-    pub reasoning: String,
-    pub tokens_used: u32,
+    pub profile_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Team executor.
@@ -38,319 +35,213 @@ impl<D: AgentDelegate> TeamExecutor<D> {
         Self { delegate, pool }
     }
 
-    /// Execute a team run.
-    ///
+    /// Execute a team run that is on record, and record how it ended. The run
+    /// does not keep the `context` it was asked for with.
+    pub async fn execute(&self, run: &TeamRunRow, team: &TeamRow, context: Option<&str>) {
+        let workers = RunAgents::new(&self.delegate, &self.pool, &run.id, "team");
+        let ended = match agents::start_team_run(&self.pool, &run.id).await {
+            Ok(true) => self.run(&workers, run, team, context).await,
+            Ok(false) => return,
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(error) = &ended {
+            tracing::warn!(run_id = %run.id, error, "team run failed");
+        }
+        let (prompt, completion) = workers.tokens_used();
+        if let Err(e) = agents::finish_team_run(
+            &self.pool,
+            &run.id,
+            &ended,
+            prompt.saturating_add(completion),
+        )
+        .await
+        {
+            tracing::error!(run_id = %run.id, error = %e, "could not record how a team run ended");
+        }
+    }
+
     /// 1. Coordinator LLM decides which members to assign
     /// 2. Assigned members execute in parallel
     /// 3. If multiple results, coordinator synthesizes
-    pub async fn execute(
+    async fn run(
         &self,
-        run_id: &str,
-        team: &agents::TeamRow,
-        task: &str,
+        workers: &RunAgents<'_, D>,
+        run: &TeamRunRow,
+        team: &TeamRow,
         context: Option<&str>,
-        token_budget: u32,
-    ) -> Result<TeamResult, DelegationError> {
-        let members = parse_members(&team.members);
-
-        debug!(run_id, members = members.len(), "starting team execution");
-
-        // Step 1: Coordinator decides assignments
-        let (assigned, reasoning, coord_tokens) = self
-            .coordinator_assign(&members, task, context, token_budget / 3)
-            .await?;
-
-        debug!(run_id, assigned = ?assigned, "coordinator assigned members");
-
-        if assigned.is_empty() {
-            return Err(DelegationError::Failed(
-                "Coordinator assigned no members".into(),
-            ));
+    ) -> Result<String, String> {
+        let members = Vec::<TeamMember>::deserialize(&team.members)
+            .map_err(|e| format!("the members of the team cannot be read: {e}"))?;
+        if members.is_empty() {
+            return Err("the team has no members".into());
         }
+        let coordinator = team
+            .coordinator_profile_name
+            .as_deref()
+            .unwrap_or(DEFAULT_COORDINATOR);
 
-        // Step 2: Dispatch to assigned members
-        let remaining_budget = token_budget.saturating_sub(coord_tokens);
-        let per_budget = remaining_budget / (assigned.len() as u32 + 1).max(1); // +1 for synthesis
+        let prompt = assignment_prompt(&members, &run.task, context);
+        let answer = workers
+            .ask(coordinator, &prompt, None, share(run.token_budget, 3))
+            .await
+            .result
+            .map_err(|e| format!("the coordinator could not assign the task: {e}"))?;
+        let (assigned, reasoning) = parse_assignment(&answer, &members);
+        agents::assign_team_run(&self.pool, &run.id, &assigned, &reasoning)
+            .await
+            .map_err(|e| format!("could not record the assignment: {e}"))?;
 
-        let mut results = Vec::new();
-        let mut total_tokens = coord_tokens;
-
-        if assigned.len() == 1 {
-            // Single assignment — no synthesis needed
-            let delegation = self
-                .delegate
-                .delegate(DelegationParams {
-                    profile: assigned[0].clone(),
-                    task: task.to_string(),
-                    context: context.map(|c| c.to_string()),
-                    max_token_budget: remaining_budget,
-                    model_override: None,
-                })
-                .await?;
-            total_tokens += delegation.tokens_used;
-            results.push(delegation.result);
-        } else {
-            // Parallel dispatch
-            let futures: Vec<_> = assigned
+        // What the coordinator did not need, for the members and the synthesis.
+        let (prompt, completion) = workers.tokens_used();
+        let left = run
+            .token_budget
+            .saturating_sub(prompt.saturating_add(completion));
+        let parts = assigned.len() + usize::from(assigned.len() > 1);
+        let budget = share(left, parts);
+        let answers = futures::future::join_all(
+            assigned
                 .iter()
-                .map(|profile| {
-                    self.delegate.delegate(DelegationParams {
-                        profile: profile.clone(),
-                        task: task.to_string(),
-                        context: context.map(|c| c.to_string()),
-                        max_token_budget: per_budget,
-                        model_override: None,
-                    })
-                })
-                .collect();
-
-            for result in futures::future::join_all(futures).await {
-                match result {
-                    Ok(d) => {
-                        total_tokens += d.tokens_used;
-                        results.push(d.result);
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "team member delegation failed");
-                    }
-                }
-            }
-        }
-
-        // Step 3: Synthesize if multiple results
-        let final_result = if results.len() > 1 {
-            let combined = results
-                .iter()
-                .enumerate()
-                .map(|(i, r)| format!("[Result {}]:\n{r}", i + 1))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-
-            let synth = self
-                .delegate
-                .delegate(DelegationParams {
-                    profile: assigned[0].clone(), // Use first assigned as synthesizer
-                    task: format!(
-                        "Combine the following results for the task: {task}\n\n{combined}"
-                    ),
-                    context: None,
-                    max_token_budget: per_budget,
-                    model_override: None,
-                })
-                .await?;
-            total_tokens += synth.tokens_used;
-            synth.result
-        } else {
-            results.into_iter().next().unwrap_or_default()
-        };
-
-        let result = TeamResult {
-            result: final_result.clone(),
-            assigned_to: assigned,
-            reasoning,
-            tokens_used: total_tokens,
-        };
-
-        // Update run in DB
-        let _ = sqlx::query(
-            "UPDATE agents.team_runs SET status = 'completed', result = $1, tokens_used = $2, completed_at = NOW() WHERE id = $3",
+                .map(|profile| workers.ask(profile, &run.task, context, budget)),
         )
-        .bind(&final_result)
-        .bind(total_tokens as i32)
-        .bind(run_id)
-        .execute(&self.pool)
         .await;
 
-        Ok(result)
-    }
-
-    /// Ask the coordinator LLM to decide member assignments.
-    async fn coordinator_assign(
-        &self,
-        members: &[TeamMember],
-        task: &str,
-        context: Option<&str>,
-        budget: u32,
-    ) -> Result<(Vec<String>, String, u32), DelegationError> {
-        let member_list = members
-            .iter()
-            .map(|m| {
-                format!(
-                    "- {} (profile: {}): {}",
-                    m.role, m.profile_name, m.description
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let mut prompt = format!(
-            "You are a team coordinator. Given the task below, decide which team members should work on it.\n\n\
-             Team members:\n{member_list}\n\n\
-             Task: {task}\n"
-        );
-
-        if let Some(ctx) = context {
-            prompt.push_str(&format!("Context: {ctx}\n"));
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        for (profile, answer) in assigned.iter().zip(answers) {
+            match answer.result {
+                Ok(result) => results.push((profile, result)),
+                Err(e) => errors.push(format!("{profile}: {e}")),
+            }
+        }
+        if !errors.is_empty() {
+            tracing::warn!(run_id = %run.id, errors = errors.join("; "), "team members failed");
+        }
+        if results.len() < 2 {
+            return results
+                .pop()
+                .map(|(_, result)| result)
+                .ok_or_else(|| format!("every member failed: {}", errors.join("; ")));
         }
 
-        prompt.push_str(
-            "\nRespond ONLY with JSON: {\"assignTo\": [\"profileName1\", ...], \"reasoning\": \"...\"}\n",
+        let mut prompt = format!(
+            "You are a synthesis assistant. Combine the following results from different team \
+             members into a single coherent response.\n\nTask: {}\n\nResults:\n",
+            run.task
         );
-
-        // Use the first member's profile as coordinator (or a generic one)
-        let coordinator_profile = members
-            .first()
-            .map(|m| m.profile_name.clone())
-            .unwrap_or_else(|| "coordinator".to_string());
-
-        let result = self
-            .delegate
-            .delegate(DelegationParams {
-                profile: coordinator_profile,
-                task: prompt,
-                context: None,
-                max_token_budget: budget.min(512),
-                model_override: None,
-            })
-            .await?;
-
-        // Parse coordinator decision
-        let valid_profiles: std::collections::HashSet<&str> =
-            members.iter().map(|m| m.profile_name.as_str()).collect();
-
-        let (assigned, reasoning) = parse_assignment(&result.result, &valid_profiles);
-
-        // Fallback: assign all members if parsing fails
-        let assigned = if assigned.is_empty() {
-            members.iter().map(|m| m.profile_name.clone()).collect()
-        } else {
-            assigned
-        };
-
-        Ok((assigned, reasoning, result.tokens_used))
+        for (profile, result) in &results {
+            prompt.push_str(&format!("--- {profile} ---\n{result}\n\n"));
+        }
+        prompt.push_str("Provide a unified, synthesized response:");
+        workers
+            .ask(coordinator, &prompt, None, budget)
+            .await
+            .result
+            .map_err(|e| format!("the coordinator could not combine the results: {e}"))
     }
 }
 
-/// Parse the coordinator's assignment decision from JSON.
-fn parse_assignment(
-    response: &str,
-    valid_profiles: &std::collections::HashSet<&str>,
-) -> (Vec<String>, String) {
-    // Try to find JSON in the response
-    let json_start = response.find('{');
-    let json_end = response.rfind('}');
+fn assignment_prompt(members: &[TeamMember], task: &str, context: Option<&str>) -> String {
+    let mut prompt = String::from(
+        "You are a team manager. Analyze the task and decide which team member(s) to assign.\n\n\
+         Team members:\n",
+    );
+    for member in members {
+        prompt.push_str(&format!(
+            "- {} (profile: {})",
+            member.role, member.profile_name
+        ));
+        if let Some(description) = member.description.as_deref().filter(|d| !d.is_empty()) {
+            prompt.push_str(&format!(": {description}"));
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!("\nTask: {task}\n"));
+    if let Some(context) = context.filter(|c| !c.is_empty()) {
+        prompt.push_str(&format!("\nContext: {context}\n"));
+    }
+    prompt.push_str(
+        "\nRespond ONLY with JSON (no markdown, no explanation): \
+         {\"assignTo\": [\"profileName1\", ...], \"reasoning\": \"...\"}",
+    );
+    prompt
+}
 
-    // A reply with a `}` before its first `{` would make the slice panic
-    // (an abort, and the reply is model output a prompt can steer).
-    if let (Some(start), Some(end)) = (json_start, json_end)
-        && start < end
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&response[start..=end])
+/// Whom the coordinator gave the task to, each once, and why. It goes to the
+/// first member when it named none, as in the TS gateway.
+fn parse_assignment(answer: &str, members: &[TeamMember]) -> (Vec<String>, String) {
+    let first = members.iter().take(1).map(|m| m.profile_name.clone());
+    let Some(said) = json_object(answer) else {
+        return (
+            first.collect(),
+            "Coordinator response could not be parsed; assigned first available member.".into(),
+        );
+    };
+    let mut assigned: Vec<String> = Vec::new();
+    for name in said
+        .get("assignTo")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
     {
-        let assigned: Vec<String> = v
-            .get("assignTo")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .filter(|name| valid_profiles.contains(name))
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let reasoning = v
-            .get("reasoning")
-            .and_then(|r| r.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        return (assigned, reasoning);
+        if members.iter().any(|m| m.profile_name == name) && !assigned.iter().any(|a| a == name) {
+            assigned.push(name.to_string());
+        }
     }
-
-    (
-        Vec::new(),
-        "Could not parse coordinator response".to_string(),
-    )
-}
-
-/// Parse team members from JSON value.
-fn parse_members(members_json: &serde_json::Value) -> Vec<TeamMember> {
-    members_json
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    Some(TeamMember {
-                        profile_name: v.get("profileName")?.as_str()?.to_string(),
-                        role: v.get("role")?.as_str()?.to_string(),
-                        description: v
-                            .get("description")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    if assigned.is_empty() {
+        assigned = first.collect();
+    }
+    let reasoning = said
+        .get("reasoning")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    (assigned, reasoning.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_members_from_json() {
-        let json = serde_json::json!([
-            {"profileName": "researcher", "role": "Research Lead", "description": "Conducts research"},
-            {"profileName": "developer", "role": "Developer"}
-        ]);
-        let members = parse_members(&json);
-        assert_eq!(members.len(), 2);
-        assert_eq!(members[0].description, "Conducts research");
-        assert_eq!(members[1].description, "");
+    fn assignment(answer: &str) -> (Vec<String>, String) {
+        let members = ["researcher", "developer"].map(|name| TeamMember {
+            role: name.to_uppercase(),
+            profile_name: name.into(),
+            description: None,
+        });
+        parse_assignment(answer, &members)
     }
 
     #[test]
-    fn parse_assignment_valid_json() {
-        let valid = std::collections::HashSet::from(["researcher", "developer"]);
-        let response = r#"{"assignTo": ["researcher", "developer"], "reasoning": "Both needed"}"#;
-        let (assigned, reasoning) = parse_assignment(response, &valid);
-        assert_eq!(assigned, vec!["researcher", "developer"]);
-        assert_eq!(reasoning, "Both needed");
+    fn an_assignment_names_members_of_the_team_once() {
+        let (assigned, reasoning) = assignment(
+            r#"{"assignTo": ["developer", "hacker", "researcher", "developer"], "reasoning": "Both"}"#,
+        );
+        assert_eq!(assigned, ["developer", "researcher"]);
+        assert_eq!(reasoning, "Both");
     }
 
     #[test]
-    fn parse_assignment_filters_invalid() {
-        let valid = std::collections::HashSet::from(["researcher"]);
-        let response = r#"{"assignTo": ["researcher", "hacker"], "reasoning": "test"}"#;
-        let (assigned, _) = parse_assignment(response, &valid);
-        assert_eq!(assigned, vec!["researcher"]);
-    }
-
-    #[test]
-    fn parse_assignment_survives_braces_out_of_order() {
-        let valid = std::collections::HashSet::from(["dev"]);
-        for response in ["} then {", "}{", "}", "{", "a } b { c"] {
-            let (assigned, _) = parse_assignment(response, &valid);
-            assert!(assigned.is_empty(), "{response}");
-        }
-    }
-
-    #[test]
-    fn parse_assignment_handles_garbage() {
-        let valid = std::collections::HashSet::from(["researcher"]);
-        let (assigned, _) = parse_assignment("not json at all", &valid);
-        assert!(assigned.is_empty());
-    }
-
-    #[test]
-    fn parse_assignment_extracts_json_from_text() {
-        let valid = std::collections::HashSet::from(["dev"]);
-        let response =
-            "Here is my decision: {\"assignTo\": [\"dev\"], \"reasoning\": \"best fit\"} end";
-        let (assigned, reasoning) = parse_assignment(response, &valid);
-        assert_eq!(assigned, vec!["dev"]);
+    fn an_assignment_is_found_in_text() {
+        let (assigned, reasoning) = assignment(
+            "Here is my decision: {\"assignTo\": [\"developer\"], \"reasoning\": \"best fit\"} end",
+        );
+        assert_eq!(assigned, ["developer"]);
         assert_eq!(reasoning, "best fit");
+    }
+
+    #[test]
+    fn the_first_member_gets_what_nobody_was_named_for() {
+        for answer in [
+            "not json at all",
+            "} then {",
+            "}{",
+            "}",
+            "{",
+            "a } b { c",
+            r#"{"assignTo": ["hacker"]}"#,
+            r#"{"assignTo": "researcher"}"#,
+        ] {
+            assert_eq!(assignment(answer).0, ["researcher"], "{answer}");
+        }
     }
 }

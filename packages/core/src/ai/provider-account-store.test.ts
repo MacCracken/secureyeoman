@@ -58,7 +58,7 @@ describe('ProviderAccountStorage', () => {
   describe('createAccount', () => {
     it('inserts a row and returns the account', async () => {
       const row = makeRow({ id: 'test-uuid-1234' });
-      mockQuery.mockResolvedValueOnce({ rows: [row], rowCount: 1 });
+      mockQuery.mockResolvedValue({ rows: [row], rowCount: 1 });
 
       const result = await storage.createAccount({
         provider: 'anthropic',
@@ -69,7 +69,11 @@ describe('ProviderAccountStorage', () => {
       expect(result.id).toBe('test-uuid-1234');
       expect(result.provider).toBe('anthropic');
       expect(result.label).toBe('My Anthropic Key');
-      expect(mockQuery).toHaveBeenCalledTimes(1);
+      expect(mockQuery.mock.calls.map(([sql]) => sql.trim().split(' ')[0])).toEqual([
+        'BEGIN',
+        'INSERT',
+        'COMMIT',
+      ]);
     });
   });
 

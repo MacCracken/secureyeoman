@@ -4,11 +4,19 @@
 
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { A2AManager } from './manager.js';
-import type { TrustLevel } from './types.js';
+import { TASKS_NOT_ACCEPTED, type TrustLevel } from './types.js';
 import { sendError, toErrorMessage } from '../utils/errors.js';
 import { parsePagination } from '../utils/pagination.js';
 import type { SecureYeoman } from '../secureyeoman.js';
 import { licenseGuard } from '../licensing/license-guard.js';
+
+const TEXT = { type: 'string', minLength: 1 };
+const LEVEL = { enum: ['untrusted', 'verified', 'trusted'] };
+
+/** The schema of a body that has all of these properties. */
+function requires(properties: Record<string, object>): { body: object } {
+  return { body: { type: 'object', required: Object.keys(properties), properties } };
+}
 
 export function registerA2ARoutes(
   app: FastifyInstance,
@@ -34,7 +42,7 @@ export function registerA2ARoutes(
 
   app.post(
     '/api/v1/a2a/peers',
-    featureGuardOpts,
+    { ...featureGuardOpts, schema: requires({ url: TEXT }) },
     async (
       request: FastifyRequest<{
         Body: {
@@ -57,6 +65,7 @@ export function registerA2ARoutes(
   // Use this for trusted services like Agnostic that run on localhost.
   app.post(
     '/api/v1/a2a/peers/local',
+    { schema: requires({ url: TEXT, name: TEXT }) },
     async (
       request: FastifyRequest<{
         Body: { url: string; name: string; id?: string };
@@ -72,7 +81,7 @@ export function registerA2ARoutes(
           return sendError(reply, 400, 'Invalid URL');
         }
         const hostname = parsed.hostname;
-        if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '::1') {
+        if (hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '[::1]') {
           return sendError(reply, 400, 'Local peer registration requires a localhost URL');
         }
 
@@ -101,14 +110,26 @@ export function registerA2ARoutes(
 
   app.put(
     '/api/v1/a2a/peers/:id/trust',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          properties: { trustLevel: LEVEL, level: LEVEL },
+          anyOf: [{ required: ['trustLevel'] }, { required: ['level'] }],
+        },
+      },
+    },
     async (
       request: FastifyRequest<{
         Params: { id: string };
-        Body: { trustLevel: TrustLevel };
+        // The dashboard sends `level`.
+        Body: { trustLevel: TrustLevel } | { level: TrustLevel };
       }>,
       reply: FastifyReply
     ) => {
-      const updated = await a2aManager.updateTrust(request.params.id, request.body.trustLevel);
+      const { body } = request;
+      const level = 'trustLevel' in body ? body.trustLevel : body.level;
+      const updated = await a2aManager.updateTrust(request.params.id, level);
       if (!updated) {
         return sendError(reply, 404, 'Peer not found');
       }
@@ -134,6 +155,7 @@ export function registerA2ARoutes(
 
   app.post(
     '/api/v1/a2a/delegate',
+    { schema: requires({ peerId: TEXT, task: TEXT }) },
     async (
       request: FastifyRequest<{
         Body: {
@@ -189,15 +211,17 @@ export function registerA2ARoutes(
 
   app.post(
     '/api/v1/a2a/receive',
+    { schema: requires({}) },
     async (request: FastifyRequest<{ Body: Record<string, unknown> }>, reply: FastifyReply) => {
       const traceparent = request.headers.traceparent;
       const log = traceparent ? request.log.child({ traceparent }) : request.log;
 
       try {
-        const message = request.body;
-        log.debug({ messageType: (message as any).type }, 'A2A message received');
-        // Accept and acknowledge — routing is handled by a2aManager internally
-        return reply.code(202).send({ status: 'accepted' });
+        const { type } = request.body;
+        log.debug({ messageType: type }, 'A2A message received');
+        // Nothing here carries out a peer's task. The sender must not take it for done.
+        if (type === 'a2a:delegate') return await sendError(reply, 501, TASKS_NOT_ACCEPTED);
+        return await reply.code(202).send({ status: 'accepted' });
       } catch (err) {
         log.error({ error: toErrorMessage(err) }, 'Failed to handle A2A receive');
         return sendError(reply, 500, 'Failed to handle A2A message');

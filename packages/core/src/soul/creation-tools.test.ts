@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getCreationTools } from './creation-tools.js';
+import { getCreationTools, isAllowedByPolicy } from './creation-tools.js';
 
 const ALL_OFF = {
   skills: false,
@@ -119,6 +119,27 @@ describe('getCreationTools', () => {
       const swarmTools = tools.filter((t) => t.name === 'create_swarm');
       expect(swarmTools).toHaveLength(1);
     });
+  });
+
+  it('gives a personality with sub-agents no swarms unless they are on as well', () => {
+    const names = getCreationTools({ ...ALL_OFF, subAgents: true }, true).map((t) => t.name);
+    expect(names).toContain('delegate_task');
+    expect(names).not.toContain('create_swarm');
+  });
+
+  it.each([
+    ['delegate_task', { allowSubAgents: true }],
+    ['create_swarm', { allowSubAgents: true, allowSwarms: true }],
+    ['a2a_send', { allowSubAgents: true, allowA2A: true }],
+    ['trigger_workflow', { allowWorkflows: true }],
+    ['create_experiment', { allowExperiments: true }],
+    ['register_dynamic_tool', { allowDynamicTools: true }],
+    ['create_skill', {}],
+  ])('allows %s with exactly the policy %o', (name, policy) => {
+    expect(isAllowedByPolicy(name, policy)).toBe(true);
+    for (const key of Object.keys(policy)) {
+      expect(isAllowedByPolicy(name, { ...policy, [key]: false })).toBe(false);
+    }
   });
 
   describe('allowDynamicTools toggle', () => {

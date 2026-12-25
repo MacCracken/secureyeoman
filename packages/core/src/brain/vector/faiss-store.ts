@@ -6,72 +6,102 @@
  */
 
 import type { VectorStore, VectorResult } from './types.js';
-import * as fs from 'fs';
-import { writeFile } from 'node:fs/promises';
-import * as path from 'path';
+import * as fs from 'node:fs';
+import { homedir } from 'node:os';
+import * as path from 'node:path';
 
-interface SidecarData {
-  idToIndex: Record<string, number>;
-  indexToId: Record<number, string>;
-  nextIndex: number;
+const PERSIST_DELAY_MS = 500;
+
+type Item = Parameters<VectorStore['insertBatch']>[0][number];
+
+/** The index knows positions only: what lies at each of them, in the order of the index. */
+interface Sidecar {
+  entries: Omit<Item, 'vector'>[];
 }
 
 export class FaissVectorStore implements VectorStore {
   private index: any = null;
   private readonly dimensions: number;
   private readonly persistDir: string;
-  private sidecar: SidecarData = { idToIndex: {}, indexToId: {}, nextIndex: 0 };
-  private faissModule: any = null;
-  private deletedCount = 0;
+  private entries: Sidecar['entries'] = [];
+  private loading: Promise<void> | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(dimensions: number, persistDir: string) {
     this.dimensions = dimensions;
-    this.persistDir = persistDir;
+    this.persistDir = persistDir.replace(/^~(?=\/|$)/, homedir());
   }
 
-  private async ensureInitialized(): Promise<void> {
-    if (this.index) return;
+  private get indexPath(): string {
+    return path.join(this.persistDir, 'index.faiss');
+  }
 
+  private get sidecarPath(): string {
+    return path.join(this.persistDir, 'sidecar.json');
+  }
+
+  /** Exists while the files are older than the index, also after a crash. */
+  private get unsavedPath(): string {
+    return path.join(this.persistDir, 'unsaved');
+  }
+
+  private ensureInitialized(): Promise<void> {
+    if (this.index) return Promise.resolve();
+    this.loading ??= this.load().finally(() => {
+      this.loading = null;
+    });
+    return this.loading;
+  }
+
+  private async load(): Promise<void> {
+    let faiss: any;
     try {
-      this.faissModule = await import('faiss-node');
-    } catch {
-      throw new Error('faiss-node not installed. Install with: npm install faiss-node');
+      const module: any = await import('faiss-node');
+      faiss = module.IndexFlatL2 ? module : module.default;
+    } catch (err) {
+      throw new Error(
+        'The faiss back end needs the native module faiss-node, which the released binary and the ' +
+          'container image cannot load. Set brain.vector.backend to qdrant or chroma there.',
+        { cause: err }
+      );
     }
 
     fs.mkdirSync(this.persistDir, { recursive: true });
+    const saved = this.readFiles(faiss);
+    this.entries = saved?.entries ?? [];
+    this.index = saved?.index ?? new faiss.IndexFlatL2(this.dimensions);
+  }
 
-    const indexPath = path.join(this.persistDir, 'index.faiss');
-    const sidecarPath = path.join(this.persistDir, 'sidecar.json');
-
-    if (fs.existsSync(indexPath) && fs.existsSync(sidecarPath)) {
-      this.index = this.faissModule.IndexFlatL2.read(indexPath);
-      try {
-        this.sidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf-8'));
-      } catch {
-        // Corrupted sidecar — start fresh
-        this.index = new this.faissModule.IndexFlatL2(this.dimensions);
-        return;
-      }
-    } else {
-      this.index = new this.faissModule.IndexFlatL2(this.dimensions);
+  /** What the last process saved, or null if it does not fit together or not this model. */
+  private readFiles(faiss: any): { index: any; entries: Sidecar['entries'] } | null {
+    if (fs.existsSync(this.unsavedPath)) return null;
+    try {
+      const { entries } = JSON.parse(fs.readFileSync(this.sidecarPath, 'utf-8')) as Sidecar;
+      const index = faiss.IndexFlatL2.read(this.indexPath);
+      const fits = index.getDimension() === this.dimensions && index.ntotal() === entries.length;
+      return fits ? { index, entries } : null;
+    } catch {
+      return null;
     }
   }
 
-  private async persist(): Promise<void> {
-    const indexPath = path.join(this.persistDir, 'index.faiss');
-    const sidecarPath = path.join(this.persistDir, 'sidecar.json');
-
-    this.index.write(indexPath);
-    await writeFile(sidecarPath, JSON.stringify(this.sidecar));
+  private persist(): void {
+    this.index.write(this.indexPath);
+    fs.writeFileSync(this.sidecarPath, JSON.stringify({ entries: this.entries } satisfies Sidecar));
+    fs.rmSync(this.unsavedPath, { force: true });
   }
 
   private schedulePersist(): void {
-    if (this.persistTimer) clearTimeout(this.persistTimer);
+    if (this.persistTimer) return;
+    fs.writeFileSync(this.unsavedPath, '');
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
-      this.persist().catch(() => {});
-    }, 500);
+      try {
+        this.persist();
+      } catch {
+        // The mark stays, so the next start does not take the old files for the index
+      }
+    }, PERSIST_DELAY_MS);
   }
 
   private normalize(vector: number[]): number[] {
@@ -80,149 +110,67 @@ export class FaissVectorStore implements VectorStore {
     return vector.map((v) => v / magnitude);
   }
 
-  async insert(id: string, vector: number[], _metadata?: Record<string, unknown>): Promise<void> {
-    await this.ensureInitialized();
-
-    // If ID already exists, delete first
-    if (this.sidecar.idToIndex[id] !== undefined) {
-      await this.delete(id);
+  /** Take entries out of the index, where the later ones move up. */
+  private remove(ids: Set<string>): number {
+    const positions = this.entries.flatMap(({ id }, i) => (ids.has(id) ? [i] : []));
+    if (positions.length > 0) {
+      this.index.removeIds(positions);
+      this.entries = this.entries.filter(({ id }) => !ids.has(id));
     }
-
-    const normalized = this.normalize(vector);
-    this.index.add(normalized);
-
-    const idx = this.sidecar.nextIndex++;
-    this.sidecar.idToIndex[id] = idx;
-    this.sidecar.indexToId[idx] = id;
-
-    this.schedulePersist();
+    return positions.length;
   }
 
-  async insertBatch(
-    items: { id: string; vector: number[]; metadata?: Record<string, unknown> }[]
-  ): Promise<void> {
+  async insert(id: string, vector: number[], metadata?: Record<string, unknown>): Promise<void> {
+    await this.insertBatch([{ id, vector, metadata }]);
+  }
+
+  async insertBatch(items: Item[]): Promise<void> {
     await this.ensureInitialized();
-
-    for (const item of items) {
-      if (this.sidecar.idToIndex[item.id] !== undefined) {
-        await this.delete(item.id);
-      }
-
-      const normalized = this.normalize(item.vector);
-      this.index.add(normalized);
-
-      const idx = this.sidecar.nextIndex++;
-      this.sidecar.idToIndex[item.id] = idx;
-      this.sidecar.indexToId[idx] = item.id;
+    this.schedulePersist();
+    this.remove(new Set(items.map(({ id }) => id)));
+    for (const { id, vector, metadata } of items) {
+      this.index.add(this.normalize(vector));
+      this.entries.push({ id, metadata });
     }
-
-    await this.persist();
   }
 
   async search(vector: number[], limit: number, threshold?: number): Promise<VectorResult[]> {
     await this.ensureInitialized();
+    const k = Math.min(limit, this.entries.length);
+    if (k === 0) return [];
+    const { distances, labels } = this.index.search(this.normalize(vector), k) as {
+      distances: number[];
+      labels: number[];
+    };
 
-    const totalVectors = this.index.ntotal();
-    if (totalVectors === 0) return [];
-
-    const k = Math.min(limit, totalVectors);
-    const normalized = this.normalize(vector);
-    const { distances, labels } = this.index.search(normalized, k);
-
-    const results: VectorResult[] = [];
-    for (let i = 0; i < labels.length; i++) {
-      const faissIdx = labels[i];
-      if (faissIdx === -1) continue;
-
-      const id = this.sidecar.indexToId[faissIdx];
-      if (!id) continue;
-
-      // Convert L2 distance to cosine similarity (normalized vectors: sim = 1 - d²/2)
-      const similarity = 1 - distances[i] / 2;
-
-      if (threshold !== undefined && similarity < threshold) continue;
-
-      results.push({ id, score: similarity });
-    }
-
-    return results.sort((a, b) => b.score - a.score);
+    return labels
+      .flatMap((position, i): VectorResult[] => {
+        const entry = this.entries[position];
+        // Convert L2 distance to cosine similarity (normalized vectors: sim = 1 - d²/2)
+        return entry ? [{ ...entry, score: 1 - distances[i]! / 2 }] : [];
+      })
+      .filter(({ score }) => threshold === undefined || score >= threshold)
+      .sort((a, b) => b.score - a.score);
   }
 
   async delete(id: string): Promise<boolean> {
-    // FAISS flat index doesn't support deletion; we mark as deleted
-    // in the sidecar and rebuild on compact(). Deleted vectors remain
-    // in the index but are filtered out by search via sidecar lookup.
-    if (this.sidecar.idToIndex[id] === undefined) return false;
-
-    const idx = this.sidecar.idToIndex[id];
-    delete this.sidecar.idToIndex[id];
-    delete this.sidecar.indexToId[idx];
-    this.deletedCount++;
-
+    await this.ensureInitialized();
+    if (this.remove(new Set([id])) === 0) return false;
     this.schedulePersist();
     return true;
   }
 
-  /** Wipe the entire index and sidecar, starting fresh. */
-  async clear(): Promise<void> {
-    await this.ensureInitialized();
-    this.index = new this.faissModule.IndexFlatL2(this.dimensions);
-    this.sidecar = { idToIndex: {}, indexToId: {}, nextIndex: 0 };
-    this.deletedCount = 0;
-    await this.persist();
-  }
-
-  /** Rebuild index without deleted entries to reclaim space. */
-  async compact(): Promise<void> {
-    await this.ensureInitialized();
-
-    // Collect all live vectors
-    const liveEntries: { id: string; idx: number }[] = [];
-    for (const [id, idx] of Object.entries(this.sidecar.idToIndex)) {
-      liveEntries.push({ id, idx });
-    }
-
-    // Create a new index and re-add live vectors
-    const newIndex = new this.faissModule.IndexFlatL2(this.dimensions);
-    const newSidecar: SidecarData = { idToIndex: {}, indexToId: {}, nextIndex: 0 };
-
-    for (const entry of liveEntries) {
-      // Extract vector from old index using reconstruct
-      try {
-        const vector = this.index.reconstruct(entry.idx);
-        newIndex.add(vector);
-        const newIdx = newSidecar.nextIndex++;
-        newSidecar.idToIndex[entry.id] = newIdx;
-        newSidecar.indexToId[newIdx] = entry.id;
-      } catch {
-        // If reconstruct fails, skip this vector
-      }
-    }
-
-    this.index = newIndex;
-    this.sidecar = newSidecar;
-    this.deletedCount = 0;
-    await this.persist();
-  }
-
-  /** Get the number of vectors deleted since last compact. */
-  getDeletedCount(): number {
-    return this.deletedCount;
-  }
-
   async count(): Promise<number> {
     await this.ensureInitialized();
-    return Object.keys(this.sidecar.idToIndex).length;
+    return this.entries.length;
   }
 
   async close(): Promise<void> {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
+      this.persist();
     }
-    if (this.index) {
-      await this.persist();
-      this.index = null;
-    }
+    this.index = null;
   }
 }

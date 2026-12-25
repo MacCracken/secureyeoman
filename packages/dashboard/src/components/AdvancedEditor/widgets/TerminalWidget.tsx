@@ -1,14 +1,7 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Play, Pin, ChevronDown } from 'lucide-react';
-import { executeTerminalCommand } from '../../../api/client';
-
-interface WorktreeInfo {
-  id: string;
-  path: string;
-  branch: string;
-  createdAt: string;
-}
+import { executeTerminalCommand, fetchTechStack, listWorktrees } from '../../../api/client';
 
 interface Props {
   worktreeId?: string;
@@ -25,32 +18,20 @@ export function TerminalWidget({ worktreeId, onFreezeOutput }: Props) {
   const [running, setRunning] = useState(false);
   const outputRef = useRef<HTMLDivElement>(null);
 
-  const { data: worktreesData } = useQuery<{ worktrees: WorktreeInfo[] }>({
+  // Both are extras: without an answer the terminal works, only without the hint and the choice.
+  const { data: worktreesData } = useQuery({
     queryKey: ['worktrees'],
-    queryFn: async () => {
-      const token = localStorage.getItem('accessToken') ?? '';
-      const res = await fetch('/api/v1/terminal/worktrees', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return { worktrees: [] };
-      return res.json() as Promise<{ worktrees: WorktreeInfo[] }>;
-    },
+    queryFn: listWorktrees,
     staleTime: 60_000,
   });
 
   const { data: techStack } = useQuery({
     queryKey: ['tech-stack', cwd],
-    queryFn: async () => {
-      const token = localStorage.getItem('accessToken') ?? '';
-      const res = await fetch(`/api/v1/terminal/tech-stack?cwd=${encodeURIComponent(cwd)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return { stacks: [] as string[], allowedCommands: [] as string[] };
-      return res.json() as Promise<{ stacks: string[]; allowedCommands: string[] }>;
-    },
+    queryFn: () => fetchTechStack(cwd),
     staleTime: 60_000,
   });
 
+  const stacks = techStack?.stacks ?? [];
   const allowedCommands = techStack?.allowedCommands ?? [];
 
   const runCommand = useCallback(async () => {
@@ -66,11 +47,9 @@ export function TerminalWidget({ worktreeId, onFreezeOutput }: Props) {
         ...prev,
         { command: cmd, output: result.output, error: result.error, exitCode: result.exitCode },
       ]);
-    } catch {
-      setHistory((prev) => [
-        ...prev,
-        { command: cmd, output: '', error: 'Request failed', exitCode: 1 },
-      ]);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      setHistory((prev) => [...prev, { command: cmd, output: '', error, exitCode: 1 }]);
     } finally {
       setRunning(false);
     }
@@ -103,10 +82,9 @@ export function TerminalWidget({ worktreeId, onFreezeOutput }: Props) {
   return (
     <div className="flex flex-col h-full text-xs font-mono">
       {/* Tech stack hint */}
-      {techStack && techStack.stacks.length > 0 && (
+      {stacks.length > 0 && (
         <div className="px-2 py-1 bg-muted/40 border-b text-[10px] text-muted-foreground truncate">
-          Detected: {techStack.stacks.join(', ')} | Allowed:{' '}
-          {allowedCommands.slice(0, 8).join(', ')}
+          Detected: {stacks.join(', ')} | Allowed: {allowedCommands.slice(0, 8).join(', ')}
           {allowedCommands.length > 8 ? '...' : ''}
         </div>
       )}

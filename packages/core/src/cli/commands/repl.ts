@@ -12,17 +12,18 @@ import {
   extractCommonFlags,
   formatUptime,
   apiCall,
+  apiErrorMessage,
   formatTable,
 } from '../utils.js';
 import { errorToString } from '../../utils/errors.js';
 
 const REPL_COMMANDS = ['health', 'config', 'integration', 'help', 'exit', 'quit'];
-const INTEGRATION_ACTIONS = ['list', 'show', 'create', 'delete', 'start', 'stop'];
+const INTEGRATION_ACTIONS = ['list', 'show', 'delete', 'start', 'stop'];
 
 const HELP_TEXT = `
 Available commands:
   health                          Check server health
-  config                          Show server runtime configuration
+  config                          Show the AI model settings of the server
   integration list                List integrations
   integration show <id>           Show integration details
   integration start <id>          Start an integration
@@ -36,7 +37,7 @@ export const replCommand: Command = {
   name: 'repl',
   aliases: ['shell'],
   description: 'Interactive REPL',
-  usage: 'secureyeoman repl [--url URL]',
+  usage: 'secureyeoman repl [--url URL] [--token TOKEN]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -47,8 +48,9 @@ export const replCommand: Command = {
 Usage: ${this.usage}
 
 Options:
-      --url <url>    Server URL (default: http://127.0.0.1:3000)
-  -h, --help         Show this help
+      --url <url>      Server URL (default: http://127.0.0.1:18789)
+      --token <token>  Auth token (default: SECUREYEOMAN_TOKEN)
+  -h, --help           Show this help
 \n`);
       return 0;
     }
@@ -59,7 +61,7 @@ Options:
       return 1;
     }
 
-    const { baseUrl } = extractCommonFlags(argv);
+    const { baseUrl, token } = extractCommonFlags(argv);
 
     // History file
     const historyDir = path.join(os.homedir(), '.secureyeoman');
@@ -102,6 +104,10 @@ Options:
     ctx.stdout.write('Type "help" for available commands, "exit" to quit.\n\n');
     rl.prompt();
 
+    // One command after the other, also when several lines are pasted.
+    let running = Promise.resolve();
+    let closed = false;
+
     return new Promise<number>((resolve) => {
       rl.on('line', (line: string) => {
         const trimmed = line.trim();
@@ -117,20 +123,31 @@ Options:
           // Ignore history write errors
         }
 
-        void handleLine(trimmed, ctx, baseUrl).then(() => {
-          rl.prompt();
-        });
+        running = running
+          .then(() => handleLine(trimmed, ctx, baseUrl, token))
+          .then(() => {
+            // A closed interface throws.
+            if (!closed) rl.prompt();
+          });
       });
 
       rl.on('close', () => {
-        ctx.stdout.write('\nGoodbye.\n');
-        resolve(0);
+        closed = true;
+        void running.then(() => {
+          ctx.stdout.write('\nGoodbye.\n');
+          resolve(0);
+        });
       });
     });
   },
 };
 
-async function handleLine(line: string, ctx: CommandContext, baseUrl: string): Promise<void> {
+async function handleLine(
+  line: string,
+  ctx: CommandContext,
+  baseUrl: string,
+  token: string | undefined
+): Promise<void> {
   const parts = line.split(/\s+/);
   const cmd = parts[0];
 
@@ -150,11 +167,11 @@ async function handleLine(line: string, ctx: CommandContext, baseUrl: string): P
       break;
 
     case 'config':
-      await replConfig(ctx, baseUrl);
+      await replConfig(ctx, baseUrl, token);
       break;
 
     case 'integration':
-      await replIntegration(ctx, baseUrl, parts.slice(1));
+      await replIntegration(ctx, baseUrl, token, parts.slice(1));
       break;
 
     default:
@@ -165,50 +182,54 @@ async function handleLine(line: string, ctx: CommandContext, baseUrl: string): P
 async function replHealth(ctx: CommandContext, baseUrl: string): Promise<void> {
   try {
     const result = await apiCall(baseUrl, '/health');
-    if (!result.ok) {
-      ctx.stderr.write(`Health check failed (HTTP ${String(result.status)})\n`);
+    // The status comes with a 503 too, when a part of the server is down.
+    const data = result.data as {
+      status?: string;
+      version: string;
+      uptime: number;
+      checks?: Record<string, unknown>;
+    };
+    if (!data.status) {
+      ctx.stderr.write(`Health check failed: ${apiErrorMessage(result)}\n`);
       return;
     }
-    const data = result.data as Record<string, unknown>;
     ctx.stdout.write(
-      `  Status: ${String(data.status)}  Version: ${String(data.version)}  Uptime: ${formatUptime(data.uptime as number)}\n`
+      `  Status: ${data.status}  Version: ${data.version}  Uptime: ${formatUptime(data.uptime)}\n`
     );
+    for (const [name, ok] of Object.entries(data.checks ?? {})) {
+      if (ok === false) ctx.stdout.write(`  Not working: ${name}\n`);
+    }
   } catch (err) {
     ctx.stderr.write(`${errorToString(err)}\n`);
   }
 }
 
-async function replConfig(ctx: CommandContext, baseUrl: string): Promise<void> {
+async function replConfig(
+  ctx: CommandContext,
+  baseUrl: string,
+  token: string | undefined
+): Promise<void> {
   try {
-    const result = await apiCall(baseUrl, '/api/v1/config');
+    const result = await apiCall(baseUrl, '/api/v1/model/info', { token });
     if (!result.ok) {
-      ctx.stderr.write(`Config fetch failed (HTTP ${String(result.status)})\n`);
+      ctx.stderr.write(`Config fetch failed: ${apiErrorMessage(result)}\n`);
       return;
     }
-    const data = result.data as Record<string, unknown>;
-
-    // Surface the most useful runtime values
-    const modelCfg = data.model as Record<string, unknown> | undefined;
-    const coreCfg = data.core as Record<string, unknown> | undefined;
-    const gatewayCfg = data.gateway as Record<string, unknown> | undefined;
-
-    if (modelCfg?.provider || modelCfg?.model) {
-      ctx.stdout.write(
-        `  Model:       ${String(modelCfg.provider ?? '')}/${String(modelCfg.model ?? '')}\n`
-      );
-    }
-    if (coreCfg?.environment) {
-      ctx.stdout.write(`  Environment: ${String(coreCfg.environment)}\n`);
-    }
-    if (gatewayCfg?.port) {
-      ctx.stdout.write(
-        `  Gateway:     ${String(gatewayCfg.host ?? '0.0.0.0')}:${String(gatewayCfg.port)}\n`
-      );
-    }
-    if (!modelCfg && !coreCfg && !gatewayCfg) {
-      // Fallback: dump the whole config as JSON
-      ctx.stdout.write(JSON.stringify(data, null, 2) + '\n');
-    }
+    const { current } = result.data as {
+      current: {
+        provider: string;
+        model: string;
+        maxTokens: number;
+        temperature: number | null;
+        localFirst: boolean;
+      };
+    };
+    ctx.stdout.write(
+      `  Model:       ${current.provider}/${current.model}\n` +
+        `  Max tokens:  ${String(current.maxTokens)}\n` +
+        `  Temperature: ${String(current.temperature ?? 'default')}\n` +
+        `  Local first: ${current.localFirst ? 'on' : 'off'}\n`
+    );
   } catch (err) {
     ctx.stderr.write(`${errorToString(err)}\n`);
   }
@@ -217,6 +238,7 @@ async function replConfig(ctx: CommandContext, baseUrl: string): Promise<void> {
 async function replIntegration(
   ctx: CommandContext,
   baseUrl: string,
+  token: string | undefined,
   args: string[]
 ): Promise<void> {
   const action = args[0];
@@ -228,9 +250,9 @@ async function replIntegration(
   try {
     switch (action) {
       case 'list': {
-        const result = await apiCall(baseUrl, '/api/v1/integrations');
+        const result = await apiCall(baseUrl, '/api/v1/integrations', { token });
         if (!result.ok) {
-          ctx.stderr.write(`HTTP ${String(result.status)}\n`);
+          ctx.stderr.write(`Failed: ${apiErrorMessage(result)}\n`);
           return;
         }
         const data = result.data as { integrations: Record<string, unknown>[] };
@@ -257,11 +279,11 @@ async function replIntegration(
           ctx.stderr.write('Usage: integration show <id>\n');
           return;
         }
-        const result = await apiCall(baseUrl, `/api/v1/integrations/${encodeURIComponent(id)}`);
+        const result = await apiCall(baseUrl, `/api/v1/integrations/${encodeURIComponent(id)}`, {
+          token,
+        });
         if (!result.ok) {
-          ctx.stderr.write(
-            result.status === 404 ? 'Not found.\n' : `HTTP ${String(result.status)}\n`
-          );
+          ctx.stderr.write(`Failed: ${apiErrorMessage(result)}\n`);
           return;
         }
         ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
@@ -278,12 +300,10 @@ async function replIntegration(
         const result = await apiCall(
           baseUrl,
           `/api/v1/integrations/${encodeURIComponent(id)}/${action}`,
-          { method: 'POST' }
+          { method: 'POST', token }
         );
         if (!result.ok) {
-          const errData = result.data as Record<string, unknown>;
-
-          ctx.stderr.write(`Failed: ${String(errData.error ?? result.status)}\n`);
+          ctx.stderr.write(`Failed: ${apiErrorMessage(result)}\n`);
           return;
         }
         ctx.stdout.write(`Integration ${action === 'start' ? 'started' : 'stopped'}.\n`);
@@ -298,11 +318,10 @@ async function replIntegration(
         }
         const result = await apiCall(baseUrl, `/api/v1/integrations/${encodeURIComponent(id)}`, {
           method: 'DELETE',
+          token,
         });
         if (!result.ok) {
-          ctx.stderr.write(
-            result.status === 404 ? 'Not found.\n' : `HTTP ${String(result.status)}\n`
-          );
+          ctx.stderr.write(`Failed: ${apiErrorMessage(result)}\n`);
           return;
         }
         ctx.stdout.write('Integration deleted.\n');

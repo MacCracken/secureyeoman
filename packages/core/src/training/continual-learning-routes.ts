@@ -68,9 +68,10 @@ export function registerContinualLearningRoutes(
 
       try {
         const result = await manager.runRefresh(request.params.id);
+        if (!result) return sendError(reply, 404, 'Refresh job not found');
         return result;
       } catch (err) {
-        return sendError(reply, 404, toErrorMessage(err));
+        return sendError(reply, 500, toErrorMessage(err));
       }
     }
   );
@@ -105,6 +106,12 @@ export function registerContinualLearningRoutes(
 
       try {
         const baseline = await manager.computeBaseline(body.personalityId, body.threshold);
+        if (!baseline)
+          return sendError(
+            reply,
+            409,
+            'No conversation of this personality is scored yet; score them first'
+          );
         return reply.code(201).send(baseline);
       } catch (err) {
         return sendError(reply, 500, toErrorMessage(err));

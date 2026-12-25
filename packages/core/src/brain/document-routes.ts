@@ -9,6 +9,7 @@ import type { DocumentManager } from './document-manager.js';
 import type { BrainManager } from './manager.js';
 import type { BrainStorage } from './storage.js';
 import type { DocumentFormat, DocumentVisibility } from './types.js';
+import { extractPdfText } from './pdf-text.js';
 import type { ProvenanceScores } from '@secureyeoman/shared';
 import { ProvenanceScoresSchema } from '@secureyeoman/shared';
 import { sendError, toErrorMessage } from '../utils/errors.js';
@@ -500,8 +501,7 @@ export function registerDocumentRoutes(app: FastifyInstance, opts: DocumentRoute
         }
 
         const buf = Buffer.from(pdfBase64, 'base64');
-        const pdfParse = await import('pdf-parse');
-        const parsed = await pdfParse.default(buf);
+        const parsed = await extractPdfText(buf);
 
         const words = parsed.text.split(/\s+/).filter((w: string) => w.length > 0);
         return {
@@ -566,8 +566,7 @@ export function registerDocumentRoutes(app: FastifyInstance, opts: DocumentRoute
 
         // Extract text
         const buf = Buffer.from(pdfBase64, 'base64');
-        const pdfParse = await import('pdf-parse');
-        const parsed = await pdfParse.default(buf);
+        const parsed = await extractPdfText(buf);
         const text = parsed.text;
         const words = text.split(/\s+/).filter((w: string) => w.length > 0);
 
@@ -623,10 +622,9 @@ export function registerDocumentRoutes(app: FastifyInstance, opts: DocumentRoute
         }
 
         const buf = Buffer.from(pdfBase64, 'base64');
-        const pdfParse = await import('pdf-parse');
-        const parsed = await pdfParse.default(buf);
+        const parsed = await extractPdfText(buf);
 
-        const pageTexts = parsed.text.split(/\f/);
+        const pageTexts = parsed.pages;
         const totalPages = pageTexts.length;
         const targetPages = pageRange ? parsePageRange(pageRange, totalPages) : null;
 
@@ -668,10 +666,9 @@ export function registerDocumentRoutes(app: FastifyInstance, opts: DocumentRoute
         }
 
         const buf = Buffer.from(pdfBase64, 'base64');
-        const pdfParse = await import('pdf-parse');
-        const parsed = await pdfParse.default(buf);
+        const parsed = await extractPdfText(buf);
 
-        const pageTexts = parsed.text.split(/\f/);
+        const pageTexts = parsed.pages;
         const totalPages = pageTexts.length;
         const targetPages = pageRange ? parsePageRange(pageRange, totalPages) : null;
 

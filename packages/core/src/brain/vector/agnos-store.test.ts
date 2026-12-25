@@ -1,71 +1,69 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { AgnosClient } from '../../integrations/agnos/agnos-client.js';
+import { createNoopLogger } from '../../logging/logger.js';
 import { AgnosVectorStore } from './agnos-store.js';
-import type { AgnosClient } from '../../integrations/agnos/agnos-client.js';
-
-function makeClient(): AgnosClient {
-  return {
-    vectorInsert: vi.fn().mockResolvedValue(undefined),
-    vectorSearch: vi.fn().mockResolvedValue([
-      { id: 'v1', score: 0.95, metadata: { text: 'hello' } },
-      { id: 'v2', score: 0.8 },
-    ]),
-  } as unknown as AgnosClient;
-}
+import { startAgnosRuntime } from './test-services.js';
 
 describe('AgnosVectorStore', () => {
-  it('insert delegates to client', async () => {
-    const client = makeClient();
-    const store = new AgnosVectorStore(client);
-    await store.insert('id1', [0.1, 0.2], { text: 'test' });
-    expect(client.vectorInsert).toHaveBeenCalledWith([
-      { id: 'id1', vector: [0.1, 0.2], metadata: { text: 'test' } },
+  let runtime: Awaited<ReturnType<typeof startAgnosRuntime>>;
+  const open = () =>
+    new AgnosVectorStore(new AgnosClient({ runtimeUrl: runtime.url }, createNoopLogger()));
+
+  beforeEach(async () => {
+    runtime = await startAgnosRuntime();
+  });
+  afterEach(() => runtime.close());
+
+  it('stores entries and finds them by our ids, in a collection of its own', async () => {
+    const store = open();
+    expect(await store.search([1, 0, 0], 5)).toEqual([]);
+    await store.insert('memory:a', [1, 0, 0], { type: 'memory', personalityId: 'p1' });
+    const more = Array.from({ length: 150 }, (_, i) => ({ id: `k${i}`, vector: [0, 1, 0] }));
+    await store.insertBatch(more);
+
+    expect(await store.search([1, 0, 0], 5, 0.5)).toEqual([
+      {
+        id: 'memory:a',
+        score: expect.closeTo(1, 5),
+        metadata: { type: 'memory', personalityId: 'p1' },
+      },
     ]);
+    expect(await store.count()).toBe(151);
+    expect([...runtime.collections.keys()]).toEqual(['secureyeoman_memories']);
   });
 
-  it('insertBatch chunks large batches', async () => {
-    const client = makeClient();
-    const store = new AgnosVectorStore(client);
-    const items = Array.from({ length: 150 }, (_, i) => ({
-      id: `id-${i}`,
-      vector: [0.1],
-      metadata: {},
-    }));
-    await store.insertBatch(items);
-    expect(client.vectorInsert).toHaveBeenCalledTimes(2); // 100 + 50
-  });
-
-  it('search returns mapped results', async () => {
-    const client = makeClient();
-    const store = new AgnosVectorStore(client);
-    const results = await store.search([0.1, 0.2], 5, 0.7);
-    expect(results).toHaveLength(2);
-    expect(results[0].id).toBe('v1');
-    expect(results[0].score).toBe(0.95);
-    expect(results[0].metadata).toEqual({ text: 'hello' });
-  });
-
-  it('count tracks inserts', async () => {
-    const client = makeClient();
-    const store = new AgnosVectorStore(client);
-    expect(await store.count()).toBe(0);
-    await store.insert('id1', [0.1]);
+  it('finds an entry by its last vector only, and not at all once it is deleted', async () => {
+    const store = open();
+    await store.insert('a', [1, 0, 0]);
+    await store.insert('a', [1, 0.1, 0]);
+    await store.insert('b', [1, 0.5, 0]);
+    expect((await store.search([1, 0, 0], 2)).map((r) => r.id)).toEqual(['a', 'b']);
+    await store.insert('a', [0, 0, 1]);
+    // The two old vectors of a are nearer than b
+    expect((await store.search([1, 0, 0], 1)).map((r) => r.id)).toEqual(['b']);
+    expect(await store.delete('b')).toBe(true);
+    expect(await store.delete('b')).toBe(false);
+    expect(await store.search([1, 0, 0], 5, 0.5)).toEqual([]);
     expect(await store.count()).toBe(1);
   });
 
-  it('close is a no-op', async () => {
-    const store = new AgnosVectorStore(makeClient());
-    await expect(store.close()).resolves.toBeUndefined();
+  it('begins anew after a restart of either side, so that nothing old is found', async () => {
+    const store = open();
+    await store.insert('a', [1, 0, 0]);
+    const next = open();
+    expect(await next.count()).toBe(0);
+    expect(runtime.collections.size).toBe(0);
+
+    await next.insert('a', [1, 0, 0]);
+    runtime.collections.clear();
+    expect(await next.count()).toBe(0);
   });
 
-  it('delete returns false (not yet supported)', async () => {
-    const store = new AgnosVectorStore(makeClient());
-    expect(await store.delete('id1')).toBe(false);
-  });
-
-  it('insertBatch with empty array is a no-op', async () => {
-    const client = makeClient();
-    const store = new AgnosVectorStore(client);
-    await store.insertBatch([]);
-    expect(client.vectorInsert).not.toHaveBeenCalled();
+  it('throws when the runtime does not answer', async () => {
+    runtime.down = true;
+    const store = open();
+    await expect(store.count()).rejects.toThrow('failed: 500');
+    runtime.down = false;
+    expect(await store.count()).toBe(0);
   });
 });

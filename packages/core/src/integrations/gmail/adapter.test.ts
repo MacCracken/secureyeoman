@@ -663,6 +663,22 @@ describe('GmailIntegration', () => {
       expect(decoded).toContain('References: <orig@example.com> <prev@example.com>');
     });
 
+    it('answers the person and lets nobody add headers through a subject', async () => {
+      await adapter.init(makeConfig(), makeDeps());
+      mockFetch.mockResolvedValueOnce({ ok: true, json: vi.fn().mockResolvedValue({ id: 'r' }) });
+      await adapter.sendMessage('thread-1', 'Reply', {
+        to: 'ann@example.com',
+        subject: 'Re: Hi\r\nBcc: spy@example.com',
+        automated: true,
+      });
+      const [, request] = mockFetch.mock.calls.find(([url]: [string]) => url.includes('/send'))!;
+      const mail = Buffer.from(JSON.parse(request.body).raw, 'base64url').toString();
+      const headers = mail.split('\r\n\r\n')[0]!.split('\r\n');
+      expect(headers).toContain('To: ann@example.com');
+      expect(headers).toContain('Auto-Submitted: auto-replied');
+      expect(headers.some((h) => h.startsWith('Bcc'))).toBe(false);
+    });
+
     it('returns empty string when send response has no id', async () => {
       await adapter.init(makeConfig(), makeDeps());
       mockFetch.mockResolvedValueOnce({

@@ -24,6 +24,9 @@ def main():
     epochs = config.get("epochs", 1)
     batch_size = config.get("batch_size", 4)
     learning_rate = config.get("learning_rate", 1e-5)
+    warmup_steps = config.get("warmup_steps", 0)
+    checkpoint_steps = config.get("checkpoint_steps", 500)
+    resume_from = config.get("resume_from_checkpoint")
 
     print(f"=== Reward Model Training ===")
     print(f"Base model: {base_model}")
@@ -52,6 +55,8 @@ def main():
             num_train_epochs=epochs,
             per_device_train_batch_size=batch_size,
             learning_rate=learning_rate,
+            warmup_steps=warmup_steps,
+            save_steps=checkpoint_steps,
             logging_steps=10,
             bf16=True,
             report_to="none",
@@ -64,7 +69,7 @@ def main():
             tokenizer=tokenizer,
         )
 
-        trainer.train()
+        trainer.train(resume_from_checkpoint=resume_from)
         trainer.save_model(output_dir)
         print(f"Reward model training complete. Saved to {output_dir}")
 

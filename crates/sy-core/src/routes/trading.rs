@@ -1,21 +1,23 @@
-//! Trading proxy routes — market data (AlphaVantage/Finnhub) and BullShift.
+//! Trading proxy routes — market data (Alpha Vantage or Finnhub) and BullShift.
 //!
-//! Env: ALPHAVANTAGE_API_KEY or FINNHUB_API_KEY, BULLSHIFT_API_URL.
+//! Env: `ALPHAVANTAGE_API_KEY` or `FINNHUB_API_KEY`, `BULLSHIFT_API_URL`.
 
 use axum::extract::Query;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
+use crate::integrations::upstream::{Refusal, Upstream, env_value, refuse};
+use crate::privacy::redact::REDACTED;
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/trading/quote", get(quote))
         .route("/api/v1/trading/history", get(history))
-        .route("/api/v1/trading/historical", get(historical))
+        .route("/api/v1/trading/historical", get(history))
         .route("/api/v1/trading/search", get(search))
         .route("/api/v1/trading/bullshift/positions", get(bs_positions))
         .route("/api/v1/trading/bullshift/account", get(bs_account))
@@ -27,71 +29,74 @@ enum MarketProvider {
     Finnhub(String),
 }
 
-fn get_market_provider() -> Option<MarketProvider> {
-    if let Ok(key) = std::env::var("ALPHAVANTAGE_API_KEY") {
-        return Some(MarketProvider::AlphaVantage(key));
+impl MarketProvider {
+    fn configured() -> Result<Self, Refusal> {
+        env_value("ALPHAVANTAGE_API_KEY")
+            .map(Self::AlphaVantage)
+            .or_else(|| env_value("FINNHUB_API_KEY").map(Self::Finnhub))
+            .ok_or_else(|| {
+                refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No market data API key configured",
+                )
+            })
     }
-    if let Ok(key) = std::env::var("FINNHUB_API_KEY") {
-        return Some(MarketProvider::Finnhub(key));
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::AlphaVantage(_) => "alphavantage",
+            Self::Finnhub(_) => "finnhub",
+        }
     }
-    None
 }
 
-fn bullshift_url() -> String {
-    std::env::var("BULLSHIFT_API_URL").unwrap_or_else(|_| "http://localhost:8787".to_string())
-}
-
-async fn market_fetch(
-    provider: &MarketProvider,
-    params: &[(&str, &str)],
-) -> Result<serde_json::Value, String> {
-    let client = crate::net::client();
-    let req = match provider {
-        MarketProvider::AlphaVantage(key) => {
-            let mut url = reqwest::Url::parse("https://www.alphavantage.co/query").unwrap();
-            url.query_pairs_mut().append_pair("apikey", key);
-            for (k, v) in params {
-                url.query_pairs_mut().append_pair(k, v);
-            }
-            client.get(url)
+/// Ask Alpha Vantage, which has one path for every function.
+async fn alpha_vantage(key: &str, query: &[(&str, Option<&str>)]) -> Result<Value, Refusal> {
+    let mut query = query.to_vec();
+    query.push(("apikey", Some(key)));
+    let data = Upstream::at("SY_ALPHAVANTAGE_API_URL", "https://www.alphavantage.co")
+        .get(&["query"], &query)
+        .await
+        .map_err(|(_, body)| market_error(&body["error"], key))?;
+    // It reports errors and rate limits in a 200.
+    for field in ["Error Message", "Information", "Note"] {
+        if data[field].is_string() {
+            return Err(market_error(&data[field], key));
         }
-        MarketProvider::Finnhub(key) => {
-            let mut url = reqwest::Url::parse("https://finnhub.io/api/v1/quote").unwrap();
-            for (k, v) in params {
-                url.query_pairs_mut().append_pair(k, v);
-            }
-            client.get(url).header("X-Finnhub-Token", key.as_str())
-        }
-    };
-    let res = req.send().await.map_err(|e| e.to_string())?;
-    if !res.status().is_success() {
-        return Err(format!("Market API error: HTTP {}", res.status()));
     }
-    res.json().await.map_err(|e| e.to_string())
+    Ok(data)
 }
 
-async fn bullshift_fetch(path: &str) -> impl IntoResponse {
-    let url = format!("{}{path}", bullshift_url());
-    match reqwest::get(&url).await {
-        Ok(res) if res.status().is_success() => {
-            let body: serde_json::Value = res.json().await.unwrap_or(serde_json::json!(null));
-            (StatusCode::OK, Json(body)).into_response()
-        }
-        Ok(res) => {
-            let s = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            (
-                StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY),
-                Json(serde_json::json!({"error": body})),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e.to_string()})),
+async fn finnhub(
+    key: &str,
+    path: &[&str],
+    query: &[(&str, Option<&str>)],
+) -> Result<Value, Refusal> {
+    Upstream::at("SY_FINNHUB_API_URL", "https://finnhub.io/api/v1")
+        .header("x-finnhub-token", key)
+        .get(path, query)
+        .await
+        .map_err(|(_, body)| market_error(&body["error"], key))
+}
+
+/// A failure at the provider is a 502 here: its 401 is about the API key, not
+/// about the caller's session. Alpha Vantage quotes the key in its messages.
+fn market_error(message: &Value, key: &str) -> Refusal {
+    let message = message.as_str().unwrap_or_default().replace(key, REDACTED);
+    refuse(
+        StatusCode::BAD_GATEWAY,
+        format!("Market data error: {message}"),
+    )
+}
+
+/// A query parameter that must be there.
+fn required(value: Option<String>, name: &str) -> Result<String, Refusal> {
+    value.filter(|v| !v.is_empty()).ok_or_else(|| {
+        refuse(
+            StatusCode::BAD_REQUEST,
+            format!("Missing required query parameter: {name}"),
         )
-            .into_response(),
-    }
+    })
 }
 
 #[derive(Deserialize)]
@@ -99,120 +104,76 @@ struct SymbolQuery {
     symbol: Option<String>,
 }
 
-async fn quote(Query(q): Query<SymbolQuery>) -> impl IntoResponse {
-    let Some(symbol) = q.symbol else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Missing symbol"})),
-        )
-            .into_response();
-    };
-    let Some(provider) = get_market_provider() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "No market data API key configured"})),
-        )
-            .into_response();
-    };
-    let params = match &provider {
-        MarketProvider::AlphaVantage(_) => {
-            vec![("function", "GLOBAL_QUOTE"), ("symbol", symbol.as_str())]
+async fn quote(Query(q): Query<SymbolQuery>) -> Result<Json<Value>, Refusal> {
+    let symbol = required(q.symbol, "symbol")?;
+    let provider = MarketProvider::configured()?;
+    let data = match &provider {
+        MarketProvider::AlphaVantage(key) => {
+            let query = [
+                ("function", Some("GLOBAL_QUOTE")),
+                ("symbol", Some(symbol.as_str())),
+            ];
+            alpha_vantage(key, &query).await?
         }
-        MarketProvider::Finnhub(_) => vec![("symbol", symbol.as_str())],
+        MarketProvider::Finnhub(key) => {
+            let symbol = symbol.to_uppercase();
+            finnhub(key, &["quote"], &[("symbol", Some(&symbol))]).await?
+        }
     };
-    match market_fetch(&provider, &params).await {
-        Ok(data) => Json(data).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    Ok(Json(json!({
+        "provider": provider.name(),
+        "symbol": symbol,
+        "data": data,
+    })))
 }
 
 #[derive(Deserialize)]
 struct HistoryQuery {
     symbol: Option<String>,
-    days: Option<String>,
-}
-
-async fn history(Query(q): Query<HistoryQuery>) -> impl IntoResponse {
-    let Some(symbol) = q.symbol else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Missing symbol"})),
-        )
-            .into_response();
-    };
-    let Some(provider) = get_market_provider() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "No market data API key configured"})),
-        )
-            .into_response();
-    };
-    let params = match &provider {
-        MarketProvider::AlphaVantage(_) => vec![
-            ("function", "TIME_SERIES_DAILY"),
-            ("symbol", symbol.as_str()),
-            ("outputsize", "compact"),
-        ],
-        MarketProvider::Finnhub(_) => vec![("symbol", symbol.as_str())],
-    };
-    match market_fetch(&provider, &params).await {
-        Ok(data) => Json(data).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct HistoricalQuery {
-    symbol: Option<String>,
+    /// How far back to go. Alpha Vantage always sends its last 100 points.
+    days: Option<i64>,
+    /// `daily`, `weekly` or `monthly`.
     interval: Option<String>,
 }
 
-/// Alias for /history with symbol+interval params.
-async fn historical(Query(q): Query<HistoricalQuery>) -> impl IntoResponse {
-    let Some(symbol) = q.symbol else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Missing symbol"})),
-        )
-            .into_response();
+async fn history(Query(q): Query<HistoryQuery>) -> Result<Json<Value>, Refusal> {
+    let symbol = required(q.symbol, "symbol")?;
+    let provider = MarketProvider::configured()?;
+    let (function, resolution) = match q.interval.as_deref() {
+        Some("weekly") => ("TIME_SERIES_WEEKLY", "W"),
+        Some("monthly") => ("TIME_SERIES_MONTHLY", "M"),
+        _ => ("TIME_SERIES_DAILY", "D"),
     };
-    let Some(provider) = get_market_provider() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "No market data API key configured"})),
-        )
-            .into_response();
+    let data = match &provider {
+        MarketProvider::AlphaVantage(key) => {
+            let query = [
+                ("function", Some(function)),
+                ("symbol", Some(symbol.as_str())),
+                ("outputsize", Some("compact")),
+            ];
+            alpha_vantage(key, &query).await?
+        }
+        MarketProvider::Finnhub(key) => {
+            let days = q.days.unwrap_or(100).clamp(1, 365);
+            let to = chrono::Utc::now().timestamp();
+            let query = [
+                ("symbol", symbol.to_uppercase()),
+                ("resolution", resolution.to_string()),
+                ("from", (to - days * 86_400).to_string()),
+                ("to", to.to_string()),
+            ];
+            let query: Vec<_> = query
+                .iter()
+                .map(|(name, value)| (*name, Some(value.as_str())))
+                .collect();
+            finnhub(key, &["stock", "candle"], &query).await?
+        }
     };
-    let interval = q.interval.as_deref().unwrap_or("daily");
-    let function = match interval {
-        "weekly" => "TIME_SERIES_WEEKLY",
-        "monthly" => "TIME_SERIES_MONTHLY",
-        _ => "TIME_SERIES_DAILY",
-    };
-    let params = match &provider {
-        MarketProvider::AlphaVantage(_) => vec![
-            ("function", function),
-            ("symbol", symbol.as_str()),
-            ("outputsize", "compact"),
-        ],
-        MarketProvider::Finnhub(_) => vec![("symbol", symbol.as_str())],
-    };
-    match market_fetch(&provider, &params).await {
-        Ok(data) => Json(data).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    Ok(Json(json!({
+        "provider": provider.name(),
+        "symbol": symbol,
+        "data": data,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -220,44 +181,42 @@ struct SearchQuery {
     keywords: Option<String>,
 }
 
-async fn search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
-    let Some(keywords) = q.keywords else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Missing keywords"})),
-        )
-            .into_response();
+async fn search(Query(q): Query<SearchQuery>) -> Result<Json<Value>, Refusal> {
+    let keywords = required(q.keywords, "keywords")?;
+    let provider = MarketProvider::configured()?;
+    let data = match &provider {
+        MarketProvider::AlphaVantage(key) => {
+            let query = [
+                ("function", Some("SYMBOL_SEARCH")),
+                ("keywords", Some(keywords.as_str())),
+            ];
+            alpha_vantage(key, &query).await?
+        }
+        MarketProvider::Finnhub(key) => {
+            finnhub(key, &["search"], &[("q", Some(keywords.as_str()))]).await?
+        }
     };
-    let Some(provider) = get_market_provider() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "No market data API key configured"})),
-        )
-            .into_response();
-    };
-    let params = match &provider {
-        MarketProvider::AlphaVantage(_) => vec![
-            ("function", "SYMBOL_SEARCH"),
-            ("keywords", keywords.as_str()),
-        ],
-        MarketProvider::Finnhub(_) => vec![("q", keywords.as_str())],
-    };
-    match market_fetch(&provider, &params).await {
-        Ok(data) => Json(data).into_response(),
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
-    }
+    Ok(Json(json!({ "provider": provider.name(), "data": data })))
 }
 
-async fn bs_positions() -> impl IntoResponse {
-    bullshift_fetch("/api/positions").await
+/// Ask BullShift. As with market data, a failure there is a 502 here: the
+/// dashboard ends the session on a 401.
+async fn bullshift(path: &[&str]) -> Result<Json<Value>, Refusal> {
+    Upstream::at("BULLSHIFT_API_URL", "http://localhost:8787")
+        .get(path, &[])
+        .await
+        .map(Json)
+        .map_err(|(_, body)| (StatusCode::BAD_GATEWAY, body))
 }
-async fn bs_account() -> impl IntoResponse {
-    bullshift_fetch("/api/account").await
+
+async fn bs_positions() -> Result<Json<Value>, Refusal> {
+    bullshift(&["v1", "positions"]).await
 }
-async fn bs_health() -> impl IntoResponse {
-    bullshift_fetch("/api/health").await
+
+async fn bs_account() -> Result<Json<Value>, Refusal> {
+    bullshift(&["v1", "account"]).await
+}
+
+async fn bs_health() -> Result<Json<Value>, Refusal> {
+    bullshift(&["health"]).await
 }

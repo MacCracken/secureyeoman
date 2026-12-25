@@ -12,6 +12,7 @@ import { Webhooks } from '@octokit/webhooks';
 import type { IntegrationConfig, UnifiedMessage, Platform } from '@secureyeoman/shared';
 import type { WebhookIntegration, IntegrationDeps, PlatformRateLimit } from '../types.js';
 import type { SecureLogger } from '../../logging/logger.js';
+import { hmacSha256, secureCompare } from '../../utils/crypto.js';
 
 export class GitHubIntegration implements WebhookIntegration {
   readonly platform: Platform = 'github';
@@ -329,23 +330,24 @@ export class GitHubIntegration implements WebhookIntegration {
   }
 
   verifyWebhook(payload: string, signature: string): boolean {
-    if (!this.webhooks) return false;
-    try {
-      void this.webhooks.verify(payload, signature);
-      return true;
-    } catch {
-      return false;
-    }
+    const secret = this.config?.config.webhookSecret as string | undefined;
+    if (!secret) return false;
+    return secureCompare(`sha256=${hmacSha256(payload, secret)}`, signature);
   }
 
   /**
    * Handle a raw webhook event. Called by the webhook route handler.
    */
-  async handleWebhook(eventName: string, payload: string, signature: string): Promise<void> {
+  async handleWebhook(
+    eventName: string,
+    payload: string,
+    signature: string,
+    delivery?: string
+  ): Promise<void> {
     if (!this.webhooks) throw new Error('Integration not initialized');
 
     await this.webhooks.verifyAndReceive({
-      id: `wh_${Date.now()}`,
+      id: delivery || `wh_${Date.now()}`,
       name: eventName,
       payload,
       signature,

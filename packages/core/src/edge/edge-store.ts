@@ -115,6 +115,15 @@ function mapOtaRow(r: Record<string, unknown>): OtaUpdateRow {
   };
 }
 
+/** Nodes measure fractions; the columns take whole numbers. */
+function wholeOrNull(value: number | null | undefined): number | null {
+  return value == null ? null : Math.round(value);
+}
+
+/** A node that was taken out of service may still run; it must not get work again by that. */
+const STATUS_WHEN_SEEN = `CASE WHEN edge.nodes.status = 'decommissioned'
+  THEN edge.nodes.status ELSE 'online' END`;
+
 // ── Store ────────────────────────────────────────────────────────────────────
 
 export class EdgeStore {
@@ -142,7 +151,7 @@ export class EdgeStore {
     const sql = `
       INSERT INTO edge.nodes (node_id, hostname, arch, platform, total_memory_mb, cpu_cores,
         has_gpu, tags, current_version, peer_id, bandwidth_mbps, latency_ms)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, 'unknown'), $10, $11, $12)
       ON CONFLICT (node_id) DO UPDATE SET
         hostname = EXCLUDED.hostname,
         arch = EXCLUDED.arch,
@@ -151,11 +160,11 @@ export class EdgeStore {
         cpu_cores = EXCLUDED.cpu_cores,
         has_gpu = EXCLUDED.has_gpu,
         tags = EXCLUDED.tags,
-        current_version = COALESCE(EXCLUDED.current_version, edge.nodes.current_version),
+        current_version = COALESCE($9, edge.nodes.current_version),
         peer_id = COALESCE(EXCLUDED.peer_id, edge.nodes.peer_id),
         bandwidth_mbps = COALESCE(EXCLUDED.bandwidth_mbps, edge.nodes.bandwidth_mbps),
         latency_ms = COALESCE(EXCLUDED.latency_ms, edge.nodes.latency_ms),
-        status = 'online',
+        status = ${STATUS_WHEN_SEEN},
         last_heartbeat = now(),
         updated_at = now()
       RETURNING *`;
@@ -168,10 +177,10 @@ export class EdgeStore {
       node.cpuCores,
       node.hasGpu,
       node.tags,
-      node.currentVersion ?? 'unknown',
+      node.currentVersion ?? null,
       node.peerId ?? null,
-      node.bandwidthMbps ?? null,
-      node.latencyMs ?? null,
+      wholeOrNull(node.bandwidthMbps),
+      wholeOrNull(node.latencyMs),
     ]);
     return mapNodeRow(rows[0]);
   }
@@ -192,7 +201,7 @@ export class EdgeStore {
     tags?: string[];
     limit?: number;
     offset?: number;
-  }): Promise<EdgeNodeRow[]> {
+  }): Promise<{ nodes: EdgeNodeRow[]; total: number }> {
     const conditions: string[] = [];
     const params: unknown[] = [];
     let idx = 1;
@@ -211,13 +220,15 @@ export class EdgeStore {
     }
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const limit = filters?.limit ?? 100;
-    const offset = filters?.offset ?? 0;
-    params.push(limit, offset);
-
-    const sql = `SELECT * FROM edge.nodes ${where} ORDER BY last_heartbeat DESC LIMIT $${idx++} OFFSET $${idx}`;
-    const { rows } = await this.pool.query(sql, params);
-    return rows.map(mapNodeRow);
+    const count = await this.pool.query<{ total: string }>(
+      `SELECT count(*) AS total FROM edge.nodes ${where}`,
+      params
+    );
+    const { rows } = await this.pool.query(
+      `SELECT * FROM edge.nodes ${where} ORDER BY last_heartbeat DESC LIMIT $${idx++} OFFSET $${idx}`,
+      [...params, filters?.limit ?? 100, filters?.offset ?? 0]
+    );
+    return { nodes: rows.map(mapNodeRow), total: Number(count.rows[0]?.total ?? 0) };
   }
 
   async updateNodeStatus(id: string, status: EdgeNodeRow['status']): Promise<EdgeNodeRow | null> {
@@ -237,17 +248,17 @@ export class EdgeStore {
       currentVersion?: string;
     }
   ): Promise<EdgeNodeRow | null> {
-    const sets = ['last_heartbeat = now()', "status = 'online'", 'updated_at = now()'];
+    const sets = ['last_heartbeat = now()', `status = ${STATUS_WHEN_SEEN}`, 'updated_at = now()'];
     const params: unknown[] = [id];
     let idx = 2;
 
     if (opts?.bandwidthMbps !== undefined) {
       sets.push(`bandwidth_mbps = $${idx++}`);
-      params.push(opts.bandwidthMbps);
+      params.push(wholeOrNull(opts.bandwidthMbps));
     }
     if (opts?.latencyMs !== undefined) {
       sets.push(`latency_ms = $${idx++}`);
-      params.push(opts.latencyMs);
+      params.push(wholeOrNull(opts.latencyMs));
     }
     if (opts?.currentVersion) {
       sets.push(`current_version = $${idx}`);
@@ -301,11 +312,11 @@ export class EdgeStore {
 
     if (requirements.minMemoryMb) {
       conditions.push(`total_memory_mb >= $${idx++}`);
-      params.push(requirements.minMemoryMb);
+      params.push(Math.ceil(requirements.minMemoryMb));
     }
     if (requirements.minCores) {
       conditions.push(`cpu_cores >= $${idx++}`);
-      params.push(requirements.minCores);
+      params.push(Math.ceil(requirements.minCores));
     }
     if (requirements.needsGpu) {
       conditions.push('has_gpu = true');
@@ -320,7 +331,7 @@ export class EdgeStore {
     }
     if (requirements.maxLatencyMs) {
       conditions.push(`(latency_ms IS NULL OR latency_ms <= $${idx})`);
-      params.push(requirements.maxLatencyMs);
+      params.push(Math.floor(requirements.maxLatencyMs));
     }
 
     // Score: prefer more memory, more cores, lower latency, available bandwidth

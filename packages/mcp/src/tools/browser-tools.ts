@@ -3,18 +3,22 @@
  *
  * When `exposeBrowser` is disabled (default), all tools return the NOT_AVAILABLE_MSG.
  * When enabled and Playwright is installed, tools use a shared BrowserPool.
+ *
+ * Every call opens its URL on a page of its own and closes it again, so no
+ * client can act on a page (and its logins) that another one opened.
  */
 
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, errorResponse, jsonResponse, textResponse } from './tool-utils.js';
+import { wrapToolHandler, errorResponse, jsonResponse } from './tool-utils.js';
 import { BrowserPool } from './browser-pool.js';
 import { ProxyManager } from './proxy-manager.js';
 import { validateUrl } from './web-tools.js';
 
 type Page = import('playwright').Page;
+type Route = import('playwright').Route;
 
 export interface BrowserSessionEvent {
   type: 'create' | 'complete' | 'fail' | 'close';
@@ -35,33 +39,30 @@ const NOT_AVAILABLE_MSG =
   'Browser automation is not available. Set MCP_EXPOSE_BROWSER=true and install Playwright ' +
   '(npm install playwright && npx playwright install chromium) to enable browser tools.';
 
+/** How long a submitted form may take to show its result, as `waitAfter` does for a click. */
+const SUBMIT_SETTLE_MS = 1000;
+
 let _pool: BrowserPool | null = null;
 
 function getPool(config: McpServiceConfig): BrowserPool {
   if (!_pool) {
-    let proxyConfig: { server: string; username?: string; password?: string } | undefined;
-    if (config.proxyEnabled) {
-      const pm = new ProxyManager(config);
-      const pwProxy = pm.getPlaywrightProxyConfig();
-      if (pwProxy) {
-        proxyConfig = pwProxy;
-      }
-    }
-    _pool = BrowserPool.fromConfig(config, proxyConfig);
+    const upstream = config.proxyEnabled
+      ? new ProxyManager(config).getPlaywrightProxyConfig()
+      : null;
+    _pool = BrowserPool.fromConfig(config, upstream ?? undefined);
   }
   return _pool;
 }
 
 /**
- * A pool page that only loads what the web tools' SSRF guard allows. Every
- * request is checked — the navigation, each redirect hop, frames and
- * subresources — so cloud metadata, loopback and private hosts never load,
- * directly or through a redirect. `data:`, `blob:` and `about:` URLs have no
- * network reach of their own and stay allowed.
+ * A pool page that only loads what the web tools' SSRF guard allows. The pool's
+ * egress proxy checks everything that reaches the network, redirect hops and
+ * WebSockets included; this handler covers what never gets there, such as
+ * `file:` URLs. `data:`, `blob:` and `about:` have no reach of their own.
  */
 async function openGuardedPage(pool: BrowserPool, config: McpServiceConfig): Promise<Page> {
   const page = await pool.getPage();
-  await page.route('**/*', async (route) => {
+  const guard = async (route: Route): Promise<void> => {
     const url = route.request().url();
     let allowed = /^(data|blob|about):/i.test(url);
     if (!allowed) {
@@ -73,8 +74,55 @@ async function openGuardedPage(pool: BrowserPool, config: McpServiceConfig): Pro
       }
     }
     await (allowed ? route.continue() : route.abort('blockedbyclient'));
-  });
+  };
+  try {
+    await page.route('**/*', guard);
+  } catch (err) {
+    // The caller never sees this page, so it cannot give the slot back.
+    await pool.releasePage(page);
+    throw err;
+  }
   return page;
+}
+
+/** Load `url`, naming the redirect hop when that is what was refused. */
+async function openUrl(
+  page: Page,
+  url: string,
+  config: McpServiceConfig,
+  timeout: number
+): Promise<void> {
+  const requested = new URL(url).href;
+  let failedHop: string | undefined;
+  page.on('requestfailed', (request) => {
+    let first = request;
+    for (let from = first.redirectedFrom(); from; from = from.redirectedFrom()) first = from;
+    if (request.isNavigationRequest() && first.url() === requested) failedHop = request.url();
+  });
+  try {
+    await page.goto(url, { timeout, waitUntil: 'domcontentloaded' });
+  } catch (err) {
+    // Chromium only reports a network error; the guard says why.
+    if (failedHop) validateUrl(failedHop, config);
+    throw err;
+  }
+}
+
+/** Chromium shows an error page of its own when a later navigation fails. */
+function assertLoaded(page: Page): void {
+  if (page.url().startsWith('chrome-error:')) {
+    throw new Error('The page went on to a URL that could not be loaded or is not allowed');
+  }
+}
+
+/** What the page shows now. */
+async function pageState(page: Page): Promise<{ title: string; url: string; snippet: unknown }> {
+  const title = await page.title();
+  const snippet = await page.evaluate(
+    'document.body ? document.body.innerText.slice(0, 2000) : ""'
+  );
+  assertLoaded(page);
+  return { title, url: page.url(), snippet };
 }
 
 export function getBrowserPool(): BrowserPool | null {
@@ -131,27 +179,23 @@ export function registerBrowserTools(
       const pool = getPool(config);
       const page = await openGuardedPage(pool, config);
       try {
-        await page.goto(args.url, { timeout: args.timeout, waitUntil: 'domcontentloaded' });
+        await openUrl(page, args.url, config, args.timeout);
 
         if (args.waitFor) {
           await page.waitForSelector(args.waitFor, { timeout: args.timeout });
         }
 
-        const title = await page.title();
-        const url = page.url();
-        const snippet = await page.evaluate(
-          'document.body ? document.body.innerText.slice(0, 2000) : ""'
-        );
+        const state = await pageState(page);
 
         emit({
           type: 'complete',
           toolName: 'browser_navigate',
-          url,
-          title,
+          url: state.url,
+          title: state.title,
           durationMs: Date.now() - startTime,
         });
 
-        return jsonResponse({ title, url, snippet });
+        return jsonResponse(state);
       } catch (err) {
         emit({
           type: 'fail',
@@ -169,7 +213,7 @@ export function registerBrowserTools(
   server.registerTool(
     'browser_screenshot',
     {
-      description: 'Take a screenshot of a webpage and return it as base64 PNG',
+      description: 'Take a screenshot of a webpage and return it as a PNG image',
       inputSchema: {
         url: z.string().describe('URL to screenshot'),
         fullPage: z.boolean().default(false).describe('Capture full page or viewport only'),
@@ -200,11 +244,12 @@ export function registerBrowserTools(
       const page = await openGuardedPage(pool, config);
       try {
         await page.setViewportSize({ width: args.width, height: args.height });
-        await page.goto(args.url, { timeout: pool.timeoutMs, waitUntil: 'domcontentloaded' });
+        await openUrl(page, args.url, config, pool.timeoutMs);
 
         const buffer = await page.screenshot({ fullPage: args.fullPage });
         const base64 = buffer.toString('base64');
         const title = await page.title();
+        assertLoaded(page);
 
         emit({
           type: 'complete',
@@ -223,7 +268,7 @@ export function registerBrowserTools(
               type: 'text' as const,
               text: `Screenshot captured (${args.width}x${args.height}, fullPage=${args.fullPage})`,
             },
-            { type: 'text' as const, text: `data:image/png;base64,${base64}` },
+            { type: 'image' as const, data: base64, mimeType: 'image/png' },
           ],
         };
       } catch (err) {
@@ -243,8 +288,10 @@ export function registerBrowserTools(
   server.registerTool(
     'browser_click',
     {
-      description: 'Click an element on the current page by CSS selector',
+      description:
+        'Open a URL, click an element by CSS selector and return the resulting page title, URL and a content snippet',
       inputSchema: {
+        url: z.string().describe('URL of the page to act on'),
         selector: z.string().describe('CSS selector of element to click'),
         waitAfter: z
           .number()
@@ -259,26 +306,34 @@ export function registerBrowserTools(
       if (!config.exposeBrowser) {
         return errorResponse(NOT_AVAILABLE_MSG);
       }
+      try {
+        validateUrl(args.url, config);
+      } catch (err) {
+        return errorResponse(err instanceof Error ? err.message : String(err));
+      }
 
       const startTime = Date.now();
-      emit({ type: 'create', toolName: 'browser_click' });
+      emit({ type: 'create', toolName: 'browser_click', url: args.url });
 
       const pool = getPool(config);
       const page = await openGuardedPage(pool, config);
       try {
+        await openUrl(page, args.url, config, pool.timeoutMs);
         await page.click(args.selector);
         if (args.waitAfter > 0) {
           await page.waitForTimeout(args.waitAfter);
         }
+        const state = await pageState(page);
 
         emit({
           type: 'complete',
           toolName: 'browser_click',
-          url: page.url(),
+          url: state.url,
+          title: state.title,
           durationMs: Date.now() - startTime,
         });
 
-        return textResponse(`Clicked element matching "${args.selector}"`);
+        return jsonResponse({ clicked: args.selector, ...state });
       } catch (err) {
         emit({
           type: 'fail',
@@ -296,33 +351,51 @@ export function registerBrowserTools(
   server.registerTool(
     'browser_fill',
     {
-      description: 'Fill in a form field on a page by CSS selector',
+      description:
+        'Open a URL, fill in a form field by CSS selector (optionally submitting it) and return the resulting page title, URL and a content snippet',
       inputSchema: {
+        url: z.string().describe('URL of the page to act on'),
         selector: z.string().describe('CSS selector of the input element'),
         value: z.string().describe('Value to fill in'),
+        submit: z
+          .boolean()
+          .default(false)
+          .describe('Press Enter in the field afterwards, which submits most forms'),
       },
     },
     wrapToolHandler('browser_fill', middleware, async (args) => {
       if (!config.exposeBrowser) {
         return errorResponse(NOT_AVAILABLE_MSG);
       }
+      try {
+        validateUrl(args.url, config);
+      } catch (err) {
+        return errorResponse(err instanceof Error ? err.message : String(err));
+      }
 
       const startTime = Date.now();
-      emit({ type: 'create', toolName: 'browser_fill' });
+      emit({ type: 'create', toolName: 'browser_fill', url: args.url });
 
       const pool = getPool(config);
       const page = await openGuardedPage(pool, config);
       try {
+        await openUrl(page, args.url, config, pool.timeoutMs);
         await page.fill(args.selector, args.value);
+        if (args.submit) {
+          await page.press(args.selector, 'Enter');
+          await page.waitForTimeout(SUBMIT_SETTLE_MS);
+        }
+        const state = await pageState(page);
 
         emit({
           type: 'complete',
           toolName: 'browser_fill',
-          url: page.url(),
+          url: state.url,
+          title: state.title,
           durationMs: Date.now() - startTime,
         });
 
-        return textResponse(`Filled "${args.selector}" with value (${args.value.length} chars)`);
+        return jsonResponse({ filled: args.selector, submitted: args.submit, ...state });
       } catch (err) {
         emit({
           type: 'fail',
@@ -340,8 +413,10 @@ export function registerBrowserTools(
   server.registerTool(
     'browser_evaluate',
     {
-      description: 'Execute JavaScript in the browser context and return the JSON result',
+      description:
+        'Open a URL, execute JavaScript on the page and return its result: a text as it is, anything else as JSON',
       inputSchema: {
+        url: z.string().describe('URL of the page to run the script on'),
         script: z.string().describe('JavaScript code to evaluate'),
       },
     },
@@ -349,13 +424,19 @@ export function registerBrowserTools(
       if (!config.exposeBrowser) {
         return errorResponse(NOT_AVAILABLE_MSG);
       }
+      try {
+        validateUrl(args.url, config);
+      } catch (err) {
+        return errorResponse(err instanceof Error ? err.message : String(err));
+      }
 
       const startTime = Date.now();
-      emit({ type: 'create', toolName: 'browser_evaluate' });
+      emit({ type: 'create', toolName: 'browser_evaluate', url: args.url });
 
       const pool = getPool(config);
       const page = await openGuardedPage(pool, config);
       try {
+        await openUrl(page, args.url, config, pool.timeoutMs);
         const result = await page.evaluate(args.script);
 
         emit({
@@ -365,7 +446,7 @@ export function registerBrowserTools(
           durationMs: Date.now() - startTime,
         });
 
-        return jsonResponse(result);
+        return jsonResponse(result ?? null);
       } catch (err) {
         emit({
           type: 'fail',
@@ -383,7 +464,7 @@ export function registerBrowserTools(
   server.registerTool(
     'browser_pdf',
     {
-      description: 'Generate a PDF from a webpage and return it as base64',
+      description: 'Generate a PDF from a webpage and return it as an embedded resource',
       inputSchema: {
         url: z.string().describe('URL to generate PDF from'),
         format: z.enum(['A4', 'Letter', 'Legal']).default('A4').describe('Paper format'),
@@ -405,11 +486,12 @@ export function registerBrowserTools(
       const pool = getPool(config);
       const page = await openGuardedPage(pool, config);
       try {
-        await page.goto(args.url, { timeout: pool.timeoutMs, waitUntil: 'domcontentloaded' });
+        await openUrl(page, args.url, config, pool.timeoutMs);
 
         const buffer = await page.pdf({ format: args.format });
         const base64 = buffer.toString('base64');
         const title = await page.title();
+        assertLoaded(page);
 
         emit({
           type: 'complete',
@@ -422,7 +504,10 @@ export function registerBrowserTools(
         return {
           content: [
             { type: 'text' as const, text: `PDF generated (${args.format})` },
-            { type: 'text' as const, text: `data:application/pdf;base64,${base64}` },
+            {
+              type: 'resource' as const,
+              resource: { uri: page.url(), mimeType: 'application/pdf', blob: base64 },
+            },
           ],
         };
       } catch (err) {

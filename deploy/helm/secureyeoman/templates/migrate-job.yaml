@@ -35,15 +35,15 @@ spec:
       restartPolicy: Never
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        runAsGroup: 1000
+        runAsUser: 1001
+        runAsGroup: 1001
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: migrate
           image: "{{ .Values.image.core.repository }}:{{ .Values.image.core.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.core.pullPolicy }}
-          command: ["secureyeoman", "migrate"]
+          command: ["/usr/local/bin/secureyeoman", "migrate"]
           # Non-sensitive DB config inlined — the ConfigMap is a regular chart
           # resource and does not exist yet at pre-install hook time.
           env:

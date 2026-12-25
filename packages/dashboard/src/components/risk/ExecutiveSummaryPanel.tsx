@@ -1,6 +1,6 @@
 /**
  * ExecutiveSummaryPanel -- KPI cards showing aggregate risk stats plus a
- * department breakdown table and an export dropdown (JSON/CSV/HTML/Markdown).
+ * department breakdown table and an export dropdown (JSON/HTML/Markdown).
  */
 
 import { useState, useRef, useEffect, useCallback } from 'react';
@@ -15,70 +15,21 @@ import {
   BarChart3,
   ChevronDown,
 } from 'lucide-react';
-import { fetchExecutiveReport } from '../../api/client';
+import { fetchExecutiveReport, type DepartmentalRiskSummary } from '../../api/client';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-interface DepartmentSummary {
-  id: string;
-  name: string;
-  score: number;
-  openRisks: number;
-  criticalRisks: number;
-  appetiteBreaches: number;
-}
-
-interface DepartmentalSummary {
-  totalDepartments: number;
-  totalOpenRisks: number;
-  totalOverdueRisks: number;
-  totalCriticalRisks: number;
-  appetiteBreaches: number;
-  averageScore: number;
-  departments: DepartmentSummary[];
-}
-
-/** ATHI-style summary returned by /risk/summary before 111-D report generator lands. */
-interface AthiStyleSummary {
-  totalScenarios: number;
-  byStatus: Record<string, number>;
-  byActor: Record<string, number>;
-  topRisks: unknown[];
-  averageRiskScore: number;
-  mitigationCoverage: number;
-}
-
-type ExecutiveSummary = DepartmentalSummary | AthiStyleSummary;
-
-function isDepartmental(s: ExecutiveSummary): s is DepartmentalSummary {
-  return 'totalDepartments' in s;
-}
-
-/** Normalise either shape into the fields the KPI grid needs. */
-function normalise(s: ExecutiveSummary) {
-  if (isDepartmental(s)) return s;
-  return {
-    totalDepartments: Object.keys(s.byActor).length,
-    totalOpenRisks: s.totalScenarios - (s.byStatus.mitigated ?? 0),
-    totalOverdueRisks: 0,
-    totalCriticalRisks: s.byStatus.identified ?? 0,
-    appetiteBreaches: 0,
-    averageScore: s.averageRiskScore,
-    departments: [] as DepartmentSummary[],
-  };
-}
-
 interface ExecutiveSummaryPanelProps {
-  summary: ExecutiveSummary;
+  summary: DepartmentalRiskSummary;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
+/** The server has no CSV form of this report. */
 const EXPORT_FORMATS = [
-  { value: 'json', label: 'JSON' },
-  { value: 'csv', label: 'CSV' },
-  { value: 'html', label: 'HTML' },
-  { value: 'markdown', label: 'Markdown' },
+  { value: 'json', label: 'JSON', mime: 'application/json', extension: 'json' },
+  { value: 'html', label: 'HTML', mime: 'text/html', extension: 'html' },
+  { value: 'markdown', label: 'Markdown', mime: 'text/markdown', extension: 'md' },
 ] as const;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -123,6 +74,7 @@ function KpiCard({
 function ExportDropdown() {
   const [open, setOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const dropRef = useRef<HTMLDivElement>(null);
 
   // Close on outside click
@@ -139,39 +91,33 @@ function ExportDropdown() {
     };
   }, [open]);
 
-  const handleExport = useCallback(async (format: string) => {
+  const handleExport = useCallback(async (format: (typeof EXPORT_FORMATS)[number]) => {
     setExporting(true);
+    setError(null);
     setOpen(false);
     try {
-      const result = await fetchExecutiveReport(format);
-      // Trigger a download
-      const contentType =
-        format === 'json'
-          ? 'application/json'
-          : format === 'csv'
-            ? 'text/csv'
-            : format === 'html'
-              ? 'text/html'
-              : 'text/markdown';
-      const extension =
-        format === 'json' ? 'json' : format === 'csv' ? 'csv' : format === 'html' ? 'html' : 'md';
-      const content = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
-      const blob = new Blob([content], { type: contentType });
+      const content = await fetchExecutiveReport(format.value);
+      const blob = new Blob([content], { type: format.mime });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `executive-risk-report.${extension}`;
+      a.download = `executive-risk-report.${format.extension}`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch {
-      // Silently handle -- in a real app we would surface a toast
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Export failed');
     } finally {
       setExporting(false);
     }
   }, []);
 
   return (
-    <div ref={dropRef} className="relative">
+    <div ref={dropRef} className="relative flex items-center gap-2">
+      {error && (
+        <p role="alert" className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
       <button
         className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium border border-border rounded-sm hover:bg-muted transition-colors disabled:opacity-50"
         onClick={() => {
@@ -184,12 +130,12 @@ function ExportDropdown() {
         <ChevronDown className="w-3 h-3" />
       </button>
       {open && (
-        <div className="absolute right-0 mt-1 w-36 bg-background border border-border rounded-md shadow-lg z-20 py-1">
+        <div className="absolute right-0 top-full mt-1 w-36 bg-background border border-border rounded-md shadow-lg z-20 py-1">
           {EXPORT_FORMATS.map((fmt) => (
             <button
               key={fmt.value}
               className="w-full text-left px-3 py-1.5 text-sm hover:bg-muted transition-colors"
-              onClick={() => void handleExport(fmt.value)}
+              onClick={() => void handleExport(fmt)}
             >
               {fmt.label}
             </button>
@@ -202,8 +148,7 @@ function ExportDropdown() {
 
 // ─── Component ───────────────────────────────────────────────────────────────
 
-export function ExecutiveSummaryPanel({ summary: raw }: ExecutiveSummaryPanelProps) {
-  const summary = normalise(raw);
+export function ExecutiveSummaryPanel({ summary }: ExecutiveSummaryPanelProps) {
   const avgLevel = scoreLevel(summary.averageScore);
 
   return (

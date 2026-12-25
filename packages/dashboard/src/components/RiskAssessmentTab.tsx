@@ -1,7 +1,8 @@
 /**
  * RiskAssessmentTab — Phase 53: Risk Assessment & Reporting System
  *
- * Dashboard tab for the cross-domain risk assessment engine.
+ * Dashboard tab for the stored risk assessments and the external findings. sy-core has no
+ * engine that runs an assessment (POST /risk/assessments answers 501), so none is offered.
  * Sections: Overview, Assessments, Findings, External Feeds.
  */
 
@@ -12,7 +13,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   AlertTriangle,
-  CheckCircle,
   XCircle,
   RefreshCw,
   Download,
@@ -29,7 +29,6 @@ import {
   ScanSearch,
 } from 'lucide-react';
 import {
-  runRiskAssessment,
   fetchRiskAssessments,
   fetchRiskAssessment,
   downloadRiskReport,
@@ -45,10 +44,10 @@ import type {
   RiskFinding,
   ExternalFinding,
   RiskLevel,
-  RiskDomain,
   ExternalFeedCategory,
   ExternalFeedSourceType,
 } from '../types';
+import { ErrorNote } from './common/ErrorNote';
 
 // Phase 125: Lazy-loaded ATHI & Sandbox sub-tabs (moved from SecurityPage)
 const ATHITab = lazy(() =>
@@ -177,8 +176,8 @@ function formatTs(ts?: number) {
 
 // ─── Sub-components ──────────────────────────────────────────────────────────
 
-function OverviewSection({ onRun, running }: { onRun: () => void; running: boolean }) {
-  const { data, isLoading } = useQuery({
+function OverviewSection() {
+  const { data, isLoading, error } = useQuery({
     queryKey: ['risk-assessments', 'latest'],
     queryFn: () => fetchRiskAssessments({ limit: 1, status: 'completed' }),
     refetchInterval: 30_000,
@@ -188,17 +187,7 @@ function OverviewSection({ onRun, running }: { onRun: () => void; running: boole
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h3 className="text-lg font-semibold">Risk Overview</h3>
-        <button className="btn btn-ghost btn-sm gap-2" onClick={onRun} disabled={running}>
-          {running ? (
-            <Loader2 className="w-4 h-4 animate-spin" />
-          ) : (
-            <RefreshCw className="w-4 h-4" />
-          )}
-          Run Assessment
-        </button>
-      </div>
+      <h3 className="text-lg font-semibold">Risk Overview</h3>
 
       {isLoading && (
         <div className="flex items-center gap-2 text-muted-foreground">
@@ -206,11 +195,13 @@ function OverviewSection({ onRun, running }: { onRun: () => void; running: boole
         </div>
       )}
 
-      {!isLoading && !latest && (
+      {!data && <ErrorNote prefix="The assessments could not be loaded" error={error} />}
+
+      {data && !latest && (
         <div className="rounded-lg border border-dashed border-border p-8 text-center text-muted-foreground">
           <Shield className="w-10 h-10 mx-auto mb-3 opacity-30" />
           <p className="font-medium">No assessments yet</p>
-          <p className="text-sm mt-1">Click "Run Assessment" to generate your first risk report.</p>
+          <p className="text-sm mt-1">This server cannot run a risk assessment yet.</p>
         </div>
       )}
 
@@ -247,14 +238,15 @@ function OverviewSection({ onRun, running }: { onRun: () => void; running: boole
 function AssessmentsSection() {
   const [expanded, setExpanded] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<Error | null>(null);
 
-  const { data, isLoading, refetch } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['risk-assessments'],
     queryFn: () => fetchRiskAssessments({ limit: 50 }),
     refetchInterval: 10_000,
   });
 
-  const { data: expandedData } = useQuery({
+  const { data: expandedData, error: expandedError } = useQuery({
     queryKey: ['risk-assessment', expanded],
     queryFn: () => (expanded ? fetchRiskAssessment(expanded) : null),
     enabled: !!expanded,
@@ -262,6 +254,7 @@ function AssessmentsSection() {
 
   const handleDownload = useCallback(async (id: string, fmt: string) => {
     setDownloading(`${id}-${fmt}`);
+    setDownloadError(null);
     try {
       const content = await downloadRiskReport(id, fmt);
       const mimes: Record<string, string> = {
@@ -278,8 +271,7 @@ function AssessmentsSection() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) {
-      // eslint-disable-next-line no-console
-      console.error('Download failed', e);
+      setDownloadError(e as Error);
     } finally {
       setDownloading(null);
     }
@@ -300,7 +292,9 @@ function AssessmentsSection() {
         </div>
       )}
 
-      {!isLoading && (!data?.items || data.items.length === 0) && (
+      {!data && <ErrorNote prefix="The assessments could not be loaded" error={error} />}
+
+      {data?.items?.length === 0 && (
         <p className="text-muted-foreground text-sm">No assessments yet.</p>
       )}
 
@@ -311,6 +305,7 @@ function AssessmentsSection() {
               className="card-body cursor-pointer select-none"
               onClick={() => {
                 setExpanded(expanded === a.id ? null : a.id);
+                setDownloadError(null);
               }}
             >
               <div className="flex items-center gap-3">
@@ -341,6 +336,12 @@ function AssessmentsSection() {
                 )}
               </div>
             </div>
+
+            {expanded === a.id && expandedError && !expandedData && (
+              <div className="px-4 pb-4">
+                <ErrorNote prefix="The assessment could not be loaded" error={expandedError} />
+              </div>
+            )}
 
             {expanded === a.id && expandedData && (
               <div className="px-4 pb-4 border-t border-border space-y-4 pt-4">
@@ -395,6 +396,7 @@ function AssessmentsSection() {
                         </button>
                       ))}
                     </div>
+                    <ErrorNote prefix="The report could not be downloaded" error={downloadError} />
                   </div>
                 )}
 
@@ -505,7 +507,7 @@ function FindingsSection() {
   const [filterStatus, setFilterStatus] = useState('');
   const [filterSeverity, setFilterSeverity] = useState('');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['risk-findings', filterStatus, filterSeverity],
     queryFn: () =>
       fetchRiskFindings({
@@ -516,13 +518,9 @@ function FindingsSection() {
     refetchInterval: 30_000,
   });
 
-  const ackMutation = useMutation({
-    mutationFn: (id: string) => acknowledgeRiskFinding(id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['risk-findings'] }),
-  });
-
-  const resolveMutation = useMutation({
-    mutationFn: (id: string) => resolveRiskFinding(id),
+  const statusMutation = useMutation({
+    mutationFn: ({ id, to }: { id: string; to: 'acknowledged' | 'resolved' }) =>
+      to === 'resolved' ? resolveRiskFinding(id) : acknowledgeRiskFinding(id),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['risk-findings'] }),
   });
 
@@ -564,7 +562,10 @@ function FindingsSection() {
         </div>
       )}
 
-      {!isLoading && (!data?.items || data.items.length === 0) && (
+      {!data && <ErrorNote prefix="The findings could not be loaded" error={error} />}
+      <ErrorNote prefix="The finding was not changed" error={statusMutation.error} />
+
+      {data?.items?.length === 0 && (
         <p className="text-muted-foreground text-sm">No external findings found.</p>
       )}
 
@@ -574,10 +575,10 @@ function FindingsSection() {
             key={f.id}
             finding={f}
             onAcknowledge={() => {
-              ackMutation.mutate(f.id);
+              statusMutation.mutate({ id: f.id, to: 'acknowledged' });
             }}
             onResolve={() => {
-              resolveMutation.mutate(f.id);
+              statusMutation.mutate({ id: f.id, to: 'resolved' });
             }}
           />
         ))}
@@ -601,7 +602,11 @@ function FeedsSection() {
     null
   );
 
-  const { data: feeds, isLoading } = useQuery({
+  const {
+    data: feeds,
+    isLoading,
+    error,
+  } = useQuery({
     queryKey: ['risk-feeds'],
     queryFn: fetchRiskFeeds,
   });
@@ -624,7 +629,11 @@ function FeedsSection() {
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => deleteRiskFeed(id),
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['risk-feeds'] }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['risk-feeds'] });
+      // The findings of a feed go with it.
+      void qc.invalidateQueries({ queryKey: ['risk-findings'] });
+    },
   });
 
   const handleIngest = useCallback(
@@ -721,11 +730,13 @@ function FeedsSection() {
                 />
               </div>
             </div>
+            <ErrorNote prefix="The feed was not created" error={createMutation.error} />
             <div className="flex gap-2 justify-end">
               <button
                 className="btn btn-ghost btn-sm"
                 onClick={() => {
                   setShowAdd(false);
+                  createMutation.reset();
                 }}
               >
                 Cancel
@@ -750,7 +761,10 @@ function FeedsSection() {
         </div>
       )}
 
-      {!isLoading && (!feeds || feeds.length === 0) && (
+      {!feeds && <ErrorNote prefix="The feeds could not be loaded" error={error} />}
+      <ErrorNote prefix="The feed was not deleted" error={deleteMutation.error} />
+
+      {feeds?.length === 0 && (
         <p className="text-muted-foreground text-sm">No external feeds configured.</p>
       )}
 
@@ -837,39 +851,8 @@ function FeedsSection() {
 
 // ─── Main Tab ────────────────────────────────────────────────────────────────
 
-const ALL_DOMAINS: RiskDomain[] = [
-  'security',
-  'autonomy',
-  'governance',
-  'infrastructure',
-  'external',
-];
-
 export function RiskAssessmentTab() {
-  const qc = useQueryClient();
   const [subTab, setSubTab] = useState<SubTab>('overview');
-  const [runModal, setRunModal] = useState(false);
-  const [selectedDomains, setSelectedDomains] = useState([...ALL_DOMAINS]);
-  const [windowDays, setWindowDays] = useState(7);
-  const [assessmentName, setAssessmentName] = useState('');
-
-  const runMutation = useMutation({
-    mutationFn: () =>
-      runRiskAssessment({
-        name: assessmentName || `Assessment ${new Date().toISOString().slice(0, 19)}`,
-        assessmentTypes: selectedDomains,
-        windowDays,
-      }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['risk-assessments'] });
-      setRunModal(false);
-      setSubTab('assessments');
-    },
-  });
-
-  const handleRunFromOverview = useCallback(() => {
-    setRunModal(true);
-  }, []);
 
   const SUBTABS: { id: SubTab; label: string; icon: React.ReactNode }[] = [
     { id: 'overview', label: 'Overview', icon: <TrendingUp className="w-4 h-4" /> },
@@ -903,9 +886,7 @@ export function RiskAssessmentTab() {
       </div>
 
       {/* Content */}
-      {subTab === 'overview' && (
-        <OverviewSection onRun={handleRunFromOverview} running={runMutation.isPending} />
-      )}
+      {subTab === 'overview' && <OverviewSection />}
       {subTab === 'assessments' && <AssessmentsSection />}
       {subTab === 'findings' && <FindingsSection />}
       {subTab === 'feeds' && <FeedsSection />}
@@ -918,94 +899,6 @@ export function RiskAssessmentTab() {
         <Suspense fallback={<Loader2 className="w-5 h-5 animate-spin" />}>
           <SandboxTab />
         </Suspense>
-      )}
-
-      {/* Run Assessment Modal */}
-      {runModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="bg-base-100 rounded-lg shadow-xl p-6 w-full max-w-md space-y-4">
-            <h3 className="text-lg font-semibold">Run New Assessment</h3>
-
-            <div>
-              <label className="label label-text text-xs">Assessment Name</label>
-              <input
-                className="input input-bordered input-sm w-full"
-                value={assessmentName}
-                onChange={(e) => {
-                  setAssessmentName(e.target.value);
-                }}
-                placeholder={`Assessment ${new Date().toISOString().slice(0, 10)}`}
-              />
-            </div>
-
-            <div>
-              <label className="label label-text text-xs">Domains to Assess</label>
-              <div className="flex flex-wrap gap-2">
-                {ALL_DOMAINS.map((d) => (
-                  <label key={d} className="flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="checkbox checkbox-xs checkbox-primary"
-                      checked={selectedDomains.includes(d)}
-                      onChange={(e) => {
-                        setSelectedDomains((prev) =>
-                          e.target.checked ? [...prev, d] : prev.filter((x) => x !== d)
-                        );
-                      }}
-                    />
-                    <span className="text-sm capitalize">{d}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <label className="label label-text text-xs">Lookback Window (days)</label>
-              <input
-                type="number"
-                className="input input-bordered input-sm w-24"
-                value={windowDays}
-                min={1}
-                max={365}
-                onChange={(e) => {
-                  setWindowDays(Number(e.target.value));
-                }}
-              />
-            </div>
-
-            <div className="flex gap-2 justify-end pt-2">
-              <button
-                className="btn btn-ghost btn-sm"
-                onClick={() => {
-                  setRunModal(false);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn btn-primary btn-sm gap-2"
-                disabled={selectedDomains.length === 0 || runMutation.isPending}
-                onClick={() => {
-                  runMutation.mutate();
-                }}
-              >
-                {runMutation.isPending ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <CheckCircle className="w-4 h-4" />
-                )}
-                Run Assessment
-              </button>
-            </div>
-
-            {runMutation.isError && (
-              <p className="text-sm text-destructive">
-                Error:{' '}
-                {runMutation.error instanceof Error ? runMutation.error.message : 'Unknown error'}
-              </p>
-            )}
-          </div>
-        </div>
       )}
     </div>
   );

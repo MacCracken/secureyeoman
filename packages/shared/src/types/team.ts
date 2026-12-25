@@ -7,6 +7,7 @@
  */
 
 import { z } from 'zod';
+import { partialWithoutDefaults } from './deep-partial.js';
 
 // ─── Member ──────────────────────────────────────────────────────────
 
@@ -39,7 +40,7 @@ export const TeamCreateSchema = TeamDefinitionSchema.omit({
 });
 export type TeamCreate = z.infer<typeof TeamCreateSchema>;
 
-export const TeamUpdateSchema = TeamCreateSchema.partial();
+export const TeamUpdateSchema = partialWithoutDefaults(TeamCreateSchema);
 export type TeamUpdate = z.infer<typeof TeamUpdateSchema>;
 
 // ─── Run Params ──────────────────────────────────────────────────────

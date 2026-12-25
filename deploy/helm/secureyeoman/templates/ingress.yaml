@@ -29,24 +29,46 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
+          # The core gives metrics to any private address without a login, and an
+          # ingress controller has one; the internal API is for the MCP service.
+          # Send both nowhere.
+          {{- range list "/api/v1/internal" "/metrics" "/prom/metrics" }}
+          - path: {{ . }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "secureyeoman.fullname" $ }}-blocked
+                port:
+                  number: {{ $.Values.core.port }}
+          {{- end }}
           {{- range .paths }}
           - path: {{ .path }}
             pathType: {{ .pathType }}
             backend:
               service:
-                {{- if eq .service "core" }}
-                name: {{ include "secureyeoman.fullname" $ }}-core
-                port:
-                  number: {{ $.Values.core.port }}
-                {{- else if eq .service "mcp" }}
+                {{- if eq .service "mcp" }}
                 name: {{ include "secureyeoman.fullname" $ }}-mcp
                 port:
                   number: {{ $.Values.mcp.port }}
                 {{- else }}
-                name: {{ include "secureyeoman.fullname" $ }}-dashboard
+                name: {{ include "secureyeoman.fullname" $ }}-core
                 port:
-                  number: {{ $.Values.dashboard.port }}
+                  number: {{ $.Values.core.port }}
                 {{- end }}
           {{- end }}
     {{- end }}
+---
+# Has no pods behind it, so the ingress controller answers with an error.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "secureyeoman.fullname" . }}-blocked
+  namespace: {{ include "secureyeoman.namespace" . }}
+  labels:
+    {{- include "secureyeoman.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ .Values.core.port }}
+      protocol: TCP
 {{- end }}

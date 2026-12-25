@@ -239,7 +239,7 @@ export function createChatResponse(overrides?: Partial<ChatResponse>): ChatRespo
   return {
     role: 'assistant',
     content: 'Hello! I am FRIDAY, your AI assistant.',
-    model: 'claude-sonnet-4-20250514',
+    model: 'claude-sonnet-4-6',
     provider: 'anthropic',
     tokensUsed: 150,
     ...overrides,
@@ -252,7 +252,7 @@ export function createModelInfoResponse(overrides?: Partial<ModelInfoResponse>):
   return {
     current: {
       provider: 'anthropic',
-      model: 'claude-sonnet-4-20250514',
+      model: 'claude-sonnet-4-6',
       maxTokens: 16384,
       temperature: 0.7,
       localFirst: false,
@@ -261,17 +261,17 @@ export function createModelInfoResponse(overrides?: Partial<ModelInfoResponse>):
       anthropic: [
         {
           provider: 'anthropic',
-          model: 'claude-sonnet-4-20250514',
+          model: 'claude-sonnet-4-6',
           inputPer1M: 3,
           outputPer1M: 15,
           cachedInputPer1M: 0.3,
         },
         {
           provider: 'anthropic',
-          model: 'claude-opus-4-20250514',
-          inputPer1M: 15,
-          outputPer1M: 75,
-          cachedInputPer1M: 1.5,
+          model: 'claude-haiku-4-5',
+          inputPer1M: 1,
+          outputPer1M: 5,
+          cachedInputPer1M: 0.1,
         },
       ],
       openai: [{ provider: 'openai', model: 'gpt-4o', inputPer1M: 2.5, outputPer1M: 10 }],

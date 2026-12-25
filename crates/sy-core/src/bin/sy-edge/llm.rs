@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::env_value;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderInfo {
     pub name: String,
@@ -28,45 +30,44 @@ impl LlmClient {
         let mut providers = Vec::new();
 
         // OpenAI
-        if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+        if let Some(key) = env_value("OPENAI_API_KEY") {
             providers.push(ProviderConfig {
                 name: "openai".into(),
                 api_key: key,
-                base_url: std::env::var("OPENAI_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.openai.com/v1".into()),
-                model: std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into()),
+                base_url: env_value("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                model: env_value("OPENAI_MODEL").unwrap_or_else(|| "gpt-4o-mini".into()),
             });
         }
 
         // Anthropic
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+        if let Some(key) = env_value("ANTHROPIC_API_KEY") {
             providers.push(ProviderConfig {
                 name: "anthropic".into(),
                 api_key: key,
                 base_url: "https://api.anthropic.com/v1".into(),
-                model: std::env::var("ANTHROPIC_MODEL")
-                    .unwrap_or_else(|_| "claude-sonnet-4-20250514".into()),
+                model: env_value("ANTHROPIC_MODEL").unwrap_or_else(|| "claude-sonnet-4-6".into()),
             });
         }
 
         // Ollama
-        if let Ok(url) = std::env::var("OLLAMA_URL") {
+        if let Some(url) = env_value("OLLAMA_URL") {
             providers.push(ProviderConfig {
                 name: "ollama".into(),
                 api_key: String::new(),
                 base_url: url,
-                model: std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "llama3.2".into()),
+                model: env_value("OLLAMA_MODEL").unwrap_or_else(|| "llama3.2".into()),
             });
         }
 
         // OpenRouter
-        if let Ok(key) = std::env::var("OPENROUTER_API_KEY") {
+        if let Some(key) = env_value("OPENROUTER_API_KEY") {
             providers.push(ProviderConfig {
                 name: "openrouter".into(),
                 api_key: key,
                 base_url: "https://openrouter.ai/api/v1".into(),
-                model: std::env::var("OPENROUTER_MODEL")
-                    .unwrap_or_else(|_| "anthropic/claude-sonnet-4-20250514".into()),
+                model: env_value("OPENROUTER_MODEL")
+                    .unwrap_or_else(|| "anthropic/claude-sonnet-4.6".into()),
             });
         }
 
@@ -181,10 +182,7 @@ impl LlmClient {
             .json()
             .await
             .map_err(|e| format!("Parse error: {}", e.without_url()))?;
-        Ok(data["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .to_string())
+        anthropic_text(&data)
     }
 
     async fn complete_ollama(
@@ -236,9 +234,56 @@ impl LlmClient {
     }
 }
 
+/// The text of a Messages API reply. Current models think before they answer, so
+/// the first content block is often not the text; and a reply without any text
+/// (refused, or cut off while thinking) must not pass for an empty answer.
+fn anthropic_text(reply: &serde_json::Value) -> Result<String, String> {
+    let text: String = reply["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    if text.is_empty() {
+        let reason = reply["stop_reason"].as_str().unwrap_or("unknown");
+        return Err(format!(
+            "The model returned no text (stop reason: {reason})"
+        ));
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_is_found_behind_the_thinking() {
+        let reply = serde_json::json!({
+            "content": [
+                { "type": "thinking", "thinking": "", "signature": "c2ln" },
+                { "type": "text", "text": "Forty-" },
+                { "type": "text", "text": "two." },
+            ],
+            "stop_reason": "end_turn",
+        });
+        assert_eq!(anthropic_text(&reply).unwrap(), "Forty-two.");
+    }
+
+    #[test]
+    fn a_reply_without_text_is_an_error() {
+        for (content, reason) in [
+            (serde_json::json!([]), "refusal"),
+            (
+                serde_json::json!([{ "type": "thinking", "thinking": "" }]),
+                "max_tokens",
+            ),
+        ] {
+            let reply = serde_json::json!({ "content": content, "stop_reason": reason });
+            assert!(anthropic_text(&reply).unwrap_err().contains(reason));
+        }
+    }
 
     #[test]
     fn list_providers_returns_vec() {
@@ -253,12 +298,19 @@ mod tests {
 
     #[test]
     fn from_env_with_openai() {
+        // One test for both, since they change the same variables.
         unsafe { std::env::set_var("OPENAI_API_KEY", "sk-test-key") };
         let client = LlmClient::from_env();
         assert!(client.provider_count() >= 1);
         let providers = client.list_providers();
         assert!(providers.iter().any(|p| p.name == "openai"));
+
+        unsafe { std::env::set_var("OPENAI_MODEL", "gpt-4o") };
+        let providers = LlmClient::from_env().list_providers();
+        let openai = providers.iter().find(|p| p.name == "openai").unwrap();
+        assert_eq!(openai.model, "gpt-4o");
         unsafe { std::env::remove_var("OPENAI_API_KEY") };
+        unsafe { std::env::remove_var("OPENAI_MODEL") };
     }
 
     #[test]
@@ -279,17 +331,5 @@ mod tests {
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"name\":\"openai\""));
-    }
-
-    #[test]
-    fn custom_model_via_env() {
-        unsafe { std::env::set_var("OPENAI_API_KEY", "sk-test") };
-        unsafe { std::env::set_var("OPENAI_MODEL", "gpt-4o") };
-        let client = LlmClient::from_env();
-        let providers = client.list_providers();
-        let openai = providers.iter().find(|p| p.name == "openai").unwrap();
-        assert_eq!(openai.model, "gpt-4o");
-        unsafe { std::env::remove_var("OPENAI_API_KEY") };
-        unsafe { std::env::remove_var("OPENAI_MODEL") };
     }
 }

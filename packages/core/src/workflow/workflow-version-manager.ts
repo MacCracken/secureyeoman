@@ -8,6 +8,7 @@
 import type { WorkflowVersion, DriftSummary } from '@secureyeoman/shared';
 import type { WorkflowVersionStorage } from './workflow-version-storage.js';
 import type { WorkflowStorage } from './workflow-storage.js';
+import type { ScheduleOwner } from './workflow-schedules.js';
 import { computeUnifiedDiff } from '../soul/diff-utils.js';
 
 export interface WorkflowVersionManagerDeps {
@@ -143,7 +144,8 @@ export class WorkflowVersionManager {
   async rollback(
     workflowId: string,
     targetVersionId: string,
-    author?: string
+    author?: string,
+    setUpBy?: ScheduleOwner
   ): Promise<WorkflowVersion> {
     const target = await this.versionStorage.getVersion(targetVersionId);
     if (target?.workflowId !== workflowId) {
@@ -158,7 +160,7 @@ export class WorkflowVersionManager {
       }
     }
 
-    await this.workflowStorage.updateDefinition(workflowId, updateData);
+    await this.workflowStorage.updateDefinition(workflowId, updateData, setUpBy);
 
     return this.recordVersion(workflowId, author ?? 'system');
   }

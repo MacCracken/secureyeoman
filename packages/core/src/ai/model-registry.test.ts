@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
+import { ModelConfigSchema } from '@secureyeoman/shared';
+import { LettaProvider } from './providers/letta.js';
+import { OpenRouterProvider } from './providers/openrouter.js';
 import {
   parseModelString,
   getModelEntry,
@@ -59,6 +62,34 @@ describe('ModelRegistry', () => {
     });
   });
 
+  describe('Claude models', () => {
+    it('lists the served models only', () => {
+      expect(getModelsForProvider('anthropic').map((m) => m.model)).toEqual([
+        'claude-opus-5-6',
+        'claude-sonnet-5-6',
+        'claude-haiku-5-5',
+        'claude-opus-4-6',
+        'claude-sonnet-4-6',
+        'claude-haiku-4-5',
+      ]);
+    });
+
+    it('offers no retired or invented id under any provider', () => {
+      const offered = [
+        ...getAllModels().map((m) => m.model),
+        ...LettaProvider.getKnownModels().map((m) => m.id),
+        ...OpenRouterProvider.getKnownModels().map((m) => m.id),
+      ];
+      const dead = /claude-(sonnet-4(-5)?|opus-4)(-20\d{6})?$|claude-haiku-3|claude-3/;
+      expect(offered.filter((id) => dead.test(id))).toEqual([]);
+    });
+
+    it('has the default model of a fresh installation', () => {
+      const { provider, model } = ModelConfigSchema.parse({});
+      expect(resolveProvider(model)).toBe(provider);
+    });
+  });
+
   describe('getModelsForProvider', () => {
     it('returns all Anthropic models', () => {
       const models = getModelsForProvider('anthropic');
@@ -74,7 +105,7 @@ describe('ModelRegistry', () => {
 
   describe('getContextWindow', () => {
     it('returns correct context window for known model', () => {
-      expect(getContextWindow('claude-opus-4-20250514')).toBe(200_000);
+      expect(getContextWindow('claude-opus-4-6')).toBe(1_000_000);
       expect(getContextWindow('gemini-2.0-flash')).toBe(1_048_576);
     });
 
@@ -117,7 +148,7 @@ describe('ModelRegistry', () => {
     it('returns tier from registry', () => {
       expect(getModelTier('gpt-4o')).toBe('capable');
       expect(getModelTier('gpt-4o-mini')).toBe('fast');
-      expect(getModelTier('claude-opus-4-20250514')).toBe('premium');
+      expect(getModelTier('claude-opus-4-6')).toBe('premium');
     });
 
     it('returns fast for local providers', () => {
@@ -133,7 +164,7 @@ describe('ModelRegistry', () => {
   describe('resolveProvider', () => {
     it('resolves known models', () => {
       expect(resolveProvider('gpt-4o')).toBe('openai');
-      expect(resolveProvider('claude-opus-4-20250514')).toBe('anthropic');
+      expect(resolveProvider('claude-opus-4-6')).toBe('anthropic');
       expect(resolveProvider('deepseek-chat')).toBe('deepseek');
     });
 

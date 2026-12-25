@@ -1,8 +1,8 @@
-import { useState, useMemo, lazy, Suspense } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useMemo, lazy, Suspense } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Target, TrendingUp, Building2, UserCircle, BookOpen, Loader2 } from 'lucide-react';
 import { fetchSecurityPolicy } from '../api/client';
+import { useTabParam } from '../hooks/useTabParam';
 
 const IntentEditor = lazy(() =>
   import('./IntentEditor').then((m) => ({ default: m.IntentEditor }))
@@ -31,10 +31,8 @@ function TabSkeleton() {
 }
 
 export function OrganizationPage() {
-  const location = useLocation();
-
-  const { data: securityPolicy } = useQuery({
-    queryKey: ['securityPolicy'],
+  const { data: securityPolicy, isLoading: policyLoading } = useQuery({
+    queryKey: ['security-policy'],
     queryFn: fetchSecurityPolicy,
   });
 
@@ -52,22 +50,15 @@ export function OrganizationPage() {
     return tabs;
   }, [intentAllowed]);
 
-  const getInitialTab = (): TabType => {
-    const params = new URLSearchParams(location.search);
-    const tab = params.get('tab');
-    if (tab === 'knowledge') return 'knowledge';
-    if (tab === 'intent' && intentAllowed) return 'intent';
-    if (tab === 'risk') return 'risk';
-    if (tab === 'workspaces') return 'workspaces';
-    if (tab === 'users') return 'users';
-    // Default to first available tab
-    return TABS[0]?.id ?? 'knowledge';
-  };
+  const [activeTab, setActiveTab] = useTabParam<TabType>(
+    ['knowledge', 'intent', 'risk', 'workspaces', 'users'],
+    'knowledge'
+  );
 
-  const [activeTab, setActiveTab] = useState<TabType>(getInitialTab);
-
+  // Whether there is an Intent tab is known only with the policy.
+  const undecided = activeTab === 'intent' && policyLoading;
   // If the active tab gets disabled, fall back
-  const effectiveTab = TABS.some((t) => t.id === activeTab) ? activeTab : (TABS[0]?.id ?? 'risk');
+  const effectiveTab = TABS.some((t) => t.id === activeTab) ? activeTab : 'knowledge';
 
   return (
     <div className="space-y-6">
@@ -86,7 +77,7 @@ export function OrganizationPage() {
               setActiveTab(tab.id);
             }}
             className={`flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
-              effectiveTab === tab.id
+              effectiveTab === tab.id && !undecided
                 ? 'border-primary text-primary'
                 : 'border-transparent text-muted-foreground hover:text-foreground'
             }`}
@@ -100,7 +91,8 @@ export function OrganizationPage() {
       <Suspense fallback={<TabSkeleton />}>
         {effectiveTab === 'intent' && <IntentEditor />}
         {effectiveTab === 'risk' && <DepartmentalRiskTab />}
-        {effectiveTab === 'knowledge' && <OrgKnowledgeBaseTab />}
+        {undecided && <TabSkeleton />}
+        {effectiveTab === 'knowledge' && !undecided && <OrgKnowledgeBaseTab />}
         {effectiveTab === 'workspaces' && <WorkspacesSettings />}
         {effectiveTab === 'users' && <UsersSettings />}
       </Suspense>

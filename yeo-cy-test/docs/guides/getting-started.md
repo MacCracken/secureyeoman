@@ -10,17 +10,17 @@ cyrius test                              # run [build].test + tests/*.tcyr
 
 ## Layout
 
-- `src/main.cyr` — entry point. Top-level `var r = main(); syscall(SYS_EXIT, r);`.
-- `src/test.cyr` — top-level test entry referenced by `cyrius.cyml [build].test`. Add unit cases here or in `tests/yeo-cy-test.tcyr`.
-- `tests/yeo-cy-test.tcyr` — primary test suite (`cyrius test` auto-discovers).
-- `tests/yeo-cy-test.bcyr` — benchmarks (`cyrius bench`).
-- `tests/yeo-cy-test.fcyr` — fuzz harness (`cyrius fuzz`).
+- `src/main.cyr` — entry point and routes. [`state.md`](../development/state.md) lists the other modules.
+- `src/test.cyr` — checks of the libraries this uses, run with `cyrius run src/test.cyr`.
+- `tests/<module>.tcyr` — the tests of a module (`cyrius test` finds them all).
+- `tests/verify.py`, `tests/ui_check.mjs` — the running server, and the frontend against it.
+- `tests/yeo-cy-test.{tcyr,bcyr,fcyr}` — stubs of the scaffold.
 
 ## Adding a feature
 
 1. Edit `src/main.cyr` (or add a new module and `include` it).
-2. Add a test case to `tests/yeo-cy-test.tcyr`.
-3. Run `cyrius test`.
+2. Add a test case to the module's `.tcyr`, or a scenario to `tests/verify.py`.
+3. Run `tests/run.sh`.
 4. Bump `VERSION` and add a CHANGELOG entry before tagging.
 
 See [`../adr/template.md`](../adr/template.md) when a non-trivial design choice deserves an ADR.

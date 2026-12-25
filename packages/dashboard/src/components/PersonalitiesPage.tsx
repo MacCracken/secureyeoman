@@ -6,7 +6,6 @@ const PersonalityWizard = lazy(() =>
   import('./personality/PersonalityWizard').then((m) => ({ default: m.PersonalityWizard }))
 );
 
-const PersonalityVersionHistory = lazy(() => import('./personality/PersonalityVersionHistory'));
 import {
   Bot,
   User,
@@ -14,7 +13,6 @@ import {
   Edit2,
   Trash2,
   X,
-  Eye,
   ChevronLeft,
   Star,
   Power,
@@ -32,13 +30,10 @@ import {
   disablePersonality,
   setDefaultPersonality,
   clearDefaultPersonality,
-  fetchPromptPreview,
   fetchModelInfo,
   fetchMcpConfig,
   fetchSecurityPolicy,
   fetchSoulConfig,
-  exportPersonality,
-  importPersonality,
 } from '../api/client';
 import { ConfirmDialog } from './common/ConfirmDialog';
 import { useCollabEditor } from '../hooks/useCollabEditor.js';
@@ -51,6 +46,8 @@ import { DispositionEditor } from './personality/DispositionPanel';
 import {
   CollapsibleSection,
   AvatarUpload,
+  FailureNote,
+  lastError,
   formatDate,
   resolveAvatarSrc,
   SEX_OPTIONS,
@@ -59,7 +56,9 @@ import { SpiritSection } from './personality/SpiritSection';
 import { BrainSection } from './personality/BrainSection';
 import { BodySection } from './personality/BodySection';
 import { HeartSection } from './personality/HeartbeatSection';
-import { usePersonalityMutations } from './personality/hooks';
+import { useImportPersonality, usePersonalityMutations } from './personality/hooks';
+import { toSwitches, withSwitches } from './personality/mcpFeatures';
+import { downloadPersonality } from './personality/transfer';
 
 // Re-export PersonalityAvatar so external consumers (e.g. ChatPage) keep working.
 export { PersonalityAvatar } from './personality/shared';
@@ -73,7 +72,6 @@ export function PersonalityEditor({
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const [editing, setEditing] = useState(initialEditingId === 'new' ? 'new' : null);
-  const [previewId, setPreviewId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Personality | null>(null);
   const [deleteLockedMsg, setDeleteLockedMsg] = useState<string | null>(null);
   const [_activatingId, setActivatingId] = useState<string | null>(null);
@@ -135,59 +133,7 @@ export function PersonalityEditor({
     vocalization: false,
     diagnostics: false,
   });
-  const [mcpFeatures, setMcpFeatures] = useState<{
-    exposeGit: boolean;
-    exposeFilesystem: boolean;
-    exposeWeb: boolean;
-    exposeWebScraping: boolean;
-    exposeWebSearch: boolean;
-    exposeBrowser: boolean;
-    exposeDesktopControl: boolean;
-    exposeNetworkDevices: boolean;
-    exposeNetworkDiscovery: boolean;
-    exposeNetworkAudit: boolean;
-    exposeNetBox: boolean;
-    exposeNvd: boolean;
-    exposeNetworkUtils: boolean;
-    exposeTwingateTools: boolean;
-    exposeOrgIntentTools: boolean;
-    exposeOrgKnowledgeBase: boolean;
-    exposeGmail: boolean;
-    exposeTwitter: boolean;
-    exposeGithub: boolean;
-    exposeDocker: boolean;
-    exposeTerminal: boolean;
-    exposeIfran: boolean;
-    exposeDelta: boolean;
-    exposeVoice: boolean;
-    exposeEdge: boolean;
-  }>({
-    exposeGit: false,
-    exposeFilesystem: false,
-    exposeWeb: false,
-    exposeWebScraping: false,
-    exposeWebSearch: false,
-    exposeBrowser: false,
-    exposeDesktopControl: false,
-    exposeNetworkDevices: false,
-    exposeNetworkDiscovery: false,
-    exposeNetworkAudit: false,
-    exposeNetBox: false,
-    exposeNvd: false,
-    exposeNetworkUtils: false,
-    exposeTwingateTools: false,
-    exposeOrgIntentTools: false,
-    exposeOrgKnowledgeBase: false,
-    exposeGmail: false,
-    exposeTwitter: false,
-    exposeGithub: false,
-    exposeDocker: false,
-    exposeTerminal: false,
-    exposeIfran: false,
-    exposeDelta: false,
-    exposeVoice: false,
-    exposeEdge: false,
-  });
+  const [mcpFeatures, setMcpFeatures] = useState(() => toSwitches());
   const [proactiveConfig, setProactiveConfig] = useState<{
     enabled: boolean;
     builtins: {
@@ -271,16 +217,16 @@ export function PersonalityEditor({
     onTextChange: onCollabSystemPromptChange,
     presenceUsers: systemPromptPresence,
   } = useCollabEditor(collabDocId, 'systemPrompt', form.systemPrompt);
+  // What is on screen, with the edits of others, and therefore what gets saved.
+  const systemPrompt = collabDocId ? collabSystemPrompt : form.systemPrompt;
 
-  const { data: personalitiesData, isLoading } = useQuery({
+  const {
+    data: personalitiesData,
+    isLoading,
+    error: loadError,
+  } = useQuery({
     queryKey: ['personalities'],
     queryFn: fetchPersonalities,
-  });
-
-  const { data: preview } = useQuery({
-    queryKey: ['promptPreview', previewId],
-    queryFn: () => fetchPromptPreview(previewId!),
-    enabled: !!previewId,
   });
 
   const { data: modelData } = useQuery({
@@ -310,28 +256,38 @@ export function PersonalityEditor({
     mutationFn: (data: PersonalityCreate) => createPersonality(data),
     onSuccess: (result) => {
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      if (setActiveOnSave) {
-        setDefaultMut.mutate(result.personality.id);
+      const leave = () => {
+        setEditing(null);
+        setSetActiveOnSave(false);
+        if (onBack) onBack();
+      };
+      if (!setActiveOnSave) {
+        leave();
+        return;
       }
-      setEditing(null);
-      setSetActiveOnSave(false);
-      if (onBack) onBack();
+      setDefaultMut.mutate(result.personality.id, {
+        onSuccess: leave,
+        // Stay to say so; from here on the form edits the personality that now exists.
+        onError: () => {
+          setSetActiveOnSave(false);
+          setEditing(result.personality.id);
+        },
+      });
     },
   });
 
   const updateMut = useMutation({
     mutationFn: ({ id, data }: { id: string; data: Partial<PersonalityCreate> }) =>
       updatePersonality(id, data),
-    onSuccess: (_result, variables) => {
+    onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      if (setActiveOnSave && variables.id) {
-        setDefaultMut.mutate(variables.id);
-      }
       setEditing(null);
       setSetActiveOnSave(false);
       if (onBack) onBack();
     },
   });
+
+  const importMut = useImportPersonality();
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => deletePersonality(id),
@@ -347,7 +303,6 @@ export function PersonalityEditor({
     onSuccess: () => {
       setActivatingId(null);
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      void queryClient.invalidateQueries({ queryKey: ['promptPreview'] });
     },
     onError: (err: Error) => {
       setActivatingId(null);
@@ -369,7 +324,6 @@ export function PersonalityEditor({
     mutationFn: (id: string) => setDefaultPersonality(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      void queryClient.invalidateQueries({ queryKey: ['promptPreview'] });
     },
   });
 
@@ -377,7 +331,6 @@ export function PersonalityEditor({
     mutationFn: () => clearDefaultPersonality(),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-      void queryClient.invalidateQueries({ queryKey: ['promptPreview'] });
     },
   });
 
@@ -385,12 +338,13 @@ export function PersonalityEditor({
     if (searchParams.get('create') === 'true') {
       const pName = searchParams.get('name') || '';
       const pDescription = searchParams.get('description') || '';
-      const pModel = searchParams.get('model') || '';
+      // "provider:model", as the New dialog sends it; the name of a model may hold a colon too.
+      const [, provider, model] = /^([^:]+):(.+)$/.exec(searchParams.get('model') ?? '') ?? [];
       setForm((prev) => ({
         ...prev,
         name: pName,
         description: pDescription,
-        defaultModel: pModel || null,
+        defaultModel: model ? { provider, model } : null,
       }));
       setEditing('new');
       setSearchParams({}, { replace: true });
@@ -467,33 +421,7 @@ export function PersonalityEditor({
       vocalization: caps.includes('vocalization'),
       diagnostics: caps.includes('diagnostics'),
     });
-    setMcpFeatures({
-      exposeGit: body.mcpFeatures?.exposeGit ?? false,
-      exposeFilesystem: body.mcpFeatures?.exposeFilesystem ?? false,
-      exposeWeb: body.mcpFeatures?.exposeWeb ?? false,
-      exposeWebScraping: body.mcpFeatures?.exposeWebScraping ?? false,
-      exposeWebSearch: body.mcpFeatures?.exposeWebSearch ?? false,
-      exposeBrowser: body.mcpFeatures?.exposeBrowser ?? false,
-      exposeDesktopControl: body.mcpFeatures?.exposeDesktopControl ?? false,
-      exposeNetworkDevices: body.mcpFeatures?.exposeNetworkDevices ?? false,
-      exposeNetworkDiscovery: body.mcpFeatures?.exposeNetworkDiscovery ?? false,
-      exposeNetworkAudit: body.mcpFeatures?.exposeNetworkAudit ?? false,
-      exposeNetBox: body.mcpFeatures?.exposeNetBox ?? false,
-      exposeNvd: body.mcpFeatures?.exposeNvd ?? false,
-      exposeNetworkUtils: body.mcpFeatures?.exposeNetworkUtils ?? false,
-      exposeTwingateTools: body.mcpFeatures?.exposeTwingateTools ?? false,
-      exposeOrgIntentTools: body.mcpFeatures?.exposeOrgIntentTools ?? false,
-      exposeOrgKnowledgeBase: (body.mcpFeatures as any)?.exposeOrgKnowledgeBase ?? false,
-      exposeGmail: body.mcpFeatures?.exposeGmail ?? false,
-      exposeTwitter: body.mcpFeatures?.exposeTwitter ?? false,
-      exposeGithub: body.mcpFeatures?.exposeGithub ?? false,
-      exposeDocker: body.mcpFeatures?.exposeDocker ?? false,
-      exposeTerminal: body.mcpFeatures?.exposeTerminal ?? false,
-      exposeIfran: body.mcpFeatures?.exposeIfran ?? false,
-      exposeDelta: body.mcpFeatures?.exposeDelta ?? false,
-      exposeVoice: body.mcpFeatures?.exposeVoice ?? false,
-      exposeEdge: body.mcpFeatures?.exposeEdge ?? false,
-    });
+    setMcpFeatures(toSwitches(body.mcpFeatures));
     const bc = p.brainConfig ?? {};
     const pc = bc.proactiveConfig ?? {};
     setProactiveConfig({
@@ -618,33 +546,7 @@ export function PersonalityEditor({
       vocalization: false,
       diagnostics: false,
     });
-    setMcpFeatures({
-      exposeGit: false,
-      exposeFilesystem: false,
-      exposeWeb: false,
-      exposeWebScraping: false,
-      exposeWebSearch: false,
-      exposeBrowser: false,
-      exposeDesktopControl: false,
-      exposeNetworkDevices: false,
-      exposeNetworkDiscovery: false,
-      exposeNetworkAudit: false,
-      exposeNetBox: false,
-      exposeNvd: false,
-      exposeNetworkUtils: false,
-      exposeTwingateTools: false,
-      exposeOrgIntentTools: false,
-      exposeOrgKnowledgeBase: false,
-      exposeGmail: false,
-      exposeTwitter: false,
-      exposeGithub: false,
-      exposeDocker: false,
-      exposeTerminal: false,
-      exposeIfran: false,
-      exposeDelta: false,
-      exposeVoice: false,
-      exposeEdge: false,
-    });
+    setMcpFeatures(toSwitches());
     setProactiveConfig({
       enabled: false,
       builtins: {
@@ -677,14 +579,15 @@ export function PersonalityEditor({
     setMaxPromptTokens(null);
     setOmnipresentMind(false);
     setStrictSystemPromptConfidentiality(undefined);
-    setResourcePolicy({
-      deletionMode: 'auto',
-      automationLevel: 'supervised_auto',
-      emergencyStop: false,
-    });
+    setKnowledgeMode('rag');
+    setNotebookTokenBudget(null);
+    setIntegrationAccess([]);
     setSetActiveOnSave(false);
     setEditing('new');
   };
+
+  const editingPersonality =
+    editing && editing !== 'new' ? personalities.find((p) => p.id === editing) : null;
 
   const handleSave = () => {
     const capabilities = Object.entries(enabledCaps)
@@ -692,33 +595,33 @@ export function PersonalityEditor({
       .map(([cap]) => cap);
     const formWithBody = {
       ...form,
+      systemPrompt,
       body: {
         ...form.body,
         enabled: allowConnections,
         capabilities,
-        heartEnabled: true,
-        creationConfig,
+        heartEnabled: form.body?.heartEnabled ?? true,
+        creationConfig: { ...form.body?.creationConfig, ...creationConfig },
         selectedServers,
         selectedIntegrations: integrationAccess.map((a) => a.id), // keep for backward compat
         integrationAccess,
-        mcpFeatures,
+        mcpFeatures: withSwitches(form.body?.mcpFeatures, mcpFeatures),
         activeHours,
         thinkingConfig,
-        ...(reasoningConfig.enabled ? { reasoningConfig } : {}),
         contextOverflowStrategy,
-        ...(costBudget.dailyUsd || costBudget.monthlyUsd ? { costBudget } : {}),
-        ...(maxPromptTokens !== null ? { maxPromptTokens } : {}),
         omnipresentMind,
-        ...(strictSystemPromptConfidentiality !== undefined
-          ? { strictSystemPromptConfidentiality }
-          : {}),
         knowledgeMode,
-        ...(notebookTokenBudget !== null ? { notebookTokenBudget } : {}),
-        resourcePolicy,
+        resourcePolicy: { ...form.body?.resourcePolicy, ...resourcePolicy },
+        // Always written: `form.body` still holds the values from before the
+        // edit, and `undefined` takes a setting that was turned off out of the JSON.
+        reasoningConfig: reasoningConfig.enabled ? reasoningConfig : undefined,
+        costBudget: costBudget.dailyUsd || costBudget.monthlyUsd ? costBudget : undefined,
+        maxPromptTokens: maxPromptTokens ?? undefined,
+        strictSystemPromptConfidentiality,
+        notebookTokenBudget: notebookTokenBudget ?? undefined,
       },
-      brainConfig: {
-        proactiveConfig,
-      },
+      // The server replaces the whole column.
+      brainConfig: { ...editingPersonality?.brainConfig, proactiveConfig },
     };
     if (editing === 'new') {
       createMut.mutate(formWithBody);
@@ -733,9 +636,6 @@ export function PersonalityEditor({
       setDeleteTarget(null);
     }
   }, [deleteTarget, deleteMut]);
-
-  const editingPersonality =
-    editing && editing !== 'new' ? personalities.find((p) => p.id === editing) : null;
 
   return (
     <div className="space-y-6 overflow-x-hidden">
@@ -777,28 +677,7 @@ export function PersonalityEditor({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              className="btn btn-ghost flex items-center gap-1 text-sm"
-              onClick={() => {
-                const input = document.createElement('input');
-                input.type = 'file';
-                input.accept = '.md,.json';
-                input.onchange = async () => {
-                  const file = input.files?.[0];
-                  if (!file) return;
-                  try {
-                    await importPersonality(file);
-                    void queryClient.invalidateQueries({ queryKey: ['personalities'] });
-                  } catch {
-                    /* toast handled by query invalidation */
-                  }
-                };
-                input.click();
-              }}
-            >
-              <Upload className="w-4 h-4" />
-              <span className="hidden sm:inline">Import</span>
-            </button>
+            <ImportButton onFile={importMut.mutate} />
             <button
               onClick={() => {
                 setShowWizard(true);
@@ -852,7 +731,22 @@ export function PersonalityEditor({
         </div>
       )}
 
+      <FailureNote
+        errors={[
+          loadError,
+          lastError(importMut, deleteMut, enableMut, disableMut, setDefaultMut, clearDefaultMut),
+        ]}
+      />
+
       {isLoading && <p className="text-muted-foreground text-sm">Loading...</p>}
+
+      {/* An old link, or a personality somebody deleted */}
+      {initialEditingId &&
+        !editing &&
+        personalitiesData &&
+        !personalities.some((p) => p.id === initialEditingId) && (
+          <p className="text-muted-foreground text-sm">This personality does not exist.</p>
+        )}
 
       {/* Editor Form */}
       {editing && (
@@ -883,8 +777,11 @@ export function PersonalityEditor({
             )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-medium mb-1">Identity</label>
+                <label htmlFor="personality-name" className="block text-sm font-medium mb-1">
+                  Identity
+                </label>
                 <input
+                  id="personality-name"
                   type="text"
                   value={form.name}
                   onChange={(e) => {
@@ -895,8 +792,11 @@ export function PersonalityEditor({
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium mb-1">Physiognomy (Gender)</label>
+                <label htmlFor="personality-sex" className="block text-sm font-medium mb-1">
+                  Physiognomy (Gender)
+                </label>
                 <select
+                  id="personality-sex"
                   value={form.sex}
                   onChange={(e) => {
                     setForm((f) => ({ ...f, sex: e.target.value as PersonalityCreate['sex'] }));
@@ -913,8 +813,11 @@ export function PersonalityEditor({
             </div>
 
             <div>
-              <label className="block text-sm font-medium mb-1">Identity Abstract</label>
+              <label htmlFor="personality-description" className="block text-sm font-medium mb-1">
+                Identity Abstract
+              </label>
               <input
+                id="personality-description"
                 type="text"
                 value={form.description}
                 onChange={(e) => {
@@ -926,28 +829,24 @@ export function PersonalityEditor({
             </div>
 
             <div>
-              <label className="block text-sm font-medium mb-1">Core Heuristics</label>
+              <label htmlFor="personality-prompt" className="block text-sm font-medium mb-1">
+                Core Heuristics
+              </label>
               <PresenceBanner users={systemPromptPresence} />
               <textarea
-                value={collabDocId ? collabSystemPrompt : form.systemPrompt}
+                id="personality-prompt"
+                value={systemPrompt}
                 onChange={(e) => {
                   const val = e.target.value;
-                  if (collabDocId) {
-                    onCollabSystemPromptChange(val);
-                    setForm((f) => ({ ...f, systemPrompt: val }));
-                  } else {
-                    setForm((f) => ({ ...f, systemPrompt: val }));
-                  }
+                  onCollabSystemPromptChange(val);
+                  setForm((f) => ({ ...f, systemPrompt: val }));
                 }}
                 className="w-full px-3 py-2 rounded-sm border bg-background text-foreground focus:outline-hidden focus:ring-2 focus:ring-primary resize-y"
                 rows={4}
                 maxLength={8000}
               />
               <p className="text-xs text-muted-foreground mt-1">
-                {(
-                  (collabDocId ? collabSystemPrompt : form.systemPrompt)?.length ?? 0
-                ).toLocaleString()}{' '}
-                / 8,000 chars
+                {(systemPrompt?.length ?? 0).toLocaleString()} / 8,000 chars
               </p>
             </div>
 
@@ -969,6 +868,7 @@ export function PersonalityEditor({
                       deletionMode: e.target.checked ? 'manual' : 'auto',
                     }));
                   }}
+                  aria-label="Ontostasis"
                   className="sr-only peer"
                 />
                 <div className="w-9 h-5 bg-muted-foreground/30 peer-checked:bg-success rounded-full after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4"></div>
@@ -1047,16 +947,6 @@ export function PersonalityEditor({
             maxPromptTokens={maxPromptTokens}
             onMaxPromptTokensChange={setMaxPromptTokens}
             globalMaxPromptTokens={soulConfig?.maxPromptTokens ?? 16000}
-            exposeOrgIntentTools={mcpFeatures.exposeOrgIntentTools}
-            onExposeOrgIntentToolsChange={(v) => {
-              setMcpFeatures((f) => ({ ...f, exposeOrgIntentTools: v }));
-            }}
-            orgIntentMcpEnabled={securityPolicy?.allowIntentEditor ?? false}
-            orgKnowledgeBase={mcpFeatures.exposeOrgKnowledgeBase ?? false}
-            onOrgKnowledgeBaseChange={(v) => {
-              setMcpFeatures((f) => ({ ...f, exposeOrgKnowledgeBase: v }));
-            }}
-            orgEnabled={securityPolicy?.allowOrgIntent ?? false}
             omnipresentMind={omnipresentMind}
             onOmnipresentMindChange={setOmnipresentMind}
             strictSystemPromptConfidentiality={strictSystemPromptConfidentiality ?? false}
@@ -1116,18 +1006,12 @@ export function PersonalityEditor({
           {/* Heart Section */}
           <HeartSection />
 
-          {/* Version History (Phase 114) */}
-          {editing && editing !== 'new' && (
-            <CollapsibleSection title="Version History" defaultOpen={false}>
-              <Suspense fallback={<div className="p-4 text-gray-500">Loading...</div>}>
-                <PersonalityVersionHistory personalityId={editing} />
-              </Suspense>
-            </CollapsibleSection>
-          )}
-
+          <FailureNote errors={[createMut.error, updateMut.error, setDefaultMut.error]} />
           <div className="flex gap-2 justify-end">
             <button
               onClick={() => {
+                createMut.reset();
+                updateMut.reset();
                 setEditing(null);
                 setSetActiveOnSave(false);
                 if (onBack) onBack();
@@ -1138,7 +1022,12 @@ export function PersonalityEditor({
             </button>
             <button
               onClick={handleSave}
-              disabled={!form.name?.trim() || createMut.isPending || updateMut.isPending}
+              disabled={
+                !form.name?.trim() ||
+                createMut.isPending ||
+                updateMut.isPending ||
+                setDefaultMut.isPending
+              }
               className="btn btn-ghost"
             >
               {createMut.isPending || updateMut.isPending ? 'Saving...' : 'Save'}
@@ -1273,19 +1162,7 @@ export function PersonalityEditor({
                         )}
                         <button
                           onClick={() => {
-                            void (async () => {
-                              try {
-                                const blob = await exportPersonality(p.id, 'md');
-                                const url = URL.createObjectURL(blob);
-                                const a = document.createElement('a');
-                                a.href = url;
-                                a.download = `${p.name}.md`;
-                                a.click();
-                                URL.revokeObjectURL(url);
-                              } catch {
-                                /* ignore */
-                              }
-                            })();
+                            downloadPersonality(p);
                           }}
                           className="btn-ghost p-1.5 sm:p-2! text-muted-foreground hover:text-foreground rounded-lg"
                           title={`Export ${p.name}`}
@@ -1374,45 +1251,13 @@ export function PersonalityEditor({
                     <p className="text-[10px] text-muted-foreground sm:hidden">
                       Created {formatDate(p.createdAt)}
                     </p>
-
-                    {/* Preview button */}
-                    <button
-                      onClick={() => {
-                        setPreviewId(previewId === p.id ? null : p.id);
-                      }}
-                      className={`text-xs flex items-center justify-center gap-1 py-1.5 px-2 rounded border transition-colors ${
-                        previewId === p.id
-                          ? 'border-primary bg-primary/5 text-primary'
-                          : 'border-muted hover:border-muted-foreground/30 text-muted-foreground'
-                      }`}
-                    >
-                      <Eye className="w-3 h-3" />
-                      {previewId === p.id ? 'Hide Preview' : 'Preview Prompt'}
-                    </button>
                   </div>
                 </div>
               </div>
-
-              {/* Per-personality Prompt Preview */}
-              {previewId === p.id && preview && (
-                <div className="card p-3 sm:p-4 mt-2 border-muted bg-muted/30">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-2 gap-2">
-                    <h3 className="font-medium text-sm">System Prompt Preview</h3>
-                    <div className="flex gap-2 sm:gap-3 text-xs text-muted-foreground flex-wrap">
-                      <span>{preview.charCount.toLocaleString()} chars</span>
-                      <span>~{preview.estimatedTokens.toLocaleString()} tokens</span>
-                      {preview.tools.length > 0 && <span>{preview.tools.length} tools</span>}
-                    </div>
-                  </div>
-                  <pre className="text-[10px] sm:text-xs bg-background p-2 sm:p-3 rounded-sm border overflow-auto max-h-40 sm:max-h-64 whitespace-pre-wrap font-mono">
-                    {preview.prompt}
-                  </pre>
-                </div>
-              )}
             </div>
           ))}
 
-          {!isLoading && personalities.length === 0 && (
+          {personalitiesData && personalities.length === 0 && (
             <div className="col-span-full">
               <div className="text-center py-12 px-4 bg-muted/30 rounded-lg border border-dashed">
                 <User className="w-12 h-12 mx-auto mb-3 text-muted-foreground/50" />
@@ -1429,6 +1274,26 @@ export function PersonalityEditor({
   );
 }
 
+function ImportButton({ onFile }: { onFile: (file: File) => void }) {
+  return (
+    <label className="btn btn-ghost flex items-center gap-1 text-sm cursor-pointer">
+      <Upload className="w-4 h-4" />
+      <span className="hidden sm:inline">Import</span>
+      <input
+        type="file"
+        accept=".json"
+        aria-label="Import personality"
+        className="sr-only"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) onFile(file);
+          e.target.value = '';
+        }}
+      />
+    </label>
+  );
+}
+
 // ── Route-split views ─────────────────────────────────────────────────────────
 
 /**
@@ -1439,7 +1304,6 @@ export function PersonalityEditor({
 export function PersonalityView() {
   const navigate = useNavigate();
 
-  const [previewId, setPreviewId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Personality | null>(null);
   const [deleteLockedMsg, setDeleteLockedMsg] = useState<string | null>(null);
 
@@ -1452,18 +1316,17 @@ export function PersonalityView() {
     activateError,
     setActivateError,
   } = usePersonalityMutations();
+  const importMut = useImportPersonality();
 
-  const { data: personalitiesData, isLoading } = useQuery({
+  const {
+    data: personalitiesData,
+    isLoading,
+    error: loadError,
+  } = useQuery({
     queryKey: ['personalities'],
     queryFn: fetchPersonalities,
   });
   const personalities = personalitiesData?.personalities ?? [];
-
-  const { data: preview } = useQuery({
-    queryKey: ['promptPreview', previewId],
-    queryFn: () => fetchPromptPreview(previewId!),
-    enabled: !!previewId,
-  });
 
   const handleConfirmDelete = useCallback(() => {
     if (deleteTarget) {
@@ -1507,14 +1370,17 @@ export function PersonalityView() {
             Define the agents that power your assistant
           </p>
         </div>
-        <button
-          onClick={() => void navigate('/personality/new')}
-          className="btn btn-ghost flex items-center justify-center gap-1 text-sm sm:text-base!"
-        >
-          <Plus className="w-4 h-4" />
-          <span className="sm:hidden">New</span>
-          <span className="hidden sm:inline">New Personality</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <ImportButton onFile={importMut.mutate} />
+          <button
+            onClick={() => void navigate('/personality/new')}
+            className="btn btn-ghost flex items-center justify-center gap-1 text-sm sm:text-base!"
+          >
+            <Plus className="w-4 h-4" />
+            <span className="sm:hidden">New</span>
+            <span className="hidden sm:inline">New Personality</span>
+          </button>
+        </div>
       </div>
 
       {activateError && (
@@ -1530,6 +1396,13 @@ export function PersonalityView() {
           </button>
         </div>
       )}
+
+      <FailureNote
+        errors={[
+          loadError,
+          lastError(importMut, deleteMut, enableMut, disableMut, setDefaultMut, clearDefaultMut),
+        ]}
+      />
 
       {isLoading && <p className="text-muted-foreground text-sm">Loading...</p>}
 
@@ -1646,6 +1519,15 @@ export function PersonalityView() {
                         </button>
                       )}
                       <button
+                        onClick={() => {
+                          downloadPersonality(p);
+                        }}
+                        className="btn-ghost p-1.5 sm:p-2! text-muted-foreground hover:text-foreground rounded-lg"
+                        title={`Export ${p.name}`}
+                      >
+                        <Download className="w-4 h-4 sm:w-5 sm:h-5" />
+                      </button>
+                      <button
                         onClick={() => void navigate(`/personality/${p.id}/edit`)}
                         className="btn-ghost p-1.5 sm:p-2! text-muted-foreground hover:text-foreground rounded-lg"
                         title={`Edit ${p.name}`}
@@ -1713,43 +1595,13 @@ export function PersonalityView() {
                   <p className="text-[10px] text-muted-foreground sm:hidden">
                     Created {formatDate(p.createdAt)}
                   </p>
-
-                  <button
-                    onClick={() => {
-                      setPreviewId(previewId === p.id ? null : p.id);
-                    }}
-                    className={`text-xs flex items-center justify-center gap-1 py-1.5 px-2 rounded border transition-colors ${
-                      previewId === p.id
-                        ? 'border-primary bg-primary/5 text-primary'
-                        : 'border-muted hover:border-muted-foreground/30 text-muted-foreground'
-                    }`}
-                  >
-                    <Eye className="w-3 h-3" />
-                    {previewId === p.id ? 'Hide Preview' : 'Preview Prompt'}
-                  </button>
                 </div>
               </div>
             </div>
-
-            {previewId === p.id && preview && (
-              <div className="card p-3 sm:p-4 mt-2 border-muted bg-muted/30">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-2 gap-2">
-                  <h3 className="font-medium text-sm">System Prompt Preview</h3>
-                  <div className="flex gap-2 sm:gap-3 text-xs text-muted-foreground flex-wrap">
-                    <span>{preview.charCount.toLocaleString()} chars</span>
-                    <span>~{preview.estimatedTokens.toLocaleString()} tokens</span>
-                    {preview.tools.length > 0 && <span>{preview.tools.length} tools</span>}
-                  </div>
-                </div>
-                <pre className="text-[10px] sm:text-xs bg-background p-2 sm:p-3 rounded-sm border overflow-auto max-h-40 sm:max-h-64 whitespace-pre-wrap font-mono">
-                  {preview.prompt}
-                </pre>
-              </div>
-            )}
           </div>
         ))}
 
-        {!isLoading && personalities.length === 0 && (
+        {personalitiesData && personalities.length === 0 && (
           <div className="col-span-full">
             <div className="text-center py-12 px-4 bg-muted/30 rounded-lg border border-dashed">
               <User className="w-12 h-12 mx-auto mb-3 text-muted-foreground/50" />

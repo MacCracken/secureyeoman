@@ -39,6 +39,7 @@ import {
 } from '../../api/client';
 import type { CostBreakdownResponse, WorkflowDefinition } from '../../api/client';
 import { ErrorBoundary } from '../common/ErrorBoundary';
+import { ErrorNote } from '../common/ErrorNote';
 import { AgentWorldWidget } from '../AgentWorldWidget';
 import { EntityWidget } from '../EntityWidget';
 import type {
@@ -72,11 +73,31 @@ import {
 } from './shared';
 import type { HistoryPoint, SectionCommonProps } from './shared';
 import { useCardLayout } from './hooks';
+import { resolveAvatarSrc } from '../personality/shared';
 
 // Lazy-load ReactFlow graph — keeps it out of the initial MetricsPage chunk
 const MetricsGraph = lazy(() =>
   import('../MetricsGraph').then((m) => ({ default: m.MetricsGraph }))
 );
+
+/** A figure, or '-' for one that the server does not measure (null) or that is not loaded yet. */
+function orDash(value: number | null | undefined, show: (value: number) => string = String) {
+  return value == null ? '-' : show(value);
+}
+
+const heartbeatLabel = (running: boolean | undefined) =>
+  running === undefined ? 'Unknown' : running ? 'Running' : 'Stopped';
+
+const inThousands = (value: number) => `${(value / 1000).toFixed(1)}k`;
+
+/** In place of a list that is not there: why, or that it is on its way. */
+function NotLoaded({ error }: { error: Error | null | undefined }) {
+  return error ? (
+    <ErrorNote error={error} />
+  ) : (
+    <p className="text-center py-4 text-sm text-muted-foreground">Loading…</p>
+  );
+}
 
 // ── Mission Control section components ────────────────────────────────
 
@@ -90,17 +111,18 @@ const KpiBarSection = memo(function KpiBarSection({
   navigate,
   onViewCosts,
 }: SectionCommonProps) {
+  const chainValid = metrics?.security?.auditChainValid;
+  const souls = activePersonalities?.length;
+  const subAgents = activeDelegations?.delegations?.length;
   return (
-    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 sm:gap-3">
+    <div className="grid grid-cols-2 sm:grid-cols-3 2xl:grid-cols-6 gap-2 sm:gap-3">
       <StatCard
         title="Active Agents"
-        value={activePersonalities.length + (activeDelegations?.delegations?.length ?? 0)}
+        value={souls === undefined || subAgents === undefined ? '-' : souls + subAgents}
         icon={<Bot className="w-4 h-4 sm:w-5 sm:h-5" />}
         subtitle={(() => {
-          const soulPart = `${activePersonalities.length} soul${activePersonalities.length !== 1 ? 's' : ''}`;
-          const subPart = activeDelegations?.delegations?.length
-            ? ` · ${activeDelegations.delegations.length} sub-agent${activeDelegations.delegations.length !== 1 ? 's' : ''}`
-            : '';
+          const soulPart = `${orDash(souls)} soul${souls !== 1 ? 's' : ''}`;
+          const subPart = subAgents ? ` · ${subAgents} sub-agent${subAgents !== 1 ? 's' : ''}` : '';
           return defaultPersonality
             ? `${defaultPersonality.name}${subPart}`
             : `${soulPart}${subPart}`;
@@ -109,44 +131,44 @@ const KpiBarSection = memo(function KpiBarSection({
       />
       <StatCard
         title="Heartbeat"
-        value={heartbeatStatus?.tasks?.length ?? 0}
+        value={orDash(heartbeatStatus?.tasks?.length)}
         icon={<Heart className="w-4 h-4 sm:w-5 sm:h-5" />}
-        subtitle={`${heartbeatStatus?.tasks?.filter((t) => t.enabled).length ?? 0} enabled`}
-        trend={heartbeatRunning ? 'Running' : 'Stopped'}
+        subtitle={`${orDash(heartbeatStatus?.tasks?.filter((t) => t.enabled).length)} enabled`}
+        trend={heartbeatLabel(heartbeatRunning)}
         trendUp={heartbeatRunning}
-        onClick={() => void navigate('/security?tab=tasks&heartbeat=1')}
+        onClick={() => void navigate('/security?tab=automations')}
       />
       <StatCard
         title="Active Tasks"
-        value={metrics?.tasks?.inProgress ?? 0}
+        value={orDash(metrics?.tasks?.inProgress)}
         icon={<Clock className="w-4 h-4 sm:w-5 sm:h-5" />}
-        subtitle={`${metrics?.tasks?.queueDepth ?? 0} queued`}
+        subtitle={`${orDash(metrics?.tasks?.queueDepth)} queued`}
         onClick={() => void navigate('/tasks')}
       />
       <StatCard
         title="Tasks Today"
-        value={metrics?.tasks?.tasksToday ?? 0}
+        value={orDash(metrics?.tasks?.tasksToday)}
         icon={<Activity className="w-4 h-4 sm:w-5 sm:h-5" />}
         trend={
-          metrics?.tasks?.successRate
+          metrics?.tasks?.successRate != null
             ? `${(metrics.tasks.successRate * 100).toFixed(1)}% success`
             : undefined
         }
-        trendUp={metrics?.tasks?.successRate ? metrics.tasks.successRate > 0.9 : undefined}
+        trendUp={metrics?.tasks?.successRate != null ? metrics.tasks.successRate > 0.9 : undefined}
       />
       <StatCard
         title="Cost Today"
-        value={`$${(metrics?.resources?.costUsdToday ?? 0).toFixed(4)}`}
+        value={orDash(metrics?.resources?.costUsdToday, (v) => `$${v.toFixed(4)}`)}
         icon={<DollarSign className="w-4 h-4 sm:w-5 sm:h-5" />}
-        subtitle={`$${(metrics?.resources?.costUsdMonth ?? 0).toFixed(2)} this month`}
+        subtitle={`${orDash(metrics?.resources?.costUsdMonth, (v) => `$${v.toFixed(2)}`)} this month`}
         onClick={onViewCosts}
       />
       <StatCard
         title="Audit Entries"
-        value={metrics?.security?.auditEntriesTotal ?? 0}
+        value={metrics?.security?.auditEntriesTotal ?? '-'}
         icon={<Shield className="w-4 h-4 sm:w-5 sm:h-5" />}
-        trend={metrics?.security?.auditChainValid === false ? 'Chain Invalid' : 'Chain Valid'}
-        trendUp={metrics?.security?.auditChainValid !== false}
+        trend={chainValid == null ? 'Chain Unknown' : chainValid ? 'Chain Valid' : 'Chain Invalid'}
+        trendUp={chainValid ?? undefined}
         onClick={() => void navigate('/security?tab=audit')}
       />
     </div>
@@ -182,6 +204,14 @@ const ResourceMonitoringSection = memo(function ResourceMonitoringSection({
                 <CartesianGrid strokeDasharray="3 3" stroke="#333" opacity={0.1} />
                 <XAxis dataKey="time" tick={{ fontSize: 9 }} tickLine={false} axisLine={false} />
                 <YAxis tick={{ fontSize: 9 }} tickLine={false} axisLine={false} />
+                {/* Percent next to megabytes would be a flat line at the bottom */}
+                <YAxis
+                  yAxisId="memory"
+                  orientation="right"
+                  tick={{ fontSize: 9 }}
+                  tickLine={false}
+                  axisLine={false}
+                />
                 <Tooltip contentStyle={TOOLTIP_STYLE} />
                 <Legend wrapperStyle={{ fontSize: 11 }} />
                 <Area
@@ -195,6 +225,7 @@ const ResourceMonitoringSection = memo(function ResourceMonitoringSection({
                 />
                 <Area
                   type="monotone"
+                  yAxisId="memory"
                   dataKey="memory"
                   name="Memory MB"
                   stroke={C.success}
@@ -211,18 +242,20 @@ const ResourceMonitoringSection = memo(function ResourceMonitoringSection({
         <div className="grid grid-cols-4 gap-2">
           <div className="p-2 rounded-md bg-muted/30 text-center">
             <p className="text-xs text-muted-foreground">CPU</p>
-            <p className="text-sm font-bold">{(metrics?.resources?.cpuPercent ?? 0).toFixed(1)}%</p>
+            <p className="text-sm font-bold">
+              {orDash(metrics?.resources?.cpuPercent, (v) => `${v.toFixed(1)}%`)}
+            </p>
           </div>
           <div className="p-2 rounded-md bg-muted/30 text-center">
             <p className="text-xs text-muted-foreground">Memory</p>
             <p className="text-sm font-bold">
-              {(metrics?.resources?.memoryUsedMb ?? 0).toFixed(0)} MB
+              {orDash(metrics?.resources?.memoryUsedMb, (v) => `${v.toFixed(0)} MB`)}
             </p>
           </div>
           <div className="p-2 rounded-md bg-muted/30 text-center">
             <p className="text-xs text-muted-foreground">Tokens</p>
             <p className="text-sm font-bold">
-              {((metrics?.resources?.tokensUsedToday ?? 0) / 1000).toFixed(1)}k
+              {orDash(metrics?.resources?.tokensUsedToday, inThousands)}
             </p>
           </div>
           <div
@@ -232,7 +265,7 @@ const ResourceMonitoringSection = memo(function ResourceMonitoringSection({
           >
             <p className="text-xs text-muted-foreground">Cost</p>
             <p className="text-sm font-bold text-success">
-              ${(metrics?.resources?.costUsdToday ?? 0).toFixed(3)}
+              {orDash(metrics?.resources?.costUsdToday, (v) => `$${v.toFixed(3)}`)}
             </p>
           </div>
         </div>
@@ -245,7 +278,7 @@ const ActiveTasksSection = memo(function ActiveTasksSection({
   metrics,
   navigate,
 }: SectionCommonProps) {
-  const { data: tasksData } = useQuery({
+  const { data: tasksData, error } = useQuery({
     queryKey: ['tasks-running'],
     queryFn: () => fetchTasks({ status: 'running', limit: 5 }),
     refetchInterval: 5_000,
@@ -269,7 +302,9 @@ const ActiveTasksSection = memo(function ActiveTasksSection({
         </div>
       </div>
       <div className="card-content">
-        {activeTasks.length === 0 ? (
+        {error ? (
+          <ErrorNote error={error} />
+        ) : activeTasks.length === 0 ? (
           <p className="text-center py-6 text-sm text-muted-foreground">
             {(metrics?.tasks?.inProgress ?? 0) === 0 ? 'No active tasks' : 'Loading…'}
           </p>
@@ -292,7 +327,7 @@ const ActiveTasksSection = memo(function ActiveTasksSection({
 });
 
 const WorkflowRunsSection = memo(function WorkflowRunsSection({ navigate }: SectionCommonProps) {
-  const { data: workflowsData } = useQuery({
+  const { data: workflowsData, error } = useQuery({
     queryKey: ['workflows-mc'],
     queryFn: () => fetchWorkflows({ limit: 6 }),
     refetchInterval: 30_000,
@@ -316,7 +351,9 @@ const WorkflowRunsSection = memo(function WorkflowRunsSection({ navigate }: Sect
         </div>
       </div>
       <div className="card-content">
-        {workflows.length === 0 ? (
+        {error ? (
+          <ErrorNote error={error} />
+        ) : workflows.length === 0 ? (
           <p className="text-center py-6 text-sm text-muted-foreground">No workflows</p>
         ) : (
           <div className="space-y-2">
@@ -342,6 +379,7 @@ const WorkflowRunsSection = memo(function WorkflowRunsSection({ navigate }: Sect
 
 const AgentHealthSection = memo(function AgentHealthSection({
   activePersonalities,
+  personalitiesError,
   heartbeatRunning,
   navigate,
 }: SectionCommonProps) {
@@ -359,12 +397,14 @@ const AgentHealthSection = memo(function AgentHealthSection({
             <span
               className={`w-1.5 h-1.5 rounded-full ${heartbeatRunning ? 'bg-success animate-pulse' : 'bg-muted-foreground'}`}
             />
-            {heartbeatRunning ? 'Running' : 'Stopped'}
+            {heartbeatLabel(heartbeatRunning)}
           </div>
         </div>
       </div>
       <div className="card-content">
-        {activePersonalities.length === 0 ? (
+        {!activePersonalities ? (
+          <NotLoaded error={personalitiesError} />
+        ) : activePersonalities.length === 0 ? (
           <p className="text-center py-6 text-sm text-muted-foreground">No active agents</p>
         ) : (
           <div className="space-y-1.5">
@@ -376,9 +416,7 @@ const AgentHealthSection = memo(function AgentHealthSection({
               >
                 {p.avatarUrl ? (
                   <img
-                    src={
-                      p.avatarUrl.startsWith('/avatars/') ? p.avatarUrl : `/api/v1${p.avatarUrl}`
-                    }
+                    src={resolveAvatarSrc(p.avatarUrl)!}
                     alt={p.name}
                     className="w-5 h-5 rounded-full object-cover shrink-0"
                   />
@@ -419,26 +457,38 @@ const SystemHealthSection = memo(function SystemHealthSection({
       <div className="card-content space-y-0.5">
         <ServiceStatusRow
           label="Core"
-          ok={health?.status === 'ok'}
+          ok={health ? health.status === 'ok' : undefined}
           detail={health?.status ?? 'unknown'}
           icon={<Server className="w-3.5 h-3.5" />}
         />
         <ServiceStatusRow
           label="Database"
-          ok={health?.checks?.database ?? false}
-          detail={health?.checks?.database ? 'Connected' : 'Down'}
+          ok={health?.checks?.database}
+          detail={
+            health?.checks?.database === undefined
+              ? 'unknown'
+              : health.checks.database
+                ? 'Connected'
+                : 'Down'
+          }
           icon={<Database className="w-3.5 h-3.5" />}
         />
         <ServiceStatusRow
           label="Audit Chain"
-          ok={health?.checks?.auditChain ?? false}
-          detail={health?.checks?.auditChain ? 'Valid' : 'Invalid'}
+          ok={health?.checks?.auditChain}
+          detail={
+            health?.checks?.auditChain === undefined
+              ? 'unknown'
+              : health.checks.auditChain
+                ? 'Valid'
+                : 'Invalid'
+          }
           icon={<Shield className="w-3.5 h-3.5" />}
         />
         <ServiceStatusRow
           label="MCP"
-          ok={enabledMcp > 0}
-          detail={`${enabledMcp}/${mcpServers.length} servers`}
+          ok={mcpServers && enabledMcp > 0}
+          detail={mcpServers ? `${enabledMcp}/${mcpServers.length} servers` : 'unknown'}
           icon={<Link className="w-3.5 h-3.5" />}
           onClick={() => void navigate('/mcp')}
         />
@@ -455,6 +505,7 @@ const SystemHealthSection = memo(function SystemHealthSection({
 
 const IntegrationGridSection = memo(function IntegrationGridSection({
   mcpServers,
+  mcpError,
   enabledMcp,
   navigate,
 }: SectionCommonProps) {
@@ -465,7 +516,7 @@ const IntegrationGridSection = memo(function IntegrationGridSection({
           <div>
             <h2 className="card-title text-base">Integrations</h2>
             <p className="card-description text-xs">
-              {enabledMcp}/{mcpServers.length} active
+              {mcpServers ? `${enabledMcp}/${mcpServers.length} active` : '-'}
             </p>
           </div>
           <button
@@ -477,7 +528,9 @@ const IntegrationGridSection = memo(function IntegrationGridSection({
         </div>
       </div>
       <div className="card-content">
-        {mcpServers.length === 0 ? (
+        {!mcpServers ? (
+          <NotLoaded error={mcpError} />
+        ) : mcpServers.length === 0 ? (
           <p className="text-center py-4 text-sm text-muted-foreground">
             No MCP servers configured
           </p>
@@ -509,7 +562,7 @@ const IntegrationGridSection = memo(function IntegrationGridSection({
 const SecurityEventsSection = memo(function SecurityEventsSection({
   navigate,
 }: SectionCommonProps) {
-  const { data: eventsData } = useQuery({
+  const { data: eventsData, error } = useQuery({
     queryKey: ['security-events-feed'],
     queryFn: () => fetchSecurityEvents({ limit: 6 }),
     refetchInterval: 10_000,
@@ -526,14 +579,16 @@ const SecurityEventsSection = memo(function SecurityEventsSection({
           </div>
           <button
             className="text-xs text-primary hover:text-primary/80 flex items-center gap-0.5"
-            onClick={() => void navigate('/security?tab=events')}
+            onClick={() => void navigate('/security?tab=overview')}
           >
             All <ArrowRight className="w-3 h-3" />
           </button>
         </div>
       </div>
       <div className="card-content">
-        {securityEvents.length === 0 ? (
+        {error ? (
+          <ErrorNote error={error} />
+        ) : securityEvents.length === 0 ? (
           <p className="text-center py-4 text-sm text-muted-foreground">No recent events</p>
         ) : (
           <div className="space-y-2">
@@ -556,7 +611,7 @@ const SecurityEventsSection = memo(function SecurityEventsSection({
 });
 
 const AuditStreamSection = memo(function AuditStreamSection({ navigate }: SectionCommonProps) {
-  const { data: auditData } = useQuery({
+  const { data: auditData, error } = useQuery({
     queryKey: ['audit-feed'],
     queryFn: () => fetchAuditEntries({ limit: 6 }),
     refetchInterval: 15_000,
@@ -580,7 +635,9 @@ const AuditStreamSection = memo(function AuditStreamSection({ navigate }: Sectio
         </div>
       </div>
       <div className="card-content">
-        {auditEntries.length === 0 ? (
+        {error ? (
+          <ErrorNote error={error} />
+        ) : auditEntries.length === 0 ? (
           <p className="text-center py-4 text-sm text-muted-foreground">No audit entries</p>
         ) : (
           <div className="space-y-1.5">
@@ -705,7 +762,7 @@ const AgentWorldSection = memo(function AgentWorldSection({
           maxAgents={12}
           viewMode={worldViewMode}
           zoom={worldZoom}
-          onAgentClick={(id) => void navigate(`/soul/personalities?focus=${id}`)}
+          onAgentClick={(id) => void navigate(`/personality/${id}/edit`)}
         />
       </div>
     </div>
@@ -741,7 +798,7 @@ const SystemTopologySection = memo(function SystemTopologySection({
                 const routes: Record<string, string> = {
                   security: '/security?tab=overview',
                   audit: '/security?tab=audit',
-                  tasks: '/security?tab=tasks',
+                  tasks: '/automation',
                   mcp: '/mcp',
                 };
                 void navigate(routes[nodeId] ?? `/security?tab=nodes&node=${nodeId}`);
@@ -758,7 +815,7 @@ const CostBreakdownSection = memo(function CostBreakdownSection({
   metrics,
   onViewCosts,
 }: SectionCommonProps) {
-  const { data: costBreakdown } = useQuery<CostBreakdownResponse>({
+  const { data: costBreakdown, error } = useQuery<CostBreakdownResponse>({
     queryKey: ['costs-breakdown-mc'],
     queryFn: fetchCostBreakdown,
     refetchInterval: 60_000,
@@ -785,23 +842,25 @@ const CostBreakdownSection = memo(function CostBreakdownSection({
           <div className="p-2 rounded-md bg-muted/30 text-center">
             <p className="text-xs text-muted-foreground">Tokens In</p>
             <p className="text-sm font-bold">
-              {((metrics?.resources?.inputTokensToday ?? 0) / 1000).toFixed(1)}k
+              {orDash(metrics?.resources?.inputTokensToday, inThousands)}
             </p>
           </div>
           <div className="p-2 rounded-md bg-muted/30 text-center">
             <p className="text-xs text-muted-foreground">Tokens Out</p>
             <p className="text-sm font-bold">
-              {((metrics?.resources?.outputTokensToday ?? 0) / 1000).toFixed(1)}k
+              {orDash(metrics?.resources?.outputTokensToday, inThousands)}
             </p>
           </div>
           <div className="p-2 rounded-md bg-muted/30 text-center">
             <p className="text-xs text-muted-foreground">Cached</p>
             <p className="text-sm font-bold">
-              {((metrics?.resources?.tokensCachedToday ?? 0) / 1000).toFixed(1)}k
+              {orDash(metrics?.resources?.tokensCachedToday, inThousands)}
             </p>
           </div>
         </div>
-        {Object.keys(costByProvider).length === 0 ? (
+        {error ? (
+          <ErrorNote error={error} />
+        ) : Object.keys(costByProvider).length === 0 ? (
           <p className="text-center py-3 text-sm text-muted-foreground">No provider data yet</p>
         ) : (
           <div className="space-y-1.5">
@@ -975,13 +1034,15 @@ export interface MissionControlTabProps {
   health?: HealthStatus;
   history: HistoryPoint[];
   heartbeatStatus: HeartbeatStatus | undefined;
-  mcpServers: McpServerConfig[];
+  mcpServers: McpServerConfig[] | undefined;
+  mcpError?: Error | null;
   enabledMcp: number;
   enabledHb: number;
   totalHbTasks: number;
   activeDelegations: { delegations?: { depth: number }[] } | undefined;
-  personalities: Personality[];
-  activePersonalities: Personality[];
+  personalities: Personality[] | undefined;
+  activePersonalities: Personality[] | undefined;
+  personalitiesError?: Error | null;
   defaultPersonality: Personality | undefined;
   navigate: ReturnType<typeof import('react-router-dom').useNavigate>;
   onViewCosts: () => void;
@@ -998,12 +1059,14 @@ export function MissionControlTab({
   history,
   heartbeatStatus,
   mcpServers,
+  mcpError,
   enabledMcp,
   enabledHb,
   totalHbTasks,
   activeDelegations,
   personalities,
   activePersonalities,
+  personalitiesError,
   defaultPersonality,
   navigate,
   onViewCosts,
@@ -1013,7 +1076,7 @@ export function MissionControlTab({
   setCatalogueOpen,
   bullshiftEnabled,
 }: MissionControlTabProps) {
-  const heartbeatRunning = heartbeatStatus?.running ?? false;
+  const heartbeatRunning = heartbeatStatus?.running;
 
   // Agent World view mode (lifted from widget so toggle lives in card-header)
   const [worldViewMode, setWorldViewMode] = useState<'grid' | 'map' | 'large'>(
@@ -1060,11 +1123,13 @@ export function MissionControlTab({
       history,
       heartbeatStatus,
       mcpServers,
+      mcpError,
       enabledMcp,
       enabledHb,
       totalHbTasks,
       activeDelegations,
       activePersonalities,
+      personalitiesError,
       defaultPersonality,
       navigate,
       onViewCosts,
@@ -1081,11 +1146,13 @@ export function MissionControlTab({
       history,
       heartbeatStatus,
       mcpServers,
+      mcpError,
       enabledMcp,
       enabledHb,
       totalHbTasks,
       activeDelegations,
       activePersonalities,
+      personalitiesError,
       defaultPersonality,
       navigate,
       onViewCosts,
@@ -1099,11 +1166,11 @@ export function MissionControlTab({
   );
 
   // Show The Entity card toggle only when the personality is installed (any state)
-  const hasEntityPersonality = personalities.some(
+  const hasEntityPersonality = personalities?.some(
     (p: Personality) => p.name.toLowerCase().replace(/\s+/g, '') === 'theentity'
   );
   // Auto-reveal when personality is active (not just installed)
-  const entityPersonalityActive = activePersonalities.some(
+  const entityPersonalityActive = activePersonalities?.some(
     (p: Personality) => p.name.toLowerCase().replace(/\s+/g, '') === 'theentity'
   );
 
@@ -1248,7 +1315,7 @@ export function MissionControlTab({
               zoom={worldZoom}
               onAgentClick={(id) => {
                 setIsFullscreen(false);
-                void navigate(`/soul/personalities?focus=${id}`);
+                void navigate(`/personality/${id}/edit`);
               }}
               maxAgents={999}
             />

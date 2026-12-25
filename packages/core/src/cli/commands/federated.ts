@@ -4,8 +4,17 @@
  * Subcommands: sessions, show, pause, resume, cancel, participants, rounds
  */
 
+import type { FederatedParticipant, FederatedRound, FederatedSession } from '@secureyeoman/shared';
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, apiCall, colorContext } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+  colorContext,
+  formatCount,
+  formatTime,
+} from '../utils.js';
 
 const USAGE = `
 Usage: secureyeoman federated <subcommand> [options]
@@ -20,20 +29,24 @@ Subcommands:
   rounds <sessionId>       List training rounds for a session
 
 Options:
-  --url <url>       Server URL (default: http://127.0.0.1:3000)
-  --token <token>   Auth token
+  --url <url>       Server URL (default: http://127.0.0.1:18789)
+  --token <token>   Auth token (default: SECUREYEOMAN_TOKEN)
   --json            Output raw JSON
   -h, --help        Show this help
 `;
 
+const sessionPath = (sessionId: string) =>
+  `/api/v1/federated/sessions/${encodeURIComponent(sessionId)}`;
+
 function statusColor(c: ReturnType<typeof colorContext>, status: string): string {
   switch (status) {
     case 'active':
-    case 'running':
+    case 'completed':
       return c.green(status);
     case 'paused':
       return c.yellow(status);
     case 'cancelled':
+    case 'disconnected':
     case 'failed':
       return c.red(status);
     default:
@@ -98,27 +111,25 @@ async function runSessions(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/federated/sessions', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch sessions\n');
+  const res = await apiCall(baseUrl, '/api/v1/federated/sessions?limit=200', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch sessions: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const sessions = (res.data as any)?.sessions ?? [];
+  const { items: sessions, total } = res.data as { items: FederatedSession[]; total: number };
   if (sessions.length === 0) {
     ctx.stdout.write('  No federated learning sessions.\n');
     return 0;
   }
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Federated Learning Sessions')} (${sessions.length})\n\n`);
+  const count = formatCount(sessions.length, total);
+  ctx.stdout.write(`\n  ${c.bold('Federated Learning Sessions')} (${count})\n\n`);
   for (const s of sessions) {
-    const id = (s.id ?? '').slice(0, 8);
-    ctx.stdout.write(
-      `  ${c.cyan(id)}  ${statusColor(c, s.status ?? 'unknown')}  ${s.name ?? ''}\n`
-    );
+    ctx.stdout.write(`  ${c.cyan(s.id)}  ${statusColor(c, s.status)}  ${s.name}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -138,24 +149,25 @@ async function runShow(
     ctx.stderr.write('Usage: secureyeoman federated show <sessionId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/federated/sessions/${sessionId}`, { token });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to fetch session: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(baseUrl, sessionPath(sessionId), { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch session: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const session = (res.data as any)?.session ?? res.data;
+  const session = res.data as FederatedSession;
   const c = colorContext(ctx.stdout);
   ctx.stdout.write(`\n  ${c.bold('Session Details')}\n\n`);
-  ctx.stdout.write(`  ID:           ${session.id ?? ''}\n`);
-  ctx.stdout.write(`  Name:         ${session.name ?? ''}\n`);
-  ctx.stdout.write(`  Status:       ${statusColor(c, session.status ?? 'unknown')}\n`);
-  ctx.stdout.write(`  Participants: ${session.participantCount ?? 0}\n`);
-  ctx.stdout.write(`  Rounds:       ${session.roundCount ?? 0}\n`);
-  ctx.stdout.write(`  Created:      ${session.createdAt ?? ''}\n`);
+  ctx.stdout.write(`  ID:           ${session.id}\n`);
+  ctx.stdout.write(`  Name:         ${session.name}\n`);
+  ctx.stdout.write(`  Model:        ${session.modelId}\n`);
+  ctx.stdout.write(`  Status:       ${statusColor(c, session.status)}\n`);
+  ctx.stdout.write(`  Participants: ${session.participantIds.length}\n`);
+  ctx.stdout.write(`  Round:        ${session.currentRound} of ${session.maxRounds}\n`);
+  ctx.stdout.write(`  Created:      ${formatTime(session.createdAt)}\n`);
   ctx.stdout.write('\n');
   return 0;
 }
@@ -166,7 +178,7 @@ async function runPause(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
-  _jsonOutput: boolean,
+  jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
   const sessionId = args[0];
@@ -174,15 +186,17 @@ async function runPause(
     ctx.stderr.write('Usage: secureyeoman federated pause <sessionId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/federated/sessions/${sessionId}/pause`, {
+  const res = await apiCall(baseUrl, `${sessionPath(sessionId)}/pause`, {
     method: 'POST',
     token,
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to pause session: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to pause session: ${apiErrorMessage(res)}\n`);
     return 1;
   }
-  ctx.stdout.write(`  Paused session ${sessionId.slice(0, 8)}\n`);
+  ctx.stdout.write(
+    jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Paused session ${sessionId}\n`
+  );
   return 0;
 }
 
@@ -192,7 +206,7 @@ async function runResume(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
-  _jsonOutput: boolean,
+  jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
   const sessionId = args[0];
@@ -200,15 +214,17 @@ async function runResume(
     ctx.stderr.write('Usage: secureyeoman federated resume <sessionId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/federated/sessions/${sessionId}/resume`, {
+  const res = await apiCall(baseUrl, `${sessionPath(sessionId)}/resume`, {
     method: 'POST',
     token,
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to resume session: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to resume session: ${apiErrorMessage(res)}\n`);
     return 1;
   }
-  ctx.stdout.write(`  Resumed session ${sessionId.slice(0, 8)}\n`);
+  ctx.stdout.write(
+    jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Resumed session ${sessionId}\n`
+  );
   return 0;
 }
 
@@ -218,7 +234,7 @@ async function runCancel(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
-  _jsonOutput: boolean,
+  jsonOutput: boolean,
   args: string[]
 ): Promise<number> {
   const sessionId = args[0];
@@ -226,15 +242,17 @@ async function runCancel(
     ctx.stderr.write('Usage: secureyeoman federated cancel <sessionId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/federated/sessions/${sessionId}/cancel`, {
+  const res = await apiCall(baseUrl, `${sessionPath(sessionId)}/cancel`, {
     method: 'POST',
     token,
   });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to cancel session: ${JSON.stringify((res as any)?.data)}\n`);
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to cancel session: ${apiErrorMessage(res)}\n`);
     return 1;
   }
-  ctx.stdout.write(`  Cancelled session ${sessionId.slice(0, 8)}\n`);
+  ctx.stdout.write(
+    jsonOutput ? JSON.stringify(res.data, null, 2) + '\n' : `  Cancelled session ${sessionId}\n`
+  );
   return 0;
 }
 
@@ -246,27 +264,28 @@ async function runParticipants(
   token: string | undefined,
   jsonOutput: boolean
 ): Promise<number> {
-  const res = await apiCall(baseUrl, '/api/v1/federated/participants', { token });
-  if (!res?.ok) {
-    ctx.stderr.write('Failed to fetch participants\n');
+  const res = await apiCall(baseUrl, '/api/v1/federated/participants?limit=500', { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch participants: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const participants = (res.data as any)?.participants ?? [];
+  const { items: participants, total } = res.data as {
+    items: FederatedParticipant[];
+    total: number;
+  };
   if (participants.length === 0) {
     ctx.stdout.write('  No registered participants.\n');
     return 0;
   }
   const c = colorContext(ctx.stdout);
-  ctx.stdout.write(`\n  ${c.bold('Registered Participants')} (${participants.length})\n\n`);
+  const count = formatCount(participants.length, total);
+  ctx.stdout.write(`\n  ${c.bold('Registered Participants')} (${count})\n\n`);
   for (const p of participants) {
-    const id = (p.id ?? '').slice(0, 8);
-    ctx.stdout.write(
-      `  ${c.cyan(id)}  ${statusColor(c, p.status ?? 'unknown')}  ${p.name ?? ''}\n`
-    );
+    ctx.stdout.write(`  ${c.cyan(p.id)}  ${statusColor(c, p.status)}  ${p.name}\n`);
   }
   ctx.stdout.write('\n');
   return 0;
@@ -286,18 +305,16 @@ async function runRounds(
     ctx.stderr.write('Usage: secureyeoman federated rounds <sessionId>\n');
     return 1;
   }
-  const res = await apiCall(baseUrl, `/api/v1/federated/sessions/${sessionId}/rounds`, {
-    token,
-  });
-  if (!res?.ok) {
-    ctx.stderr.write(`Failed to fetch rounds: ${JSON.stringify((res as any)?.data)}\n`);
+  const res = await apiCall(baseUrl, `${sessionPath(sessionId)}/rounds?limit=500`, { token });
+  if (!res.ok) {
+    ctx.stderr.write(`Failed to fetch rounds: ${apiErrorMessage(res)}\n`);
     return 1;
   }
   if (jsonOutput) {
     ctx.stdout.write(JSON.stringify(res.data, null, 2) + '\n');
     return 0;
   }
-  const rounds = (res.data as any)?.rounds ?? [];
+  const { items: rounds } = res.data as { items: FederatedRound[] };
   if (rounds.length === 0) {
     ctx.stdout.write('  No training rounds.\n');
     return 0;
@@ -306,7 +323,7 @@ async function runRounds(
   ctx.stdout.write(`\n  ${c.bold('Training Rounds')} (${rounds.length})\n\n`);
   for (const r of rounds) {
     ctx.stdout.write(
-      `  Round ${r.roundNumber ?? '?'}  ${statusColor(c, r.status ?? 'unknown')}  participants: ${r.participantCount ?? 0}\n`
+      `  Round ${r.roundNumber}  ${statusColor(c, r.status)}  participants: ${r.participantIds.length}  updates: ${r.updatesReceived} of ${r.updatesRequired}\n`
     );
   }
   ctx.stdout.write('\n');

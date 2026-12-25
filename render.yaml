@@ -7,6 +7,8 @@ services:
     envVars:
       - key: PORT
         value: '18789'
+      - key: SECUREYEOMAN_HOST
+        value: 0.0.0.0
       - key: DATABASE_HOST
         fromDatabase:
           name: secureyeoman-db
@@ -19,7 +21,7 @@ services:
         fromDatabase:
           name: secureyeoman-db
           property: database
-      - key: SECUREYEOMAN_DB_PASSWORD
+      - key: POSTGRES_PASSWORD
         fromDatabase:
           name: secureyeoman-db
           property: password
@@ -28,6 +30,10 @@ services:
           name: secureyeoman-db
           property: port
       - key: SECUREYEOMAN_ADMIN_PASSWORD
+        generateValue: true
+      # Session signing key of sy-core. The TypeScript gateway in the current image
+      # generates its own and ignores this one.
+      - key: SECUREYEOMAN_JWT_SECRET
         generateValue: true
       - key: ANTHROPIC_API_KEY
         sync: false
@@ -41,7 +47,5 @@ services:
 
 databases:
   - name: secureyeoman-db
-    engine: postgres
-    version: '16'
     ipAllowList: []
     postgresMajorVersion: '16'

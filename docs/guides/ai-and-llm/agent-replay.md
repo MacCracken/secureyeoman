@@ -1,101 +1,37 @@
 # Agent Replay & Debugging Guide
 
-Record full execution traces from agent conversations and replay them for debugging, regression testing, and model comparison. Complements the [Agent Eval Harness](agent-eval-harness.md).
+Agent replay is meant to show how an agent reached its answer, step by step, and to compare two such traces.
 
-## Quick Start
+> **There is nothing to replay yet.** Neither server records traces of conversations. The settings under `agentReplay` (`enabled`, `maxStepsPerTrace`, `maxToolResultLength`, `retentionDays`, `maxConcurrentReplays`) are accepted in the gateway's config file, but nothing reads them.
 
-### 1. Enable the Feature
+## What the Servers Offer
 
-```yaml
-agentReplay:
-  enabled: true
-  maxStepsPerTrace: 200
-  maxToolResultLength: 10000
-  retentionDays: 30
-  maxConcurrentReplays: 2
-```
+| Server | Routes under `/api/v1/agent-replay` |
+|--------|--------------------------------------|
+| `sy-core` | Present, over a table of traces that nothing fills |
+| TypeScript gateway (released binaries, published image) | None; it answers 404 |
 
-### 2. View Traces
-
-List recorded traces:
+On `sy-core` the list of traces is therefore empty, and every request for a single trace answers 404:
 
 ```
-GET /api/v1/agent-replay/traces
-GET /api/v1/agent-replay/traces?personalityId=<id>
-GET /api/v1/agent-replay/traces?conversationId=<id>
-GET /api/v1/agent-replay/traces?tags=regression,debug
+GET  /api/v1/agent-replay/traces?limit=20&offset=0
+GET  /api/v1/agent-replay/traces/:traceId
+GET  /api/v1/agent-replay/traces/:traceId/summary
+GET  /api/v1/agent-replay/traces/:traceId/chain
+GET  /api/v1/agent-replay/diff?traceA=<id>&traceB=<id>
+DELETE /api/v1/agent-replay/traces/:traceId
 ```
 
-Get a single trace with full step detail:
+`POST /api/v1/agent-replay/traces/:traceId/replay` has no replay engine behind it in `sy-core`: it answers 404 for a trace that does not exist, and 501 for one that does.
 
-```
-GET /api/v1/agent-replay/traces/:traceId
-```
+The command `secureyeoman replay` (`list`, `show`, `summary`, `chain`, `diff`, `delete`) asks these routes and finds nothing either.
 
-Get a summary (step counts, tool names, blocked tools):
+## What You Can Use Instead
 
-```
-GET /api/v1/agent-replay/traces/:traceId/summary
-```
-
-### 3. Replay a Trace
-
-Mock replay (uses recorded tool results, instant):
-
-```
-POST /api/v1/agent-replay/traces/:traceId/replay
-{
-  "model": "claude-sonnet-4-6",
-  "tags": ["regression-test"],
-  "label": "Testing with Sonnet"
-}
-```
-
-### 4. Compare Two Traces
-
-```
-GET /api/v1/agent-replay/diff?traceA=<id>&traceB=<id>
-```
-
-Returns tool call differences, output match, timing/cost deltas, and step-by-step alignment.
-
-### 5. View Replay Chain
-
-See how a trace evolved through multiple replays:
-
-```
-GET /api/v1/agent-replay/traces/:traceId/chain
-```
-
-## Trace Step Types
-
-Each trace contains an ordered list of steps:
-
-| Type | Fields | Description |
-|------|--------|-------------|
-| `llm_call` | model, tokens, cost, stopReason | Each LLM API call |
-| `tool_call` | toolName, args, result, blocked | Each tool invocation |
-| `guard_check` | guardName, passed, findings | Security guard evaluation |
-| `brain_retrieval` | memoriesUsed, knowledgeUsed, mode | RAG/memory retrieval |
-| `error` | message, source, recovered | Errors during execution |
-
-## Replay Modes
-
-- **Mock replay**: Replays the trace using recorded tool results. No LLM calls. Instant and deterministic. Use for inspecting traces with different display/analysis.
-
-- **Live replay** (programmatic): Re-executes the same input with real LLM and tool calls. Supports model/personality/provider overrides. Use for regression testing — same input, different model, compare outputs.
-
-## Configuration Reference
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `enabled` | boolean | `false` | Enable trace recording |
-| `maxStepsPerTrace` | number | `200` | Max steps before truncation |
-| `maxToolResultLength` | number | `10000` | Truncate tool results beyond this |
-| `retentionDays` | number | `30` | Auto-delete traces older than this |
-| `maxConcurrentReplays` | number | `2` | Limit simultaneous replays |
+- **Replay a conversation on another model.** Both servers can send the user's messages of a conversation to another model again: see [Conversation Branching & Replay](knowledge-memory.md#conversation-branching--replay).
+- **Read which tools ran.** With `sy-core`, every call of a tool of the MCP service is recorded in the audit log as `mcp_tool_call`: `GET /api/v1/audit`. The gateway does not take these records; the MCP service then only writes a line to its own log.
 
 ## Related
 
-- [Agent Eval Harness](agent-eval-harness.md) — structured scenario testing
-- [ADR 022](../adr/022-agent-replay-debugging.md) — architecture decision record
+- [Agent Eval Harness](agent-eval-harness.md) — structured scenarios
+- [ADR 022](../../adr/022-agent-replay-debugging.md) — architecture decision record

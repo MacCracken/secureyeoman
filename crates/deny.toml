@@ -11,15 +11,18 @@
 [advisories]
 version = 2
 yanked = "deny"
-# RUSTSEC-2023-0071 (Marvin timing attack on `rsa` 0.9): as of 0.5.3 `rsa` is
-# reachable in the build graph via openidconnect → RS256 ID-token signature
-# verification. The Marvin attack is a timing side-channel on RSA *private-key*
-# operations (decryption/signing); our only use is *public-key signature
-# verification* of the IdP's ID token — we never hold or operate an RSA private
-# key — so it is not exploitable here, and the `rsa` crate has no fixed release.
-# (Also flagged lockfile-literally by cargo-audit — see crates/.cargo/audit.toml.)
-# Revisit when `rsa` ships a constant-time fix.
-ignore = ["RUSTSEC-2023-0071"]
+# RUSTSEC-2023-0071 (Marvin timing attack on `rsa` before 0.10): openidconnect
+# 4.1, the latest release, still depends on `rsa` 0.9. The attack needs RSA
+# *private-key* operations; our only use is verifying the signature of an IdP's
+# ID token with its *public* key, so it is not exploitable here. Remove once
+# openidconnect moves to `rsa` 0.10 (webauthn-rs already uses it).
+#
+# RUSTSEC-2026-0543 (chrono is unmaintained, no known vulnerability): bhava, szal,
+# oauth2 and openidconnect have it in their public or stored types, so replacing
+# our own uses would not take it out of the tree. Revisit when they move.
+#
+# Keep in step with crates/.cargo/audit.toml.
+ignore = ["RUSTSEC-2023-0071", "RUSTSEC-2026-0543"]
 
 [licenses]
 version = 2

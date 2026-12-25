@@ -40,7 +40,8 @@ export const EngagementMetricsSchema = z.object({
   avgConversationLength: z.number(),
   followUpRate: z.number(),
   abandonmentRate: z.number(),
-  toolCallSuccessRate: z.number(),
+  /** Null when no tool call of the period has a recorded outcome. */
+  toolCallSuccessRate: z.number().nullable(),
   totalConversations: z.number(),
 });
 export type EngagementMetrics = z.infer<typeof EngagementMetricsSchema>;
@@ -108,7 +109,7 @@ export const UsageAnomalySchema = z.object({
   personalityId: z.string().nullable(),
   userId: z.string().nullable(),
   severity: AnomalySeveritySchema,
-  details: z.record(z.unknown()),
+  details: z.record(z.string(), z.unknown()),
   detectedAt: z.string(),
 });
 export type UsageAnomaly = z.infer<typeof UsageAnomalySchema>;

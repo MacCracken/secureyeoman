@@ -7,20 +7,29 @@
  *
  * Compatible interface with the in-memory RateLimiter so the factory
  * function can return either implementation.
+ *
+ * While Redis cannot be reached, requests are counted in the memory of this process
+ * instead: without any limit, passwords could be guessed as fast as anybody likes.
  */
 
 import { Redis as RedisClient } from 'ioredis';
 import { randomBytes } from 'node:crypto';
 import { getLogger, createNoopLogger, type SecureLogger } from '../logging/logger.js';
+import { errorToString } from '../utils/errors.js';
 import type { SecurityConfig } from '@secureyeoman/shared';
-import type { RateLimitResult, RateLimitRule } from './rate-limiter.js';
+import type { RateLimiter, RateLimitResult, RateLimitRule } from './rate-limiter.js';
+
+/** How long a request waits for an answer of Redis before it is counted in memory. */
+const COMMAND_TIMEOUT_MS = 1_000;
 
 export class RedisRateLimiter {
   private readonly redis: RedisClient;
   private readonly prefix: string;
   private readonly rules = new Map<string, RateLimitRule>();
   private readonly defaultRule: RateLimitRule;
+  private readonly fallback: RateLimiter;
   private logger: SecureLogger | null = null;
+  private isReachable = true;
 
   private totalHits = 0;
   private totalChecks = 0;
@@ -28,13 +37,18 @@ export class RedisRateLimiter {
   constructor(
     config: SecurityConfig['rateLimiting'],
     redisUrl: string,
-    redisPrefix = 'secureyeoman:rl'
+    redisPrefix: string,
+    fallback: RateLimiter
   ) {
     this.redis = new RedisClient(redisUrl, {
-      maxRetriesPerRequest: 3,
+      // Every API request asks: none may wait for Redis to come back
+      maxRetriesPerRequest: 0,
+      enableOfflineQueue: false,
+      commandTimeout: COMMAND_TIMEOUT_MS,
       lazyConnect: true,
     });
     this.prefix = redisPrefix;
+    this.fallback = fallback;
 
     this.defaultRule = {
       name: 'default',
@@ -44,10 +58,29 @@ export class RedisRateLimiter {
       onExceed: 'reject',
     };
 
-    // Connect lazily — errors are handled per-operation
-    void this.redis.connect().catch(() => {
-      this.getLogger().error('Failed to connect to Redis for rate limiting');
+    // ioredis goes on trying to connect, and reports each failure here
+    this.redis.on('error', (err: Error) => {
+      this.setReachable(false, err.message);
     });
+    this.redis.on('ready', () => {
+      this.setReachable(true);
+    });
+    void this.redis.connect().catch((err: unknown) => {
+      this.setReachable(false, errorToString(err));
+    });
+  }
+
+  /** Logs when Redis goes away and when it is back, not each request in between. */
+  private setReachable(isReachable: boolean, error?: string): void {
+    if (this.isReachable === isReachable) return;
+    this.isReachable = isReachable;
+    if (isReachable) this.getLogger().info('Redis is reachable again; rate limits are shared');
+    else {
+      this.getLogger().error(
+        { error },
+        'Redis for rate limiting cannot be reached; this process counts on its own until it can'
+      );
+    }
   }
 
   private getLogger(): SecureLogger {
@@ -63,10 +96,12 @@ export class RedisRateLimiter {
 
   addRule(rule: RateLimitRule): void {
     this.rules.set(rule.name, rule);
+    this.fallback.addRule(rule);
     this.getLogger().debug({ ruleName: rule.name }, 'Rate limit rule added');
   }
 
   removeRule(name: string): boolean {
+    this.fallback.removeRule(name);
     return this.rules.delete(name);
   }
 
@@ -99,12 +134,13 @@ export class RedisRateLimiter {
       pipeline.expire(redisKey, Math.ceil(rule.windowMs / 1000));
 
       const results = await pipeline.exec();
-      if (!results) {
-        // Pipeline failed — allow the request (fail-open)
-        return { allowed: true, remaining: rule.maxRequests - 1, resetAt: now + rule.windowMs };
-      }
+      const [, added, counted] = results ?? [];
+      const failed = added?.[0] ?? counted?.[0];
+      if (failed) throw failed;
+      const count = counted?.[1];
+      if (typeof count !== 'number') throw new Error('Redis did not count the request');
+      this.setReachable(true);
 
-      const count = (results[2]?.[1] as number) ?? 0;
       const remaining = Math.max(0, rule.maxRequests - count);
       const resetAt = now + rule.windowMs;
 
@@ -138,14 +174,10 @@ export class RedisRateLimiter {
 
       return { allowed: false, remaining: 0, resetAt, retryAfter };
     } catch (err) {
-      // Redis unavailable — fail-open
-      this.getLogger().error(
-        {
-          error: err instanceof Error ? err.message : 'Unknown',
-        },
-        'Redis rate limit check failed, allowing request'
-      );
-      return { allowed: true, remaining: rule.maxRequests - 1, resetAt: now + rule.windowMs };
+      this.setReachable(false, errorToString(err));
+      const result = this.fallback.check(ruleName, key, context);
+      if (!result.allowed) this.totalHits++;
+      return result;
     }
   }
 
@@ -179,6 +211,7 @@ export class RedisRateLimiter {
   async reset(ruleName: string, key: string): Promise<void> {
     const rule = this.rules.get(ruleName) ?? this.defaultRule;
     const redisKey = `${this.prefix}:${rule.name}:${rule.keyType}:${key}`;
+    this.fallback.reset(ruleName, key);
     await this.redis.del(redisKey);
   }
 
@@ -224,6 +257,7 @@ export class RedisRateLimiter {
    * Disconnect from Redis.
    */
   async stop(): Promise<void> {
+    this.fallback.stop();
     try {
       await this.redis.quit();
     } catch {

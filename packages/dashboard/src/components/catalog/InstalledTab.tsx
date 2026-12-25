@@ -34,6 +34,8 @@ import type { WorkflowDefinition, SwarmTemplate } from '../../api/client';
 import type { Skill } from '../../types';
 import type { CatalogSkill } from '../../types';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { FailureNote, lastError } from '../personality/shared';
+import { isFromCommunity } from './hooks';
 import { type TabType, type ContentType, ContentTypeSelector, categoryLabel } from './shared';
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -93,15 +95,9 @@ function isSystemSkill(s: Skill): boolean {
   return false;
 }
 
-/** Determine the system category of a brain skill. */
-function getSystemCategory(s: Skill): 'theme' | 'personality' {
-  try {
-    const parsed = JSON.parse(s.instructions);
-    if (parsed.themeId) return 'theme';
-  } catch {
-    /* ignore */
-  }
-  return 'personality';
+/** A personality of the marketplace: its instructions are the personality's markdown. */
+function isPersonalitySkill(s: Skill): boolean {
+  return isSystemSkill(s) && s.instructions.startsWith('---\nname:');
 }
 
 // ContentType and CONTENT_TYPES imported from ./shared for consistency
@@ -113,7 +109,7 @@ function InstalledWorkflows({
 }: {
   onNavigateTab?: (tab: TabType, contentType?: ContentType) => void;
 }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['installed-workflows'],
     queryFn: () => fetchWorkflows({ limit: 200 }),
   });
@@ -130,6 +126,8 @@ function InstalledWorkflows({
       </div>
     );
   }
+
+  if (error) return <FailureNote errors={[error]} />;
 
   if (installed.length === 0) {
     return (
@@ -205,7 +203,7 @@ function InstalledSwarms({
 }: {
   onNavigateTab?: (tab: TabType, contentType?: ContentType) => void;
 }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['installed-swarm-templates'],
     queryFn: fetchSwarmTemplates,
   });
@@ -220,6 +218,8 @@ function InstalledSwarms({
       </div>
     );
   }
+
+  if (error) return <FailureNote errors={[error]} />;
 
   if (installed.length === 0) {
     return (
@@ -296,21 +296,177 @@ function InstalledSwarms({
   );
 }
 
-// ── Installed System view (themes & personalities) ────────────────────────────
+// ── Installed Themes view ─────────────────────────────────────────────────────
 
-function InstalledSystem({
+/** A theme is only a flag in the catalog: installing one makes no skill. */
+function InstalledThemes({
   onNavigateTab,
-  filter,
 }: {
   onNavigateTab?: (tab: TabType, contentType?: ContentType) => void;
-  filter: 'theme' | 'personality';
+}) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [uninstallTarget, setUninstallTarget] = useState<CatalogSkill | null>(null);
+
+  const { data, isLoading, error } = useQuery({
+    queryKey: ['marketplace-themes'],
+    queryFn: () =>
+      fetchMarketplaceSkills(undefined, undefined, undefined, undefined, 200, undefined, 'theme'),
+  });
+  const themes = (data?.skills ?? []).filter((theme) => theme.installed);
+
+  const uninstallMut = useMutation({
+    mutationFn: (id: string) => uninstallMarketplaceSkill(id),
+    onSuccess: () => {
+      for (const key of ['marketplace-themes', 'marketplace', 'marketplace-community-themes']) {
+        void queryClient.invalidateQueries({ queryKey: [key] });
+      }
+    },
+  });
+
+  if (isLoading) {
+    return (
+      <div className="flex justify-center py-12">
+        <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+  if (error) return <FailureNote errors={[error]} />;
+  if (themes.length === 0) {
+    return <NothingInstalled label="themes" contentType="themes" onNavigateTab={onNavigateTab} />;
+  }
+
+  return (
+    <>
+      <div className="space-y-4">
+        <div className="flex items-center gap-2">
+          <Palette className="w-4 h-4 text-primary" />
+          <h3 className="text-sm font-semibold">Themes</h3>
+          <span className="text-xs text-muted-foreground">({themes.length})</span>
+        </div>
+        <FailureNote errors={[uninstallMut.error]} />
+        <div className="space-y-2">
+          {themes.map((theme) => (
+            <div key={theme.id} className="card p-4 flex items-start justify-between gap-4">
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Palette className="w-4 h-4 text-primary shrink-0" />
+                  <h3 className="font-medium">{theme.name}</h3>
+                  <span className="text-xs text-muted-foreground">
+                    {SOURCE_LABELS[theme.origin] ?? theme.source}
+                  </span>
+                </div>
+                {theme.description && (
+                  <p className="text-sm text-muted-foreground mt-1">{theme.description}</p>
+                )}
+                <ThemePreview instructions={theme.instructions} />
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => void navigate('/settings/appearance')}
+                  className="btn btn-ghost p-2"
+                  title="Edit in Appearance"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => {
+                    setUninstallTarget(theme);
+                  }}
+                  className="btn btn-ghost p-2"
+                  title="Uninstall"
+                >
+                  <Trash2 className="w-4 h-4 text-destructive" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <ConfirmDialog
+        open={!!uninstallTarget}
+        title="Uninstall Theme"
+        message={`Are you sure you want to uninstall "${uninstallTarget?.name}"?`}
+        confirmLabel="Uninstall"
+        destructive
+        onConfirm={() => {
+          if (uninstallTarget) uninstallMut.mutate(uninstallTarget.id);
+          setUninstallTarget(null);
+        }}
+        onCancel={() => {
+          setUninstallTarget(null);
+        }}
+      />
+    </>
+  );
+}
+
+function ThemePreview({ instructions }: { instructions: string }) {
+  let colors: string[] = [];
+  try {
+    colors = (JSON.parse(instructions) as { preview?: string[] }).preview ?? [];
+  } catch {
+    /* a theme without a preview */
+  }
+  if (colors.length === 0) return null;
+  return (
+    <div className="h-6 rounded-sm flex overflow-hidden border border-border mt-2 max-w-[200px]">
+      {colors.map((color, i) => (
+        <div key={i} className="flex-1" style={{ backgroundColor: color }} />
+      ))}
+    </div>
+  );
+}
+
+function NothingInstalled({
+  label,
+  contentType,
+  onNavigateTab,
+}: {
+  label: string;
+  contentType: ContentType;
+  onNavigateTab?: (tab: TabType, contentType?: ContentType) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-muted-foreground">
+        No {label} installed. Browse the Marketplace to install {label}.
+      </p>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div
+          className="card p-4 space-y-2 cursor-pointer hover:border-primary/50 transition-colors"
+          onClick={() => onNavigateTab?.('marketplace', contentType)}
+        >
+          <div className="flex items-center gap-2">
+            <Store className="w-4 h-4 text-primary" />
+            <span className="font-medium text-sm">Marketplace</span>
+            <ArrowRight className="w-3.5 h-3.5 text-muted-foreground ml-auto" />
+          </div>
+          <p className="text-xs text-muted-foreground">Browse and install {label}.</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Installed Personalities view ──────────────────────────────────────────────
+
+function InstalledPersonalities({
+  onNavigateTab,
+}: {
+  onNavigateTab?: (tab: TabType, contentType?: ContentType) => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [deleteTarget, setDeleteTarget] = useState<Skill | null>(null);
 
   // Brain skills (to get enable/disable state)
-  const { data: skillsData, isLoading: skillsLoading } = useQuery({
+  const {
+    data: skillsData,
+    isLoading: skillsLoading,
+    error: skillsError,
+  } = useQuery({
     queryKey: ['skills', '', ''],
     queryFn: () => fetchSkills(),
   });
@@ -319,47 +475,37 @@ function InstalledSystem({
   const { data: marketplaceData, isLoading: marketplaceLoading } = useQuery({
     queryKey: ['marketplace-system-items'],
     queryFn: () =>
-      fetchMarketplaceSkills(undefined, undefined, undefined, undefined, 200, undefined, undefined),
+      fetchMarketplaceSkills(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        200,
+        undefined,
+        'personality'
+      ),
   });
-
-  // Personalities (for assignment labels)
-  const { data: personalitiesData } = useQuery({
-    queryKey: ['personalities'],
-    queryFn: fetchPersonalities,
-  });
-  const personalityMap = new Map<string, string>(
-    (personalitiesData?.personalities ?? []).map((p) => [p.id, p.name])
-  );
 
   const isLoading = skillsLoading || marketplaceLoading;
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['skills'] });
     void queryClient.invalidateQueries({ queryKey: ['marketplace'] });
-    void queryClient.invalidateQueries({ queryKey: ['marketplace-themes'] });
     void queryClient.invalidateQueries({ queryKey: ['marketplace-system-items'] });
   };
 
-  const enableMut = useMutation({
-    mutationFn: (id: string) => enableSkill(id),
-    onSuccess: invalidate,
+  // An item is one skill per personality it was installed for. The list is read again also after a
+  // failure: some of them may have changed.
+  const toggleMut = useMutation({
+    mutationFn: ({ group, enable }: { group: Skill[]; enable: boolean }) =>
+      Promise.all(group.map((s) => (enable ? enableSkill(s.id) : disableSkill(s.id)))),
+    onSettled: invalidate,
   });
-  const disableMut = useMutation({
-    mutationFn: (id: string) => disableSkill(id),
-    onSuccess: invalidate,
-  });
+  // The server takes the installed mark off the catalog item with its last skill.
   const deleteMut = useMutation({
-    mutationFn: (id: string) => deleteSkill(id),
-    onSuccess: invalidate,
+    mutationFn: (group: Skill[]) => Promise.all(group.map((s) => deleteSkill(s.id))),
+    onSettled: invalidate,
   });
-  const uninstallMut = useMutation({
-    mutationFn: (id: string) => uninstallMarketplaceSkill(id),
-    onSuccess: invalidate,
-  });
-
-  // Filter brain skills to only system items (themes + personalities)
-  const allSkills = skillsData?.skills ?? [];
-  const systemSkills = allSkills.filter(isSystemSkill);
 
   // Build a catalog lookup by name for category metadata
   const catalogSkills = marketplaceData?.skills ?? [];
@@ -368,10 +514,16 @@ function InstalledSystem({
     catalogByName.set(cs.name, cs);
   }
 
-  // Filter to the requested type, then group by name
-  const filteredSystemSkills = systemSkills.filter((s) => getSystemCategory(s) === filter);
+  const personalitySkills = (skillsData?.skills ?? []).filter(isPersonalitySkill);
+
+  // Those of the community became personalities, not skills.
+  const { data: personalitiesData } = useQuery({
+    queryKey: ['personalities'],
+    queryFn: fetchPersonalities,
+  });
+  const fromCommunity = (personalitiesData?.personalities ?? []).filter(isFromCommunity);
   const groupedByName = new Map<string, Skill[]>();
-  for (const s of filteredSystemSkills) {
+  for (const s of personalitySkills) {
     const existing = groupedByName.get(s.name);
     if (existing) existing.push(s);
     else groupedByName.set(s.name, [s]);
@@ -381,70 +533,21 @@ function InstalledSystem({
   // Get marketplace category for a skill (from catalog lookup)
   const getMarketplaceCategory = (s: Skill): string => {
     const cat = catalogByName.get(s.name);
-    return cat?.category || getSystemCategory(s);
+    return cat?.category || 'personality';
   };
-
-  // Get marketplace catalog ID for uninstall
-  const getCatalogId = (s: Skill): string | null => {
-    const cat = catalogByName.get(s.name);
-    return cat?.id ?? null;
-  };
-
-  const handleEdit = (s: Skill) => {
-    const cat = getSystemCategory(s);
-    if (cat === 'theme') {
-      void navigate('/settings/appearance');
-    } else {
-      void navigate('/settings/souls');
-    }
-  };
-
-  const handleDelete = (s: Skill) => {
-    // Uninstall from marketplace catalog
-    const catalogId = getCatalogId(s);
-    if (catalogId) {
-      uninstallMut.mutate(catalogId);
-    }
-    // Delete all brain skill instances (all personalities)
-    const group = getGroupForSkill(s);
-    for (const skill of group) {
-      deleteMut.mutate(skill.id);
-    }
-  };
-
-  const _agentLabel = (s: Skill) =>
-    s.personalityName ??
-    (s.personalityId ? (personalityMap.get(s.personalityId) ?? s.personalityId) : null) ??
-    'Global';
 
   const renderSystemGroup = (group: Skill[]) => {
     const primary = group[0];
-    const cat = getSystemCategory(primary);
     const marketplaceCat = getMarketplaceCategory(primary);
     const sourceLabel = SOURCE_LABELS[primary.source] || primary.source;
     const allEnabled = group.every((s) => s.enabled);
-
-    // Theme preview
-    let themePreview: [string, string, string] | null = null;
-    if (cat === 'theme') {
-      try {
-        const parsed = JSON.parse(primary.instructions);
-        themePreview = parsed.preview || null;
-      } catch {
-        /* ignore */
-      }
-    }
 
     return (
       <div key={primary.name} className="card p-4">
         <div className="flex items-start justify-between gap-4">
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              {cat === 'theme' ? (
-                <Palette className="w-4 h-4 text-primary shrink-0" />
-              ) : (
-                <UserCircle className="w-4 h-4 text-primary shrink-0" />
-              )}
+              <UserCircle className="w-4 h-4 text-primary shrink-0" />
               <h3 className="font-medium">{primary.name}</h3>
               <span
                 className={`text-xs px-1.5 py-0.5 rounded ${
@@ -454,7 +557,7 @@ function InstalledSystem({
                 {allEnabled ? 'Enabled' : 'Disabled'}
               </span>
               <span className="text-xs text-muted-foreground">{sourceLabel}</span>
-              {marketplaceCat && marketplaceCat !== cat && (
+              {marketplaceCat !== 'personality' && (
                 <span className="text-xs bg-primary/10 text-primary px-1.5 py-0.5 rounded-sm">
                   {categoryLabel(marketplaceCat)}
                 </span>
@@ -470,26 +573,12 @@ function InstalledSystem({
                 System
               </span>
             </div>
-            {/* Theme preview strip */}
-            {themePreview && (
-              <div className="h-6 rounded-sm flex overflow-hidden border border-border mt-2 max-w-[200px]">
-                {themePreview.map((color, i) => (
-                  <div key={i} className="flex-1" style={{ backgroundColor: color }} />
-                ))}
-              </div>
-            )}
           </div>
           <div className="flex items-center gap-1">
             {/* Enable/Disable toggle — toggles all instances */}
             <button
               onClick={() => {
-                for (const s of group) {
-                  if (allEnabled) {
-                    disableMut.mutate(s.id);
-                  } else {
-                    enableMut.mutate(s.id);
-                  }
-                }
+                toggleMut.mutate({ group, enable: !allEnabled });
               }}
               className="btn btn-ghost p-2"
               title={allEnabled ? 'Disable' : 'Enable'}
@@ -502,13 +591,11 @@ function InstalledSystem({
             </button>
             {/* Edit — navigate to appropriate settings */}
             <button
-              onClick={() => {
-                handleEdit(primary);
-              }}
+              onClick={() => void navigate('/settings/souls')}
               className="btn btn-ghost p-2"
-              title={cat === 'theme' ? 'Edit in Appearance' : 'Edit in Souls'}
+              title="Edit in Souls"
             >
-              {cat === 'theme' ? <Settings className="w-4 h-4" /> : <Edit2 className="w-4 h-4" />}
+              <Edit2 className="w-4 h-4" />
             </button>
             {/* Delete — uninstalls all personality instances */}
             <button
@@ -534,34 +621,14 @@ function InstalledSystem({
     );
   }
 
-  // For deletion, find all brain skill instances with the same name
-  const getGroupForSkill = (s: Skill): Skill[] => groupedByName.get(s.name) ?? [s];
-
-  const filterLabel = filter === 'theme' ? 'themes' : 'personalities';
-  const FilterIcon = filter === 'theme' ? Palette : UserCircle;
-
-  if (filteredSystemSkills.length === 0) {
+  if (skillsError) return <FailureNote errors={[skillsError]} />;
+  if (personalitySkills.length === 0 && fromCommunity.length === 0) {
     return (
-      <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">
-          No {filterLabel} installed. Browse the Marketplace to install {filterLabel}.
-        </p>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div
-            className="card p-4 space-y-2 cursor-pointer hover:border-primary/50 transition-colors"
-            onClick={() =>
-              onNavigateTab?.('marketplace', filter === 'theme' ? 'themes' : 'personalities')
-            }
-          >
-            <div className="flex items-center gap-2">
-              <Store className="w-4 h-4 text-primary" />
-              <span className="font-medium text-sm">Marketplace</span>
-              <ArrowRight className="w-3.5 h-3.5 text-muted-foreground ml-auto" />
-            </div>
-            <p className="text-xs text-muted-foreground">Browse and install {filterLabel}.</p>
-          </div>
-        </div>
-      </div>
+      <NothingInstalled
+        label="personalities"
+        contentType="personalities"
+        onNavigateTab={onNavigateTab}
+      />
     );
   }
 
@@ -569,11 +636,35 @@ function InstalledSystem({
     <>
       <div className="space-y-4">
         <div className="flex items-center gap-2">
-          <FilterIcon className="w-4 h-4 text-primary" />
-          <h3 className="text-sm font-semibold capitalize">{filterLabel}</h3>
-          <span className="text-xs text-muted-foreground">({itemGroups.length})</span>
+          <UserCircle className="w-4 h-4 text-primary" />
+          <h3 className="text-sm font-semibold">Personalities</h3>
+          <span className="text-xs text-muted-foreground">
+            ({itemGroups.length + fromCommunity.length})
+          </span>
         </div>
-        <div className="space-y-2">{itemGroups.map(([, group]) => renderSystemGroup(group))}</div>
+        <FailureNote errors={[lastError(toggleMut, deleteMut)]} />
+        <div className="space-y-2">
+          {itemGroups.map(([, group]) => renderSystemGroup(group))}
+          {fromCommunity.map((p) => (
+            <div key={p.id} className="card p-4 flex items-start justify-between gap-4">
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <UserCircle className="w-4 h-4 text-primary shrink-0" />
+                  <h3 className="font-medium">{p.name}</h3>
+                  <span className="text-xs text-muted-foreground">{SOURCE_LABELS.community}</span>
+                </div>
+                <p className="text-sm text-muted-foreground mt-1">{p.description}</p>
+              </div>
+              <button
+                onClick={() => void navigate(`/personality/${p.id}/edit`)}
+                className="btn btn-ghost p-2"
+                title={`Edit ${p.name}`}
+              >
+                <Edit2 className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+        </div>
       </div>
 
       <ConfirmDialog
@@ -583,7 +674,8 @@ function InstalledSystem({
         confirmLabel="Uninstall"
         destructive
         onConfirm={() => {
-          if (deleteTarget) handleDelete(deleteTarget);
+          if (deleteTarget)
+            deleteMut.mutate(groupedByName.get(deleteTarget.name) ?? [deleteTarget]);
           setDeleteTarget(null);
         }}
         onCancel={() => {
@@ -612,7 +704,7 @@ export function InstalledTab({
   ];
   const [contentType, setContentType] = useState<ContentType>('skills');
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ['skills', '', ''],
     queryFn: () => fetchSkills(),
   });
@@ -740,12 +832,10 @@ export function InstalledTab({
       {contentType === 'swarms' && <InstalledSwarms onNavigateTab={onNavigateTab} />}
 
       {/* ── Themes ───────────────────────────────────────────────────── */}
-      {contentType === 'themes' && <InstalledSystem onNavigateTab={onNavigateTab} filter="theme" />}
+      {contentType === 'themes' && <InstalledThemes onNavigateTab={onNavigateTab} />}
 
       {/* ── Personalities ──────────────────────────────────────────────── */}
-      {contentType === 'personalities' && (
-        <InstalledSystem onNavigateTab={onNavigateTab} filter="personality" />
-      )}
+      {contentType === 'personalities' && <InstalledPersonalities onNavigateTab={onNavigateTab} />}
 
       {/* ── Skills ─────────────────────────────────────────────────────── */}
       {contentType === 'skills' && (
@@ -754,6 +844,8 @@ export function InstalledTab({
             <div className="flex justify-center py-12">
               <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
             </div>
+          ) : error ? (
+            <FailureNote errors={[error]} />
           ) : allSkills.length === 0 ? (
             /* ── Empty state: show available source cards ──────────────────── */
             <div className="space-y-4">

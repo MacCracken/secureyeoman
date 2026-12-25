@@ -1,0 +1,321 @@
+# The JSON types and the configuration (src/types.cyr) against sy-core's real Rust code.
+#
+# tests/oracle/types.txt is what crates/sy-core/src/types answers, printed by tests/oracle/types.sh:
+# a type, a document, and the document as serde_json writes it back, or `-` when it was refused.
+# tests/oracle/types.rs says how the documents are made; Rust's own config tests are among them.
+
+include "src/httpd.cyr"
+include "src/types.cyr"
+
+fn S(c): Str { return str_new(c, strlen(c)); }
+
+# The bytes of a fixture column: `~XX` is the byte XX.
+fn unescape(s: Str): Str {
+    var out = alloc(str_len(s) + 1);
+    var n = 0;
+    var i = 0;
+    while (i < str_len(s)) {
+        var c = load8(str_data(s) + i);
+        if (c == '~') { hex_decode_into(str_data(s) + i + 1, 2, out + n); i = i + 2; }
+        else { store8(out + n, c); }
+        n = n + 1;
+        i = i + 1;
+    }
+    return str_new(out, n);
+}
+
+fn show_query(q: *PaginationQuery): Str {
+    var sb = str_builder_new();
+    str_builder_add(sb, bayan_json_v_build(bayan_json_v_uint_new(q.offset)));
+    str_builder_putc(sb, ' ');
+    str_builder_add(sb, bayan_json_v_build(bayan_json_v_uint_new(q.limit)));
+    str_builder_putc(sb, ' ');
+    str_builder_add_int(sb, pagination_safe_limit(q));
+    return str_builder_build(sb);
+}
+
+# What this port answers for a line of the fixture: the text written back, or 0 for a refusal.
+fn answer(what: Str, text: Str): Str {
+    var v = 0;
+    if (str_eq_cstr(what, "ApiError") == 1) {
+        v = api_error_parse(text);
+        if (v != 0) { return api_error_json(v); }
+    } elif (str_eq_cstr(what, "HealthResponse") == 1) {
+        v = health_response_parse(text);
+        if (v != 0) { return health_response_json(v); }
+    } elif (str_eq_cstr(what, "PaginatedResponse<KnowledgeEntry>") == 1) {
+        v = paginated_response_parse("KnowledgeEntry", text);
+        if (v != 0) { return paginated_response_json("KnowledgeEntry", v); }
+    } elif (str_eq_cstr(what, "PaginatedResponse<Memory>") == 1) {
+        v = paginated_response_parse("Memory", text);
+        if (v != 0) { return paginated_response_json("Memory", v); }
+    } elif (str_eq_cstr(what, "PaginationQuery") == 1) {
+        v = pagination_query_parse(text);
+        if (v != 0) { return show_query(v); }
+    } elif (str_eq_cstr(what, "AuthUser") == 1) {
+        v = auth_user_parse(text);
+        if (v != 0) { return auth_user_json(v); }
+    } elif (str_eq_cstr(what, "Permission") == 1) {
+        var resource, action = permission_parse(text);
+        if (resource != 0) { return permission_json(resource, action); }
+    } elif (str_eq_cstr(what, "TlsConfig") == 1) {
+        v = tls_config_parse(text);
+        if (v != 0) { return tls_config_json(v); }
+    } elif (str_eq_cstr(what, "CorsConfig") == 1) {
+        v = cors_config_parse(text);
+        if (v != 0) { return cors_config_json(v); }
+    } elif (str_eq_cstr(what, "CoreConfig") == 1) {
+        v = core_config_parse(text);
+        if (v != 0) { return core_config_json(v); }
+    } elif (str_eq_cstr(what, "Memory") == 1) {
+        v = memory_parse(text);
+        if (v != 0) { return memory_json(v); }
+    } elif (str_eq_cstr(what, "KnowledgeEntry") == 1) {
+        v = knowledge_entry_parse(text);
+        if (v != 0) { return knowledge_entry_json(v); }
+    } elif (str_eq_cstr(what, "toml") == 1) {
+        var c, why = core_config_from_toml(text);
+        if (c != 0) { return core_config_json(c); }
+    } else { panic(str_cstr(what)); }
+    return 0;
+}
+
+# The TOML files this port and Rust answer differently, one a line as in the fixture, and the three of
+# deep_files: the header of src/types.cyr says how.
+var DIFFERS = "tls = { enabled = true, }\n" +
+    "tls = {~0A enabled = true~0A}\n" +
+    "host = \"\\x41\"\n" +
+    "host = \"\\e\"\n" +
+    "x = 07:32\n" +
+    "x = 1979-05-27 07:32\n" +
+    "x = 9223372036854775808\n" +
+    "x = 1e400\n" +
+    "host = \"\"\"a~0D~0Ab\"\"\"\n" +
+    "x = 0000-01-01\n" +
+    "x = 23:59:60\n" +
+    "tls = 0000-01-01\n" +
+    "tls = [true, \"c\", \"k\", \"a\", 5]\n" +
+    "cors = [false, [\"a\"], 1]";
+
+fn times(s, n): Str {
+    var sb = str_builder_new();
+    while (n > 0) { str_builder_add_cstr(sb, s); n = n - 1; }
+    return str_builder_build(sb);
+}
+
+# 81 arrays, 81 inline tables and a name of 81 parts: one more than Rust takes.
+fn deep_files(): i64 {
+    var files = vec_new();
+    vec_push(files, str_cat(S("x = "), str_cat(times("[", 81), times("]", 81))));
+    vec_push(files, str_cat(S("x = "), str_cat(times("{a=", 81), str_cat(S("1"), times("}", 81)))));
+    vec_push(files, str_cat(times("a.", 80), S("a = 1")));
+    return files;
+}
+
+fn test_every_answer(oracle: Str): i64 {
+    test_group("every document, as Rust answers");
+    var differs = map_new_str();
+    var list = str_split(S(DIFFERS), 10);
+    var i = 0;
+    while (i < vec_len(list)) { map_set(differs, vec_get(list, i), 1); i = i + 1; }
+    list = deep_files();
+    while (vec_len(list) > 0) { map_set(differs, vec_pop(list), 1); }
+    var lines = str_split(oracle, 10);
+    var asked = 0;
+    var differing = 0;
+    i = 0;
+    while (i < vec_len(lines)) {
+        var cols = str_split(vec_get(lines, i), 9);
+        i = i + 1;
+        if (vec_len(cols) != 3) { continue; }
+        var what: Str = vec_get(cols, 0);
+        if (str_eq_cstr(what, "load") == 1) { continue; }
+        asked = asked + 1;
+        var name = str_cstr(str_cat(str_cat(what, S(" ")), vec_get(cols, 1)));
+        var got = answer(what, unescape(vec_get(cols, 1)));
+        if (got == 0) { got = S("-"); }
+        var want = unescape(vec_get(cols, 2));
+        if ((str_eq_cstr(what, "toml") == 1) && (map_has(differs, vec_get(cols, 1)) == 1)) {
+            differing = differing + 1;
+            assert_eq(str_eq(got, want), 0, name);
+        } else { assert_streq(str_cstr(got), str_cstr(want), name); }
+    }
+    assert_gt(asked, 1000, "the fixture is whole");
+    assert_eq(differing, map_size(differs), "every known difference is asked about");
+    return 0;
+}
+
+# The slots of a struct are its table's rows in order: each field read by its name.
+fn test_fields(): i64 {
+    test_group("fields");
+    var e: *ApiError = api_error_parse(S("{\"statusCode\":404,\"error\":\"gone\"}"));
+    assert_streq(str_cstr(e.error), "gone", "error");
+    assert_eq(e.status_code, 404, "statusCode");
+
+    var h: *HealthResponse = health_response_parse(S("[\"ok\",\"1.2\",1.5,\"dev\"]"));
+    assert_streq(str_cstr(h.status), "ok", "status");
+    assert_streq(str_cstr(h.version), "1.2", "version");
+    assert_eq(h.uptime_seconds == 1.5, 1, "uptimeSeconds");
+    assert_streq(str_cstr(h.environment), "dev", "environment");
+
+    var u: *AuthUser = auth_user_parse(S("{\"userId\":\"u\",\"role\":\"viewer\",\"tenantId\":\"t\"}"));
+    assert_streq(str_cstr(u.user_id), "u", "userId");
+    assert_streq(str_cstr(u.role), "viewer", "role");
+    assert_eq(u.display_name, 0, "no displayName");
+    assert_streq(str_cstr(u.tenant_id), "t", "tenantId");
+
+    var resource, action = permission_parse(S("{\"action\":\"read\",\"resource\":\"brain\"}"));
+    assert_streq(str_cstr(resource), "brain", "resource");
+    assert_streq(str_cstr(action), "read", "action");
+
+    var m: *Memory = memory_parse(S("[\"i\",\"p\",\"preference\",\"c\",\"s\",{\"k\":\"v\"},0.25,3,0,null,5,6]"));
+    assert_streq(str_cstr(m.id), "i", "id");
+    assert_streq(str_cstr(m.personality_id), "p", "personalityId");
+    assert_eq(m.kind, MEMORY_PREFERENCE, "type");
+    assert_streq(str_cstr(m.content), "c", "content");
+    assert_streq(str_cstr(m.source), "s", "source");
+    assert_streq(str_cstr(map_get(m.context, S("k"))), "v", "context");
+    assert_eq(m.importance == 0.25, 1, "importance");
+    assert_eq(m.access_count, 3, "accessCount");
+    assert_eq(load64(m.last_accessed_at), 0, "lastAccessedAt 0 is a value");
+    assert_eq(m.expires_at, 0, "expiresAt null is none");
+    assert_eq(m.created_at, 5, "createdAt");
+    assert_eq(m.updated_at, 6, "updatedAt");
+
+    var k: *KnowledgeEntry = knowledge_entry_parse(S("[\"i\",\"p\",\"t\",\"c\",\"s\",1,\"o\",5,6]"));
+    assert_streq(str_cstr(k.id), "i", "id");
+    assert_streq(str_cstr(k.personality_id), "p", "personalityId");
+    assert_streq(str_cstr(k.topic), "t", "topic");
+    assert_streq(str_cstr(k.content), "c", "content");
+    assert_streq(str_cstr(k.source), "s", "source");
+    assert_eq(k.confidence == 1.0, 1, "confidence");
+    assert_streq(str_cstr(k.supersedes), "o", "supersedes");
+    assert_eq(k.created_at, 5, "createdAt");
+    assert_eq(k.updated_at, 6, "updatedAt");
+
+    var page = str_cat(str_cat(S("[["), memory_json(m)), S("],1,2,3]"));
+    var r: *PaginatedResponse = paginated_response_parse("Memory", page);
+    assert_eq(vec_len(r.items), 1, "items");
+    assert_streq(str_cstr(memory_json(vec_get(r.items, 0))), str_cstr(memory_json(m)), "items[0]");
+    assert_eq(r.total, 1, "total");
+    assert_eq(r.offset, 2, "offset");
+    assert_eq(r.limit, 3, "limit");
+
+    var c: *CoreConfig = core_config_parse(S("[\"h\",1,\"d\",\"e\",[true,\"c\",\"k\",\"a\"],[false,[\"o\"]]]"));
+    var tls: *TlsConfig = c.tls;
+    var cors: *CorsConfig = c.cors;
+    assert_streq(str_cstr(c.host), "h", "host");
+    assert_eq(c.port, 1, "port");
+    assert_streq(str_cstr(c.database_url), "d", "databaseUrl");
+    assert_streq(str_cstr(c.environment), "e", "environment");
+    assert_eq(tls.enabled, 1, "tls.enabled");
+    assert_streq(str_cstr(tls.cert_path), "c", "tls.certPath");
+    assert_streq(str_cstr(tls.key_path), "k", "tls.keyPath");
+    assert_streq(str_cstr(tls.ca_path), "a", "tls.caPath");
+    assert_eq(cors.enabled, 0, "cors.enabled");
+    assert_streq(str_cstr(vec_get(cors.allowed_origins, 0)), "o", "cors.allowedOrigins");
+
+    test_group("values built here");
+    h.uptime_seconds = F64_INFINITY;
+    h.environment = 0;
+    assert_streq(str_cstr(health_response_json(h)), "{\"status\":\"ok\",\"version\":\"1.2\",\"uptimeSeconds\":null}",
+        "an infinity is null, as serde_json writes it");
+    e.error = S("line\n\"two\"");
+    e.status_code = 500;
+    assert_streq(str_cstr(api_error_json(e)), "{\"error\":\"line\\n\\\"two\\\"\",\"statusCode\":500}", "an error");
+    return 0;
+}
+
+fn toml_error(text, want): i64 {
+    var c, why = core_config_from_toml(S(text));
+    assert_eq(c, 0, text);
+    if (why == 0) { return 0; }
+    return assert_streq(str_cstr(why), want, text);
+}
+
+fn test_config_errors(): i64 {
+    test_group("what is wrong with a configuration file");
+    toml_error("host = \"h\"\nport = \"x\"\n", "bad value for port");
+    toml_error("[cors]\nallowed_origins = [1]\n", "bad value for cors");
+    toml_error("database_url = \"a\"\ndatabaseUrl = \"b\"\n", "a setting is given twice");
+    toml_error("port = 1\nport = 2\n", "duplicate key at byte 9");
+    var c, why = core_config_load(S("/proc/self/mem"));
+    assert_eq(c, 0, "a file that cannot be read");
+    assert_streq(str_cstr(why), "config I/O error: os error 5", "a file that cannot be read");
+    return 0;
+}
+
+# The child of a `load` line: this program again, in the line's directory with its environment.
+fn load_child(want): i64 {
+    var explicit = getenv("explicit");
+    if (explicit != 0) { explicit = S(explicit); }
+    var c, why = core_config_load(explicit);
+    if (c == 0) { return str_starts_with(why, S(want)) == 0; }
+    return str_eq_cstr(core_config_json(c), want) == 0;
+}
+
+fn test_load(oracle: Str): i64 {
+    test_group("the file's place and the environment, as Rust answers");
+    var dir = str_cstr(str_cat(S("/tmp/yeo-types-"), str_from_int(sys_getpid())));
+    if (xmkdir(dir, 0x1C0) != 0) { return assert(0, dir); }
+    sys_chdir(dir);
+    var self = vec_new();
+    vec_push(self, "/proc/self/exe");
+    var lines = str_split(oracle, 10);
+    var asked = 0;
+    var i = 0;
+    while (i < vec_len(lines)) {
+        var cols = str_split(vec_get(lines, i), 9);
+        i = i + 1;
+        if (vec_len(cols) != 3) { continue; }
+        if (str_eq_cstr(vec_get(cols, 0), "load") == 0) { continue; }
+        asked = asked + 1;
+        var env = vec_new();
+        vec_push(env, str_cstr(str_cat(S("TYPES_WANT="), vec_get(cols, 2))));
+        var files = vec_new();
+        # A value can hold `~XX` of its own, for a byte the fixture cannot show.
+        var settings = str_split(unescape(vec_get(cols, 1)), ' ');
+        var j = 0;
+        while (j < vec_len(settings)) {
+            var set: Str = unescape(vec_get(settings, j));
+            var eq = str_index_of(set, '=');
+            var key = str_sub(set, 0, eq);
+            if (str_index_of(key, '/') >= 0) {
+                xmkdir_p(str_cstr(path_dirname(key)), 0x1C0);
+                var text = str_cat(S("port = "), str_sub(set, eq + 1, str_len(set) - eq - 1));
+                file_write_all(str_cstr(key), str_data(text), str_len(text));
+                vec_push(files, key);
+            } else { vec_push(env, str_cstr(set)); }
+            j = j + 1;
+        }
+        assert_eq(exec_env(self, env), 0, str_cstr(str_cat(S("load "), vec_get(cols, 1))));
+        while (vec_len(files) > 0) {
+            var path = vec_pop(files);
+            xunlink(str_cstr(path));
+            while (str_index_of(path, '/') > 0) { path = path_dirname(path); xrmdir(str_cstr(path)); }
+        }
+    }
+    sys_chdir("/");
+    assert_eq(xrmdir(dir), 0, "nothing is left behind");
+    assert_gt(asked, 30, "the fixture is whole");
+    return 0;
+}
+
+fn main() {
+    alloc_init();
+    var want = getenv("TYPES_WANT");
+    if (want != 0) { return load_child(want); }
+    var buf = alloc(1048576);
+    var n = file_read_all("tests/oracle/types.txt", buf, 1048576);
+    if (n <= 0) { println("run from yeo-cy-test: tests/oracle/types.txt not found"); return 1; }
+    var oracle = str_new(buf, n);
+    test_every_answer(oracle);
+    test_fields();
+    test_config_errors();
+    test_load(oracle);
+    return assert_summary();
+}
+
+var failed = main();
+if (failed > 255) { failed = 255; }
+sys_exit_group(failed);

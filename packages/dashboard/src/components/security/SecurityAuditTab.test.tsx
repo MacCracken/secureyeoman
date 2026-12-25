@@ -83,8 +83,8 @@ describe('AuditLogTab', () => {
       expect(screen.getAllByText('user.login').length).toBeGreaterThan(0);
     });
 
-    // Component should render without errors
-    expect(true).toBe(true);
+    expect(screen.getByDisplayValue('All Levels')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('All Events')).toBeInTheDocument();
   });
 
   it('should show reviewed state for marked entries', async () => {
@@ -96,11 +96,7 @@ describe('AuditLogTab', () => {
       />
     );
 
-    await waitFor(() => {
-      expect(screen.getAllByText('user.login').length).toBeGreaterThan(0);
-    });
-
-    expect(true).toBe(true);
+    expect(await screen.findByText(/3 total entries · 2 unreviewed/)).toBeInTheDocument();
   });
 
   it('should expand entry on click', async () => {
@@ -114,8 +110,7 @@ describe('AuditLogTab', () => {
 
     fireEvent.click(screen.getAllByText('user.login')[0]);
 
-    // Should show additional details
-    expect(true).toBe(true);
+    expect(screen.getByText('a1')).toBeInTheDocument();
   });
 
   it('should render entries from API data', async () => {
@@ -131,23 +126,28 @@ describe('AuditLogTab', () => {
   it('should show loading state', () => {
     vi.mocked(api.fetchAuditEntries).mockReturnValue(new Promise(() => {}));
 
-    renderWithProviders(
+    const { container } = renderWithProviders(
       <AuditLogTab reviewed={new Set()} onMarkReviewed={vi.fn()} onMarkAllReviewed={vi.fn()} />
     );
 
-    expect(true).toBe(true);
+    expect(container.querySelector('.animate-spin')).toBeInTheDocument();
+    expect(screen.queryByText('No audit entries found')).not.toBeInTheDocument();
   });
 
   it('should handle pagination', async () => {
+    vi.mocked(api.fetchAuditEntries).mockResolvedValue({
+      entries: mockEntries,
+      total: 45,
+    } as never);
     renderWithProviders(
       <AuditLogTab reviewed={new Set()} onMarkReviewed={vi.fn()} onMarkAllReviewed={vi.fn()} />
     );
 
-    await waitFor(() => {
-      expect(screen.getAllByText('user.login').length).toBeGreaterThan(0);
-    });
-
-    expect(true).toBe(true);
+    fireEvent.click((await screen.findByText('1-20 of 45')).nextElementSibling!);
+    expect(await screen.findByText('21-40 of 45')).toBeInTheDocument();
+    expect(api.fetchAuditEntries).toHaveBeenLastCalledWith(
+      expect.objectContaining({ limit: 20, offset: 20 })
+    );
   });
 
   it('should handle mark all reviewed', async () => {
@@ -166,7 +166,9 @@ describe('AuditLogTab', () => {
 
     const markAllBtn = screen.getByText(/Mark all reviewed/);
     fireEvent.click(markAllBtn);
-    expect(onMarkAllReviewed).toHaveBeenCalled();
+    await waitFor(() => {
+      expect(onMarkAllReviewed).toHaveBeenCalled();
+    });
   });
 
   it('should show mark page reviewed button when unreviewed entries exist', async () => {

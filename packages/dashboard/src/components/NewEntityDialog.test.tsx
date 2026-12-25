@@ -5,7 +5,6 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { NewEntityDialog } from './NewEntityDialog';
 
-const mockCreateProactiveTrigger = vi.fn();
 const mockRegisterExtension = vi.fn();
 const mockCreateUser = vi.fn();
 const mockCreateWorkspace = vi.fn();
@@ -19,7 +18,6 @@ vi.mock('../api/client', async (importOriginal) => {
   return {
     ...actual,
     fetchModelInfo: (...args: unknown[]) => mockFetchModelInfo(...args),
-    createProactiveTrigger: (...args: unknown[]) => mockCreateProactiveTrigger(...args),
     registerExtension: (...args: unknown[]) => mockRegisterExtension(...args),
     createUser: (...args: unknown[]) => mockCreateUser(...args),
     createWorkspace: (...args: unknown[]) => mockCreateWorkspace(...args),
@@ -70,7 +68,6 @@ describe('NewEntityDialog', () => {
   it('renders the selector grid when open', () => {
     renderDialog();
     expect(screen.getByText('Skill')).toBeInTheDocument();
-    expect(screen.getByText('Task')).toBeInTheDocument();
     expect(screen.getByText('Personality')).toBeInTheDocument();
     expect(screen.getByText('Memory')).toBeInTheDocument();
   });
@@ -79,12 +76,19 @@ describe('NewEntityDialog', () => {
     renderDialog();
     expect(screen.getByText('Sub-Agent')).toBeInTheDocument();
     expect(screen.getByText('Intent')).toBeInTheDocument();
-    expect(screen.getByText('Proactive Trigger')).toBeInTheDocument();
     expect(screen.getByText('Extension')).toBeInTheDocument();
     expect(screen.getByText('Experiment')).toBeInTheDocument();
     expect(screen.getByText('User')).toBeInTheDocument();
     expect(screen.getByText('Workspace')).toBeInTheDocument();
     expect(screen.getByText('Custom Role')).toBeInTheDocument();
+  });
+
+  it('offers nothing that the server never creates', () => {
+    renderDialog();
+    expect(screen.getByText('Skill')).toBeInTheDocument();
+    // POST /tasks and POST /proactive/triggers always answer 501
+    expect(screen.queryByText('Task')).not.toBeInTheDocument();
+    expect(screen.queryByText('Proactive Trigger')).not.toBeInTheDocument();
   });
 
   it('shows navigate items', () => {
@@ -101,7 +105,6 @@ describe('NewEntityDialog', () => {
   it('shows item descriptions', () => {
     renderDialog();
     expect(screen.getByText('New skill definition')).toBeInTheDocument();
-    expect(screen.getByText('Schedule a task')).toBeInTheDocument();
     expect(screen.getByText('New AI personality')).toBeInTheDocument();
   });
 
@@ -126,6 +129,17 @@ describe('NewEntityDialog', () => {
     await user.click(screen.getByText('Workflow'));
     expect(onClose).toHaveBeenCalled();
     expect(window.location.href).toBe('/automation?tab=workflows');
+  });
+
+  it.each([
+    ['A2A Peer', '/agents?tab=a2a'],
+    ['Integration', '/connections?tab=integrations'],
+    ['MCP Server', '/connections'],
+  ])('opens for %s the tab where one is added', async (label, address) => {
+    const user = userEvent.setup();
+    renderDialog();
+    await user.click(screen.getByText(label));
+    expect(window.location.href).toBe(address);
   });
 
   it('clicking Routing Rule nav item navigates with routing tab', async () => {
@@ -226,15 +240,6 @@ describe('NewEntityDialog', () => {
     });
   });
 
-  it('navigates to Proactive Trigger form', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText(/Name/)).toBeInTheDocument();
-    });
-  });
-
   it('navigates to Intent form', async () => {
     const user = userEvent.setup();
     renderDialog();
@@ -271,15 +276,6 @@ describe('NewEntityDialog', () => {
     });
   });
 
-  it('navigates to Task form', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Task'));
-    await waitFor(() => {
-      expect(screen.getByText('New Task')).toBeInTheDocument();
-    });
-  });
-
   // ── Back button ───────────────────────────────────────────────────────
 
   it('shows back button after navigating to a form', async () => {
@@ -303,7 +299,7 @@ describe('NewEntityDialog', () => {
     await user.click(backBtn);
     await waitFor(() => {
       expect(screen.getByText('Skill')).toBeInTheDocument();
-      expect(screen.getByText('Task')).toBeInTheDocument();
+      expect(screen.getByText('Personality')).toBeInTheDocument();
     });
   });
 
@@ -356,7 +352,7 @@ describe('NewEntityDialog', () => {
     const createBtn = screen.getByText('Create');
     expect(createBtn).not.toBeDisabled();
     await user.click(createBtn);
-    expect(window.location.href).toContain('/personality?create=true');
+    expect(window.location.href).toContain('/personality/new?create=true');
     expect(window.location.href).toContain('name=My%20Bot');
     expect(onClose).toHaveBeenCalled();
   });
@@ -370,7 +366,7 @@ describe('NewEntityDialog', () => {
       expect(screen.getByText('New Personality')).toBeInTheDocument();
     });
     // Should show a text input for model since modelsByProvider is empty
-    expect(screen.getByPlaceholderText('e.g., claude-3-5-sonnet-20241022')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/claude-sonnet-4-6/)).toBeInTheDocument();
   });
 
   it('personality form shows select when models are available', async () => {
@@ -389,59 +385,6 @@ describe('NewEntityDialog', () => {
     });
   });
 
-  // ── Task form ─────────────────────────────────────────────────────────
-
-  it('task create button is disabled without name', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Task'));
-    await waitFor(() => {
-      expect(screen.getByText('New Task')).toBeInTheDocument();
-    });
-    expect(screen.getByText('Create')).toBeDisabled();
-  });
-
-  it('task create navigates with query params', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Task'));
-    await waitFor(() => {
-      expect(screen.getByText('New Task')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('e.g., Run backup'), 'Daily backup');
-    expect(screen.getByText('Create')).not.toBeDisabled();
-    await user.click(screen.getByText('Create'));
-    expect(window.location.href).toContain('/automation?create=true');
-    expect(window.location.href).toContain('name=Daily%20backup');
-  });
-
-  it('task form allows selecting type', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Task'));
-    await waitFor(() => {
-      expect(screen.getByText('New Task')).toBeInTheDocument();
-    });
-    const typeSelect = screen.getByDisplayValue('Execute');
-    await user.selectOptions(typeSelect, 'query');
-    expect(typeSelect).toHaveValue('query');
-  });
-
-  it('task form allows entering JSON input', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Task'));
-    await waitFor(() => {
-      expect(screen.getByText('New Task')).toBeInTheDocument();
-    });
-    const jsonInput = screen.getByPlaceholderText('{"key": "value"}');
-    // userEvent.type treats { } as special chars, use clear + paste instead
-    await user.clear(jsonInput);
-    await user.click(jsonInput);
-    await user.paste('{"foo": "bar"}');
-    expect(jsonInput).toHaveValue('{"foo": "bar"}');
-  });
-
   // ── Skill form ────────────────────────────────────────────────────────
 
   it('skill create button is disabled without name', async () => {
@@ -452,22 +395,6 @@ describe('NewEntityDialog', () => {
       expect(screen.getByText('New Skill')).toBeInTheDocument();
     });
     expect(screen.getByText('Create')).toBeDisabled();
-  });
-
-  it('skill create navigates with all fields', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Skill'));
-    await waitFor(() => {
-      expect(screen.getByText('New Skill')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('e.g., Git Helper'), 'MySkill');
-    await user.type(screen.getByPlaceholderText('What this skill does'), 'Does things');
-    await user.type(screen.getByPlaceholderText('e.g., /git or on_push'), '/test');
-    await user.click(screen.getByText('Create'));
-    expect(window.location.href).toContain('/skills?create=true');
-    expect(window.location.href).toContain('name=MySkill');
-    expect(window.location.href).toContain('trigger=%2Ftest');
   });
 
   // ── Experiment form ───────────────────────────────────────────────────
@@ -482,20 +409,6 @@ describe('NewEntityDialog', () => {
     expect(screen.getByText('Create')).toBeDisabled();
   });
 
-  it('experiment create navigates with params', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Experiment'));
-    await waitFor(() => {
-      expect(screen.getByText('New Experiment')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('e.g., New Voice UI'), 'Test Exp');
-    expect(screen.getByText('Create')).not.toBeDisabled();
-    await user.click(screen.getByText('Create'));
-    expect(window.location.href).toContain('/experiments?create=true');
-    expect(window.location.href).toContain('name=Test%20Exp');
-  });
-
   it('experiment form shows variant info text', async () => {
     const user = userEvent.setup();
     renderDialog();
@@ -507,247 +420,26 @@ describe('NewEntityDialog', () => {
 
   // ── Sub-Agent form ────────────────────────────────────────────────────
 
-  it('sub-agent continue is disabled without name', async () => {
+  it('sub-agent create is disabled without name', async () => {
     const user = userEvent.setup();
     renderDialog();
     await user.click(screen.getByText('Sub-Agent'));
     await waitFor(() => {
       expect(screen.getByText('New Sub-Agent')).toBeInTheDocument();
     });
-    expect(screen.getByText('Continue')).toBeDisabled();
-  });
-
-  it('sub-agent continue navigates to agents page', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Sub-Agent'));
-    await waitFor(() => {
-      expect(screen.getByText('New Sub-Agent')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('e.g., Research Agent'), 'Research');
-    await user.click(screen.getByText('Continue'));
-    expect(window.location.href).toContain('/agents?create=true');
-    expect(window.location.href).toContain('name=Research');
+    expect(screen.getByText('Create')).toBeDisabled();
   });
 
   // ── Custom Role form ──────────────────────────────────────────────────
 
-  it('custom role continue is disabled without name', async () => {
+  it('custom role create is disabled without name', async () => {
     const user = userEvent.setup();
     renderDialog();
     await user.click(screen.getByText('Custom Role'));
     await waitFor(() => {
       expect(screen.getByText('New Custom Role')).toBeInTheDocument();
     });
-    expect(screen.getByText('Continue')).toBeDisabled();
-  });
-
-  it('custom role continue navigates to settings', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Custom Role'));
-    await waitFor(() => {
-      expect(screen.getByText('New Custom Role')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('e.g., Data Analyst'), 'Reviewer');
-    await user.click(screen.getByText('Continue'));
-    expect(window.location.href).toContain('/settings?tab=security&create=true');
-    expect(window.location.href).toContain('name=Reviewer');
-  });
-
-  // ── Proactive Trigger form ────────────────────────────────────────────
-
-  it('proactive trigger create is disabled without name and content', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    expect(screen.getByText('Create Trigger')).toBeDisabled();
-  });
-
-  it('proactive trigger submits with schedule type', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't1' });
-    const user = userEvent.setup();
-    const { _onClose } = renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Morning check');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Good morning'
-    );
-    const createBtn = screen.getByText('Create Trigger');
-    expect(createBtn).not.toBeDisabled();
-    await user.click(createBtn);
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalledTimes(1);
-    });
-    const callArgs = mockCreateProactiveTrigger.mock.calls[0][0];
-    expect(callArgs.name).toBe('Morning check');
-    expect(callArgs.type).toBe('schedule');
-    expect(callArgs.condition.type).toBe('schedule');
-    expect(callArgs.condition.cron).toBe('0 9 * * 1-5');
-    expect(callArgs.action.type).toBe('message');
-    expect(callArgs.action.content).toBe('Good morning');
-  });
-
-  it('proactive trigger shows cron field for schedule type', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('Cron Expression')).toBeInTheDocument();
-    });
-  });
-
-  it('proactive trigger shows event type field when event type selected', async () => {
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    const typeSelect = screen.getByDisplayValue('Schedule (Cron)');
-    await user.selectOptions(typeSelect, 'event');
-    expect(screen.getByPlaceholderText('integration_disconnected')).toBeInTheDocument();
-    // Cron field should be gone
-    expect(screen.queryByText('Cron Expression')).not.toBeInTheDocument();
-  });
-
-  it('proactive trigger submits with event type', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't2' });
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Event trigger');
-    const typeSelect = screen.getByDisplayValue('Schedule (Cron)');
-    await user.selectOptions(typeSelect, 'event');
-    await user.type(screen.getByPlaceholderText('integration_disconnected'), 'user_login');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Welcome'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalled();
-    });
-    const callArgs = mockCreateProactiveTrigger.mock.calls[0][0];
-    expect(callArgs.condition.type).toBe('event');
-    expect(callArgs.condition.eventType).toBe('user_login');
-  });
-
-  it('proactive trigger submits with pattern type', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't3' });
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Pattern trigger');
-    const typeSelect = screen.getByDisplayValue('Schedule (Cron)');
-    await user.selectOptions(typeSelect, 'pattern');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Pattern content'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalled();
-    });
-    expect(mockCreateProactiveTrigger.mock.calls[0][0].condition.type).toBe('pattern');
-  });
-
-  it('proactive trigger submits with webhook type', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't4' });
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Webhook trigger');
-    await user.selectOptions(screen.getByDisplayValue('Schedule (Cron)'), 'webhook');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Hook content'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalled();
-    });
-    expect(mockCreateProactiveTrigger.mock.calls[0][0].condition.type).toBe('webhook');
-  });
-
-  it('proactive trigger submits with llm type', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't5' });
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'LLM trigger');
-    await user.selectOptions(screen.getByDisplayValue('Schedule (Cron)'), 'llm');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'LLM prompt'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalled();
-    });
-    expect(mockCreateProactiveTrigger.mock.calls[0][0].condition.type).toBe('llm');
-  });
-
-  it('proactive trigger remind action type', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't6' });
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Remind trigger');
-    await user.selectOptions(screen.getByDisplayValue('Message'), 'remind');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Reminder text'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalled();
-    });
-    expect(mockCreateProactiveTrigger.mock.calls[0][0].action.type).toBe('remind');
-    expect(mockCreateProactiveTrigger.mock.calls[0][0].action.category).toBe('user_trigger');
-  });
-
-  it('proactive trigger allows changing approval mode', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 't7' });
-    const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Auto trigger');
-    await user.selectOptions(screen.getByDisplayValue('Suggest first'), 'auto');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Auto content'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(mockCreateProactiveTrigger).toHaveBeenCalled();
-    });
-    expect(mockCreateProactiveTrigger.mock.calls[0][0].approvalMode).toBe('auto');
+    expect(screen.getByText('Create')).toBeDisabled();
   });
 
   // ── Extension form ────────────────────────────────────────────────────
@@ -866,7 +558,6 @@ describe('NewEntityDialog', () => {
     });
     await user.type(screen.getByPlaceholderText('user@example.com'), 'test@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'Test User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'password123');
     await user.click(screen.getByText('Create User'));
     await waitFor(() => {
       expect(mockCreateUser).toHaveBeenCalledTimes(1);
@@ -874,27 +565,15 @@ describe('NewEntityDialog', () => {
     const args = mockCreateUser.mock.calls[0][0];
     expect(args.email).toBe('test@test.com');
     expect(args.displayName).toBe('Test User');
-    expect(args.password).toBe('password123');
-    expect(args.isAdmin).toBe(false);
   });
 
-  it('user create with admin checkbox', async () => {
-    mockCreateUser.mockResolvedValue({ id: 'u2' });
+  it('user form says that the account cannot sign in, and asks for no password', async () => {
     const user = userEvent.setup();
     renderDialog();
     await user.click(screen.getByText('User'));
-    await waitFor(() => {
-      expect(screen.getByText('New User')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('user@example.com'), 'admin@test.com');
-    await user.type(screen.getByPlaceholderText('Jane Doe'), 'Admin User');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'adminpass');
-    await user.click(screen.getByText('Admin'));
-    await user.click(screen.getByText('Create User'));
-    await waitFor(() => {
-      expect(mockCreateUser).toHaveBeenCalled();
-    });
-    expect(mockCreateUser.mock.calls[0][0].isAdmin).toBe(true);
+    expect(await screen.findByText(/Nobody can sign in with an account/)).toBeInTheDocument();
+    expect(screen.queryByText(/^Password/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
   });
 
   it('user create shows error on failure', async () => {
@@ -907,7 +586,6 @@ describe('NewEntityDialog', () => {
     });
     await user.type(screen.getByPlaceholderText('user@example.com'), 'dup@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'Dup');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
     await user.click(screen.getByText('Create User'));
     await waitFor(() => {
       expect(screen.getByText('Email taken')).toBeInTheDocument();
@@ -924,7 +602,6 @@ describe('NewEntityDialog', () => {
     });
     await user.type(screen.getByPlaceholderText('user@example.com'), 'x@test.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'X');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
     await user.click(screen.getByText('Create User'));
     await waitFor(() => {
       expect(screen.getByText('Failed to create user')).toBeInTheDocument();
@@ -1477,27 +1154,6 @@ describe('NewEntityDialog', () => {
     expect(mockCreateIntent.mock.calls[0][0].goals).toHaveLength(0);
   });
 
-  // ── Proactive trigger on success closes dialog ────────────────────────
-
-  it('proactive trigger on success closes dialog', async () => {
-    mockCreateProactiveTrigger.mockResolvedValue({ id: 'ok' });
-    const user = userEvent.setup();
-    const { onClose } = renderDialog();
-    await user.click(screen.getByText('Proactive Trigger'));
-    await waitFor(() => {
-      expect(screen.getByText('New Proactive Trigger')).toBeInTheDocument();
-    });
-    await user.type(screen.getByPlaceholderText('My trigger'), 'Test');
-    await user.type(
-      screen.getByPlaceholderText('Enter the message or reminder content...'),
-      'Content'
-    );
-    await user.click(screen.getByText('Create Trigger'));
-    await waitFor(() => {
-      expect(onClose).toHaveBeenCalled();
-    });
-  });
-
   // ── Extension on success closes dialog ────────────────────────────────
 
   it('extension on success closes dialog', async () => {
@@ -1568,7 +1224,6 @@ describe('NewEntityDialog', () => {
     });
     await user.type(screen.getByPlaceholderText('user@example.com'), 'a@b.com');
     await user.type(screen.getByPlaceholderText('Jane Doe'), 'Jane');
-    await user.type(screen.getByPlaceholderText('••••••••'), 'pass');
     await user.click(screen.getByText('Create User'));
     await waitFor(() => {
       expect(onClose).toHaveBeenCalled();

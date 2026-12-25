@@ -14,9 +14,14 @@ pub struct UserRow {
     pub email: String,
     pub display_name: String,
     pub is_admin: bool,
+    /// The account of the configured admin login, which cannot be deleted.
+    pub is_builtin: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
+
+/// The id of the configured admin login.
+pub const BUILTIN_ADMIN: &str = "admin";
 
 /// Users, oldest first, and the total.
 pub async fn list_users(
@@ -28,7 +33,7 @@ pub async fn list_users(
         .fetch_one(pool)
         .await?;
     let rows = sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, display_name, is_admin, created_at, updated_at
+        "SELECT id, email, display_name, is_admin, id = 'admin' AS is_builtin, created_at, updated_at
          FROM auth.users ORDER BY created_at ASC, id ASC LIMIT $1 OFFSET $2",
     )
     .bind(limit)
@@ -40,12 +45,72 @@ pub async fn list_users(
 
 pub async fn get_user(pool: &PgPool, id: &str) -> Result<Option<UserRow>, sqlx::Error> {
     sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, display_name, is_admin, created_at, updated_at
+        "SELECT id, email, display_name, is_admin, id = 'admin' AS is_builtin, created_at, updated_at
          FROM auth.users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
     .await
+}
+
+/// Create a user. The email is unique; `password_hash` is an Argon2 PHC string, if any.
+pub async fn create_user(
+    pool: &PgPool,
+    id: &str,
+    email: &str,
+    display_name: &str,
+    password_hash: Option<&str>,
+    is_admin: bool,
+) -> Result<UserRow, sqlx::Error> {
+    sqlx::query_as::<_, UserRow>(
+        "INSERT INTO auth.users
+           (id, email, display_name, hashed_password, is_admin, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)
+         RETURNING id, email, display_name, is_admin, id = 'admin' AS is_builtin,
+                   created_at, updated_at",
+    )
+    .bind(id)
+    .bind(email)
+    .bind(display_name)
+    .bind(password_hash)
+    .bind(is_admin)
+    .bind(now_ms())
+    .fetch_one(pool)
+    .await
+}
+
+/// Update the given fields; `None` when there is no such user.
+pub async fn update_user(
+    pool: &PgPool,
+    id: &str,
+    display_name: Option<&str>,
+    is_admin: Option<bool>,
+) -> Result<Option<UserRow>, sqlx::Error> {
+    sqlx::query_as::<_, UserRow>(
+        "UPDATE auth.users SET
+           display_name = COALESCE($2, display_name),
+           is_admin = COALESCE($3, is_admin),
+           updated_at = $4
+         WHERE id = $1
+         RETURNING id, email, display_name, is_admin, id = 'admin' AS is_builtin,
+                   created_at, updated_at",
+    )
+    .bind(id)
+    .bind(display_name)
+    .bind(is_admin)
+    .bind(now_ms())
+    .fetch_optional(pool)
+    .await
+}
+
+/// Delete a user; their identity links and notification preferences go with
+/// them (FK cascade).
+pub async fn delete_user(pool: &PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM auth.users WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// One delivery channel for a user's notifications, serialized as the TS

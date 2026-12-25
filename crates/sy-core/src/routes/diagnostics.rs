@@ -1,94 +1,119 @@
-//! Diagnostics routes — agent reports and integration pings.
+//! Diagnostics routes — what sub-agents report about themselves, and the
+//! hardware and models this server finds.
 
-use axum::extract::{Path, Query, State};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::extract::Path;
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::db::diagnostics;
+use crate::routes::respond::{bad_request, error, not_implemented};
 use crate::state::AppState;
+use crate::types::config::env_value;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/diagnostics/agent-report", get(list_reports))
-        .route("/api/v1/diagnostics/agent-report/{id}", get(get_report))
+        .route("/api/v1/diagnostics/agent-report", post(report_agent))
+        .route(
+            "/api/v1/diagnostics/agent-report/{agentId}",
+            get(get_report),
+        )
         .route(
             "/api/v1/diagnostics/ping-integrations",
-            post(ping_integrations),
+            get(ping_integrations),
         )
         // System hardware/GPU probe
         .route("/api/v1/system/gpu", get(gpu_status))
         .route("/api/v1/system/local-models", get(local_models))
 }
 
-#[derive(Deserialize)]
-struct PaginationQuery {
-    #[serde(default = "default_limit")]
-    limit: i64,
+/// What the MCP tool `diag_report_status` sends about a sub-agent.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentReport {
+    agent_id: String,
     #[serde(default)]
-    offset: i64,
+    uptime: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_count: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_rss_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
+    #[serde(skip_deserializing)]
+    reported_at: i64,
 }
 
-fn default_limit() -> i64 {
-    20
+/// The latest report of each agent. Live status, so it is kept in memory only,
+/// and one not renewed within [`REPORT_TTL`] is gone.
+static REPORTS: LazyLock<Mutex<HashMap<String, AgentReport>>> = LazyLock::new(Mutex::default);
+const REPORT_TTL: Duration = Duration::from_secs(600);
+/// Agents that can have a report at once, and how long a text of one may be.
+const MAX_REPORTS: usize = 1000;
+const MAX_TEXT: usize = 2000;
+
+/// Drop what has expired by `now`, then run `f` on the rest.
+fn with_reports<T>(now: i64, f: impl FnOnce(&mut HashMap<String, AgentReport>) -> T) -> T {
+    let mut reports = REPORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let cutoff = now - REPORT_TTL.as_millis() as i64;
+    reports.retain(|_, report| report.reported_at >= cutoff);
+    f(&mut reports)
 }
 
-async fn list_reports(
-    State(state): State<AppState>,
-    Query(q): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match diagnostics::list_reports(pool, q.limit.min(100), q.offset).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+/// POST /api/v1/diagnostics/agent-report — `{ ok, reportedAt }`.
+async fn report_agent(Json(mut report): Json<AgentReport>) -> Response {
+    if report.agent_id.is_empty() {
+        return bad_request("agentId is required");
+    }
+    let texts = [
+        Some(&report.agent_id),
+        report.last_error.as_ref(),
+        report.notes.as_ref(),
+    ];
+    if texts
+        .into_iter()
+        .flatten()
+        .any(|text| text.len() > MAX_TEXT)
+    {
+        return bad_request(format!("A text may be at most {MAX_TEXT} bytes long"));
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    report.reported_at = now;
+    let kept = with_reports(now, |reports| {
+        let room = reports.len() < MAX_REPORTS || reports.contains_key(&report.agent_id);
+        if room {
+            reports.insert(report.agent_id.clone(), report);
+        }
+        room
+    });
+    if !kept {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many agents are reporting",
+        );
+    }
+    Json(serde_json::json!({ "ok": true, "reportedAt": now })).into_response()
+}
+
+/// GET /api/v1/diagnostics/agent-report/{agentId} — `{ report }`.
+async fn get_report(Path(agent_id): Path<String>) -> Response {
+    let now = chrono::Utc::now().timestamp_millis();
+    match with_reports(now, |reports| reports.get(&agent_id).cloned()) {
+        Some(report) => Json(serde_json::json!({ "report": report })).into_response(),
+        None => error(StatusCode::NOT_FOUND, "No report found for agent"),
     }
 }
 
-async fn get_report(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match diagnostics::get_report(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Report not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-/// POST /api/v1/diagnostics/ping-integrations — not implemented: it answered
-/// "All integration pings dispatched" without pinging any.
-async fn ping_integrations(State(_state): State<AppState>) -> impl IntoResponse {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({
-            "error": "Integration pings are not implemented on this server yet",
-        })),
-    )
-        .into_response()
+/// GET /api/v1/diagnostics/ping-integrations
+async fn ping_integrations() -> Response {
+    not_implemented("sy-core runs no integrations or MCP connections whose health it could check")
 }
 
 /// GET /api/v1/system/gpu — probe GPU hardware.
@@ -128,7 +153,7 @@ async fn local_models() -> impl IntoResponse {
     let models = match crate::net::client()
         .get(format!(
             "{}/api/tags",
-            std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://localhost:11434".into())
+            env_value("OLLAMA_HOST").unwrap_or_else(|| "http://localhost:11434".into())
         ))
         .timeout(std::time::Duration::from_secs(3))
         .send()
@@ -154,4 +179,28 @@ async fn local_models() -> impl IntoResponse {
         "totalModels": models.len(),
         "probedAt": chrono::Utc::now().to_rfc3339(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_that_is_not_renewed_expires() {
+        let report = AgentReport {
+            agent_id: "expiring".into(),
+            uptime: 1.0,
+            task_count: None,
+            last_error: None,
+            memory_rss_mb: None,
+            notes: None,
+            reported_at: 1_000,
+        };
+        let held = |now: i64| with_reports(now, |reports| reports.contains_key("expiring"));
+        with_reports(1_000, |reports| {
+            reports.insert("expiring".into(), report);
+        });
+        assert!(held(601_000));
+        assert!(!held(601_001));
+    }
 }

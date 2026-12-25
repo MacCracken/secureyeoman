@@ -104,6 +104,20 @@ describe('useCommandPalette', () => {
     expect(result.current.open).toBe(true);
   });
 
+  it('responds to another shortcut instead when one is set', () => {
+    const { result } = renderHook(() => useCommandPalette(commands, 'Ctrl+Shift+P'));
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true }));
+    });
+    expect(result.current.open).toBe(false);
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true })
+      );
+    });
+    expect(result.current.open).toBe(true);
+  });
+
   it('resets selectedIndex when query changes', () => {
     const { result } = renderHook(() => useCommandPalette(commands));
     act(() => result.current.setSelectedIndex(2));

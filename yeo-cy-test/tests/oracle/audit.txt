@@ -1,0 +1,40 @@
+doc: {"b":1,"a":{"z":[1,2.5,"x"],"y":null},"c":"q\"\n\u0001é","big":1e21,"small":1e-7,"plain":0.000001,"neg":-0.0}
+is: {"a":{"y":null,"z":[1,2.5,"x"]},"b":1,"big":1e+21,"c":"q\"\n\u0001é","neg":0,"plain":0.000001,"small":1e-7}
+doc: {"10":"ten","9":"nine","b":1,"a":2,"01":3,"-1":4,"4294967294":5,"4294967295":6,"0":7,"1.5":8,"":9}
+is: {"0":7,"9":"nine","10":"ten","4294967294":5,"":9,"-1":4,"01":3,"1.5":8,"4294967295":6,"a":2,"b":1}
+doc: {"\ue000":1,"\ud83d\ude00":2,"\uffff":3,"é":4,"e":5,"ea":6,"E":7,"\ud7ff":8}
+is: {"E":7,"e":5,"ea":6,"é":4,"퟿":8,"😀":2,"":1,"￿":3}
+doc: {"n":[0,-0,1.0,1e3,100,1e20,123456789012345683968,18446744073709551616,1e21,-1e21,1.5e300,5e-324,0.1,1e-6,9.99e-7,-2.5,9007199254740991]}
+is: {"n":[0,0,1,1000,100,100000000000000000000,123456789012345680000,18446744073709552000,1e+21,-1e+21,1.5e+300,5e-324,0.1,0.000001,9.99e-7,-2.5,9007199254740991]}
+doc: {"s":"\u0000\u0008\u0009\u000a\u000c\u000d\u001f \u007f\u0080\u2028\/\\\"","t":true,"f":false}
+is: {"f":false,"s":"\u0000\b\t\n\f\r\u001f  /\\\"","t":true}
+doc: {"ties":[1166063404290001.25,-1652275590091335.25,0.5,4503599627370497.5],"edge":[1e16,9999999999999998,1e-5,0.00000999,1.5e-6,-1.5e-6]}
+is: {"edge":[10000000000000000,9999999999999998,0.00001,0.00000999,0.0000015,-0.0000015],"ties":[1166063404290001.2,-1652275590091335.2,0.5,4503599627370498]}
+doc: [[],{},[{}],[[1,[2]]],{"x":{"b":[{"d":1,"c":2}],"a":{}}}]
+is: [[],{},[{}],[[1,[2]]],{"x":{"a":{},"b":[{"c":2,"d":1}]}}]
+doc:   { "spaced" : [ 1 , 2 ] }  
+is: {"spaced":[1,2]}
+doc: "text"
+is: "text"
+doc: true
+is: true
+doc: null
+is: null
+doc: 7
+is: 7
+numbers: adb1cdc1036c4e1fc83280c0a3018b1f2072d3d0e72998ef7c45da9f43aec18e
+entry: {"id":"0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","event":"auth.login","level":"info","message":"User logged in","userId":"admin","metadata":{"method":"password","ip":"127.0.0.1"},"timestamp":1760000000000}
+hash: 316a6c395c6d9dd0bc740dd9a4d1da11000679aac0361f807e24e6688a2ef409
+signature: 443a5bc3ec86508aca59f04ee684d7d1630847f84efd916efe37d239d38257a3
+entry: {"id":"e2","event":"e","level":"warn","message":"line1\nline2\ttab \"quotes\" \\backslash é 😀","timestamp":1}
+hash: 279bdb60bc16f2e58b9b84594427ce7ef47957098f876d6fd064e9b2e2c15f1f
+signature: 6fed7043b37859ada3d13277d50ddd85166188986a0948c2c72df1c6ac84e2b2
+entry: {"id":"e3","correlationId":"c","event":"e","level":"info","message":"","userId":"u","taskId":"t","metadata":{"action":"delete","count":42,"nested":{"b":[1,2.5],"a":true}},"timestamp":1760000000001}
+hash: 4756a9d22d120fc601d07ddd9cc239a13ba8746d7ecf525daed4afcd5dd97dc3
+signature: 1cb24d6d97d2dc172b109f26a7b3cd1f02997a26acc2faef0a9bd05a3a520ca4
+entry: {"id":"e4","correlationId":"only","event":"e","level":"info","message":"m","timestamp":0}
+hash: 2133d4d3c4ca388bcf0f879b59500016eec27d6cb407103da51fcf1b0ee74d9e
+signature: 84d57f12a730208b4f307fce1c04ec31b4b1119766ea546151f44e5b7b7de37c
+entry: {"id":"e5","event":"e","level":"info","message":"m","taskId":"only","metadata":[],"timestamp":-5}
+hash: 13a19c711a623fe4c4384ab6f57f9f78cb9cdc9142afd6965796a161b27f039b
+signature: 8d67d7571e8d00a94a1b4552c3e90a583be42b9fc12aa7e04328cd918678484c

@@ -148,12 +148,11 @@ describe('twingate_resources_list', () => {
       { id: 'r1', name: 'Private API', address: { value: '10.0.1.5' } },
       { id: 'r2', name: 'Database', address: { value: '10.0.1.10' } },
     ];
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
         data: { resources: { edges: mockResources.map((n) => ({ node: n })) } },
-      }),
-    } as Response);
+      })
+    );
 
     const server = new McpServer({ name: 'test', version: '1.0.0' });
     registerTwingateTools(server, makeMockClient(), makeConfig(), noopMiddleware());
@@ -175,11 +174,7 @@ describe('twingate_resources_list', () => {
   });
 
   it('returns error on GraphQL API HTTP error', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: false,
-      status: 401,
-      text: async () => 'Unauthorized',
-    } as Response);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('Unauthorized', { status: 401 }));
 
     const server = new McpServer({ name: 'test', version: '1.0.0' });
     registerTwingateTools(server, makeMockClient(), makeConfig(), noopMiddleware());
@@ -190,10 +185,9 @@ describe('twingate_resources_list', () => {
   });
 
   it('returns error when GraphQL response contains errors', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({ errors: [{ message: 'Not authorized to query resources' }] }),
-    } as Response);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ errors: [{ message: 'Not authorized to query resources' }] })
+    );
 
     const server = new McpServer({ name: 'test', version: '1.0.0' });
     registerTwingateTools(server, makeMockClient(), makeConfig(), noopMiddleware());
@@ -211,16 +205,15 @@ describe('twingate_service_key_create', () => {
 
   it('stores token via client.put and does NOT return token in response text', async () => {
     const rawToken = 'supersecrettoken123';
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
         data: {
           serviceAccountKeyCreate: {
             entity: { id: 'key-1', name: 'my-key', token: rawToken },
           },
         },
-      }),
-    } as Response);
+      })
+    );
 
     const client = makeMockClient();
     const server = new McpServer({ name: 'test', version: '1.0.0' });
@@ -246,16 +239,15 @@ describe('twingate_service_key_create', () => {
   });
 
   it('emits twingate_key_create audit event', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
         data: {
           serviceAccountKeyCreate: {
             entity: { id: 'key-2', name: 'audit-test-key', token: 'tok' },
           },
         },
-      }),
-    } as Response);
+      })
+    );
 
     const client = makeMockClient();
     const server = new McpServer({ name: 'test', version: '1.0.0' });
@@ -276,10 +268,9 @@ describe('twingate_service_key_revoke', () => {
   });
 
   it('calls revoke mutation and emits audit event', async () => {
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({ data: { serviceAccountKeyRevoke: { ok: true } } }),
-    } as Response);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ data: { serviceAccountKeyRevoke: { ok: true } } })
+    );
 
     const client = makeMockClient();
     const server = new McpServer({ name: 'test', version: '1.0.0' });
@@ -339,12 +330,11 @@ describe('twingate_mcp_list_tools', () => {
     const { sessionId } = JSON.parse(connectResult.content[0]!.text);
 
     // Mock the MCP server response
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
         result: { tools: [{ name: 'remote_tool_a', description: 'A remote tool' }] },
-      }),
-    } as Response);
+      })
+    );
 
     const result = await getTool(server, 'twingate_mcp_list_tools').handler({ sessionId });
     expect(result.isError).toBeFalsy();
@@ -383,12 +373,11 @@ describe('twingate_mcp_call_tool', () => {
     const { sessionId } = JSON.parse(connectResult.content[0]!.text);
 
     // Mock MCP tool call response
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: true,
-      json: async () => ({
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
         result: { content: [{ type: 'text', text: 'remote result data' }] },
-      }),
-    } as Response);
+      })
+    );
 
     const result = await getTool(server, 'twingate_mcp_call_tool').handler({
       sessionId,
@@ -493,10 +482,7 @@ describe('error handling — MCP proxy HTTP error', () => {
     });
     const { sessionId } = JSON.parse(connectResult.content[0]!.text);
 
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue({
-      ok: false,
-      status: 503,
-    } as Response);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 503 }));
 
     const result = await getTool(server, 'twingate_mcp_list_tools').handler({ sessionId });
     expect(result.isError).toBe(true);

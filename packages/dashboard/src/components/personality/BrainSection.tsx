@@ -1,35 +1,21 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import {
-  Trash2,
-  Edit2,
-  Save,
-  Search,
-  Clock,
-  RefreshCw,
-  Globe,
-  Target,
-  Lock,
-  ExternalLink,
-  BookOpen,
-  Wrench,
-} from 'lucide-react';
+import { Trash2, Edit2, Save, Search, Clock, Globe, Lock, Wrench } from 'lucide-react';
 import {
   fetchKnowledge,
   learnKnowledge,
   updateKnowledge,
   deleteKnowledge,
-  fetchExternalSyncStatus,
-  fetchExternalBrainConfig,
-  updateExternalBrainConfig,
-  triggerExternalSync,
   fetchSkills,
 } from '../../api/client';
 import type { KnowledgeEntry, Skill } from '../../types';
-import { CollapsibleSection, relativeTime } from './shared';
+import { CollapsibleSection, FailureNote, lastError } from './shared';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+
+/** The most the server lists at once; without a limit it lists 20. */
+const KNOWLEDGE_LIMIT = 100;
 
 export type ModelDataType = { available?: Record<string, { model: string }[]> } | undefined;
 
@@ -84,12 +70,6 @@ export function BrainSection({
   maxPromptTokens,
   onMaxPromptTokensChange,
   globalMaxPromptTokens,
-  exposeOrgIntentTools,
-  onExposeOrgIntentToolsChange,
-  orgIntentMcpEnabled,
-  orgKnowledgeBase,
-  onOrgKnowledgeBaseChange,
-  orgEnabled,
   omnipresentMind,
   onOmnipresentMindChange,
   strictSystemPromptConfidentiality,
@@ -138,12 +118,6 @@ export function BrainSection({
   maxPromptTokens: number | null;
   onMaxPromptTokensChange: (value: number | null) => void;
   globalMaxPromptTokens: number;
-  exposeOrgIntentTools: boolean;
-  onExposeOrgIntentToolsChange: (v: boolean) => void;
-  orgIntentMcpEnabled: boolean;
-  orgKnowledgeBase: boolean;
-  onOrgKnowledgeBaseChange: (v: boolean) => void;
-  orgEnabled: boolean;
   omnipresentMind: boolean;
   onOmnipresentMindChange: (v: boolean) => void;
   strictSystemPromptConfidentiality: boolean;
@@ -207,50 +181,25 @@ export function BrainSection({
   const [editConfidence, setEditConfidence] = useState(0.5);
   const [deleteTarget, setDeleteTarget] = useState<KnowledgeEntry | null>(null);
 
-  const { data: knowledgeData } = useQuery({
+  const { data: knowledgeData, error: knowledgeError } = useQuery({
     queryKey: ['knowledge', personalityId],
-    queryFn: () => fetchKnowledge({ personalityId }),
+    queryFn: () => fetchKnowledge({ personalityId, limit: KNOWLEDGE_LIMIT }),
     enabled: !!personalityId,
   });
   const knowledge = knowledgeData?.knowledge ?? [];
 
-  const { data: allSkillsData } = useQuery({ queryKey: ['skills'], queryFn: () => fetchSkills() });
+  const { data: allSkillsData, error: skillsError } = useQuery({
+    queryKey: ['skills'],
+    queryFn: () => fetchSkills(),
+  });
   const personalitySkills = (allSkillsData?.skills ?? []).filter(
     (s: Skill) => s.personalityId === personalityId
   );
 
-  const { data: syncStatus } = useQuery({
-    queryKey: ['externalSync'],
-    queryFn: fetchExternalSyncStatus,
-  });
-
-  const { data: brainConfig, refetch: _refetchBrainConfig } = useQuery({
-    queryKey: ['externalBrainConfig'],
-    queryFn: fetchExternalBrainConfig,
-  });
-
-  const [showConfigForm, setShowConfigForm] = useState(false);
-  const [configForm, setConfigForm] = useState({
-    enabled: true,
-    provider: 'filesystem',
-    path: '',
-    subdir: '',
-    syncIntervalMs: 0,
-  });
-
-  const configMut = useMutation({
-    mutationFn: (data: typeof configForm) => updateExternalBrainConfig(data),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['externalBrainConfig'] });
-      void queryClient.invalidateQueries({ queryKey: ['externalSync'] });
-      setShowConfigForm(false);
-    },
-  });
-
   const learnMut = useMutation({
     mutationFn: () => learnKnowledge(teachTopic, teachContent),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['knowledge', personalityId] });
+      void queryClient.invalidateQueries({ queryKey: ['knowledge'] });
       setTeachTopic('');
       setTeachContent('');
     },
@@ -260,22 +209,24 @@ export function BrainSection({
     mutationFn: ({ id, data }: { id: string; data: { content?: string; confidence?: number } }) =>
       updateKnowledge(id, data),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['knowledge', personalityId] });
+      void queryClient.invalidateQueries({ queryKey: ['knowledge'] });
       setEditingId(null);
     },
   });
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => deleteKnowledge(id),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['knowledge', personalityId] }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['knowledge'] }),
   });
 
-  const syncMut = useMutation({
-    mutationFn: () => triggerExternalSync(),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['externalSync'] }),
-  });
+  /** Each action shows its own refusal, not that of the one before. */
+  const forgetErrors = () => {
+    updateMut.reset();
+    deleteMut.reset();
+  };
 
   const startEdit = (k: KnowledgeEntry) => {
+    forgetErrors();
     setEditingId(k.id);
     setEditContent(k.content);
     setEditConfidence(k.confidence);
@@ -290,12 +241,13 @@ export function BrainSection({
     }
   };
 
-  const handleConfirmDelete = useCallback(() => {
+  const handleConfirmDelete = () => {
     if (deleteTarget) {
+      forgetErrors();
       deleteMut.mutate(deleteTarget.id);
       setDeleteTarget(null);
     }
-  }, [deleteTarget, deleteMut]);
+  };
 
   const isPrimary = (topic: string) => PRIMARY_TOPICS.includes(topic);
 
@@ -327,82 +279,6 @@ export function BrainSection({
             <div className="w-9 h-5 rounded-full bg-muted-foreground/30 peer-checked:bg-success after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4" />
           </label>
         </div>
-
-        {/* Organizational Knowledge Base toggle — only when org is enabled */}
-        {orgEnabled && (
-          <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-primary/20 bg-primary/5">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <BookOpen className="w-4 h-4 text-primary shrink-0" />
-              <div className="flex flex-col gap-0.5 min-w-0">
-                <span className="text-sm font-medium">Organizational Knowledge Base</span>
-                <span className="text-xs text-muted-foreground">
-                  Allow this personality to query and retrieve organization knowledge base content
-                </span>
-              </div>
-            </div>
-            <label className="relative inline-flex items-center cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={orgKnowledgeBase}
-                onChange={(e) => {
-                  onOrgKnowledgeBaseChange(e.target.checked);
-                }}
-                aria-label="Organizational Knowledge Base"
-                className="sr-only peer"
-              />
-              <div className="w-9 h-5 rounded-full bg-muted-foreground/30 peer-checked:bg-success after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4" />
-            </label>
-          </div>
-        )}
-
-        {/* Organizational Intent Signal — only when org is enabled */}
-        {orgEnabled &&
-          (orgIntentMcpEnabled ? (
-            <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-primary/20 bg-primary/5">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Target className="w-4 h-4 text-primary shrink-0" />
-                <div className="flex flex-col gap-0.5 min-w-0">
-                  <span className="text-sm font-medium">Organizational Intent</span>
-                  <span className="text-xs text-muted-foreground">
-                    Allow this personality to read live org intent signals
-                  </span>
-                </div>
-              </div>
-              <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={exposeOrgIntentTools}
-                  onChange={(e) => {
-                    onExposeOrgIntentToolsChange(e.target.checked);
-                  }}
-                  aria-label="Organizational Intent Signal"
-                  className="sr-only peer"
-                />
-                <div className="w-9 h-5 rounded-full bg-muted-foreground/30 peer-checked:bg-success after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-4" />
-              </label>
-            </div>
-          ) : (
-            <div className="flex items-start gap-2.5 p-3 rounded-lg border border-amber-500/30 bg-amber-500/5">
-              <Lock className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
-              <div className="flex flex-col gap-1 min-w-0">
-                <span className="text-sm font-medium text-amber-700 dark:text-amber-400">
-                  Organizational Intent — Not Enabled
-                </span>
-                <span className="text-xs text-muted-foreground">
-                  Intent must be active in Security → Organization before assigning org intent
-                  access to a personality.
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void navigate('/security-settings')}
-                  className="mt-1 inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400 hover:underline self-start"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  Security → Organization → Intent
-                </button>
-              </div>
-            </div>
-          ))}
 
         {/* System Prompt Confidentiality override */}
         <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-border">
@@ -1030,8 +906,14 @@ export function BrainSection({
         />
 
         <div className="space-y-2 mb-3">
-          {knowledge.length === 0 && (
+          <FailureNote errors={[knowledgeError, lastError(updateMut, deleteMut)]} />
+          {knowledge.length === 0 && !knowledgeError && (
             <p className="text-xs text-muted-foreground">No knowledge entries yet.</p>
+          )}
+          {knowledge.length === KNOWLEDGE_LIMIT && (
+            <p className="text-xs text-muted-foreground">
+              Only {KNOWLEDGE_LIMIT} entries are listed.
+            </p>
           )}
           {knowledge.map((k: KnowledgeEntry) => (
             <div key={k.id} className="text-sm bg-muted px-3 py-2 rounded-sm space-y-1">
@@ -1070,6 +952,7 @@ export function BrainSection({
                     <div className="flex-1" />
                     <button
                       onClick={() => {
+                        forgetErrors();
                         setEditingId(null);
                       }}
                       className="btn btn-ghost text-xs px-2 py-1"
@@ -1160,6 +1043,7 @@ export function BrainSection({
               {learnMut.isPending ? 'Teaching...' : 'Teach'}
             </button>
           </div>
+          <FailureNote errors={[learnMut.error]} />
         </div>
       </CollapsibleSection>
 
@@ -1169,6 +1053,8 @@ export function BrainSection({
           <p className="text-xs text-muted-foreground">
             Save this personality first to manage associated skills.
           </p>
+        ) : skillsError ? (
+          <FailureNote errors={[skillsError]} />
         ) : personalitySkills.length === 0 ? (
           <div className="space-y-2">
             <p className="text-xs text-muted-foreground">
@@ -1177,7 +1063,7 @@ export function BrainSection({
             <p className="text-xs text-muted-foreground">
               Add skills from the{' '}
               <button
-                onClick={() => void navigate('/marketplace')}
+                onClick={() => void navigate('/skills?tab=marketplace')}
                 className="text-primary hover:underline"
               >
                 Skills Marketplace
@@ -1187,7 +1073,7 @@ export function BrainSection({
                   {' '}
                   or{' '}
                   <button
-                    onClick={() => void navigate('/skills', { state: { initialTab: 'community' } })}
+                    onClick={() => void navigate('/skills?tab=community')}
                     className="text-primary hover:underline"
                   >
                     Community
@@ -1227,157 +1113,6 @@ export function BrainSection({
           </div>
         )}
       </CollapsibleSection>
-
-      {/* External Brain Sync */}
-      <div className="border-b pb-3 mb-1">
-        <h4 className="text-sm font-medium mb-2">External Brain Sync</h4>
-        {syncStatus?.configured || brainConfig?.configured ? (
-          <div className="space-y-2">
-            <div className="text-xs space-y-1">
-              <p>
-                Provider:{' '}
-                <strong>{syncStatus?.provider || brainConfig?.provider || 'Unknown'}</strong>
-              </p>
-              {(syncStatus as { path?: string })?.path && (
-                <p>
-                  Path:{' '}
-                  <code className="bg-muted px-1 rounded-sm">
-                    {(syncStatus as { path?: string })?.path || brainConfig?.path}
-                  </code>
-                </p>
-              )}
-              {(syncStatus as { lastSync?: { timestamp: number; entriesExported: number } | null })
-                ?.lastSync && (
-                <p>
-                  Last sync:{' '}
-                  {relativeTime(
-                    (syncStatus as { lastSync?: { timestamp: number } }).lastSync?.timestamp ?? 0
-                  )}{' '}
-                  (
-                  {(syncStatus as { lastSync?: { entriesExported: number } }).lastSync
-                    ?.entriesExported ?? 0}{' '}
-                  entries exported)
-                </p>
-              )}
-            </div>
-            <div className="flex gap-2">
-              <button
-                onClick={() => {
-                  syncMut.mutate();
-                }}
-                disabled={syncMut.isPending}
-                className="btn btn-ghost text-xs px-2 py-1 flex items-center gap-1"
-              >
-                <RefreshCw className={`w-3 h-3 ${syncMut.isPending ? 'animate-spin' : ''}`} />
-                {syncMut.isPending ? 'Syncing...' : 'Sync Now'}
-              </button>
-              <button
-                onClick={() => {
-                  setShowConfigForm(!showConfigForm);
-                }}
-                className="btn btn-ghost text-xs px-2 py-1"
-              >
-                Configure
-              </button>
-            </div>
-          </div>
-        ) : showConfigForm ? (
-          <div className="space-y-3">
-            <p className="text-xs text-muted-foreground">
-              Configure external brain sync to export memories and knowledge.
-            </p>
-            <div className="grid gap-2">
-              <label className="text-xs">
-                Provider
-                <select
-                  value={configForm.provider}
-                  onChange={(e) => {
-                    setConfigForm({ ...configForm, provider: e.target.value });
-                  }}
-                  className="w-full mt-1 px-2 py-1 text-sm rounded-sm border bg-background"
-                >
-                  <option value="filesystem">Filesystem</option>
-                  <option value="obsidian">Obsidian</option>
-                  <option value="git_repo">Git Repo</option>
-                </select>
-              </label>
-              <label className="text-xs">
-                Path
-                <input
-                  type="text"
-                  value={configForm.path}
-                  onChange={(e) => {
-                    setConfigForm({ ...configForm, path: e.target.value });
-                  }}
-                  placeholder="/path/to/vault or /path/to/notes"
-                  className="w-full mt-1 px-2 py-1 text-sm rounded-sm border bg-background"
-                />
-              </label>
-              <label className="text-xs">
-                Subdirectory (optional)
-                <input
-                  type="text"
-                  value={configForm.subdir}
-                  onChange={(e) => {
-                    setConfigForm({ ...configForm, subdir: e.target.value });
-                  }}
-                  placeholder="e.g., 30 - Resources/FRIDAY"
-                  className="w-full mt-1 px-2 py-1 text-sm rounded-sm border bg-background"
-                />
-              </label>
-              <label className="text-xs">
-                Sync Interval (minutes, 0 = manual only)
-                <input
-                  type="number"
-                  value={configForm.syncIntervalMs / 60000}
-                  onChange={(e) => {
-                    setConfigForm({
-                      ...configForm,
-                      syncIntervalMs: parseInt(e.target.value || '0', 10) * 60000,
-                    });
-                  }}
-                  min={0}
-                  max={1440}
-                  className="w-full mt-1 px-2 py-1 text-sm rounded-sm border bg-background"
-                />
-              </label>
-            </div>
-            <div className="flex gap-2">
-              <button
-                onClick={() => {
-                  configMut.mutate(configForm);
-                }}
-                disabled={!configForm.path || configMut.isPending}
-                className="btn btn-ghost text-xs px-3 py-1"
-              >
-                {configMut.isPending ? 'Saving...' : 'Save Configuration'}
-              </button>
-              <button
-                onClick={() => {
-                  setShowConfigForm(false);
-                }}
-                className="btn btn-ghost text-xs px-3 py-1"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-2">
-            <p className="text-xs text-muted-foreground">
-              External brain sync is not configured. Configure it to export memories and knowledge.
-            </p>
-            <button
-              onClick={() => {
-                setShowConfigForm(true);
-              }}
-              className="btn btn-ghost text-xs px-3 py-1"
-            >
-              Configure External Sync
-            </button>
-          </div>
-        )}
-      </div>
 
       {/* Proactive Assistance */}
       <CollapsibleSection title="Proactive Assistance" defaultOpen={false}>

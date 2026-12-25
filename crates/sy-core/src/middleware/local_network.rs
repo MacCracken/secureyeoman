@@ -1,7 +1,8 @@
 //! Local network check middleware — rejects requests from non-private IPs.
 //!
 //! When `SECUREYEOMAN_ALLOW_REMOTE_ACCESS=true` is set, this check is bypassed.
-//! Otherwise, only RFC 1918 private addresses, loopback, and link-local are allowed.
+//! Otherwise, only RFC 1918 and IPv6 unique local addresses, loopback, and
+//! link-local are allowed.
 //! Returns 403 for non-local IPs.
 
 use axum::body::Body;
@@ -60,7 +61,8 @@ pub fn is_private_ip(ip: &str) -> bool {
         IpAddr::V6(v6) => {
             v6.is_loopback() // ::1
                 || v6.is_unspecified() // ::
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.is_unicast_link_local() // fe80::/10
+                || v6.is_unique_local() // fc00::/7, what RFC 1918 is to IPv4
         }
     }
 }
@@ -109,6 +111,14 @@ mod tests {
     fn link_local_is_private() {
         assert!(is_private_ip("169.254.1.1"));
         assert!(is_private_ip("fe80::1"));
+    }
+
+    #[test]
+    fn unique_local_ipv6_is_private() {
+        // The addresses of containers on a dual-stack network.
+        assert!(is_private_ip("fd12:3456:789a::5"));
+        assert!(is_private_ip("fc00::1"));
+        assert!(!is_private_ip("2001:db8::1"));
     }
 
     #[test]

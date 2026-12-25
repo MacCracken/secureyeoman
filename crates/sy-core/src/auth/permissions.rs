@@ -43,7 +43,8 @@ pub const PREFIX_MAP: &[(&str, &str)] = &[
     ("/api/v1/webhooks", "integrations"),
     ("/api/v1/webhook-transforms", "integrations"),
     ("/api/v1/outbound-webhooks", "integrations"),
-    ("/api/v1/internal", "integrations"),
+    // TS: `integrations`, which let viewers read what is for the MCP service.
+    ("/api/v1/internal", "internal"),
     ("/api/v1/a2a", "agents"),
     ("/api/v1/desktop", "capture.screen"),
     ("/api/v1/video/stream", "capture.screen"),
@@ -112,6 +113,13 @@ pub const OVERRIDES: &[(&str, &str, &str, &str)] = &[
     // This build's streaming twin of POST /api/v1/chat.
     ("POST", "/api/v1/chat/stream", "chat", "execute"),
     ("POST", "/api/v1/gateway", "chat", "execute"),
+    // Asks a model once per message, as POST /api/v1/chat does.
+    (
+        "POST",
+        "/api/v1/conversations/{id}/replay",
+        "chat",
+        "execute",
+    ),
     ("POST", "/api/v1/execution/run", "execution", "execute"),
     ("POST", "/api/v1/terminal/execute", "execution", "execute"),
     ("POST", "/api/v1/terminal/worktrees", "execution", "execute"),
@@ -157,15 +165,37 @@ pub const OVERRIDES: &[(&str, &str, &str, &str)] = &[
     ),
     // Custom actions and cross-resource routes
     ("POST", "/api/v1/audit/verify", "audit", "verify"),
+    // The MCP service records its tool calls. An action of its own, so that
+    // this is all of the audit log the service role can reach.
+    ("POST", "/api/v1/audit", "audit", "append"),
     // Exporting the log is its own action, which auditors hold; as a POST it
     // would otherwise need audit:write (admin only).
     ("GET", "/api/v1/audit/export", "audit", "export"),
     ("POST", "/api/v1/audit/export", "audit", "export"),
+    // A report holds the audit log it was made from. TS let `reports:write`
+    // and `reports:read` (operators, viewers) reach it although neither role
+    // may read the log.
+    ("POST", "/api/v1/reports/generate", "audit", "export"),
+    ("GET", "/api/v1/reports/{id}/download", "audit", "export"),
     // TS resolved this to auth:read. Verifying a token is all the MCP service
     // calls under /auth, and its own action keeps the service role from
     // reading users, API keys and roles.
     ("POST", "/api/v1/auth/verify", "auth", "verify"),
     ("POST", "/api/v1/auth/oauth/reload", "secrets", "write"),
+    (
+        "POST",
+        "/api/v1/internal/secrets/resolve",
+        "internal",
+        "read",
+    ),
+    // A node sends its heartbeats with the key it registered with, which has
+    // no rights over the rest of the fleet.
+    (
+        "POST",
+        "/api/v1/edge/nodes/{id}/heartbeat",
+        "agents",
+        "write",
+    ),
     // Simulation mood, nested under personalities
     (
         "GET",
@@ -192,56 +222,12 @@ pub const OVERRIDES: &[(&str, &str, &str, &str)] = &[
         "write",
     ),
     // Screen capture: capture (look) / configure (control) / stream (record)
-    // instead of read / write. The desktop status and session routes exist
-    // only in this build and follow the same split.
-    ("GET", "/api/v1/desktop/status", "capture.screen", "capture"),
-    (
-        "GET",
-        "/api/v1/desktop/windows",
-        "capture.screen",
-        "capture",
-    ),
-    (
-        "POST",
-        "/api/v1/desktop/capture",
-        "capture.screen",
-        "capture",
-    ),
+    // instead of read / write.
     (
         "GET",
         "/api/v1/desktop/recording/active",
         "capture.screen",
         "capture",
-    ),
-    (
-        "POST",
-        "/api/v1/desktop/recording/stop",
-        "capture.screen",
-        "configure",
-    ),
-    (
-        "GET",
-        "/api/v1/desktop/sessions",
-        "capture.screen",
-        "capture",
-    ),
-    (
-        "GET",
-        "/api/v1/desktop/sessions/{id}",
-        "capture.screen",
-        "capture",
-    ),
-    (
-        "POST",
-        "/api/v1/desktop/sessions",
-        "capture.screen",
-        "configure",
-    ),
-    (
-        "DELETE",
-        "/api/v1/desktop/sessions/{id}",
-        "capture.screen",
-        "configure",
     ),
     (
         "POST",
@@ -416,7 +402,7 @@ pub fn role_permissions(role: &str) -> &'static [(&'static str, &'static [&'stat
             ("reports", &["read"]),
             ("chat", &["read"]),
             // TS also granted `mcp:read` — withheld: MCP server listings
-            // carry each server's `env`, which holds its credentials.
+            // carry each server's URL and arguments, which can hold credentials.
         ],
         "service" => &[
             // TS granted `auth:read` for token verification; see the
@@ -427,6 +413,8 @@ pub fn role_permissions(role: &str) -> &'static [(&'static str, &'static [&'stat
             ("soul", &["read"]),
             ("internal", &["read"]),
             ("integrations", &["read", "write"]),
+            // Not in TS, where the MCP service's audit records were refused.
+            ("audit", &["append"]),
         ],
         _ => &[],
     }
@@ -440,7 +428,102 @@ fn resource_matches(res_pattern: &str, resource: &str) -> bool {
             && resource.starts_with(&res_pattern[..res_pattern.len() - 2]))
 }
 
-/// Check if a role has a specific permission.
+/// The roles in the table above, with the names and descriptions TS gave them.
+/// Its capture, security-auditor and voice operator roles are not among them:
+/// they add what no route here checks or what is withheld above, and an
+/// administrator can define a role of that name.
+pub const BUILTIN_ROLES: &[(&str, &str, &str)] = &[
+    ("admin", "Administrator", "Full system access"),
+    ("operator", "Operator", "Can manage tasks and integrations"),
+    (
+        "auditor",
+        "Auditor",
+        "Read-only access to logs and audit trail",
+    ),
+    (
+        "service",
+        "Service",
+        "Internal service-to-service access with least-privilege permissions",
+    ),
+    ("viewer", "Viewer", "Read-only access to metrics and tasks"),
+];
+
+pub fn is_builtin_role(role: &str) -> bool {
+    BUILTIN_ROLES.iter().any(|&(name, _, _)| name == role)
+}
+
+/// The one spelling of a role that is given by id or by name, as TS accepted
+/// both: the name of a built-in role (`viewer` for `role_viewer`), the id of
+/// any other (`role_release_manager` for `Release Manager`).
+pub fn canonical_role(role: &str) -> String {
+    let mut slug = String::new();
+    for c in role.strip_prefix("role_").unwrap_or(role).chars() {
+        match c.to_ascii_lowercase() {
+            c @ ('a'..='z' | '0'..='9') => slug.push(c),
+            _ if slug.ends_with('_') => {}
+            _ => slug.push('_'),
+        }
+    }
+    if is_builtin_role(&slug) {
+        slug
+    } else {
+        format!("role_{slug}")
+    }
+}
+
+/// What a built-in role grants, as the strings [`check_permission_strings`]
+/// reads.
+pub fn builtin_grants(role: &str) -> Vec<String> {
+    role_permissions(role)
+        .iter()
+        .map(|(resource, actions)| format!("{resource}:{}", actions.join(",")))
+        .collect()
+}
+
+/// A permission of a custom role — `{resource, actions: [...]}` as TS stored
+/// it, or `{resource, action}` as the dashboard and the CLI send it — split
+/// into its resource and actions.
+///
+/// An error for one that could not be enforced as written. That includes
+/// `conditions` (TS limited captures by duration with them): nothing here
+/// evaluates them, and dropping them would grant more than was meant.
+pub fn parse_permission(
+    permission: &serde_json::Value,
+) -> Result<(String, Vec<String>), &'static str> {
+    // The grant strings are split on these.
+    let is_name = |s: &str| !s.is_empty() && !s.contains([':', ',']) && s.trim() == s;
+    let resource = permission["resource"]
+        .as_str()
+        .filter(|r| is_name(r))
+        .ok_or("each permission needs a resource")?;
+    let actions: Option<Vec<String>> = match (&permission["actions"], &permission["action"]) {
+        (serde_json::Value::Array(actions), _) => actions
+            .iter()
+            .map(|a| a.as_str().filter(|a| is_name(a)).map(str::to_string))
+            .collect(),
+        (_, action) => action
+            .as_str()
+            .filter(|a| is_name(a))
+            .map(|a| vec![a.to_string()]),
+    };
+    let actions = actions
+        .filter(|a| !a.is_empty())
+        .ok_or("each permission needs an action")?;
+    match &permission["conditions"] {
+        serde_json::Value::Null => {}
+        serde_json::Value::Array(conditions) if conditions.is_empty() => {}
+        _ => return Err("conditions on a permission are not supported"),
+    }
+    Ok((resource.to_string(), actions))
+}
+
+/// Whether a role grants `resource:action`: a built-in role by the table, a
+/// custom one by what is stored for it (`custom`, empty for a built-in role).
+pub fn role_allows(role: &str, custom: &[String], resource: &str, action: &str) -> bool {
+    check_permission(role, resource, action) || check_permission_strings(custom, resource, action)
+}
+
+/// Check if a built-in role has a specific permission.
 pub fn check_permission(role: &str, resource: &str, action: &str) -> bool {
     for &(res_pattern, actions) in role_permissions(role) {
         if resource_matches(res_pattern, resource)
@@ -571,6 +654,46 @@ mod tests {
             "capture.screen",
             "read"
         ));
+    }
+
+    #[test]
+    fn roles_are_known_by_id_and_by_name() {
+        for role in ["viewer", "Viewer", "role_viewer"] {
+            assert_eq!(canonical_role(role), "viewer");
+        }
+        for role in ["Release  Manager", "role_release_manager"] {
+            assert_eq!(canonical_role(role), "role_release_manager");
+        }
+        // Only the built-in role itself, not a name close to it.
+        assert_eq!(canonical_role("admin!"), "role_admin_");
+        for &(role, _, _) in BUILTIN_ROLES {
+            assert!(!role_permissions(role).is_empty(), "{role}");
+        }
+    }
+
+    #[test]
+    fn stored_permissions_that_cannot_be_enforced_grant_nothing() {
+        use serde_json::json;
+        assert_eq!(
+            parse_permission(&json!({"resource": "tasks", "actions": ["read", "write"]})),
+            Ok(("tasks".into(), vec!["read".into(), "write".into()]))
+        );
+        assert_eq!(
+            parse_permission(&json!({"resource": "tasks", "action": "read", "conditions": []})),
+            Ok(("tasks".into(), vec!["read".into()]))
+        );
+        for bad in [
+            json!("tasks:read"),
+            json!({"resource": "tasks"}),
+            json!({"resource": "tasks", "actions": []}),
+            json!({"resource": "", "action": "read"}),
+            json!({"resource": "*:*", "action": "read"}),
+            json!({"resource": "tasks", "actions": ["read,write"]}),
+            json!({"resource": "capture.screen", "actions": ["capture"],
+                   "conditions": [{"field": "duration", "operator": "lte", "value": 300}]}),
+        ] {
+            assert!(parse_permission(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

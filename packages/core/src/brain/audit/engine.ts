@@ -174,38 +174,14 @@ export class MemoryAuditEngine {
   // ── Snapshot ────────────────────────────────────────────────
 
   private async takeSnapshot(personalityId?: string): Promise<AuditSnapshot> {
-    const stats = await this.brainManager.getStats(personalityId);
-    const memories = await this.brainStorage.queryMemories({
-      personalityId,
-      limit: 1,
-      sortDirection: 'asc',
-    });
-
-    let avgImportance = 0;
-    if (stats.memories.total > 0) {
-      const avgRow = await this.brainStorage.getMeta('__avg_importance_cache');
-      avgImportance = avgRow ? parseFloat(avgRow) : 0.5;
-    }
-
-    const now = Date.now();
-    const oldestAge = memories.length > 0 ? now - memories[0]!.createdAt : 0;
-
-    const expiringMemories = await this.brainStorage.queryMemories({
-      personalityId,
-      limit: 200,
-    });
-    const sevenDays = now + 7 * 24 * 60 * 60 * 1000;
-    const expiringCount = expiringMemories.filter(
-      (m) => m.expiresAt !== null && m.expiresAt < sevenDays
-    ).length;
-
+    // Not through the brain manager: without a personality that one counts the
+    // memories of the active personality, while the audit covers them all
+    const stats = await this.brainStorage.getStats(personalityId);
     return {
       totalMemories: stats.memories.total,
       totalKnowledge: stats.knowledge.total,
       byType: stats.memories.byType,
-      avgImportance,
-      oldestMemoryAge: oldestAge,
-      expiringCount,
+      ...(await this.auditStorage.getMemoryFigures(personalityId)),
     };
   }
 

@@ -6,94 +6,37 @@
 //! 3. Continues for N rounds or until consensus
 //! 4. Facilitator synthesizes final decision using the chosen voting strategy
 
+use std::fmt::Write;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::PgPool;
-use tracing::{debug, warn};
 
-use crate::db::agents;
-use crate::orchestration::delegation::{AgentDelegate, DelegationError, DelegationParams};
+use crate::db::agents::{
+    self, CouncilDecision, CouncilPositionRow, CouncilRunRow, CouncilTemplateRow,
+};
+use crate::orchestration::delegation::{AgentDelegate, RunAgents, json_object};
+use crate::orchestration::swarm::share;
 
-/// Deliberation strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeliberationStrategy {
-    /// Fixed number of rounds.
-    Rounds,
-    /// Run until facilitator judges consensus.
-    UntilConsensus,
-    /// Single round, no rebuttal.
-    SinglePass,
-}
+/// Most rounds a council may deliberate: each is an agent call per member.
+pub const MAX_ROUNDS: i32 = 10;
 
-impl DeliberationStrategy {
-    pub fn parse_or_default(s: &str) -> Self {
-        match s {
-            "until_consensus" => Self::UntilConsensus,
-            "single_pass" => Self::SinglePass,
-            _ => Self::Rounds,
-        }
-    }
-}
-
-/// Voting strategy for synthesis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VotingStrategy {
-    FacilitatorJudgment,
-    Majority,
-    Unanimous,
-    Weighted,
-}
-
-impl VotingStrategy {
-    pub fn parse_or_default(s: &str) -> Self {
-        match s {
-            "majority" => Self::Majority,
-            "unanimous" => Self::Unanimous,
-            "weighted" => Self::Weighted,
-            _ => Self::FacilitatorJudgment,
-        }
-    }
-}
-
-/// A member's position in a round.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct Position {
-    pub member_role: String,
-    pub profile_name: String,
-    pub round: u32,
-    pub position: String,
-    pub confidence: f64,
-}
-
-/// Synthesis result from the facilitator.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SynthesisResult {
-    pub decision: String,
-    pub consensus: String,
-    pub dissents: Vec<String>,
-    pub reasoning: String,
-    pub confidence: f64,
-}
-
-/// Complete result from a council execution.
-#[derive(Debug, Clone)]
-pub struct CouncilResult {
-    pub decision: String,
-    pub consensus: String,
-    pub dissents: Vec<String>,
-    pub reasoning: String,
-    pub confidence: f64,
-    pub rounds_completed: u32,
-    pub positions: Vec<Position>,
-    pub tokens_used: u32,
-}
-
-/// Council member configuration.
-#[derive(Debug, Clone)]
+/// A member of a council template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CouncilMember {
     pub role: String,
     pub profile_name: String,
+    #[serde(default)]
     pub description: String,
-    pub perspective: String,
+    #[serde(default = "default_weight")]
     pub weight: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perspective: Option<String>,
+}
+
+fn default_weight() -> f64 {
+    1.0
 }
 
 /// Council executor.
@@ -107,406 +50,400 @@ impl<D: AgentDelegate> CouncilExecutor<D> {
         Self { delegate, pool }
     }
 
-    /// Execute a council deliberation.
-    pub async fn execute(
-        &self,
-        run_id: &str,
-        template: &agents::CouncilTemplateRow,
-        topic: &str,
-        context: Option<&str>,
-        token_budget: u32,
-        max_rounds: u32,
-    ) -> Result<CouncilResult, DelegationError> {
-        let members = parse_members(&template.members);
-        let strategy = DeliberationStrategy::parse_or_default(&template.deliberation_strategy);
-        let voting = VotingStrategy::parse_or_default(&template.voting_strategy);
-        let facilitator = template
-            .facilitator_profile
-            .as_deref()
-            .unwrap_or("facilitator");
-
-        let effective_max_rounds = match strategy {
-            DeliberationStrategy::SinglePass => 1,
-            _ => max_rounds.max(1),
+    /// Execute a council run that is on record, and record how it ended.
+    pub async fn execute(&self, run: &CouncilRunRow, template: &CouncilTemplateRow) {
+        let workers = RunAgents::new(&self.delegate, &self.pool, &run.id, "council");
+        let ended = match agents::start_council_run(&self.pool, &run.id).await {
+            Ok(true) => self.run(&workers, run, template).await,
+            // Cancelled before it began.
+            Ok(false) => return,
+            Err(e) => Err(e.to_string()),
         };
+        if let Err(error) = &ended {
+            tracing::warn!(run_id = %run.id, error, "council run failed");
+        }
+        let (prompt, completion) = workers.tokens_used();
+        if let Err(e) = agents::finish_council_run(
+            &self.pool,
+            &run.id,
+            &ended,
+            prompt.saturating_add(completion),
+        )
+        .await
+        {
+            tracing::error!(run_id = %run.id, error = %e, "could not record how a council run ended");
+        }
+    }
 
-        // Budget: split across rounds × members + synthesis
-        let calls_estimate = (effective_max_rounds * members.len() as u32 + 1).max(1);
-        let per_call_budget = token_budget / calls_estimate;
+    async fn run(
+        &self,
+        workers: &RunAgents<'_, D>,
+        run: &CouncilRunRow,
+        template: &CouncilTemplateRow,
+    ) -> Result<CouncilDecision, String> {
+        let members = Vec::<CouncilMember>::deserialize(&template.members)
+            .map_err(|e| format!("the members of the template cannot be read: {e}"))?;
+        if members.is_empty() {
+            return Err("the template has no members".into());
+        }
+        let max_rounds = match template.deliberation_strategy.as_str() {
+            "single_pass" => 1,
+            _ => run.max_rounds.clamp(1, MAX_ROUNDS),
+        };
+        // Every member in every round, and the facilitator twice.
+        let calls = members.len() * usize::try_from(max_rounds).unwrap_or(1) + 2;
+        let budget = share(run.token_budget, calls);
 
-        let mut all_positions: Vec<Position> = Vec::new();
-        let mut total_tokens = 0u32;
-
-        debug!(
-            run_id,
-            members = members.len(),
-            strategy = ?strategy,
-            max_rounds = effective_max_rounds,
-            "starting council deliberation"
-        );
-
-        for round in 1..=effective_max_rounds {
-            // Build prior positions for context (rounds > 1)
-            let prior_context = if round > 1 {
-                format_prior_positions(&all_positions, round - 1)
-            } else {
-                String::new()
-            };
-
-            // Dispatch to all members in parallel
-            let futures: Vec<_> = members
-                .iter()
-                .map(|member| {
-                    let prompt = build_member_prompt(member, topic, context, round, &prior_context);
-                    self.delegate.delegate(DelegationParams {
-                        profile: member.profile_name.clone(),
-                        task: prompt,
-                        context: None,
-                        max_token_budget: per_call_budget,
-                        model_override: None,
-                    })
-                })
-                .collect();
-
-            let results = futures::future::join_all(futures).await;
-
-            for (i, result) in results.into_iter().enumerate() {
-                match result {
-                    Ok(delegation) => {
-                        total_tokens += delegation.tokens_used;
-                        all_positions.push(Position {
-                            member_role: members[i].role.clone(),
-                            profile_name: members[i].profile_name.clone(),
-                            round,
-                            position: delegation.result,
-                            confidence: 0.7, // default, could be parsed from response
-                        });
-                    }
-                    Err(e) => {
-                        warn!(
-                            member = members[i].role,
-                            round,
-                            error = %e,
-                            "council member failed"
-                        );
-                    }
-                }
-            }
-
-            // Check convergence for until_consensus strategy
-            if strategy == DeliberationStrategy::UntilConsensus && round < effective_max_rounds {
-                let converged = self
-                    .check_convergence(facilitator, topic, &all_positions, round, per_call_budget)
-                    .await;
-                if let Ok((true, tokens)) = converged {
-                    total_tokens += tokens;
-                    debug!(round, "council reached consensus early");
-                    break;
-                }
+        let mut positions: Vec<CouncilPositionRow> = Vec::new();
+        for round in 1..=max_rounds {
+            let said = self
+                .run_round(workers, run, &members, round, &positions, budget)
+                .await?;
+            positions.extend(said);
+            if template.deliberation_strategy == "until_consensus"
+                && round < max_rounds
+                && self
+                    .has_converged(workers, run, template, in_round(&positions, round), budget)
+                    .await
+            {
+                break;
             }
         }
 
-        // Synthesize final decision
-        let synthesis = self
-            .synthesize(
-                facilitator,
-                topic,
-                voting,
-                &all_positions,
-                per_call_budget * 2,
+        let answer = workers
+            .ask(
+                &template.facilitator_profile,
+                &synthesis_prompt(run, template, &members, &positions),
+                None,
+                budget,
             )
-            .await?;
-        total_tokens += synthesis.tokens_used;
+            .await;
+        answer
+            .result
+            .map(parse_decision)
+            .map_err(|e| format!("the facilitator could not come to a decision: {e}"))
+    }
 
-        let rounds_completed = all_positions.iter().map(|p| p.round).max().unwrap_or(0);
-
-        let result = CouncilResult {
-            decision: synthesis.decision.clone(),
-            consensus: synthesis.consensus.clone(),
-            dissents: synthesis.dissents.clone(),
-            reasoning: synthesis.reasoning.clone(),
-            confidence: synthesis.confidence,
-            rounds_completed,
-            positions: all_positions,
-            tokens_used: total_tokens,
-        };
-
-        // Update run in DB
-        let _ = sqlx::query(
-            "UPDATE agents.council_runs SET status = 'completed', result = $1, rounds_completed = $2, tokens_used = $3, completed_at = NOW() WHERE id = $4",
-        )
-        .bind(&result.decision)
-        .bind(rounds_completed as i32)
-        .bind(total_tokens as i32)
-        .bind(run_id)
-        .execute(&self.pool)
+    /// Ask every member for a position, and put what they say on record.
+    async fn run_round(
+        &self,
+        workers: &RunAgents<'_, D>,
+        run: &CouncilRunRow,
+        members: &[CouncilMember],
+        round: i32,
+        positions: &[CouncilPositionRow],
+        budget: i32,
+    ) -> Result<Vec<CouncilPositionRow>, String> {
+        let answers = futures::future::join_all(members.iter().map(|member| async move {
+            let prompt = member_prompt(member, run, round, in_round(positions, round - 1));
+            workers
+                .ask(&member.profile_name, &prompt, None, budget)
+                .await
+                .result
+        }))
         .await;
-
-        Ok(result)
+        let all_failed = answers.iter().all(Result::is_err);
+        let first_error = answers.iter().find_map(|a| a.as_ref().err()).cloned();
+        let said: Vec<_> = members
+            .iter()
+            .zip(answers)
+            .map(|(member, answer)| parse_position(member, &run.id, round, answer))
+            .collect();
+        agents::finish_council_round(&self.pool, &run.id, round, &said)
+            .await
+            .map_err(|e| format!("could not record round {round}: {e}"))?;
+        match first_error {
+            Some(e) if all_failed => Err(format!("no member answered in round {round}: {e}")),
+            _ => Ok(said),
+        }
     }
 
-    /// Check if the council has reached consensus.
-    async fn check_convergence(
+    /// Whether the members agree by now. When the facilitator cannot tell, the
+    /// deliberation goes on.
+    async fn has_converged(
         &self,
-        facilitator: &str,
-        topic: &str,
-        positions: &[Position],
-        round: u32,
-        budget: u32,
-    ) -> Result<(bool, u32), DelegationError> {
-        let positions_text = format_prior_positions(positions, round);
-        let prompt = format!(
-            "You are evaluating whether a council has reached consensus on: \"{topic}\"\n\n\
-             {positions_text}\n\n\
-             Have the members converged on a shared position? \
-             Respond ONLY with JSON: {{\"converged\": true/false, \"reason\": \"...\"}}"
+        workers: &RunAgents<'_, D>,
+        run: &CouncilRunRow,
+        template: &CouncilTemplateRow,
+        positions: impl Iterator<Item = &CouncilPositionRow>,
+        budget: i32,
+    ) -> bool {
+        let mut prompt = format!(
+            "You are a facilitator reviewing council deliberation positions on the topic: \"{}\"\n\n\
+             Current positions:\n",
+            run.topic
         );
-
-        let result = self
-            .delegate
-            .delegate(DelegationParams {
-                profile: facilitator.to_string(),
-                task: prompt,
-                context: None,
-                max_token_budget: budget,
-                model_override: None,
-            })
-            .await?;
-
-        let converged = result.result.contains("\"converged\": true")
-            || result.result.contains("\"converged\":true");
-
-        Ok((converged, result.tokens_used))
-    }
-
-    /// Synthesize the final decision from all positions.
-    async fn synthesize(
-        &self,
-        facilitator: &str,
-        topic: &str,
-        voting: VotingStrategy,
-        positions: &[Position],
-        budget: u32,
-    ) -> Result<SynthesisWithTokens, DelegationError> {
-        let history = format_deliberation_history(positions);
-        let voting_str = match voting {
-            VotingStrategy::FacilitatorJudgment => "facilitator_judgment",
-            VotingStrategy::Majority => "majority",
-            VotingStrategy::Unanimous => "unanimous",
-            VotingStrategy::Weighted => "weighted",
-        };
-
-        let prompt = format!(
-            "Topic: \"{topic}\"\n\
-             Voting strategy: \"{voting_str}\"\n\n\
-             Full deliberation history:\n{history}\n\n\
-             Synthesize the final decision. Respond ONLY with JSON:\n\
-             {{\n  \"decision\": \"The final decision...\",\n  \
-             \"consensus\": \"full\" | \"majority\" | \"split\",\n  \
-             \"dissents\": [\"Minority position...\"],\n  \
-             \"reasoning\": \"How this decision was reached...\",\n  \
-             \"confidence\": 0.0-1.0\n}}"
+        for position in positions {
+            write_position(&mut prompt, position);
+        }
+        prompt.push_str(
+            "\nHave the members converged on a shared position? Respond ONLY with JSON:\n\
+             { \"converged\": true/false, \"reasoning\": \"...\" }",
         );
-
-        let result = self
-            .delegate
-            .delegate(DelegationParams {
-                profile: facilitator.to_string(),
-                task: prompt,
-                context: None,
-                max_token_budget: budget,
-                model_override: None,
-            })
-            .await?;
-
-        // Try to parse JSON from the response
-        let synthesis: SynthesisResult =
-            serde_json::from_str(&result.result).unwrap_or_else(|_| SynthesisResult {
-                decision: result.result.clone(),
-                consensus: "split".to_string(),
-                dissents: vec![],
-                reasoning: "Could not parse structured response".to_string(),
-                confidence: 0.5,
-            });
-
-        Ok(SynthesisWithTokens {
-            decision: synthesis.decision,
-            consensus: synthesis.consensus,
-            dissents: synthesis.dissents,
-            reasoning: synthesis.reasoning,
-            confidence: synthesis.confidence,
-            tokens_used: result.tokens_used,
-        })
+        let answer = workers
+            .ask(&template.facilitator_profile, &prompt, None, budget)
+            .await;
+        match answer.result {
+            Ok(text) => json_object(&text)
+                .and_then(|answer| answer.get("converged")?.as_bool())
+                .unwrap_or(false),
+            Err(e) => {
+                tracing::warn!(run_id = %run.id, error = %e, "council convergence check failed");
+                false
+            }
+        }
     }
 }
 
-struct SynthesisWithTokens {
-    decision: String,
-    consensus: String,
-    dissents: Vec<String>,
-    reasoning: String,
-    confidence: f64,
-    tokens_used: u32,
+fn in_round(
+    positions: &[CouncilPositionRow],
+    round: i32,
+) -> impl Iterator<Item = &CouncilPositionRow> {
+    positions.iter().filter(move |p| p.round == round)
 }
 
-/// Build a prompt for a council member.
-fn build_member_prompt(
+fn list(value: &Value) -> String {
+    let items: Vec<&str> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    items.join("; ")
+}
+
+/// A position as the others and the facilitator read it.
+fn write_position(prompt: &mut String, p: &CouncilPositionRow) {
+    // Writing to a string cannot fail.
+    let _ = writeln!(
+        prompt,
+        "[{}] (confidence: {}): {}",
+        p.member_role, p.confidence, p.position
+    );
+    for (label, points) in [
+        ("Key points", &p.key_points),
+        ("Agrees with", &p.agreements),
+        ("Disagrees with", &p.disagreements),
+    ] {
+        let points = list(points);
+        if !points.is_empty() {
+            let _ = writeln!(prompt, "  {label}: {points}");
+        }
+    }
+}
+
+fn member_prompt<'a>(
     member: &CouncilMember,
-    topic: &str,
-    context: Option<&str>,
-    round: u32,
-    prior_positions: &str,
+    run: &CouncilRunRow,
+    round: i32,
+    previous: impl Iterator<Item = &'a CouncilPositionRow>,
 ) -> String {
     let mut prompt = format!(
-        "You are \"{role}\" — {description}\n\
-         Perspective: {perspective}\n\n\
-         Topic for deliberation: \"{topic}\"\n",
-        role = member.role,
-        description = member.description,
-        perspective = member.perspective,
+        "You are serving as {} on a council deliberating the following topic.\n",
+        member.role
     );
-
-    if let Some(ctx) = context {
-        prompt.push_str(&format!("\nContext: {ctx}\n"));
+    if !member.description.is_empty() {
+        let _ = writeln!(prompt, "Your part: {}", member.description);
     }
-
-    if round > 1 && !prior_positions.is_empty() {
-        prompt.push_str(&format!(
-            "\nPrior positions from other members:\n{prior_positions}\n"
-        ));
+    if let Some(perspective) = member.perspective.as_deref().filter(|p| !p.is_empty()) {
+        let _ = writeln!(prompt, "Your perspective: {perspective}");
+    }
+    let _ = writeln!(prompt, "Topic: {}", run.topic);
+    if let Some(context) = run.context.as_deref().filter(|c| !c.is_empty()) {
+        let _ = writeln!(prompt, "Context: {context}");
+    }
+    if round == 1 {
         prompt.push_str(
-            "\nConsider the other positions. You may agree, disagree, or refine your view.\n",
+            "\nProvide your position as JSON:\n\
+             { \"position\": \"...\", \"confidence\": 0.0-1.0, \"keyPoints\": [\"...\"] }",
         );
+        return prompt;
     }
-
-    prompt.push_str(
-        "\nProvide your position clearly and concisely. \
-         State your key points and confidence level (0-1).\n",
+    let _ = writeln!(
+        prompt,
+        "\nThis is deliberation round {round}.\nPositions from the previous round:"
     );
-
+    for position in previous {
+        write_position(&mut prompt, position);
+    }
+    prompt.push_str(
+        "\nRevise or maintain your stance. Respond as JSON:\n\
+         { \"position\": \"...\", \"confidence\": 0.0-1.0, \"keyPoints\": [\"...\"], \
+         \"agreements\": [\"...\"], \"disagreements\": [\"...\"] }",
+    );
     prompt
 }
 
-/// Format positions from a specific round for context.
-fn format_prior_positions(positions: &[Position], up_to_round: u32) -> String {
-    let mut lines = Vec::new();
-    for p in positions.iter().filter(|p| p.round <= up_to_round) {
-        lines.push(format!(
-            "[{} (round {})] (confidence: {:.1}): {}",
-            p.member_role, p.round, p.confidence, p.position
-        ));
-    }
-    lines.join("\n\n")
-}
-
-/// Format full deliberation history for synthesis.
-fn format_deliberation_history(positions: &[Position]) -> String {
-    let max_round = positions.iter().map(|p| p.round).max().unwrap_or(0);
-    let mut lines = Vec::new();
-
-    for round in 1..=max_round {
-        lines.push(format!("--- Round {round} ---"));
-        for p in positions.iter().filter(|p| p.round == round) {
-            lines.push(format!(
-                "[{}] (confidence: {:.1}): {}",
-                p.member_role, p.confidence, p.position
-            ));
+fn synthesis_prompt(
+    run: &CouncilRunRow,
+    template: &CouncilTemplateRow,
+    members: &[CouncilMember],
+    positions: &[CouncilPositionRow],
+) -> String {
+    let mut prompt = format!(
+        "You are the facilitator of a council that has deliberated on the following topic.\n\
+         Topic: \"{}\"\nVoting strategy: {}\n",
+        run.topic, template.voting_strategy
+    );
+    if template.voting_strategy == "weighted" {
+        for member in members {
+            let _ = writeln!(prompt, "Weight of {}: {}", member.role, member.weight);
         }
-        lines.push(String::new());
     }
-
-    lines.join("\n")
+    prompt.push_str("\nFull deliberation history:\n");
+    let mut round = 0;
+    for position in positions {
+        if position.round != round {
+            round = position.round;
+            let _ = writeln!(prompt, "--- Round {round} ---");
+        }
+        write_position(&mut prompt, position);
+    }
+    prompt.push_str(
+        "\nSynthesize a final decision. Respond ONLY with JSON:\n\
+         {\n  \"decision\": \"The final decision or recommendation...\",\n  \
+         \"consensus\": \"full\" | \"majority\" | \"split\",\n  \
+         \"dissents\": [\"Any minority positions...\"],\n  \
+         \"reasoning\": \"How this decision was reached...\",\n  \
+         \"confidence\": 0.0-1.0\n}",
+    );
+    prompt
 }
 
-/// Parse council members from JSON.
-fn parse_members(members_json: &serde_json::Value) -> Vec<CouncilMember> {
-    members_json
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    Some(CouncilMember {
-                        role: v.get("role")?.as_str()?.to_string(),
-                        profile_name: v.get("profileName")?.as_str()?.to_string(),
-                        description: v
-                            .get("description")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        perspective: v
-                            .get("perspective")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        weight: v.get("weight").and_then(|w| w.as_f64()).unwrap_or(1.0),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// A JSON string as it is, anything else as JSON.
+fn text(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_string)
+}
+
+fn texts(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(text)
+        .collect()
+}
+
+fn confidence(value: Option<&Value>) -> f64 {
+    value.and_then(Value::as_f64).unwrap_or(0.5).clamp(0.0, 1.0)
+}
+
+/// What a member said in a round. An answer that is not the JSON it was asked
+/// for is its position as it stands.
+fn parse_position(
+    member: &CouncilMember,
+    run_id: &str,
+    round: i32,
+    answer: Result<String, String>,
+) -> CouncilPositionRow {
+    let (answer, fallback_confidence) = match answer {
+        Ok(answer) => (answer, 0.5),
+        Err(e) => (format!("Error: {e}"), 0.0),
+    };
+    let said = json_object(&answer)
+        .filter(|_| fallback_confidence > 0.0)
+        .unwrap_or_default();
+    CouncilPositionRow {
+        id: uuid::Uuid::now_v7().to_string(),
+        council_run_id: run_id.to_string(),
+        member_role: member.role.clone(),
+        profile_name: member.profile_name.clone(),
+        round,
+        position: said.get("position").map_or(answer, text),
+        confidence: if said.is_empty() {
+            fallback_confidence
+        } else {
+            confidence(said.get("confidence"))
+        },
+        key_points: texts(said.get("keyPoints")).into(),
+        agreements: texts(said.get("agreements")).into(),
+        disagreements: texts(said.get("disagreements")).into(),
+        created_at: chrono::Utc::now().timestamp_millis(),
+    }
+}
+
+/// The facilitator's decision. Free text is the decision as it stands, and
+/// says nothing about how far the members agree.
+fn parse_decision(answer: String) -> CouncilDecision {
+    let Some(said) = json_object(&answer) else {
+        return CouncilDecision {
+            decision: answer,
+            consensus: "split",
+            dissents: Vec::new(),
+            reasoning: "Could not parse structured synthesis".into(),
+            confidence: 0.3,
+        };
+    };
+    CouncilDecision {
+        decision: said
+            .get("decision")
+            .map_or_else(|| "No decision reached".into(), text),
+        consensus: match said.get("consensus").and_then(Value::as_str) {
+            Some("full") => "full",
+            Some("majority") => "majority",
+            _ => "split",
+        },
+        dissents: texts(said.get("dissents")),
+        reasoning: said.get("reasoning").map(text).unwrap_or_default(),
+        confidence: confidence(said.get("confidence")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn parse_members_from_json() {
-        let json = serde_json::json!([
-            {"role": "Expert", "profileName": "expert-1", "description": "Domain expert", "perspective": "Technical", "weight": 1.5},
-            {"role": "Critic", "profileName": "critic-1"}
-        ]);
-        let members = parse_members(&json);
-        assert_eq!(members.len(), 2);
-        assert_eq!(members[0].weight, 1.5);
-        assert_eq!(members[1].description, "");
+    fn member() -> CouncilMember {
+        serde_json::from_value(json!({ "role": "Critic", "profileName": "analyst" })).unwrap()
+    }
+
+    fn position(answer: Result<&str, &str>) -> CouncilPositionRow {
+        let answer = answer.map(str::to_string).map_err(str::to_string);
+        parse_position(&member(), "run", 2, answer)
     }
 
     #[test]
-    fn deliberation_strategy_from_str() {
+    fn a_member_needs_a_role_and_a_profile() {
+        assert_eq!(member().weight, 1.0);
+        assert_eq!(member().description, "");
+        assert!(serde_json::from_value::<CouncilMember>(json!({ "role": "Critic" })).is_err());
+    }
+
+    #[test]
+    fn a_position_is_read_from_the_json_in_an_answer() {
+        let p = position(Ok(
+            "Sure:\n```json\n{\"position\":\"No\",\"confidence\":1.7,\"keyPoints\":[\"cost\",3]}\n```",
+        ));
+        assert_eq!((p.member_role.as_str(), p.round), ("Critic", 2));
+        assert_eq!(p.position, "No");
+        assert_eq!(p.confidence, 1.0);
+        assert_eq!(p.key_points, json!(["cost", "3"]));
+        assert_eq!(p.agreements, json!([]));
+    }
+
+    #[test]
+    fn free_text_and_failures_are_positions_too() {
+        let p = position(Ok("I would not."));
+        assert_eq!((p.position.as_str(), p.confidence), ("I would not.", 0.5));
+        let p = position(Err("gateway said {\"position\":\"Yes\"}"));
         assert_eq!(
-            DeliberationStrategy::parse_or_default("until_consensus"),
-            DeliberationStrategy::UntilConsensus
-        );
-        assert_eq!(
-            DeliberationStrategy::parse_or_default("single_pass"),
-            DeliberationStrategy::SinglePass
-        );
-        assert_eq!(
-            DeliberationStrategy::parse_or_default("rounds"),
-            DeliberationStrategy::Rounds
+            (p.position.as_str(), p.confidence),
+            ("Error: gateway said {\"position\":\"Yes\"}", 0.0)
         );
     }
 
     #[test]
-    fn format_history_groups_by_round() {
-        let positions = vec![
-            Position {
-                member_role: "Expert".into(),
-                profile_name: "e".into(),
-                round: 1,
-                position: "Position A".into(),
-                confidence: 0.8,
-            },
-            Position {
-                member_role: "Critic".into(),
-                profile_name: "c".into(),
-                round: 1,
-                position: "Position B".into(),
-                confidence: 0.6,
-            },
-            Position {
-                member_role: "Expert".into(),
-                profile_name: "e".into(),
-                round: 2,
-                position: "Revised A".into(),
-                confidence: 0.9,
-            },
-        ];
-        let history = format_deliberation_history(&positions);
-        assert!(history.contains("--- Round 1 ---"));
-        assert!(history.contains("--- Round 2 ---"));
-        assert!(history.contains("Position A"));
-        assert!(history.contains("Revised A"));
+    fn a_decision_never_claims_an_agreement_nobody_stated() {
+        let d = parse_decision("Go ahead.".into());
+        assert_eq!((d.decision.as_str(), d.consensus), ("Go ahead.", "split"));
+        let d = parse_decision(
+            r#"{"decision":"Go","consensus":"unanimous","dissents":["CFO"],"confidence":0.9}"#
+                .into(),
+        );
+        assert_eq!((d.consensus, d.confidence), ("split", 0.9));
+        assert_eq!(d.dissents, ["CFO"]);
     }
 }

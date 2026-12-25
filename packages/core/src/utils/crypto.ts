@@ -171,6 +171,11 @@ export function isLegacySha256(stored: string): boolean {
  * This is a basic implementation - should be enhanced based on use case
  */
 export function sanitizeForLogging(input: unknown): unknown {
+  return sanitizeValue(input, []);
+}
+
+/** `parents` are the objects that `input` lies in: an error's request can refer back to it. */
+function sanitizeValue(input: unknown, parents: object[]): unknown {
   if (input === null || input === undefined) {
     return input;
   }
@@ -214,11 +219,23 @@ export function sanitizeForLogging(input: unknown): unknown {
   }
 
   if (Array.isArray(input)) {
-    return input.map(sanitizeForLogging);
+    if (parents.includes(input)) return '[Circular]';
+    return input.map((value) => sanitizeValue(value, [...parents, input]));
   }
 
+  if (input instanceof Date) return input;
+
   if (typeof input === 'object') {
+    if (parents.includes(input)) return '[Circular]';
     const sanitized: Record<string, unknown> = {};
+    const sanitize = (value: unknown) => sanitizeValue(value, [...parents, input]);
+    // None of these is enumerable, so the loop below does not see them.
+    if (input instanceof Error) {
+      sanitized.type = input.name;
+      sanitized.message = sanitize(input.message);
+      sanitized.stack = sanitize(input.stack);
+      if (input.cause !== undefined) sanitized.cause = sanitize(input.cause);
+    }
     const sensitiveKeys = [
       'password',
       'secret',
@@ -235,11 +252,19 @@ export function sanitizeForLogging(input: unknown): unknown {
       if (sensitiveKeys.some((s) => lowerKey.includes(s))) {
         sanitized[key] = '[REDACTED]';
       } else {
-        sanitized[key] = sanitizeForLogging(value);
+        sanitized[key] = sanitize(value);
       }
     }
     return sanitized;
   }
 
   return input;
+}
+
+/** What an answer says about an entry with a secret: whether there is one, never which. */
+export function withoutSecret<T extends { secret?: string | null }>(
+  entry: T
+): Omit<T, 'secret'> & { hasSecret: boolean } {
+  const { secret, ...rest } = entry;
+  return { ...rest, hasSecret: !!secret };
 }

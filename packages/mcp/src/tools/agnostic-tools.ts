@@ -28,9 +28,10 @@ import {
   checkHttpOk,
   registerDisabledStub,
   createHttpClient,
+  pathSegment,
 } from './tool-utils.js';
-import type { HttpResult } from './tool-utils.js';
-import type { CoreApiClient as ICoreApiClient } from '../core-client.js';
+import type { ApiProxyClient, HttpResult } from './tool-utils.js';
+import type { CoreApiClient } from '../core-client.js';
 
 const DISABLED_MSG =
   'Agnostic tools are disabled. Set MCP_EXPOSE_AGNOSTIC_TOOLS=true and either AGNOSTIC_API_KEY or AGNOSTIC_EMAIL + AGNOSTIC_PASSWORD.';
@@ -134,9 +135,11 @@ export function registerAgnosticTools(
     },
     wrapToolHandler('agnostic_health', middleware, async () => {
       try {
-        const res = await fetch(`${config.agnosticUrl}/health`);
-        const body = await res.json().catch(() => ({}));
-        return labelledResponse('Agnostic Health', body);
+        const result = await createHttpClient(config.agnosticUrl).get('/health');
+        return (
+          checkHttpOk(result, 'Agnostic is not healthy') ??
+          labelledResponse('Agnostic Health', result.body)
+        );
       } catch (err) {
         return errorResponse(
           `Cannot reach Agnostic at ${config.agnosticUrl}: ${err instanceof Error ? err.message : String(err)}`
@@ -796,7 +799,7 @@ export function registerAgnosticTools(
       const result = await agnosticRequest(
         config,
         'get',
-        `/api/v1/crews/${encodeURIComponent(args.crew_id)}`
+        `/api/v1/crews/${pathSegment(args.crew_id)}`
       );
       return (
         checkHttpOk(result, 'Crew status failed') ??
@@ -1139,7 +1142,7 @@ export function registerAgnosticTools(
       const result = await agnosticRequest(
         config,
         'get',
-        `/api/v1/presets/${encodeURIComponent(args.preset_name)}`
+        `/api/v1/presets/${pathSegment(args.preset_name)}`
       );
       return (
         checkHttpOk(result, 'Preset detail failed') ??
@@ -1278,7 +1281,7 @@ export function registerAgnosticTools(
       const result = await agnosticRequest(
         config,
         'post',
-        `/api/v1/crews/${encodeURIComponent(args.crew_id)}/cancel`
+        `/api/v1/crews/${pathSegment(args.crew_id)}/cancel`
       );
       return (
         checkHttpOk(result, 'Crew cancel failed') ?? labelledResponse('Crew Cancelled', result.body)
@@ -1309,83 +1312,10 @@ export function registerAgnosticTools(
     })
   );
 
-  // ── agnostic_council_review ───────────────────────────────────────────────
-
-  server.registerTool(
-    'agnostic_council_review',
-    {
-      description:
-        'Submit Agnostic crew results to a SecureYeoman council for deliberation. ' +
-        'The council members review the crew output and produce a consensus decision. ' +
-        'Use this to validate crew findings before acting on them.',
-      inputSchema: {
-        crew_id: z.string().describe('Agnostic crew ID whose results to review'),
-        council_template: z
-          .string()
-          .default('risk-committee')
-          .describe('Council template name (e.g. "risk-committee", "incident-response-council")'),
-        topic: z.string().optional().describe('Override topic for the council deliberation'),
-      },
-    },
-    wrapToolHandler('agnostic_council_review', middleware, async (args) => {
-      // 1. Fetch crew results from Agnostic
-      const crewResult = await agnosticRequest(
-        config,
-        'get',
-        `/api/v1/crews/${encodeURIComponent(args.crew_id)}`
-      );
-      const crewErr = checkHttpOk(crewResult, 'Failed to fetch crew results');
-      if (crewErr) return crewErr;
-
-      const crewData = crewResult.body as Record<string, unknown>;
-      const status = crewData.status as string;
-      if (status !== 'completed' && status !== 'partial') {
-        return errorResponse(
-          `Crew ${args.crew_id} is "${status}" — council review requires completed or partial results.`
-        );
-      }
-
-      // 2. Convene a council via the SY core API
-      const topic =
-        args.topic ?? `Review crew results: ${(crewData.title as string) ?? args.crew_id}`;
-      const context = JSON.stringify(crewData, null, 2);
-
-      try {
-        // Use the MCP service's core client to call the council API
-        const { globalToolRegistry } = await import('./tool-utils.js');
-
-        // Check if council tools are available
-        const conveneHandler = globalToolRegistry.get('council_convene');
-        if (!conveneHandler) {
-          return errorResponse(
-            'Council tools are not available. Ensure councils are enabled in SecureYeoman.'
-          );
-        }
-
-        const councilResult = await conveneHandler({
-          template: args.council_template,
-          topic,
-          context,
-        });
-
-        return labelledResponse(`Council Review of Crew ${args.crew_id}`, {
-          crew_id: args.crew_id,
-          crew_status: status,
-          council_template: args.council_template,
-          council_decision: councilResult,
-        });
-      } catch (err) {
-        return errorResponse(
-          `Council convocation failed: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    })
-  );
-
   // ── REST API Proxy Tools ────────────────────────────────────────────────
   // Zero-code MCP integration via registerApiProxyTool() for high-value
   // Agnostic endpoints. Uses an adapter that wraps agnosticRequest
-  // to implement the CoreApiClient interface.
+  // to implement the ApiProxyClient interface.
 
   const agnosticClient = createAgnosticApiClient(config);
   registerAgnosticProxyTools(server, agnosticClient, middleware);
@@ -1394,10 +1324,12 @@ export function registerAgnosticTools(
 // ── AgnosticApiClient Adapter ───────────────────────────────────────────────
 
 /**
- * Adapts agnosticRequest to the CoreApiClient interface so that
+ * Adapts agnosticRequest to the ApiProxyClient interface so that
  * registerApiProxyTool() can proxy Agnostic REST endpoints as MCP tools.
  */
-function createAgnosticApiClient(config: McpServiceConfig): ICoreApiClient {
+function createAgnosticApiClient(
+  config: McpServiceConfig
+): ApiProxyClient & Pick<CoreApiClient, 'healthCheck'> {
   return {
     async get<T = unknown>(path: string, query?: Record<string, string>): Promise<T> {
       let fullPath = path;
@@ -1438,7 +1370,7 @@ function createAgnosticApiClient(config: McpServiceConfig): ICoreApiClient {
         return false;
       }
     },
-  } as ICoreApiClient;
+  };
 }
 
 // ── Proxy Tool Definitions ──────────────────────────────────────────────────
@@ -1449,7 +1381,7 @@ function createAgnosticApiClient(config: McpServiceConfig): ICoreApiClient {
  */
 function registerAgnosticProxyTools(
   server: McpServer,
-  client: ICoreApiClient,
+  client: ApiProxyClient,
   middleware: ToolMiddleware
 ): void {
   // Session management

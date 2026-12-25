@@ -12,6 +12,7 @@ export { HooshEmbeddingProvider, type HooshEmbeddingConfig } from './hoosh.js';
 import type { EmbeddingProvider } from './types.js';
 import type { VectorConfig } from '@secureyeoman/shared';
 import type { SecureLogger } from '../../logging/logger.js';
+import { PROVIDER_KEY_ENV } from '../provider-keys.js';
 import { LocalEmbeddingProvider } from './local.js';
 import { ApiEmbeddingProvider } from './api.js';
 import { OllamaEmbeddingProvider } from './ollama.js';
@@ -50,13 +51,17 @@ export function createEmbeddingProvider(
       );
     }
 
+    const { provider, model } = config.api;
     if (!apiKey) {
-      throw new Error('API key required for API embedding provider');
+      throw new Error(
+        `API key required for API embedding provider ${provider}: ${PROVIDER_KEY_ENV[provider]} is not set`
+      );
     }
     return new ApiEmbeddingProvider(
       {
-        provider: config.api.provider,
-        model: config.api.model,
+        provider,
+        // The default in the configuration is a model of OpenAI
+        model: provider === 'gemini' && model === 'text-embedding-3-small' ? undefined : model,
         apiKey,
         baseUrl: config.api.baseUrl,
       },

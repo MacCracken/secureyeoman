@@ -281,21 +281,20 @@ describe('SwarmManager.executeSwarm — sequential strategy', () => {
     );
   });
 
-  it('marks member as failed but run as completed when delegate throws in sequential mode', async () => {
+  it('ends at the first member that fails, as failed', async () => {
     const { manager, storage } = buildManager(
       { createMember: vi.fn().mockResolvedValue(MEMBER) },
       { delegate: vi.fn().mockRejectedValue(new Error('profile not found')) }
     );
     await manager.executeSwarm({ templateId: 'tmpl-1', task: 'Build feature' });
-    // Member is marked failed
+    expect(storage.createMember).toHaveBeenCalledTimes(1);
     expect(storage.updateMember).toHaveBeenCalledWith(
       MEMBER.id,
       expect.objectContaining({ status: 'failed' })
     );
-    // Run still completes (error captured in result string)
-    expect(storage.updateRun).toHaveBeenCalledWith(
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
       'run-1',
-      expect.objectContaining({ status: 'completed' })
+      expect.objectContaining({ status: 'failed', error: 'researcher: profile not found' })
     );
   });
 });
@@ -360,7 +359,8 @@ describe('SwarmManager.executeSwarm — dynamic strategy', () => {
     await manager.executeSwarm({ templateId: 'tmpl-1', task: 'Build feature' });
     expect(subAgentManager.delegate).toHaveBeenCalledOnce();
     expect(subAgentManager.delegate).toHaveBeenCalledWith(
-      expect.objectContaining({ profile: 'researcher' })
+      expect.objectContaining({ profile: 'researcher' }),
+      { signal: expect.any(AbortSignal) }
     );
   });
 
@@ -373,7 +373,8 @@ describe('SwarmManager.executeSwarm — dynamic strategy', () => {
 
     await manager.executeSwarm({ templateId: 'tmpl-1', task: 'Build feature' });
     expect(subAgentManager.delegate).toHaveBeenCalledWith(
-      expect.objectContaining({ profile: 'researcher' }) // falls back to 'researcher'
+      expect.objectContaining({ profile: 'researcher' }), // falls back to 'researcher'
+      { signal: expect.any(AbortSignal) }
     );
   });
 
@@ -607,10 +608,9 @@ describe('SwarmManager.executeSwarm — non-Error exceptions', () => {
     );
 
     await manager.executeSwarm({ templateId: 'tmpl-1', task: 'Build' });
-    // Sequential catches individual member errors, so the run still completes
-    expect(storage.updateRun).toHaveBeenCalledWith(
+    expect(storage.updateRun).toHaveBeenLastCalledWith(
       'run-1',
-      expect.objectContaining({ status: 'completed' })
+      expect.objectContaining({ status: 'failed', error: 'researcher: string-error' })
     );
   });
 });

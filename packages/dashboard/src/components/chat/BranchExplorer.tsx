@@ -44,7 +44,7 @@ export function BranchExplorer({
 }: BranchExplorerProps) {
   const [activeTab, setActiveTab] = useState<BranchTab>('tree');
 
-  const { data: tree } = useQuery<BranchTreeNode>({
+  const { data: tree, error } = useQuery<BranchTreeNode>({
     queryKey: ['branch-tree', conversationId],
     queryFn: () => fetchBranchTree(conversationId),
   });
@@ -99,14 +99,19 @@ export function BranchExplorer({
             />
           </Suspense>
         )}
-        {activeTab === 'timeline' && (
+        {activeTab !== 'tree' && error && (
+          <p role="alert" className="p-4 text-sm text-destructive">
+            The branches could not be loaded: {error.message}
+          </p>
+        )}
+        {activeTab === 'timeline' && !error && (
           <BranchTimeline
             tree={tree ?? null}
             activeConversationId={activeConversationId}
             onNavigate={onNavigate}
           />
         )}
-        {activeTab === 'stats' && <BranchStatsPanel tree={tree ?? null} />}
+        {activeTab === 'stats' && !error && <BranchStatsPanel tree={tree ?? null} />}
         {activeTab === 'compare' && (
           <div className="p-4">
             <BranchCompareSelector tree={tree ?? null} onCompare={onCompare} />

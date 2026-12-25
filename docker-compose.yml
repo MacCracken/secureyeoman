@@ -3,7 +3,8 @@ name: secureyeoman
 services:
   # External PostgreSQL — optional. By default, sy-core/secureyeoman use embedded PG.
   # To use this external PG instead, run with --profile external-db and set
-  # DATABASE_HOST=sy-pg in the service environment.
+  # DATABASE_HOST=sy-pg in the service environment. The default password is public:
+  # set POSTGRES_PASSWORD in .env.dev before storing anything that matters.
   sy-pg:
     # PRODUCTION: Pin to SHA256 digest in .env — e.g. PGVECTOR_IMAGE=pgvector/pgvector@sha256:<digest>
     # Get digest: docker manifest inspect pgvector/pgvector:pg16 | jq -r '.manifests[0].digest'
@@ -13,7 +14,8 @@ services:
       POSTGRES_USER: secureyeoman
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secureyeoman_dev}
     ports:
-      - '5432:5432'
+      # Loopback only: the services reach it over the compose network as sy-pg.
+      - '127.0.0.1:5432:5432'
     volumes:
       - pgdata:/var/lib/postgresql/data
     shm_size: '512m'
@@ -59,6 +61,8 @@ services:
       - data:/home/secureyeoman/.secureyeoman
       - sy-pgdata:/var/lib/postgresql/data
       - community-repo:/usr/share/secureyeoman/community-repo
+      - caddy-data:/data/caddy
+      - mcp-key:/run/secureyeoman-mcp
       - ./certs:/app/certs:ro
     env_file: .env.dev
     environment:
@@ -73,10 +77,12 @@ services:
       # Unified TLS env vars (Caddy reverse proxy). Loaded from env_file (.env.dev).
       # Set TLS_ENABLED=true + TLS_CERT_PATH/TLS_KEY_PATH for provided certs,
       # or TLS_ENABLED=true + TLS_DOMAIN for auto ACME.
+      # SECUREYEOMAN_JWT_SECRET is optional: without it the entrypoint generates
+      # one and keeps it in the data volume.
       # OAuth credentials loaded from env_file (.env.dev) — do not re-declare here
       # as ${VAR:-} resolves against the host shell and overrides env_file values.
-      # OPA sidecar for Rego policy evaluation (Phase 50).
-      # Unset to disable OPA; core falls back to natural-language rule matching.
+      # OPA sidecar for Rego policy evaluation, e.g. http://sy-opa:8181. Read by the
+      # TypeScript gateway only; sy-core has no OPA client yet.
       OPA_ADDR: ${OPA_ADDR:-}
       # AGNOS integration — runs in-container (baked into agnosticos base image).
       AGNOS_GATEWAY_URL: ${AGNOS_GATEWAY_URL:-http://127.0.0.1:8088}
@@ -90,9 +96,6 @@ services:
       PHOTISNADI_SUPABASE_URL: ${PHOTISNADI_SUPABASE_URL:-}
       PHOTISNADI_SUPABASE_KEY: ${PHOTISNADI_SUPABASE_KEY:-}
       PHOTISNADI_USER_ID: ${PHOTISNADI_USER_ID:-}
-      # Synapse LLM controller — training delegation and model management
-      SYNAPSE_API_URL: ${SYNAPSE_API_URL:-http://synapse:8420}
-      SYNAPSE_GRPC_URL: ${SYNAPSE_GRPC_URL:-http://synapse:8421}
       # Shruti DAW — points to shruti/shruti-dev service on Docker network
       SHRUTI_URL: ${SHRUTI_URL:-http://shruti:8050}
       # Rasa Image Editor
@@ -109,33 +112,42 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+    networks:
+      - default
+      - opa
     profiles:
       - dev
       - full-dev
     restart: unless-stopped
 
-  # MCP service — runs sy-core on port 3001 for MCP tool serving.
+  # MCP service — packages/mcp on Node, port 3001. It needs a core: the dev and prod
+  # profiles start both, --profile mcp adds it to a core that already runs.
   sy-mcp:
     build:
       context: .
-      dockerfile: Dockerfile.dev
-    # MCP sidecar: run sy-core directly, skip combined entrypoint (no PG/Caddy/AGNOS).
-    entrypoint: ['/usr/local/bin/secureyeoman']
-    command: ['start']
+      dockerfile: docker/Dockerfile.mcp
     ports:
       - '3001:3001'
     volumes:
-      - data:/home/secureyeoman/.secureyeoman
+      # The core's entrypoint puts the service key here, unless MCP_CORE_API_KEY is set.
+      - mcp-key:/run/secureyeoman-mcp:ro
     env_file: .env.dev
     environment:
-      SECUREYEOMAN_HOST: '0.0.0.0'
-      SECUREYEOMAN_PORT: '3001'
+      # env_file is shared with the core; tools have no use for the secrets that give
+      # admin or database access.
+      SECUREYEOMAN_JWT_SECRET: ''
+      SECUREYEOMAN_JWT_SECRET_PREVIOUS: ''
+      SECUREYEOMAN_ADMIN_PASSWORD: ''
+      SECUREYEOMAN_ADMIN_PASSWORD_HASH: ''
+      POSTGRES_PASSWORD: ''
+      DATABASE_URL: ''
       MCP_ENABLED: '${MCP_ENABLED:-true}'
       MCP_PORT: '3001'
       MCP_HOST: '0.0.0.0'
       MCP_TRANSPORT: '${MCP_TRANSPORT:-streamable-http}'
       MCP_AUTO_REGISTER: '${MCP_AUTO_REGISTER:-true}'
-      # MCP_CORE_URL set via env_file (.env.dev) — defaults to http, override to https when TLS enabled
+      # Plain http also with TLS enabled: Caddy terminates TLS in front of the core.
+      MCP_CORE_URL: ${MCP_CORE_URL:-http://sy-core:18789}
       MCP_ADVERTISE_URL: 'http://sy-mcp:3001'
       MCP_EXPOSE_FILESYSTEM: '${MCP_EXPOSE_FILESYSTEM:-false}'
       MCP_ALLOWED_PATHS: '${MCP_ALLOWED_PATHS:-}'
@@ -145,20 +157,18 @@ services:
       # Do NOT re-declare them here — environment: overrides env_file values,
       # and the ${VAR:-default} pattern would replace .env.dev's true with false.
       AGNOSTIC_URL: ${AGNOSTIC_URL:-http://agnostic:8000}
-      # Dev: points to sy-core. Prod: override to http://secureyeoman:8088 via env.
-      AGNOS_GATEWAY_URL: ${AGNOS_GATEWAY_URL:-http://sy-core:8088}
-      AGNOS_RUNTIME_URL: ${AGNOS_RUNTIME_URL:-http://sy-core:8090}
+      # Service of --profile agnos. The AGNOS inside the core's image listens on loopback only.
+      AGNOS_GATEWAY_URL: ${AGNOS_GATEWAY_URL:-http://agnosticos:8088}
+      AGNOS_RUNTIME_URL: ${AGNOS_RUNTIME_URL:-http://agnosticos:8090}
       # BullShift trading API — points to bullshift service in dev profile
       BULLSHIFT_API_URL: ${BULLSHIFT_API_URL:-http://bullshift:8787}
-      # Synapse LLM controller
-      SYNAPSE_API_URL: ${SYNAPSE_API_URL:-http://synapse:8420}
-      SYNAPSE_GRPC_URL: ${SYNAPSE_GRPC_URL:-http://synapse:8421}
       # Delta code forge — discovered via MCP env vars (DELTA_URL, MCP_EXPOSE_DELTA_TOOLS)
       DELTA_URL: ${DELTA_URL:-http://delta:8070}
       DELTA_API_TOKEN: ${DELTA_API_TOKEN:-}
       NODE_ENV: production
     healthcheck:
-      test: ['CMD', 'wget', '--no-verbose', '--tries=1', '--spider', 'http://127.0.0.1:3001/health']
+      # The core answers /health too, so check that this is the MCP service.
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:3001/health | grep -q secureyeoman-mcp']
       interval: 30s
       timeout: 5s
       retries: 3
@@ -179,8 +189,8 @@ services:
     restart: unless-stopped
 
   # --- Production services (--profile prod) ---
-  # Uses binary-based Dockerfile (requires: npm run build:binary first).
-  # Dashboard is served by core via @fastify/static — no separate dashboard service.
+  # Builds sy-core and the dashboard from source; sy-core serves the dashboard, so
+  # there is no separate dashboard service.
 
   secureyeoman:
     build:
@@ -195,6 +205,8 @@ services:
       - data:/home/secureyeoman/.secureyeoman
       - sy-pgdata:/var/lib/postgresql/data
       - community-repo:/usr/share/secureyeoman/community-repo
+      - caddy-data:/data/caddy
+      - mcp-key:/run/secureyeoman-mcp
       - ./certs:/app/certs:ro
     env_file: .env.dev
     environment:
@@ -217,23 +229,26 @@ services:
       PHOTISNADI_SUPABASE_URL: ${PHOTISNADI_SUPABASE_URL:-}
       PHOTISNADI_SUPABASE_KEY: ${PHOTISNADI_SUPABASE_KEY:-}
       PHOTISNADI_USER_ID: ${PHOTISNADI_USER_ID:-}
-      # Synapse LLM controller
-      SYNAPSE_API_URL: ${SYNAPSE_API_URL:-http://synapse:8420}
-      SYNAPSE_GRPC_URL: ${SYNAPSE_GRPC_URL:-http://synapse:8421}
     healthcheck:
-      test: ['CMD', 'secureyeoman', 'health', '--json']
+      test: ['CMD-SHELL', 'curl -sf http://127.0.0.1:18789/health || exit 1']
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 30s
+    networks:
+      default:
+        # The other services address the core as sy-core.
+        aliases:
+          - sy-core
+      opa:
     profiles:
       - prod
     restart: unless-stopped
 
   # ── Agent runtime (Tier 2.5) ────────────────────────────────────────────────
   # Headless agent with soul, AI, A2A — no brain/training/dashboard.
-  # Registers with the parent SY instance for auth, knowledge, and audit delegation.
-  # Scale with: docker compose --profile agent up --scale sy-agent=3
+  # Registers with the parent SY instance, whose users may then call it and whose knowledge it
+  # can ask for. See docs/guides/deployment/agent.md.
   sy-agent:
     build:
       context: .
@@ -242,11 +257,26 @@ services:
       - '${AGENT_PORT:-8099}:8099'
     environment:
       SECUREYEOMAN_HOST: '0.0.0.0'
-      SECUREYEOMAN_PARENT_URL: ${SECUREYEOMAN_PARENT_URL:-http://sy-core:18789}
+      # Set it to nothing for an agent without a parent, which then needs SECUREYEOMAN_AGENT_API_TOKEN
+      SECUREYEOMAN_PARENT_URL: ${SECUREYEOMAN_PARENT_URL-http://sy-core:18789}
+      # API key of the parent, role operator: for the registration, tokens of callers and knowledge
       SECUREYEOMAN_AGENT_TOKEN: ${SECUREYEOMAN_AGENT_TOKEN:-}
+      # Where the parent reaches the agent
+      SECUREYEOMAN_AGENT_URL: ${SECUREYEOMAN_AGENT_URL:-http://sy-agent:8099}
+      # Lets callers in who are no users of the parent
+      SECUREYEOMAN_AGENT_API_TOKEN: ${SECUREYEOMAN_AGENT_API_TOKEN:-}
       SECUREYEOMAN_AGENT_TAGS: ${SECUREYEOMAN_AGENT_TAGS:-}
       SECUREYEOMAN_LOG_FORMAT: json
+      # Encrypts the keys the agent generates and stores in its database
+      SECUREYEOMAN_ADMIN_PASSWORD: ${SECUREYEOMAN_ADMIN_PASSWORD:-}
+      DATABASE_HOST: sy-agent-pg
+      DATABASE_USER: secureyeoman
+      DATABASE_NAME: secureyeoman
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secureyeoman_dev}
       # AI provider config — agent needs its own provider credentials
+      SECUREYEOMAN_PROVIDER: ${SECUREYEOMAN_PROVIDER:-}
+      SECUREYEOMAN_MODEL: ${SECUREYEOMAN_MODEL:-}
+      SECUREYEOMAN_BASE_URL: ${SECUREYEOMAN_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     healthcheck:
@@ -256,6 +286,8 @@ services:
       retries: 3
       start_period: 5s
     depends_on:
+      sy-agent-pg:
+        condition: service_healthy
       sy-core:
         condition: service_healthy
         required: false
@@ -267,6 +299,27 @@ services:
         limits:
           memory: 256M
           cpus: '1.0'
+    profiles:
+      - agent
+      - full
+      - full-dev
+    restart: unless-stopped
+
+  # Database of the agent runtime. Not sy-pg: that one is optional and publishes a port.
+  sy-agent-pg:
+    image: ${PGVECTOR_IMAGE:-pgvector/pgvector:pg16}
+    environment:
+      POSTGRES_DB: secureyeoman
+      POSTGRES_USER: secureyeoman
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secureyeoman_dev}
+    volumes:
+      - agent-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U secureyeoman']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     profiles:
       - agent
       - full
@@ -314,8 +367,8 @@ services:
   # Only in full-dev; standalone agnostic can use its own or embedded Redis.
   agnostic-redis:
     # PRODUCTION: Pin to SHA256 digest in .env — e.g. REDIS_IMAGE=redis@sha256:<digest>
-    # Get digest: docker manifest inspect redis:7-alpine | jq -r '.manifests[0].digest'
-    image: ${REDIS_IMAGE:-redis:7-alpine}
+    # Get digest: docker manifest inspect redis:8-alpine | jq -r '.manifests[0].digest'
+    image: ${REDIS_IMAGE:-redis:8-alpine}
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
       interval: 10s
@@ -353,27 +406,28 @@ services:
       - full-dev
     restart: unless-stopped
 
-  # OPA sidecar — used by IntentManager for Rego policy evaluation (Phase 50).
-  # Capabilities are restricted to block SSRF: http.send and net.lookup_ip_addr
-  # are disabled before accepting user-authored Rego policies.
+  # OPA sidecar — evaluates Rego policies for the IntentManager of the TypeScript
+  # gateway. It has no login and runs user-written Rego, and `opa run` cannot switch off
+  # http.send or net.lookup_ip_addr. So it publishes no port and sits on a network of
+  # its own without a way out: only the core reaches it, and a policy reaches only the core.
   sy-opa:
     # PRODUCTION: Pin to SHA256 digest in .env — e.g. OPA_IMAGE=openpolicyagent/opa@sha256:<digest>
-    # Get digest: docker manifest inspect openpolicyagent/opa:1.14.0 | jq -r '.manifests[0].digest'
-    image: ${OPA_IMAGE:-openpolicyagent/opa:1.14.0}
+    # Get digest: docker manifest inspect openpolicyagent/opa:1.23.3 | jq -r '.manifests[0].digest'
+    image: ${OPA_IMAGE:-openpolicyagent/opa:1.23.3}
     command:
       - 'run'
       - '--server'
       - '--addr=0.0.0.0:8181'
       - '--log-level=error'
       - '--set=decision_logs.console=false'
-    ports:
-      - '8181:8181'
     healthcheck:
       test: ['CMD', '/opa', 'eval', 'true']
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 5s
+    networks:
+      - opa
     profiles:
       - opa
       - full
@@ -409,7 +463,7 @@ services:
       context: ../photisnadi
       dockerfile: Dockerfile
     ports:
-      - '8080:8080'
+      - '${PHOTISNADI_DEV_PORT:-8081}:8080'
     environment:
       PORT: '8080'
       SUPABASE_URL: ${PHOTISNADI_SUPABASE_URL:-}
@@ -499,7 +553,6 @@ services:
       start_period: 15s
     profiles:
       - synapse
-      - full-dev
     restart: unless-stopped
 
   # Synapse local build — uses sibling repo source for full integration dev.
@@ -759,8 +812,8 @@ services:
   # This separate service is for local development only (Vite HMR).
   sy-dashboard-dev:
     # PRODUCTION: Pin to SHA256 digest in .env — e.g. NODE_IMAGE=node@sha256:<digest>
-    # Get digest: docker manifest inspect node:24-alpine | jq -r '.manifests[0].digest'
-    image: ${NODE_IMAGE:-node:24-alpine}
+    # Get digest: docker manifest inspect node:26-alpine | jq -r '.manifests[0].digest'
+    image: ${NODE_IMAGE:-node:26-alpine}
     working_dir: /app
     command: sh -c "npm install --ignore-scripts && npm run dev:dashboard"
     ports:
@@ -771,7 +824,8 @@ services:
       - dashboard-node-modules:/app/packages/dashboard/node_modules
     env_file: .env.dev
     environment:
-      # VITE_GATEWAY_URL set via env_file (.env.dev) — defaults to http, override to https when TLS enabled
+      # Plain http also with TLS enabled: Caddy terminates TLS in front of the core.
+      VITE_GATEWAY_URL: ${VITE_GATEWAY_URL:-http://sy-core:18789}
       VITE_HOST: '0.0.0.0'
       CHOKIDAR_USEPOLLING: 'true'
       CHOKIDAR_INTERVAL: '300'
@@ -787,6 +841,9 @@ volumes:
   sy-pgdata:
   data:
   community-repo:
+  agent-pgdata:
+  mcp-key:
+  caddy-data:
   bullshift-data:
   synapse-models:
   synapse-data:
@@ -798,3 +855,11 @@ volumes:
   delta-data:
   node-modules:
   dashboard-node-modules:
+
+networks:
+  # Unlike a plain internal network, an isolated one has no address of the host on it.
+  # Needs Docker Engine 28.
+  opa:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated

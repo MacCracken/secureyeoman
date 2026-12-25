@@ -64,7 +64,7 @@ describe('ConversationQualityScorer', () => {
           // First query: unscored conversations
           if (sql.includes('chat.conversations')) {
             return {
-              rows: [{ id: 'conv-1', pipeline_outcome: null }],
+              rows: [{ id: 'conv-1' }],
               rowCount: 1,
             };
           }
@@ -81,36 +81,12 @@ describe('ConversationQualityScorer', () => {
       expect(result).toBe(1);
     });
 
-    it('applies -0.30 penalty for failed pipeline outcome', async () => {
-      const insertCalls: unknown[][] = [];
-      const mockPool = {
-        query: vi.fn(async (sql: string, params?: unknown[]) => {
-          if (sql.includes('chat.conversations')) {
-            return { rows: [{ id: 'conv-fail', pipeline_outcome: 'failed' }], rowCount: 1 };
-          }
-          if (sql.includes('chat.messages')) {
-            return { rows: [], rowCount: 0 };
-          }
-          if (sql.includes('INSERT INTO training.conversation_quality')) {
-            insertCalls.push(params ?? []);
-            return { rows: [], rowCount: 1 };
-          }
-          return { rows: [], rowCount: 0 };
-        }),
-      } as any;
-
-      await scorer.scoreNewConversations(mockPool);
-      // Score should be 0.5 - 0.3 = 0.2
-      expect(insertCalls.length).toBe(1);
-      expect(insertCalls[0]![1]).toBeCloseTo(0.2, 5);
-    });
-
     it('applies correction phrase penalty per message', async () => {
       const insertCalls: unknown[][] = [];
       const mockPool = {
         query: vi.fn(async (sql: string, params?: unknown[]) => {
           if (sql.includes('chat.conversations')) {
-            return { rows: [{ id: 'conv-corr', pipeline_outcome: null }], rowCount: 1 };
+            return { rows: [{ id: 'conv-corr' }], rowCount: 1 };
           }
           if (sql.includes('chat.messages')) {
             return {
@@ -140,7 +116,7 @@ describe('ConversationQualityScorer', () => {
       const mockPool = {
         query: vi.fn(async (sql: string, params?: unknown[]) => {
           if (sql.includes('chat.conversations')) {
-            return { rows: [{ id: 'conv-inj', pipeline_outcome: null }], rowCount: 1 };
+            return { rows: [{ id: 'conv-inj' }], rowCount: 1 };
           }
           if (sql.includes('chat.messages')) {
             return { rows: [{ content: 'Hello', injection_score: 0.8 }], rowCount: 1 };
@@ -163,7 +139,7 @@ describe('ConversationQualityScorer', () => {
       const mockPool = {
         query: vi.fn(async (sql: string, params?: unknown[]) => {
           if (sql.includes('chat.conversations')) {
-            return { rows: [{ id: 'conv-low', pipeline_outcome: 'failed' }], rowCount: 1 };
+            return { rows: [{ id: 'conv-low' }], rowCount: 1 };
           }
           if (sql.includes('chat.messages')) {
             // Multiple correction phrases across messages
@@ -172,8 +148,9 @@ describe('ConversationQualityScorer', () => {
                 { content: "That's wrong.", injection_score: null },
                 { content: 'No, incorrect answer.', injection_score: null },
                 { content: 'Wrong answer provided.', injection_score: 0.9 },
+                { content: 'Try again.', injection_score: null },
               ],
-              rowCount: 3,
+              rowCount: 4,
             };
           }
           if (sql.includes('INSERT INTO training.conversation_quality')) {
@@ -185,7 +162,7 @@ describe('ConversationQualityScorer', () => {
       } as any;
 
       await scorer.scoreNewConversations(mockPool);
-      expect(insertCalls[0]![1]).toBeGreaterThanOrEqual(0.0);
+      expect(insertCalls[0]![1]).toBe(0);
     });
 
     it('does not exceed 1.0', async () => {
@@ -193,7 +170,7 @@ describe('ConversationQualityScorer', () => {
       const mockPool = {
         query: vi.fn(async (sql: string, params?: unknown[]) => {
           if (sql.includes('chat.conversations')) {
-            return { rows: [{ id: 'conv-good', pipeline_outcome: null }], rowCount: 1 };
+            return { rows: [{ id: 'conv-good' }], rowCount: 1 };
           }
           if (sql.includes('chat.messages')) {
             return { rows: [{ content: 'Great!', injection_score: 0.0 }], rowCount: 1 };
@@ -217,7 +194,7 @@ describe('ConversationQualityScorer', () => {
           _call++;
           if (sql.includes('chat.conversations')) {
             return {
-              rows: [{ id: 'conv-err', pipeline_outcome: null }],
+              rows: [{ id: 'conv-err' }],
               rowCount: 1,
             };
           }
@@ -239,10 +216,7 @@ describe('ConversationQualityScorer', () => {
         query: vi.fn(async (sql: string, params?: unknown[]) => {
           if (sql.includes('chat.conversations')) {
             return {
-              rows: [
-                { id: 'conv-a', pipeline_outcome: null },
-                { id: 'conv-b', pipeline_outcome: null },
-              ],
+              rows: [{ id: 'conv-a' }, { id: 'conv-b' }],
               rowCount: 2,
             };
           }
@@ -260,52 +234,6 @@ describe('ConversationQualityScorer', () => {
       const result = await scorer.scoreNewConversations(mockPool);
       expect(result).toBe(2);
       expect(insertCalls).toEqual(['conv-a', 'conv-b']);
-    });
-  });
-
-  // ── applyPrefailureBoost ───────────────────────────────────────────────────
-
-  describe('applyPrefailureBoost()', () => {
-    it('applies boost when conversations found in lineage', async () => {
-      const updateCalls: unknown[][] = [];
-      const mockPool = {
-        query: vi.fn(async (sql: string, params?: unknown[]) => {
-          if (sql.includes('pipeline_lineage')) {
-            return { rows: [{ conversation_ids: ['c1', 'c2'] }], rowCount: 1 };
-          }
-          if (sql.includes('UPDATE training.conversation_quality')) {
-            updateCalls.push(params ?? []);
-            return { rows: [], rowCount: 2 };
-          }
-          return { rows: [], rowCount: 0 };
-        }),
-      } as any;
-
-      await scorer.applyPrefailureBoost(mockPool, 'run-1');
-      expect(updateCalls.length).toBe(1);
-      expect(updateCalls[0]![0]).toEqual(['c1', 'c2']);
-      expect(logger.info).toHaveBeenCalled();
-    });
-
-    it('does nothing when no lineage record found', async () => {
-      const mockPool = {
-        query: vi.fn(async () => ({ rows: [], rowCount: 0 })),
-      } as any;
-
-      await scorer.applyPrefailureBoost(mockPool, 'run-missing');
-      expect(mockPool.query).toHaveBeenCalledOnce();
-    });
-
-    it('does nothing when lineage has no conversation_ids', async () => {
-      const mockPool = {
-        query: vi.fn(async () => ({
-          rows: [{ conversation_ids: [] }],
-          rowCount: 1,
-        })),
-      } as any;
-
-      await scorer.applyPrefailureBoost(mockPool, 'run-empty');
-      expect(mockPool.query).toHaveBeenCalledOnce();
     });
   });
 

@@ -12,7 +12,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { registerApiProxyTool } from './tool-utils.js';
+import { registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerGmailTools(
   server: McpServer,
@@ -73,7 +73,7 @@ export function registerGmailTools(
     inputSchema: {
       messageId: z.string().describe('Gmail message ID (from gmail_list_messages results)'),
     },
-    buildPath: (args) => `/api/v1/gmail/messages/${args.messageId}`,
+    buildPath: (args) => `/api/v1/gmail/messages/${pathSegment(args.messageId)}`,
   });
 
   // ── gmail_read_thread ────────────────────────────────────────
@@ -84,7 +84,7 @@ export function registerGmailTools(
     inputSchema: {
       threadId: z.string().describe("Gmail thread ID (from a message's threadId field)"),
     },
-    buildPath: (args) => `/api/v1/gmail/threads/${args.threadId}`,
+    buildPath: (args) => `/api/v1/gmail/threads/${pathSegment(args.threadId)}`,
   });
 
   // ── gmail_list_labels ────────────────────────────────────────

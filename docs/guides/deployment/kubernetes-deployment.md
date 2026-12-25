@@ -22,6 +22,7 @@ helm install secureyeoman deploy/helm/secureyeoman \
   --namespace secureyeoman \
   --create-namespace \
   --set secrets.postgresPassword=your-password \
+  --set secrets.adminPassword=your-admin-password \
   --set database.host=your-db-host.example.com
 ```
 
@@ -35,6 +36,10 @@ helm install secureyeoman deploy/helm/secureyeoman \
   --create-namespace \
   -f deploy/helm/secureyeoman/values-staging.yaml \
   --set secrets.postgresPassword=your-password \
+  --set secrets.adminPassword=your-admin-password \
+  --set secrets.signingKey="$(openssl rand -base64 32)" \
+  --set secrets.tokenSecret="$(openssl rand -base64 32)" \
+  --set secrets.encryptionKey="$(openssl rand -base64 32)" \
   --set database.host=staging-db.example.com \
   --set ingress.hosts[0].host=secureyeoman-staging.example.com
 ```
@@ -47,6 +52,10 @@ helm install secureyeoman deploy/helm/secureyeoman \
   --create-namespace \
   -f deploy/helm/secureyeoman/values-production.yaml \
   --set secrets.postgresPassword=your-password \
+  --set secrets.adminPassword=your-admin-password \
+  --set secrets.signingKey="$(openssl rand -base64 32)" \
+  --set secrets.tokenSecret="$(openssl rand -base64 32)" \
+  --set secrets.encryptionKey="$(openssl rand -base64 32)" \
   --set database.host=production-db.example.com \
   --set ingress.hosts[0].host=secureyeoman.example.com
 ```
@@ -60,12 +69,36 @@ docker pull ghcr.io/maccracken/secureyeoman:<version>
 docker pull ghcr.io/maccracken/secureyeoman:latest
 ```
 
-The same image is used for both the core gateway and the MCP sidecar (different entrypoint/command). The dashboard is served by the core gateway via `@fastify/static` — no separate dashboard image.
+The chart runs the core from this image, as its unprivileged user and with a read-only root filesystem. It starts the server directly and skips the image's entrypoint, which would start an embedded PostgreSQL and other services as root.
+
+There is no separate dashboard deployment: the core serves the dashboard at `/`. Images up to 0.5.5 do not contain it, so `/` answers 404 there and only the API is available.
+
+### MCP Server
+
+No MCP image is published. Build one from the repository root, push it to a registry your cluster can read, and enable the deployment:
+
+```bash
+docker build -f docker/Dockerfile.mcp -t registry.example.com/secureyeoman-mcp:<version> .
+docker push registry.example.com/secureyeoman-mcp:<version>
+```
+
+```yaml
+mcp:
+  enabled: true
+image:
+  mcp:
+    repository: registry.example.com/secureyeoman-mcp
+    tag: <version>
+secrets:
+  mcpCoreApiKey: <output of openssl rand -hex 32>
+```
+
+The MCP server signs in to the core with `secrets.mcpCoreApiKey` (at least 32 characters). The chart puts it into the Secret as `MCP_CORE_API_KEY` and gives it to both deployments; the MCP server gets none of the other secrets. With `externalSecrets.enabled` the key `MCP_CORE_API_KEY` has to be in your store instead.
 
 > **Note:** Each release image is signed with Sigstore cosign (keyless). Verify with:
 > ```bash
 > cosign verify ghcr.io/maccracken/secureyeoman:<version> \
->   --certificate-identity-regexp='github.com/MacCracken/secureyeoman' \
+>   --certificate-identity-regexp='^https://github.com/MacCracken/secureyeoman/' \
 >   --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
 > ```
 
@@ -90,8 +123,11 @@ kubectl create secret docker-registry ghcr-secret \
 | Value | Description | Default |
 |-------|-------------|---------|
 | `core.replicaCount` | Core gateway replicas | 1 |
-| `mcp.enabled` | Enable MCP server | true |
-| `dashboard.enabled` | Enable dashboard | true |
+| `image.core.tag` | Image tag | the chart's `appVersion` |
+| `mcp.enabled` | Enable MCP server (needs `image.mcp.repository`) | false |
+| `secrets.adminPassword` | Initial admin password | none, required |
+| `secrets.mcpCoreApiKey` | Key the MCP server signs in to the core with | none, required with `mcp.enabled` |
+| `migration.hookEnabled` | Run database migrations before install and upgrade | true |
 | `ingress.enabled` | Enable ingress | false |
 | `autoscaling.enabled` | Enable HPA | false |
 | `networkPolicy.enabled` | Enable network policies | false |
@@ -113,6 +149,10 @@ secrets:
   postgresPassword: your-secure-password
 ```
 
+### Application Secrets
+
+Only `secrets.adminPassword` is required. With a single replica the server generates the signing key, token secret and encryption key when they are empty, and keeps them in the database, encrypted with the admin password: they become unreadable if you change that password later. Set `secrets.signingKey`, `secrets.tokenSecret` and `secrets.encryptionKey` yourself when you run more than one replica, as in the staging and production examples above. Otherwise replicas that start at the same moment can generate different ones, and a login on one is then not valid on the others.
+
 ### OAuth Secrets
 
 ```bash
@@ -125,7 +165,7 @@ helm install secureyeoman deploy/helm/secureyeoman \
 
 ### External Secrets (Production)
 
-For production, use the External Secrets Operator instead of inline secrets:
+For production, use the External Secrets Operator (0.16 or later) instead of inline secrets:
 
 ```yaml
 externalSecrets:
@@ -135,6 +175,28 @@ externalSecrets:
     region: us-east-1
     secretName: secureyeoman/production
 ```
+
+The chart does not create the store. Create a `ClusterSecretStore` named `<release fullname>-secret-store` first, which is `secureyeoman-secret-store` for a release called `secureyeoman`.
+
+`externalSecrets.keys` lists the keys to copy. On AWS and GCP they are properties of the one JSON secret named by `secretName`; in Azure Key Vault each is a secret of its own, with `-` in place of `_` (`POSTGRES-PASSWORD`). Every listed key has to exist, or the operator creates no Secret at all: remove the ones you do not use, and add provider or OAuth keys that you do. `MCP_CORE_API_KEY` is added by itself when `mcp.enabled` is true.
+
+### Ingress
+
+All paths go to the core. The chart always sends `/metrics`, its older name `/prom/metrics` and `/api/v1/internal` to a Service without pods, so the ingress controller answers them with an error. The core serves metrics without a login to any private address, and behind an ingress every client has one; the internal API is only for the MCP server. If you put another proxy in front of the core, block these paths there as well.
+
+### Network Policies
+
+With `networkPolicy.enabled` the core accepts connections only from the MCP server, the ingress controller, the pod of `helm test` and, when monitoring is enabled, Prometheus. Set the namespaces if yours have other names, and the addresses of your database:
+
+```yaml
+networkPolicy:
+  enabled: true
+  ingressNamespace: ingress-nginx
+  monitoringNamespace: monitoring
+  databaseCIDRs: ["10.0.12.0/24"]  # empty: any address, on database.port only
+```
+
+The core may also open connections to port 443 of any address. An AI provider on another port, such as Ollama on 11434, needs a policy of its own.
 
 ## Cloud-Specific Notes
 
@@ -186,12 +248,16 @@ This creates:
 - **PrometheusRule**: 9 alert rules (high error rate, latency, memory, audit chain, etc.)
 - **Grafana Dashboard ConfigMap**: Auto-discovered by Grafana sidecar
 
+The alert rules and the dashboard use the `secureyeoman_` metric names of `sy-core`. The published image still calls its metrics `friday_`: with it only the "server down" alert can fire, and the dashboard stays empty.
+
 ## Upgrading
 
 ```bash
 helm upgrade secureyeoman deploy/helm/secureyeoman \
+  --namespace secureyeoman \
   -f deploy/helm/secureyeoman/values-production.yaml \
-  --set image.core.tag=2026.2.17
+  --reset-then-reuse-values \
+  --set image.core.tag=<version>
 ```
 
 ## Helm Tests
@@ -220,6 +286,6 @@ kubectl port-forward -n secureyeoman svc/secureyeoman-core 18789:18789
 
 ## Related Documentation
 
-- [Architecture Overview](../development/architecture.md)
+- [Architecture Overview](../../development/architecture.md)
 - [Security Model](../security/security-model.md)
-- [ADR 012 — Operations & Lifecycle](../adr/012-operations-and-lifecycle.md)
+- [ADR 012 — Operations & Lifecycle](../../adr/012-operations-and-lifecycle.md)

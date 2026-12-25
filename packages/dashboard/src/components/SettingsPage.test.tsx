@@ -265,7 +265,7 @@ describe('SettingsPage', () => {
     renderComponent();
 
     await user.click(await screen.findByRole('button', { name: /Backup/i }));
-    expect(await screen.findByText('No backups yet. Create one above.')).toBeInTheDocument();
+    expect(await screen.findByText('No backups are recorded.')).toBeInTheDocument();
   });
 
   it('Backup tab shows backup list when backups exist', async () => {
@@ -403,12 +403,12 @@ describe('SettingsPage', () => {
     expect(screen.queryByText(/License has expired/)).not.toBeInTheDocument();
   });
 
-  // ── Route-based tab selection ───────────────────────────────────
+  // ── The tab in the address ─────────────────────────────────────
 
-  it('opens Security tab when path includes /security-settings', async () => {
+  it('opens Security tab when the address names it', async () => {
     const qc = createQueryClient();
     render(
-      <MemoryRouter initialEntries={['/security-settings']}>
+      <MemoryRouter initialEntries={['/settings?tab=security']}>
         <QueryClientProvider client={qc}>
           <LicenseProvider>
             <SettingsPage />
@@ -424,10 +424,10 @@ describe('SettingsPage', () => {
     expect(tabBtn!.className).toContain('border-primary');
   });
 
-  it('opens Keys tab when path includes /api-keys', async () => {
+  it('opens Keys tab when the address names it', async () => {
     const qc = createQueryClient();
     render(
-      <MemoryRouter initialEntries={['/api-keys']}>
+      <MemoryRouter initialEntries={['/settings?tab=keys']}>
         <QueryClientProvider client={qc}>
           <LicenseProvider>
             <SettingsPage />
@@ -439,10 +439,10 @@ describe('SettingsPage', () => {
     expect(keysBtn.className).toContain('border-primary');
   });
 
-  it('opens Roles tab when path is /roles', async () => {
+  it('opens Roles tab when the address names it', async () => {
     const qc = createQueryClient();
     render(
-      <MemoryRouter initialEntries={['/roles']}>
+      <MemoryRouter initialEntries={['/settings?tab=roles']}>
         <QueryClientProvider client={qc}>
           <LicenseProvider>
             <SettingsPage />
@@ -454,10 +454,10 @@ describe('SettingsPage', () => {
     expect(rolesBtn.className).toContain('border-primary');
   });
 
-  it('opens Souls tab when path is /souls', async () => {
+  it('opens Souls tab when the address names it', async () => {
     const qc = createQueryClient();
     render(
-      <MemoryRouter initialEntries={['/souls']}>
+      <MemoryRouter initialEntries={['/settings?tab=souls']}>
         <QueryClientProvider client={qc}>
           <LicenseProvider>
             <SettingsPage />
@@ -571,52 +571,27 @@ describe('SettingsPage', () => {
     expect(screen.getByText('ProOrg')).toBeInTheDocument();
   });
 
-  // ── Backup tab: create, delete, format ──────────────────────────
+  // ── Backup tab: errors, delete, format ──────────────────────────
 
-  it('creates a backup and clears label on success', async () => {
-    const mockCreate = vi.mocked(api.createBackup);
-    mockCreate.mockResolvedValue({
-      backup: {
-        id: 'b-new',
-        label: 'nightly',
-        status: 'pending',
-        sizeBytes: null,
-        filePath: null,
-        error: null,
-        pgDumpVersion: null,
-        createdBy: null,
-        createdAt: Date.now(),
-        completedAt: null,
-      },
-    });
-
+  it('says that the server cannot take backups, and does not offer it', async () => {
     const user = userEvent.setup();
     renderComponent();
     await user.click(await screen.findByRole('button', { name: /Backup/i }));
-    await screen.findByText('New Backup');
 
-    const labelInput = screen.getByPlaceholderText('Label (optional)');
-    await user.type(labelInput, 'nightly');
-    await user.click(screen.getByText('Create Backup'));
-
-    await waitFor(() => {
-      expect(mockCreate).toHaveBeenCalledWith('nightly');
-    });
+    expect(await screen.findByText(/cannot take, download or restore backups/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Create Backup/ })).not.toBeInTheDocument();
   });
 
-  it('shows error when backup creation fails', async () => {
-    vi.mocked(api.createBackup).mockRejectedValue(new Error('disk full'));
-
+  it('does not show a failed request as "no backups"', async () => {
+    mockFetchBackups.mockRejectedValue(new Error('Database not available'));
     const user = userEvent.setup();
     renderComponent();
     await user.click(await screen.findByRole('button', { name: /Backup/i }));
-    await screen.findByText('New Backup');
 
-    await user.click(screen.getByText('Create Backup'));
-
-    await waitFor(() => {
-      expect(screen.getByText('Failed to create backup')).toBeInTheDocument();
-    });
+    expect(
+      await screen.findByText('Could not load the backups: Database not available')
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No backups are recorded.')).not.toBeInTheDocument();
   });
 
   it('shows KB-formatted size for medium backups', async () => {
@@ -910,6 +885,21 @@ describe('SettingsPage', () => {
     expect(screen.getByText('Export JSON')).toBeInTheDocument();
   });
 
+  it('starts a new theme from the colours in use', async () => {
+    document.documentElement.style.setProperty('--background', '222 84% 5%');
+    document.documentElement.style.setProperty('--foreground', '210 40% 98%');
+    mockValidateCustomThemeHook.mockReturnValue({ valid: false, error: 'not saved here' });
+    const user = userEvent.setup();
+    renderComponent();
+    await user.click(await screen.findByRole('button', { name: /Appearance/i }));
+    await user.click(screen.getByText('Create'));
+    await user.click(screen.getByText('Save & Apply'));
+    expect(mockValidateCustomThemeHook.mock.lastCall?.[0]).toMatchObject({
+      colors: { background: '222 84% 5%', foreground: '210 40% 98%' },
+    });
+    document.documentElement.removeAttribute('style');
+  });
+
   it('closes the theme editor on close button', async () => {
     const user = userEvent.setup();
     renderComponent();
@@ -1002,6 +992,31 @@ describe('SettingsPage', () => {
     expect(mockRemoveCustomThemeHook).toHaveBeenCalledWith('my-custom');
   });
 
+  it('renames a custom theme instead of adding a second one', async () => {
+    const actual = await vi.importActual<typeof import('../hooks/useTheme')>('../hooks/useTheme');
+    mockLoadCustomThemesHook.mockImplementation(actual.loadCustomThemes);
+    mockValidateCustomThemeHook.mockImplementation(actual.validateCustomTheme);
+    mockAddCustomThemeHook.mockImplementation(actual.addCustomTheme);
+    const colors = Object.fromEntries(actual.THEME_CSS_VARS.map((name) => [name, '0 0% 50%']));
+    localStorage.setItem(
+      'custom_themes',
+      JSON.stringify([{ id: 'old-name', name: 'Old name', isDark: true, colors }])
+    );
+
+    const user = userEvent.setup();
+    renderComponent();
+    await user.click(await screen.findByRole('button', { name: /Appearance/i }));
+    await user.click(screen.getByTitle('Edit theme'));
+    await user.clear(screen.getByPlaceholderText('Theme name'));
+    await user.type(screen.getByPlaceholderText('Theme name'), 'New name');
+    await user.click(screen.getByText('Save & Apply'));
+
+    expect(screen.getByText('New name')).toBeInTheDocument();
+    expect(screen.queryByText('Old name')).not.toBeInTheDocument();
+    expect(mockSetTheme).toHaveBeenLastCalledWith('custom:old-name');
+    localStorage.removeItem('custom_themes');
+  });
+
   it('renders Copy JSON button on custom theme cards', async () => {
     mockLoadCustomThemesHook.mockReturnValue([
       {
@@ -1086,64 +1101,6 @@ describe('SettingsPage', () => {
     expect(screen.getByText(/Dark theme:/)).toBeInTheDocument();
   });
 
-  // ── Backup: download button for completed backups ────────────────
-
-  it('shows download button for completed backups', async () => {
-    mockFetchBackups.mockResolvedValue({
-      backups: [
-        {
-          id: 'b-dl',
-          label: 'downloadable',
-          status: 'completed',
-          sizeBytes: 1024,
-          filePath: '/tmp/b-dl.pgdump',
-          error: null,
-          pgDumpVersion: '15.0',
-          createdBy: null,
-          createdAt: Date.now(),
-          completedAt: Date.now(),
-        },
-      ],
-      total: 1,
-    });
-
-    const user = userEvent.setup();
-    renderComponent();
-    await user.click(await screen.findByRole('button', { name: /Backup/i }));
-    await screen.findByText('downloadable');
-
-    // Download button should exist
-    const dlBtn = screen.getByTitle('Download');
-    expect(dlBtn).toBeInTheDocument();
-  });
-
-  it('does not show download button for pending backups', async () => {
-    mockFetchBackups.mockResolvedValue({
-      backups: [
-        {
-          id: 'b-pending',
-          label: 'not-ready',
-          status: 'pending',
-          sizeBytes: null,
-          filePath: null,
-          error: null,
-          pgDumpVersion: null,
-          createdBy: null,
-          createdAt: Date.now(),
-          completedAt: null,
-        },
-      ],
-      total: 1,
-    });
-
-    const user = userEvent.setup();
-    renderComponent();
-    await user.click(await screen.findByRole('button', { name: /Backup/i }));
-    await screen.findByText('not-ready');
-
-    expect(screen.queryByTitle('Download')).not.toBeInTheDocument();
-  });
-
   it('deletes a backup when delete is clicked', async () => {
     const mockDelete = vi.mocked(api.deleteBackup);
     mockFetchBackups.mockResolvedValue({
@@ -1173,6 +1130,12 @@ describe('SettingsPage', () => {
     await waitFor(() => {
       expect(mockDelete).toHaveBeenCalledWith('b-del');
     });
+
+    mockDelete.mockRejectedValueOnce(new Error('Backup not found'));
+    await user.click(screen.getByTitle('Delete'));
+    expect(
+      await screen.findByText('Could not delete the backup: Backup not found')
+    ).toBeInTheDocument();
   });
 
   it('shows completed timestamp on completed backups', async () => {
@@ -1217,14 +1180,17 @@ describe('SettingsPage', () => {
   });
 
   it('toggles dark theme checkbox in theme editor', async () => {
+    document.documentElement.classList.add('dark');
     const user = userEvent.setup();
     renderComponent();
     await user.click(await screen.findByRole('button', { name: /Appearance/i }));
     await user.click(screen.getByText('Create'));
 
     const darkCheckbox = screen.getByRole('checkbox', { name: /Dark theme/ });
-    // Default is true, click to uncheck
+    // As the theme in use is, click to uncheck
+    expect(darkCheckbox).toBeChecked();
     await user.click(darkCheckbox);
     expect(darkCheckbox).not.toBeChecked();
+    document.documentElement.classList.remove('dark');
   });
 });

@@ -1,15 +1,19 @@
 # Notifications Guide
 
-SecureYeoman provides a persistent in-app notification system that surfaces alerts from the
-heartbeat engine, security subsystem, and task engine directly in the dashboard bell.
+Notifications are messages of the server that the bell in the dashboard shows. The TypeScript
+gateway creates them for heartbeat checks, alert rules and failed evaluations.
+
+> **`sy-core` creates no notifications yet.** It has no heartbeat and does not evaluate alert rules.
+> It shows, marks and deletes the notifications already in the database, and it stores the channels of
+> each user, but sends nothing to them.
 
 ---
 
 ## Overview
 
-Notifications are stored in the PostgreSQL `notifications` table and pushed to connected
-dashboard clients over the WebSocket `notifications` channel in real time. The dashboard bell
-shows both server-persisted notifications and local WebSocket events (security, task updates).
+Notifications are stored in the PostgreSQL table `notifications`. The gateway also pushes new ones to
+connected dashboards over the WebSocket channel `notifications`. The bell loads the list again every
+minute.
 
 ---
 
@@ -17,22 +21,22 @@ shows both server-persisted notifications and local WebSocket events (security, 
 
 | Level      | Use case                                      |
 |------------|-----------------------------------------------|
-| `info`     | Informational — heartbeat OK, task completed  |
-| `warn`     | Degraded — high memory, slow response         |
-| `error`    | Failure — check failed, integration down      |
-| `critical` | Urgent — emergency stop required              |
+| `info`     | A heartbeat check that is OK                  |
+| `warn`     | A heartbeat check with a warning, a failed evaluation |
+| `error`    | A heartbeat check that failed, an alert rule that fired |
+| `critical` | Not used by the gateway itself                |
 
 ---
 
-## How Heartbeat Alerts Work
+## How Heartbeat Alerts Work (TypeScript Gateway)
 
 When a heartbeat check fires a `notify` action, the alert is automatically:
 
-1. **Persisted** to the `notifications` table with `source: 'heartbeat'`.
-2. **Broadcast** over the `notifications` WebSocket channel to all connected dashboards.
-3. **Logged** via `logger.info('[HEARTBEAT ALERT]', ...)` for observability.
+1. **Stored** in the `notifications` table with `source: 'heartbeat'`.
+2. **Pushed** over the `notifications` WebSocket channel to all connected dashboards.
+3. **Written to the log** as `[HEARTBEAT ALERT]` if the channel is `console`, or **sent** through the integrations of the channel.
 
-Example heartbeat config that triggers a notification on error:
+Example for the gateway's config file (`secureyeoman.yaml`) that triggers a notification on error. A list of `checks` replaces the default checks:
 
 ```yaml
 heartbeat:
@@ -50,11 +54,11 @@ heartbeat:
             messageTemplate: "{{check.name}} failed: {{result.message}}"
 ```
 
-The `channel` field routes to a running integration adapter. `integrationId` (optional) targets
-a specific integration; if omitted, the first running adapter for that platform is used.
-All channels also always persist an in-app notification.
+`channel` is `console`, `email`, `slack`, `telegram` or `discord`. Except for `console`, the message goes
+to every entry of `recipients`, through all running integrations of this platform. Without `recipients`,
+nothing is sent, but the notification still appears in the app.
 
-### Optional `integrationId` field
+To send to Telegram:
 
 ```yaml
 actions:
@@ -62,23 +66,23 @@ actions:
     action: notify
     config:
       channel: telegram
-      integrationId: my-telegram-bot   # targets a specific integration
       recipients:
         - "-100123456789"
       messageTemplate: "{{check.name}} failed: {{result.message}}"
 ```
 
-When `integrationId` is omitted, all running adapters for the given platform are used.
+`condition` is `always`, `on_ok`, `on_warning` or `on_error`. With `integrationId` in `config`, the message goes
+through this integration only.
 
 ---
 
-## Job Completion Notifications
+## Job Completion Notifications (TypeScript Gateway)
 
 Get notified when workflows, distillation jobs, evaluations, or fine-tune jobs complete or fail.
 
 ### How It Works
 
-Job completions are bridged into the existing alert pipeline as synthetic metric snapshots. When a job finishes, SecureYeoman builds a snapshot with the `jobs.<type>.<status>.<field>` namespace and evaluates it against all enabled alert rules. This means you configure job notifications the same way you configure threshold-based alerts -- through alert rules.
+When a job finishes, the gateway checks its result against all enabled alert rules, under metric paths of the form `jobs.<type>.<status>.<field>`. So you configure job notifications the same way as threshold alerts: through [alert rules](../enterprise/observability.md).
 
 ### Metric Paths
 
@@ -86,28 +90,24 @@ Job completions are bridged into the existing alert pipeline as synthetic metric
 |---|---|
 | `jobs.workflow.completed.durationMs` | Workflow succeeds (duration in ms) |
 | `jobs.workflow.failed.error` | Workflow fails (value = 1) |
+| `jobs.workflow.failed.durationMs` | Workflow fails (duration in ms) |
 | `jobs.distillation.completed.samplesGenerated` | Distillation succeeds (sample count) |
-| `jobs.distillation.failed.error` | Distillation fails |
+| `jobs.distillation.failed.error` | Distillation fails (value = 1) |
 | `jobs.evaluation.completed.exactMatch` | Evaluation completes (0.0-1.0) |
 | `jobs.evaluation.completed.sampleCount` | Evaluation completes (number of samples) |
-| `jobs.finetune.completed.durationMs` | Fine-tune succeeds (duration in ms) |
-| `jobs.finetune.failed.error` | Fine-tune fails |
+| `jobs.finetune.failed.error` | Fine-tune fails (value = 1) |
+
+A finished fine-tune has no metric, so no rule can fire on it.
 
 ### Creating Rules
 
-#### Dashboard
-
-1. Navigate to **Developer** > **Alerts** tab
-2. Click **From template** to use a pre-built template, or **New rule** for custom rules
-3. Set the metric path, operator, and threshold
-4. Add one or more notification channels (Slack, PagerDuty, OpsGenie, webhook, or ntfy)
-5. Save the rule
-
-#### API
+New rules are created through the API. The dashboard lists the rules under **Developers → Alert Rules**, where
+you can change, disable and delete them.
 
 ```bash
 # Alert on any workflow failure
-curl -X POST https://localhost:18789/api/v1/alerts/rules \
+curl -X POST http://localhost:18789/api/v1/alerts/rules \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "name": "Workflow failure",
@@ -123,14 +123,14 @@ curl -X POST https://localhost:18789/api/v1/alerts/rules \
   }'
 ```
 
-### Available Templates
+### Example Rules
 
-| Template | Path | Condition |
+| Purpose | Path | Condition |
 |---|---|---|
 | Workflow takes >5 min | `jobs.workflow.completed.durationMs` | > 300000 |
 | Workflow failure | `jobs.workflow.failed.error` | > 0 |
 | Distillation failure | `jobs.distillation.failed.error` | > 0 |
-| Distillation low throughput | `jobs.distillation.completed.samplesGenerated` | < 50 |
+| Distillation wrote few samples | `jobs.distillation.completed.samplesGenerated` | < 50 |
 | Evaluation low accuracy | `jobs.evaluation.completed.exactMatch` | < 0.5 |
 | Fine-tune failure | `jobs.finetune.failed.error` | > 0 |
 | High rate-limit hits | `security.rateLimitHitsTotal` | > 100 |
@@ -144,16 +144,17 @@ curl -X POST https://localhost:18789/api/v1/alerts/rules \
 1. Pick a topic name (e.g., `my-secureyeoman-alerts`)
 2. Subscribe on your phone or desktop: `ntfy subscribe my-secureyeoman-alerts`
 3. Add an ntfy channel to your alert rule with URL `https://ntfy.sh/my-secureyeoman-alerts`
-4. Optionally set an auth token for private topics
+4. For private topics, put the access token into `routingKey`
 
 #### Channel Configuration
 
 | Field | Description |
 |---|---|
-| URL | Full topic URL, e.g. `https://ntfy.sh/my-topic` or `https://my-ntfy.example.com/alerts` |
-| Auth token | Optional Bearer token for authenticated topics |
+| `type` | `ntfy` |
+| `url` | Full topic URL, e.g. `https://ntfy.sh/my-topic` or `https://my-ntfy.example.com/alerts` |
+| `routingKey` | Optional access token for private topics |
 
-Notifications include the alert title, high priority, and a warning tag. The message body contains the rule name, metric value, and threshold.
+Notifications include the alert title, high priority, and a warning tag. The message contains the rule name, metric value, and threshold.
 
 ### Cooldown
 
@@ -179,7 +180,7 @@ Response:
       "id": "01JXYZ...",
       "type": "heartbeat_alert",
       "title": "System Health",
-      "body": "High RSS memory: 640MB (threshold: 512MB). ...",
+      "body": "Heartbeat check \"System Health\" returned warning: ...",
       "level": "warn",
       "source": "heartbeat",
       "metadata": { "checkType": "system_health", "status": "warning" },
@@ -198,7 +199,7 @@ Response:
 GET /api/v1/notifications/count
 ```
 
-Lightweight endpoint used by the dashboard bell badge (polled every 15 s).
+Returns `{ "unreadCount": 7 }`.
 
 ### Mark as read
 
@@ -228,7 +229,7 @@ Returns `{ "ok": true }` on success.
 
 ## WebSocket Channel
 
-Subscribe to the `notifications` channel to receive real-time pushes:
+The TypeScript gateway pushes new notifications over `/ws/metrics`. Subscribe to the `notifications` channel:
 
 ```json
 { "type": "subscribe", "payload": { "channels": ["notifications"] } }
@@ -245,7 +246,7 @@ Messages pushed to the channel have the format:
       "id": "01JXYZ...",
       "type": "heartbeat_alert",
       "title": "System Health",
-      "body": "High RSS memory: 640MB",
+      "body": "Heartbeat check \"System Health\" returned warning: ...",
       "level": "warn",
       "source": "heartbeat",
       "readAt": null,
@@ -261,21 +262,20 @@ Messages pushed to the channel have the format:
 
 ## Dashboard Bell
 
-The notification bell in the header (`NotificationBell.tsx`) shows:
+The notification bell in the header shows the newest 50 notifications. You can mark them as read and
+delete them, one by one or all together. The badge shows how many of them are unread.
 
-- **Server notifications** -- heartbeat alerts and other DB-persisted events, received via
-  the `notifications` WebSocket channel. `markRead` and `delete` call the REST API.
-- **Local notifications** -- security events and task completions received via the `security`
-  and `tasks` WebSocket channels. Stored in `localStorage` as before.
+**Administration → Notifications** has two parts:
 
-Both types are merged and sorted by timestamp (newest first). The badge shows the combined
-unread count.
+- **Notification Preferences** — whether this browser shows notifications, plays a sound, and which kinds
+  it shows
+- **Notification Channels** — see [Per-User Notification Preferences](#per-user-notification-preferences)
 
 ---
 
 ## Programmatic Usage
 
-From other core subsystems, inject `NotificationManager` and call `notify()`:
+In the code of the TypeScript gateway, inject `NotificationManager` and call `notify()`:
 
 ```typescript
 await notificationManager.notify({
@@ -288,7 +288,7 @@ await notificationManager.notify({
 });
 ```
 
-This persists the row and broadcasts it over WebSocket in a single call.
+This stores the notification, pushes it to connected dashboards and sends it to the channels of the users.
 
 ---
 
@@ -312,12 +312,13 @@ CREATE TABLE notifications (
 
 ## Per-User Notification Preferences
 
-Each user can configure which external channels they receive alerts on, at what severity, and
-during which hours.
+Each user can configure on which external channels they receive notifications, from which severity, and
+during which hours not. Both servers store these settings; only the TypeScript gateway sends messages. It
+needs a running integration of the platform.
 
 ### Dashboard
 
-Navigate to **Settings > Notifications**. Click **Add** to add a channel.
+Navigate to **Administration → Notifications → Notification Channels**. Click **Add** to add a channel.
 
 ### API
 
@@ -349,10 +350,10 @@ wraps overnight (e.g. 22 to 08 means no alerts from 22:00 to 08:00 UTC).
 | Field | Type | Description |
 |-------|------|-------------|
 | `channel` | `slack\|telegram\|discord\|email` | Platform |
-| `chatId` | string | Slack channel ID, Telegram chat ID, or email address |
+| `chatId` | string | Slack or Discord channel ID, Telegram chat ID, or email address |
 | `integrationId` | string? | Specific integration to use; null = auto-select first running adapter |
-| `enabled` | boolean | Toggle without deletion |
-| `minLevel` | `info\|warn\|error\|critical` | Minimum severity to dispatch |
+| `enabled` | boolean | Toggle without deletion (default: true) |
+| `minLevel` | `info\|warn\|error\|critical` | Minimum severity to send (default: `info`) |
 | `quietHoursStart` | 0-23? | UTC hour to start suppressing alerts |
 | `quietHoursEnd` | 0-23? | UTC hour to stop suppressing alerts |
 
@@ -360,19 +361,18 @@ wraps overnight (e.g. 22 to 08 means no alerts from 22:00 to 08:00 UTC).
 
 ## Notification Retention
 
-Old notifications are automatically deleted on a daily schedule. The retention window is configured
-via:
+The TypeScript gateway deletes old notifications at its start and every 24 hours. Set the number of days in
+its config file:
 
 ```yaml
 notifications:
   retentionDays: 30   # default; delete notifications older than 30 days
 ```
 
-The cleanup job fires immediately on startup and repeats every 24 hours. It uses `unref()` so it
-does not prevent graceful shutdown.
+`sy-core` keeps notifications until you delete them.
 
 ---
 
-## Out of Scope
+## Not Available
 
-- Mobile push notifications
+- Push notifications to the mobile app

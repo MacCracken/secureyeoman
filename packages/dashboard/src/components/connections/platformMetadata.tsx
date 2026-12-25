@@ -61,12 +61,25 @@ export const TOKEN_FIELD: FormFieldDef = {
   placeholder: 'Bot Token',
 };
 
+/** Whose messages the assistant answers. The gateway answers nobody without it. */
+const allowedSenders = (who: string, placeholder: string): FormFieldDef => ({
+  key: 'allowedSenders',
+  label: 'Allowed Senders',
+  type: 'text',
+  placeholder,
+  helpText: `Who gets an answer from the assistant: ${who}, separated by commas. Empty: nobody. *: anyone, but without tools and memories`,
+});
+
 export const PLATFORM_META: Record<string, PlatformMeta> = {
   telegram: {
     name: 'Telegram',
     description: 'Connect to Telegram Bot API for messaging',
     icon: <Send className="w-6 h-6" />,
-    fields: [...BASE_FIELDS, { ...TOKEN_FIELD, helpText: 'Get from @BotFather on Telegram' }],
+    fields: [
+      ...BASE_FIELDS,
+      { ...TOKEN_FIELD, helpText: 'Get from @BotFather on Telegram' },
+      allowedSenders('Telegram user IDs (numbers)', '123456789'),
+    ],
     setupSteps: [
       'Open Telegram and search for @BotFather',
       'Send /newbot to create a new bot',
@@ -81,6 +94,7 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
     fields: [
       ...BASE_FIELDS,
       { ...TOKEN_FIELD, helpText: 'Bot token from Discord Developer Portal' },
+      allowedSenders('Discord user IDs (numbers)', '123456789012345678'),
     ],
     setupSteps: [
       'Go to Discord Developer Portal',
@@ -103,6 +117,7 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
         placeholder: 'xapp-...',
         helpText: 'App-level token for Socket Mode',
       },
+      allowedSenders('Slack member IDs', 'U01ABC23DEF'),
     ],
     setupSteps: [
       'Create app at api.slack.com',
@@ -169,6 +184,10 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
         placeholder: 'Webhook Secret',
         helpText: 'Used to sign/verify requests',
       },
+      allowedSenders(
+        'the senderId values of the calls. The assistant answers them without tools and memories',
+        'monitoring'
+      ),
     ],
     setupSteps: [
       'Configure your external service to send webhooks',
@@ -181,7 +200,25 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
     name: 'Gmail',
     description: 'Connect your Gmail account for email messaging',
     icon: <Mail className="w-6 h-6" />,
-    fields: BASE_FIELDS,
+    fields: [
+      ...BASE_FIELDS,
+      {
+        key: 'accessToken',
+        label: 'Access Token',
+        type: 'password',
+        placeholder: 'ya29...',
+        helpText: 'OAuth 2.0 access token for the account, with Gmail scopes',
+      },
+      allowedSenders(
+        'e-mail addresses. The assistant answers them without tools and memories, because a sender can be forged',
+        'ann@example.com'
+      ),
+    ],
+    setupSteps: [
+      'Get an OAuth 2.0 access token for the account, for example from the Google OAuth Playground',
+      'Give it the Gmail scopes for what you want to allow: gmail.readonly to read, gmail.compose and gmail.send to write',
+      'Google ends an access token after about an hour. To replace it, choose Edit on the account',
+    ],
   },
   email: {
     name: 'Email (IMAP/SMTP)',
@@ -225,6 +262,10 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
         type: 'password',
         placeholder: 'Password or app-specific password',
       },
+      allowedSenders(
+        'e-mail addresses. The assistant answers them without tools and memories, because a sender can be forged',
+        'ann@example.com'
+      ),
     ],
     setupSteps: [
       'Enter your mail server IMAP and SMTP connection details',
@@ -269,6 +310,7 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
         placeholder: 'Optional custom session path',
         helpText: 'Directory to store session data (default: .sessions/whatsapp)',
       },
+      allowedSenders('phone numbers', '+491701234567'),
     ],
     setupSteps: [
       'Start the integration',
@@ -362,6 +404,7 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
         placeholder: '5000',
         helpText: 'How often to check for new messages (default: 5000)',
       },
+      allowedSenders('phone numbers or addresses as Messages shows them', '+491701234567'),
     ],
     setupSteps: [
       'Grant Full Disk Access to SecureYeoman in System Settings > Privacy & Security',
@@ -957,6 +1000,7 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
         helpText:
           'Refresh token for OAuth 2.0 — stored for reference; manual refresh not yet supported.',
       },
+      allowedSenders('user IDs (numbers)', '123456789'),
     ],
     setupSteps: [
       'Go to developer.twitter.com and create a project + app',
@@ -968,6 +1012,15 @@ export const PLATFORM_META: Record<string, PlatformMeta> = {
     ],
   },
 };
+
+/** What the form holds as the config of an integration: every field but the name. */
+export function configOf(platform: string, formData: Record<string, string>) {
+  const config: Record<string, unknown> = {};
+  for (const { key } of PLATFORM_META[platform].fields) {
+    if (key !== 'displayName' && formData[key]) config[key] = formData[key];
+  }
+  return config;
+}
 
 export type TabType = 'integrations' | 'mcp' | 'routing' | 'federation';
 export type IntegrationSubTab =

@@ -257,6 +257,31 @@ describe('CouncilManager', () => {
       );
     });
 
+    it('ends the work of a council that is cancelled', async () => {
+      const { manager, storage } = buildManager({
+        storageOverrides: {
+          getRun: vi.fn().mockResolvedValue({ ...RUN, status: 'running' }),
+        },
+      });
+      let asked = 0;
+      manager['subAgentManager'].delegate = (_params, { signal } = {}) => {
+        asked++;
+        return new Promise((_, reject) => {
+          signal!.addEventListener('abort', () => reject(signal!.reason as Error));
+        });
+      };
+      const council = manager.convene({ templateId: 'tmpl-1', topic: 'Should we expand?' });
+      await vi.waitFor(() => expect(asked).toBeGreaterThan(0));
+      const askedBefore = asked;
+      await manager.cancelRun('run-1');
+      await council;
+      expect(asked).toBe(askedBefore);
+      expect(storage.updateRun).not.toHaveBeenCalledWith(
+        'run-1',
+        expect.objectContaining({ status: 'completed' })
+      );
+    });
+
     it('rejects cancel for completed council', async () => {
       const { manager } = buildManager({
         storageOverrides: {

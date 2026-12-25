@@ -12,6 +12,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, Trash2, Check, ExternalLink, ChevronDown, HelpCircle } from 'lucide-react';
 import { fetchSecretKeys, setSecret, deleteSecret } from '../api/client';
 import { ConfirmDialog } from './common/ConfirmDialog';
+import { ErrorNote } from './common/ErrorNote';
 
 interface ProviderDef {
   id: string;
@@ -144,7 +145,11 @@ export function ProviderKeysSettings() {
     null
   );
 
-  const { data: secretsData, isLoading } = useQuery({
+  const {
+    data: secretsData,
+    isLoading,
+    error: secretsError,
+  } = useQuery({
     queryKey: ['secret-keys'],
     queryFn: fetchSecretKeys,
     refetchOnWindowFocus: false,
@@ -168,6 +173,9 @@ export function ProviderKeysSettings() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['secret-keys'] });
       void queryClient.refetchQueries({ queryKey: ['model-info'] });
+    },
+    // Closed also when refused: the reason is shown behind the dialog.
+    onSettled: () => {
       setDeleteTarget(null);
     },
   });
@@ -195,6 +203,7 @@ export function ProviderKeysSettings() {
     setKeyValue('');
     setCustomEnvName('');
     setMutation.reset();
+    deleteMutation.reset();
   };
 
   // Count configured known providers for the summary line
@@ -248,7 +257,9 @@ export function ProviderKeysSettings() {
             </select>
             <ChevronDown className="w-4 h-4 absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none" />
           </div>
-          {!isLoading && (
+          <ErrorNote error={secretsError} prefix="Could not load which keys are configured" />
+          <ErrorNote error={deleteMutation.error} prefix="The key was not deleted" />
+          {secretsData && (
             <p className="text-xs text-muted-foreground mt-1.5">
               {configuredCount} of {PROVIDERS.length} providers configured
             </p>
@@ -367,9 +378,7 @@ export function ProviderKeysSettings() {
                 </a>
               </div>
 
-              {setMutation.isError && (
-                <p className="text-xs text-destructive">Failed to save key. Please try again.</p>
-              )}
+              <ErrorNote error={setMutation.error} prefix="The key was not saved" />
               {setMutation.isSuccess && (
                 <p className="text-xs text-success">Key saved successfully.</p>
               )}
@@ -435,11 +444,7 @@ export function ProviderKeysSettings() {
                       Cancel
                     </button>
                   </div>
-                  {setMutation.isError && (
-                    <p className="text-xs text-destructive">
-                      Failed to save key. Please try again.
-                    </p>
-                  )}
+                  <ErrorNote error={setMutation.error} prefix="The key was not saved" />
                   {setMutation.isSuccess && (
                     <p className="text-xs text-success">Key saved successfully.</p>
                   )}

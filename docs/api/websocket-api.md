@@ -2,32 +2,46 @@
 
 > Real-time communication for SecureYeoman dashboard and clients
 
+SecureYeoman has two servers: **sy-core**, which `docker-compose.yml` builds, and **the gateway**, which the released binaries contain (see the [REST API](rest-api.md#two-servers)). Both have the same three WebSocket paths. What is not marked is the same on both.
+
 ## Connection
 
 ### WebSocket URL
 
 ```
-Development: ws://localhost:18789/ws
-Production: wss://your-domain.com/ws
+Development: ws://localhost:18789/ws/metrics
+Production: wss://your-domain.com/ws/metrics
 ```
+
+| Path | What it is for |
+|------|----------------|
+| `/ws/metrics` | Channels to subscribe to; the rest of this page describes it |
+| `/ws/collab/{docId}` | Editing a personality or a skill together (see [Collaborative Editing](#collaborative-editing)) |
+| `/ws/video/{sessionId}` | Frames of a video stream (see [Video Streams](#video-streams)) |
 
 ### Authentication
 
-WebSocket connections require authentication via query parameters. The token is validated **before** the connection is accepted — if validation fails, the socket is closed with code `4401`.
+The client offers its access token as the WebSocket subprotocol `token.<jwt-token>`. A token in the query string and API keys are not accepted.
 
 ```javascript
-// With JWT token
-const ws = new WebSocket('ws://localhost:18789/ws?token=<jwt-token>');
-
-// With API key
-const ws = new WebSocket('ws://localhost:18789/ws?api_key=<api-key>');
+const ws = new WebSocket('ws://localhost:18789/ws/metrics', [`token.${token}`]);
 ```
 
-The authenticated user's `userId` and `role` are extracted from the token and stored on the connection. These are used for channel-level authorization (see below).
+The server closes the connection straight after it opened if it refuses it:
+
+| Close code | Meaning |
+|------------|---------|
+| `4401` | The token is missing, invalid or revoked |
+| `4403` | The user may not open this path. On the gateway also: video streaming is switched off |
+| `4400` | The `docId` in the path is not valid |
+| `4404` | There is no such document (sy-core) or video session (gateway) |
+| `1013` | sy-core: too many connections, or the database is not available; try again later |
 
 ---
 
 ## Message Protocol
+
+Messages are JSON text. `timestamp` is in milliseconds since 1970.
 
 ### Client → Server
 
@@ -37,7 +51,7 @@ The authenticated user's `userId` and `role` are extracted from the token and st
 {
   "type": "subscribe",
   "payload": {
-    "channels": ["metrics", "tasks", "security"]
+    "channels": ["metrics", "notifications"]
   }
 }
 ```
@@ -48,88 +62,46 @@ The authenticated user's `userId` and `role` are extracted from the token and st
 {
   "type": "unsubscribe",
   "payload": {
-    "channels": ["tasks"]
+    "channels": ["notifications"]
   }
 }
 ```
 
-#### Send Command
-
-```json
-{
-  "type": "command",
-  "payload": {
-    "command": "create_task",
-    "args": {
-      "type": "execute",
-      "input": { "command": "echo hello" }
-    }
-  }
-}
-```
+Other messages are ignored. There is no message that runs a command; use the [REST API](rest-api.md) for that.
 
 ### Server → Client
 
-#### Update Message
-
-```json
-{
-  "type": "update",
-  "channel": "metrics",
-  "payload": {
-    "cpu_percent": 45,
-    "memory_used_mb": 512,
-    "tokens_today": 10000
-  },
-  "timestamp": "2024-01-01T00:00:00.000Z",
-  "sequence": 12345
-}
-```
-
-#### Event Message
-
-```json
-{
-  "type": "event",
-  "channel": "tasks",
-  "payload": {
-    "event_type": "completed",
-    "task_id": "task_123",
-    "duration_ms": 1500
-  },
-  "timestamp": "2024-01-01T00:00:00.000Z",
-  "sequence": 12346
-}
-```
-
-#### Error Message
-
-```json
-{
-  "type": "error",
-  "channel": "system",
-  "payload": {
-    "code": "INVALID_COMMAND",
-    "message": "Unknown command: invalid_command"
-  },
-  "timestamp": "2024-01-01T00:00:00.000Z",
-  "sequence": 12347
-}
-```
-
 #### Acknowledgment
+
+The answer to `subscribe` names the channels that were subscribed to. Channels the user may not read are left out.
 
 ```json
 {
   "type": "ack",
   "channel": "system",
   "payload": {
-    "message": "Subscribed to channels: metrics, tasks"
+    "subscribed": ["metrics", "notifications"]
   },
-  "timestamp": "2024-01-01T00:00:00.000Z",
-  "sequence": 12348
+  "timestamp": 1700000000000,
+  "sequence": 0
 }
 ```
+
+The answer to `unsubscribe` has `unsubscribed` instead.
+
+#### Update Message
+
+```json
+{
+  "type": "update",
+  "channel": "notifications",
+  "payload": { "...": "..." },
+  "timestamp": 1700000000000,
+  "sequence": 1700000000000
+}
+```
+
+There are no error messages: a message that cannot be read is ignored.
 
 ---
 
@@ -137,218 +109,77 @@ The authenticated user's `userId` and `role` are extracted from the token and st
 
 ### Channel Authorization
 
-Channels are subject to RBAC permission checks. When a client sends a `subscribe` message, each requested channel is checked against the user's role. Unauthorized channels are silently skipped — the `ack` response contains only the channels that were actually subscribed.
+When a client sends a `subscribe` message, each requested channel is checked against the permissions of the user.
 
-| Channel | Required Permission | Minimum Role |
+| Channel | Required Permission | Built-in roles that have it |
 |---------|-------------------|--------------|
-| `metrics` | `metrics:read` | `viewer` |
-| `tasks` | `tasks:read` | `viewer` |
-| `audit` | `audit:read` | `auditor` / `admin` |
-| `security` | `security_events:read` | `admin` |
-| `connections` | *(no restriction)* | any authenticated |
-| `system` | *(no restriction)* | any authenticated |
+| `metrics` | `metrics:read` | `viewer`, `operator`, `auditor`, `admin` |
+| `tasks` | `tasks:read` | `viewer`, `operator`, `auditor`, `admin` |
+| `soul` | `soul:read` | `viewer`, `operator`, `service`, `admin` |
+| `group_chat` | `integrations:read` | `viewer`, `operator`, `service`, `admin` |
+| `proactive` | `proactive:read` | `operator`, `auditor`, `admin` |
+| `workflows` | `workflows:read` | `admin`; on sy-core also `operator` |
+| `audit` | `audit:read` | `auditor`, `admin` |
+| `security` | `security_events:read` | `auditor`, `admin` |
+| `notifications` | `notifications:read` | `admin` |
+| `video_stream` | `capture.screen:capture` | `admin`; on the gateway also `operator` |
+| `gpu` (gateway) | `ai:read` | `admin` |
+| `excalidraw` (gateway) | `brain:read` | `viewer`, `operator`, `service`, `admin` |
 
-Channels not in the permissions map are allowed by default for extensibility.
+Other channel names cannot be subscribed to on the gateway. On sy-core every user who is signed in can, except for the channels `video:<sessionId>`, which need `capture.screen:capture`.
 
-### metrics
+### What the gateway sends
 
-Real-time system resource metrics.
+These are the only channels on which the gateway sends something:
 
-**Update Frequency**: Every 1 second
+| Channel | When | Payload |
+|---------|------|---------|
+| `metrics` | Every 5 seconds, if a value has changed | The answer of [`GET /api/v1/metrics`](rest-api.md#metrics) |
+| `gpu` | Every 30 seconds | `gpu`: the graphics cards found; `localModels`: `count`, `ollamaAvailable`, `lmstudioAvailable`, `localaiAvailable`, `lastRefreshed` |
+| `soul` | A personality or a skill was changed | `{ "event": "updated", "type": "personality", "id": "..." }`; `type` is `personality` or `skill` |
+| `notifications` | A notification was created | `{ "notification": { "id", "type", "title", "body", "level", "source", "metadata", "readAt", "createdAt" } }` |
+| `excalidraw` | A drawing was stored over the REST API | `{ "documentId": "...", "scene": { ... }, "source": "api" }` |
+| `tasks` | A task has started or ended | `tasks`: the running tasks; `total`; and when one has ended its `id`, `name` and `status`, except for answered questions |
+| `workflows` | A workflow run has started or ended | `runId`, `workflowId`, `workflowName`, `status`, `error`, `startedAt`, `completedAt` |
+| `audit` | Something was written to the audit log | `entry`: `id`, `event`, `level`, `message`, `userId`, `timestamp`; `count`: how many entries came since the last message |
+| `security` | A failed sign-in, a rate limit, a refused permission, an injection attempt, an anomaly, a sandbox violation or an emergency access was logged | `id`, `type`, `level`, `message`, `userId`, `timestamp`, `count` |
+| `group_chat` | A message came in, went out, or waits as a draft | `{ "type": "channel_updated", "integrationId": "...", "chatId": "..." }`, without the text |
+| `proactive` | The assistant has a new suggestion | `{ "type": "new_suggestion", "suggestion": { ... } }` |
+| `video_stream` | A video session has started or ended | `{ "type": "session_started", "session": { ... } }` or `session_stopped`; the frames come over [`/ws/video/{sessionId}`](#video-streams) |
 
-**Payload Example**
-```json
-{
-  "cpu_percent": 45,
-  "memory_used_mb": 512,
-  "memory_limit_mb": 1024,
-  "memory_percent": 50,
-  "disk_used_mb": 2048,
-  "disk_limit_mb": 10240,
-  "disk_percent": 20,
-  "tokens_today": 10000,
-  "tokens_limit": 100000,
-  "cost_today_usd": 2.34,
-  "network_sent_bytes": 1048576,
-  "network_received_bytes": 2097152,
-  "active_tasks": 3,
-  "queue_depth": 5
-}
+Changes in quick succession arrive as one message: `tasks` at most 4 times a second, `audit`, and `group_chat` for each chat, once a second, `security` once in 10 seconds for each `type`. If several gateways share one database, a client gets what happens on the gateway it is connected to.
+
+### What sy-core sends
+
+sy-core sends nothing of its own on these channels. For values such as the metrics, ask the REST API. A channel carries the events that something publishes under its name:
+
+```bash
+curl -X POST http://localhost:18789/api/v1/events/bridge/publish \
+  -H "Authorization: Bearer <jwt-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"event": "deployment", "data": {"state": "done"}}'
 ```
 
-### tasks
+This needs the permission `events:write`. Everyone who subscribed to the channel `deployment` gets `data` as the `payload` of an update message. `event` has 1 to 128 characters: letters, digits, `.`, `_`, `:` and `-`.
 
-Task lifecycle events.
+---
 
-**Event Types**
-- `created` - New task queued
-- `started` - Task execution began
-- `completed` - Task finished successfully
-- `failed` - Task failed with error
-- `cancelled` - Task was cancelled
-- `timeout` - Task exceeded time limit
+## Collaborative Editing
 
-**Payload Examples**
+`/ws/collab/{docId}` lets several people edit one text. `docId` is `personality:<uuid>` for the system prompt of a personality or `skill:<uuid>` for the instructions of a skill. Messages are binary [Yjs](https://yjs.dev) updates, at most 1 MB each. Joining needs `soul:write`.
 
-#### Task Created
-```json
-{
-  "event_type": "created",
-  "task_id": "task_456",
-  "type": "execute",
-  "priority": "normal",
-  "estimated_duration_ms": 5000
-}
-```
+The server holds the document. The first client to open it gets one that is made from the saved text; every further client gets its current state first. Changes go to the others and are stored in the database, on sy-core within 2 seconds. The saved prompt or instructions change only when somebody saves in the editor.
 
-#### Task Completed
-```json
-{
-  "event_type": "completed",
-  "task_id": "task_123",
-  "duration_ms": 1500,
-  "tokens_used": 50,
-  "output_summary": "Command executed successfully"
-}
-```
+sy-core has these limits: 768 KiB per document, 32 clients per document and 256 open documents per server. It closes the connection with `1009` when a change would make the document too large, and with `1011` when the stored document is damaged. A document with a long history starts over from its current text the next time it is opened. Clients on different sy-core servers with one database see each other's changes only when their own server saves the next one.
 
-#### Task Failed
-```json
-{
-  "event_type": "failed",
-  "task_id": "task_789",
-  "duration_ms": 30000,
-  "error_code": "TIMEOUT",
-  "error_message": "Task exceeded 30 second timeout"
-}
-```
+---
 
-### security
+## Video Streams
 
-Security-related events and alerts.
+`/ws/video/{sessionId}` sends the frames of a video stream session. It needs `capture.screen:capture`.
 
-**Event Types**
-- `auth_success` - Successful authentication
-- `auth_failure` - Failed authentication attempt
-- `permission_denied` - Access denied
-- `rate_limit` - Rate limit exceeded
-- `injection_attempt` - Potential injection attack detected
-- `sandbox_violation` - Sandbox rule broken
-- `anomaly` - Unusual activity detected
-
-**Payload Examples**
-
-#### Authentication Failure
-```json
-{
-  "event_type": "auth_failure",
-  "severity": "warn",
-  "user_id": "user_123",
-  "ip_address": "192.168.1.1",
-  "reason": "invalid_password",
-  "attempts": 3
-}
-```
-
-#### Rate Limit Hit
-```json
-{
-  "event_type": "rate_limit",
-  "severity": "warn",
-  "user_id": "user_456",
-  "ip_address": "192.168.1.2",
-  "rule": "api_requests",
-  "limit": 100,
-  "window_seconds": 60
-}
-```
-
-#### Sandbox Violation
-```json
-{
-  "event_type": "sandbox_violation",
-  "severity": "error",
-  "task_id": "task_789",
-  "violation_type": "filesystem_access",
-  "blocked_path": "/etc/passwd",
-  "allowed_paths": ["/tmp", "/home/user/workspace"]
-}
-```
-
-### connections
-
-Platform connection status updates.
-
-**Event Types**
-- `connected` - Platform successfully connected
-- `disconnected` - Platform disconnected
-- `error` - Connection error occurred
-- `message_received` - New message from platform
-- `message_sent` - Message sent to platform
-
-**Payload Examples**
-
-#### Connected
-```json
-{
-  "event_type": "connected",
-  "platform": "telegram",
-  "connection_id": "conn_123",
-  "user_count": 150
-}
-```
-
-#### Message Received
-```json
-{
-  "event_type": "message_received",
-  "platform": "discord",
-  "message_id": "msg_456",
-  "user_id": "user_789",
-  "channel_id": "channel_123",
-  "content": "hello bot"
-}
-```
-
-### system
-
-System health and status events.
-
-**Event Types**
-- `startup` - System started
-- `shutdown` - System shutting down
-- `health_check` - Health check results
-- `config_change` - Configuration updated
-- `alert` - System alert or warning
-
-**Payload Examples**
-
-#### System Startup
-```json
-{
-  "event_type": "startup",
-  "version": "1.4.1",
-  "uptime_seconds": 0,
-  "capabilities": {
-    "sandbox": true,
-    "rbac": true,
-    "audit": true
-  }
-}
-```
-
-#### Health Check
-```json
-{
-  "event_type": "health_check",
-  "status": "healthy",
-  "checks": {
-    "database": "ok",
-    "ai_provider": "ok",
-    "sandbox": "ok"
-  }
-}
-```
+- On the gateway the security policies `allowVideoStreaming` and `allowDesktopControl` must be on. The session is started with `POST /api/v1/video/stream/start`. The server sends `{ "type": "session_started", "session": { ... } }`, then `{ "type": "frame", "frame": { ... } }` for each frame, and `session_stopped` or `session_error` at the end. It closes with code `4404` if there is no such session.
+- sy-core cannot capture video: `POST /api/v1/video/stream/start` answers `501`. The path passes on events that are published under the name `video:<sessionId>`.
 
 ---
 
@@ -358,169 +189,97 @@ System health and status events.
 
 ```typescript
 class SecureYeomanWebSocket {
-  private ws: WebSocket;
+  private ws!: WebSocket;
   private subscriptions: Set<string> = new Set();
   private messageHandlers: Map<string, (payload: any) => void> = new Map();
 
-  constructor(url: string, token?: string, apiKey?: string) {
-    const auth = token ? `?token=${token}` : apiKey ? `?api_key=${apiKey}` : '';
-    this.ws = new WebSocket(`${url}${auth}`);
-    
+  constructor(
+    private url: string,
+    private getToken: () => string
+  ) {
+    this.connect();
+  }
+
+  private connect() {
+    this.ws = new WebSocket(this.url, [`token.${this.getToken()}`]);
+
     this.ws.onopen = () => {
-      console.log('Connected to SecureYeoman WebSocket');
+      if (this.subscriptions.size > 0) {
+        this.send('subscribe', [...this.subscriptions]);
+      }
     };
-    
+
     this.ws.onmessage = (event) => {
-      const message = JSON.parse(event.data);
-      this.handleMessage(message);
+      const { type, channel, payload } = JSON.parse(event.data);
+      if (type === 'update') {
+        this.messageHandlers.get(channel)?.(payload);
+      }
     };
-    
-    this.ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
-    };
-    
+
     this.ws.onclose = () => {
-      console.log('Disconnected from WebSocket');
-      // Implement reconnection logic
-      setTimeout(() => this.reconnect(), 5000);
+      // See "Reconnection Strategy" for a better delay
+      setTimeout(() => this.connect(), 5000);
     };
+  }
+
+  private send(type: string, channels: string[]) {
+    if (this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type, payload: { channels } }));
+    }
   }
 
   subscribe(channels: string[]) {
-    const message = {
-      type: 'subscribe',
-      payload: { channels }
-    };
-    this.ws.send(JSON.stringify(message));
-    channels.forEach(ch => this.subscriptions.add(ch));
+    channels.forEach((ch) => this.subscriptions.add(ch));
+    this.send('subscribe', channels);
   }
 
   unsubscribe(channels: string[]) {
-    const message = {
-      type: 'unsubscribe',
-      payload: { channels }
-    };
-    this.ws.send(JSON.stringify(message));
-    channels.forEach(ch => this.subscriptions.delete(ch));
+    channels.forEach((ch) => this.subscriptions.delete(ch));
+    this.send('unsubscribe', channels);
   }
 
   on(channel: string, handler: (payload: any) => void) {
     this.messageHandlers.set(channel, handler);
   }
-
-  private handleMessage(message: any) {
-    const { type, channel, payload } = message;
-    
-    if (type === 'update' || type === 'event') {
-      const handler = this.messageHandlers.get(channel);
-      if (handler) {
-        handler(payload);
-      }
-    }
-  }
-
-  private reconnect() {
-    // Implement exponential backoff reconnection
-    console.log('Attempting to reconnect...');
-  }
 }
 
 // Usage
-const client = new SecureYeomanWebSocket('ws://localhost:18789/ws', token);
-
-client.subscribe(['metrics', 'tasks', 'security']);
+const client = new SecureYeomanWebSocket('ws://localhost:18789/ws/metrics', () => token);
 
 client.on('metrics', (metrics) => {
   console.log('Metrics update:', metrics);
-  // Update UI with new metrics
 });
 
-client.on('tasks', (event) => {
-  console.log('Task event:', event);
-  // Update task list or show notifications
+client.on('notifications', ({ notification }) => {
+  console.log('Notification:', notification.title);
 });
 
-client.on('security', (event) => {
-  console.log('Security event:', event);
-  // Show security alerts
-});
+client.subscribe(['metrics', 'notifications']);
 ```
 
 ### Python
 
 ```python
 import asyncio
-import websockets
 import json
 
-class SecureYeomanWebSocket:
-    def __init__(self, url: str, token: str = None, api_key: str = None):
-        self.url = url
-        self.token = token
-        self.api_key = api_key
-        self.subscriptions = set()
-        self.handlers = {}
+import websockets
 
-    async def connect(self):
-        auth = ""
-        if self.token:
-            auth = f"?token={self.token}"
-        elif self.api_key:
-            auth = f"?api_key={self.api_key}"
-        
-        self.ws = await websockets.connect(f"{self.url}{auth}")
-        print("Connected to SecureYeoman WebSocket")
-        
-        asyncio.create_task(self.message_loop())
 
-    async def subscribe(self, channels):
-        message = {
+async def main(token: str):
+    url = "ws://localhost:18789/ws/metrics"
+    async with websockets.connect(url, subprotocols=[f"token.{token}"]) as ws:
+        await ws.send(json.dumps({
             "type": "subscribe",
-            "payload": {"channels": channels}
-        }
-        await self.ws.send(json.dumps(message))
-        self.subscriptions.update(channels)
+            "payload": {"channels": ["metrics", "notifications"]},
+        }))
+        async for text in ws:
+            message = json.loads(text)
+            if message["type"] == "update":
+                print(message["channel"], message["payload"])
 
-    def on(self, channel: str, handler):
-        self.handlers[channel] = handler
 
-    async def message_loop(self):
-        try:
-            async for message in self.ws:
-                data = json.loads(message)
-                await self.handle_message(data)
-        except websockets.exceptions.ConnectionClosed:
-            print("WebSocket connection closed")
-            # Implement reconnection logic
-
-    async def handle_message(self, message):
-        if message["type"] in ["update", "event"]:
-            channel = message["channel"]
-            payload = message["payload"]
-            
-            if channel in self.handlers:
-                await self.handlers[channel](payload)
-
-# Usage
-async def main():
-    client = SecureYeomanWebSocket("ws://localhost:18789/ws", token=token)
-    await client.connect()
-    
-    await client.subscribe(["metrics", "tasks", "security"])
-    
-    def on_metrics(metrics):
-        print(f"Metrics: {metrics}")
-    
-    def on_tasks(event):
-        print(f"Task event: {event}")
-    
-    client.on("metrics", on_metrics)
-    client.on("tasks", on_tasks)
-    
-    # Keep running
-    await asyncio.Future()
-
-asyncio.run(main())
+asyncio.run(main("<jwt-token>"))
 ```
 
 ---
@@ -534,9 +293,11 @@ asyncio.run(main())
 3. **Jitter**: Add random variation to prevent thundering herd
 4. **Max Attempts**: Limit reconnection attempts or implement manual refresh
 
+After close code `4401`, get a new token first. Subscriptions belong to a connection: send them again after reconnecting.
+
 ### Connection Health Monitoring
 
-The server sends WebSocket-level `ping` frames every 30 seconds. Clients that do not respond with a `pong` within 60 seconds are automatically terminated. Most WebSocket libraries handle pong responses automatically — no application-level code is needed.
+The server sends WebSocket-level `ping` frames every 30 seconds. A client that has not answered for 60 seconds is disconnected. The gateway does this on `/ws/metrics` only. Most WebSocket libraries answer pings automatically — no application-level code is needed.
 
 If you want to detect connection health from the client side, you can listen for the `ping` event (Node.js) or rely on the browser's built-in pong handling:
 
@@ -552,31 +313,32 @@ ws.on('ping', () => {
 
 ---
 
-## Rate Limiting
+## Limits
 
-WebSocket connections are subject to rate limiting:
+| Limit | sy-core | Gateway |
+|-------|---------|---------|
+| Connections | 512 in all, 128 per user, on all three paths together; more are closed with code `1013` | `/ws/metrics`: 100 in all (`gateway.maxWsClients` in the configuration); the one that has been silent longest is closed with code `1008` |
+| Size of a message from the client | 64 KB on `/ws/metrics` and `/ws/video`, 1 MB on `/ws/collab` | 1 MB |
+| Channels in one `subscribe` message | 50 | 50 |
+| Channels per connection | 64 | no limit |
+| Time to take a message | 10 seconds, then the connection is closed | no limit |
 
-- **Messages**: 100 messages per minute per connection
-- **Subscriptions**: Maximum 10 channel subscriptions
-- **Concurrent Connections**: 5 connections per user
-
-Exceeding limits will result in connection termination.
+There is no limit on the number of messages.
 
 ---
 
 ## Security Considerations
 
-- **Authentication Required**: All connections must authenticate via JWT or API key; token is validated before the connection is accepted
-- **Channel Authorization**: Subscriptions are checked against RBAC permissions — users can only receive data from channels their role permits (see [Channel Authorization](#channel-authorization))
+- **Authentication Required**: Every connection needs a valid access token
+- **Channel Authorization**: Subscriptions are checked against RBAC permissions (see [Channel Authorization](#channel-authorization))
 - **Heartbeat**: Server pings every 30 seconds; unresponsive connections are terminated after 60 seconds
-- **Message Validation**: All messages are validated server-side
-- **No Raw Commands**: Commands go through validation and authorization
-- **Connection Logging**: All connections and disconnections are audited
+- **Loss of access**: sy-core checks every 30 seconds whether the token was revoked, or the user was deactivated or got other rights, and closes the connection then. The gateway checks this only when the connection opens
+- **Expired tokens**: A connection stays open when its token expires; the next one needs a new token
 
 ---
 
 ## Related Documentation
 
 - [REST API](rest-api.md)
-- [Security Model](../security/security-model.md)
+- [Security Model](../guides/security/security-model.md)
 - [Configuration Reference](../configuration.md)

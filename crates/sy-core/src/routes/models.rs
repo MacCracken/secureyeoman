@@ -6,12 +6,14 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::convert::Infallible;
 use std::sync::LazyLock;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::db::models as model_db;
+use crate::llm::{self, LlmError, Provider, Target, pricing};
 use crate::state::AppState;
 
 /// In-memory cache for model info (provider model lists are slow to query).
@@ -30,7 +32,7 @@ static MODEL_INFO_CACHE: LazyLock<Mutex<ModelInfoCache>> = LazyLock::new(|| {
 const MODEL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Drop the cached /model/info response so the next request re-probes providers.
-/// Call this whenever a provider credential changes (add/remove secret).
+/// Call this whenever a provider credential or the chosen model changes.
 pub async fn invalidate_model_info_cache() {
     let mut cache = MODEL_INFO_CACHE.lock().await;
     cache.data = None;
@@ -40,7 +42,6 @@ pub fn router() -> Router<AppState> {
     Router::new()
         // Model info & config
         .route("/api/v1/model/info", get(get_model_info))
-        .route("/api/v1/model/info", patch(update_model_info))
         .route("/api/v1/model/switch", post(switch_model))
         // Default model
         .route("/api/v1/model/default", get(get_default_model))
@@ -66,10 +67,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/ai/health", get(ai_health))
         // Model configuration (dashboard settings page)
         .route("/api/v1/model/config", get(get_model_config))
-        .route(
-            "/api/v1/model/config",
-            axum::routing::put(update_model_config),
-        )
+        .route("/api/v1/model/config", patch(update_model_config))
 }
 
 #[derive(Deserialize)]
@@ -77,39 +75,24 @@ struct OllamaPullRequest {
     model: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct OllamaPullProgress {
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    digest: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    completed: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
 fn ollama_base_url() -> String {
-    std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://localhost:11434".to_string())
+    llm::provider("ollama").map_or_else(String::new, Provider::base_url)
 }
 
-/// POST /api/v1/model/ollama/pull — stream Ollama model download progress.
-///
-/// Proxies to Ollama's POST /api/pull with stream:true, relays NDJSON lines as SSE events.
-async fn ollama_pull(
-    State(_state): State<AppState>,
-    Json(body): Json<OllamaPullRequest>,
-) -> impl IntoResponse {
-    let base_url = ollama_base_url();
-    let url = format!("{base_url}/api/pull");
-    let model = body.model;
-
-    // Start the pull request to Ollama
-    let client = crate::net::client();
-    let response = match client
-        .post(&url)
-        .json(&serde_json::json!({ "model": model, "stream": true }))
+/// POST /api/v1/model/ollama/pull — download a model, with Ollama's progress as
+/// server-sent events: `{ status, digest?, total?, completed? }`, at the end
+/// `{ status: "done" }` or `{ error }`.
+async fn ollama_pull(Json(body): Json<OllamaPullRequest>) -> impl IntoResponse {
+    if body.model.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "model is required" })),
+        )
+            .into_response();
+    }
+    let response = match crate::net::client()
+        .post(format!("{}/api/pull", ollama_base_url()))
+        .json(&serde_json::json!({ "model": body.model, "stream": true }))
         .send()
         .await
     {
@@ -132,423 +115,293 @@ async fn ollama_pull(
         }
     };
 
-    // Read the full NDJSON response body and stream as SSE events.
-    // Ollama pull responses are NDJSON — one JSON object per line.
-    // We read the entire body (pull progress is small), split into lines,
-    // and emit each as an SSE event.
-    let body_text = match response.text().await {
-        Ok(t) => t,
-        Err(e) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": format!("Failed to read Ollama response: {e}")})),
-            )
-                .into_response();
-        }
-    };
-
-    let events: Vec<Result<Event, Infallible>> = body_text
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let event = match serde_json::from_str::<OllamaPullProgress>(line) {
-                Ok(ref progress) if progress.error.is_some() => Event::default()
-                    .event("error")
-                    .data(serde_json::to_string(progress).unwrap_or_default()),
-                Ok(ref progress) => {
-                    Event::default().data(serde_json::to_string(progress).unwrap_or_default())
-                }
-                Err(_) => Event::default().data(line),
-            };
-            Ok(event)
-        })
-        .collect();
-
-    Sse::new(tokio_stream::iter(events))
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    // In a task of its own: Ollama stops a download whose client leaves, and
+    // the browser may.
+    tokio::spawn(async move {
+        let last = match relay_pull(response, &tx).await {
+            Ok(()) => serde_json::json!({ "status": "done" }),
+            Err(e) => {
+                tracing::warn!(model = body.model, error = %e, "model download failed");
+                serde_json::json!({ "error": e })
+            }
+        };
+        let _ = tx.send(progress_event(&last)).await;
+    });
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(10)))
         .into_response()
 }
 
+fn progress_event(progress: &serde_json::Value) -> Result<Event, Infallible> {
+    Ok(Event::default().data(progress.to_string()))
+}
+
+/// Longest line of Ollama's progress; they have a few hundred bytes.
+const MAX_PROGRESS_BYTES: usize = 64 * 1024;
+
+/// Pass on the progress, a JSON object a line, until the download is complete.
+async fn relay_pull(
+    mut response: reqwest::Response,
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+) -> Result<(), String> {
+    let mut pending = Vec::new();
+    let mut complete = false;
+    while let Some(chunk) = response.chunk().await.map_err(llm::reason)? {
+        pending.extend_from_slice(&chunk);
+        while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            let progress: serde_json::Value =
+                serde_json::from_slice(&line).map_err(|_| "unreadable answer from Ollama")?;
+            if let Some(error) = progress["error"].as_str() {
+                return Err(error.to_string());
+            }
+            complete = progress["status"] == "success";
+            // Nobody may be listening any more.
+            let _ = tx.send(progress_event(&progress)).await;
+        }
+        if pending.len() > MAX_PROGRESS_BYTES {
+            return Err("unreadable answer from Ollama".into());
+        }
+    }
+    if complete {
+        Ok(())
+    } else {
+        Err("Ollama ended the download before it was complete".into())
+    }
+}
+
 // ── Model Info ──────────────────────────────────────────────────────────
 
-/// GET /api/v1/model/info — get current active model config.
+fn database_unavailable() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": "Database not available"})),
+    )
+        .into_response()
+}
+
+/// How long a provider may take to list its models.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The models a provider offers now, as the dashboard reads them; empty when
+/// it is not set up or does not answer.
+async fn offered_models(provider: &'static Provider) -> Vec<serde_json::Value> {
+    // Ollama is looked for at its default address too; its own list has the
+    // sizes the OpenAI-compatible one lacks.
+    let is_ollama = provider.id == "ollama";
+    if !is_ollama && !provider.is_configured() {
+        return Vec::new();
+    }
+    let (request, list, id) = if is_ollama {
+        let url = format!("{}/api/tags", provider.base_url());
+        (crate::net::client().get(url), "models", "name")
+    } else {
+        (provider.models_request(), "data", "id")
+    };
+    let answer = match request.timeout(PROBE_TIMEOUT).send().await {
+        Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+        Ok(r) => {
+            tracing::warn!(provider = provider.id, status = %r.status(), "model list refused");
+            None
+        }
+        Err(e) => {
+            // No Ollama at its default address is the normal case.
+            tracing::debug!(provider = provider.id, error = %e.without_url(), "model list failed");
+            None
+        }
+    };
+    let models = answer.as_ref().and_then(|a| a[list].as_array());
+    models
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m, m[id].as_str()?)))
+        // OpenAI lists its audio, image and embedding models as well.
+        .filter(|(_, id)| {
+            provider.id != "openai" || ["gpt-", "o1", "o3", "o4"].iter().any(|p| id.starts_with(p))
+        })
+        .map(|(m, id)| {
+            let price = if provider.local {
+                Some((0.0, 0.0, None))
+            } else {
+                pricing::price(provider.id, id, 0).map(|p| (p.input, p.output, p.cached_input))
+            };
+            let mut entry = serde_json::json!({
+                "provider": provider.id,
+                "model": id,
+                "name": m["display_name"].as_str().unwrap_or(id),
+                "inputPer1M": price.map(|p| p.0),
+                "outputPer1M": price.map(|p| p.1),
+            });
+            if let Some((_, _, Some(cached))) = price {
+                entry["cachedInputPer1M"] = cached.into();
+            }
+            if let Some(size) = m["size"].as_u64() {
+                entry["size"] = size.into();
+            }
+            entry
+        })
+        .collect()
+}
+
+/// GET /api/v1/model/info — the model chat uses when a personality does not
+/// name its own, and the ones on offer:
+/// `{ current: { provider, model, maxTokens, temperature, localFirst },
+///    available: { [provider]: [{ provider, model, name, inputPer1M,
+///    outputPer1M, cachedInputPer1M?, size? }] } }`.
+/// A price that is not known is null, and so is `temperature`: sy-core leaves
+/// it to the provider.
 async fn get_model_info(State(state): State<AppState>) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return database_unavailable();
     };
 
-    // Return cached result if still fresh
+    // Held while probing, so that a burst of requests probes once.
+    let mut cache = MODEL_INFO_CACHE.lock().await;
+    if let Some(ref data) = cache.data
+        && cache.fetched_at.elapsed() < MODEL_CACHE_TTL
     {
-        let cache = MODEL_INFO_CACHE.lock().await;
-        if let Some(ref data) = cache.data
-            && cache.fetched_at.elapsed() < MODEL_CACHE_TTL
-        {
-            return Json(data.clone()).into_response();
-        }
+        return Json(data.clone()).into_response();
     }
 
-    // Query actual providers for available models
-    let client = crate::net::client();
-    let mut available: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
-
-    // Anthropic — fetch models from API
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.is_empty()
-    {
-        match client
-            .get("https://api.anthropic.com/v1/models")
-            .header("x-api-key", &key)
-            .header("anthropic-version", "2023-06-01")
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(data) = resp.json::<serde_json::Value>().await {
-                    let models: Vec<serde_json::Value> = data
-                            .get("data")
-                            .and_then(|d| d.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .map(|m| {
-                                        serde_json::json!({
-                                            "id": m.get("id").and_then(|v| v.as_str()).unwrap_or("unknown"),
-                                            "name": m.get("display_name").or_else(|| m.get("id")).and_then(|v| v.as_str()).unwrap_or("unknown"),
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                    if !models.is_empty() {
-                        available.insert("anthropic".into(), serde_json::json!(models));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // OpenAI — fetch models from API
-    if let Ok(key) = std::env::var("OPENAI_API_KEY")
-        && !key.is_empty()
-    {
-        match client
-            .get("https://api.openai.com/v1/models")
-            .bearer_auth(&key)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(data) = resp.json::<serde_json::Value>().await {
-                    let models: Vec<serde_json::Value> = data
-                        .get("data")
-                        .and_then(|d| d.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter(|m| {
-                                    let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                    id.starts_with("gpt-")
-                                        || id.starts_with("o1")
-                                        || id.starts_with("o3")
-                                })
-                                .map(|m| {
-                                    let id =
-                                        m.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-                                    serde_json::json!({"id": id, "name": id})
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !models.is_empty() {
-                        available.insert("openai".into(), serde_json::json!(models));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Ollama — fetch local models
-    let ollama_url = std::env::var("OLLAMA_HOST")
-        .or_else(|_| std::env::var("OLLAMA_URL"))
-        .unwrap_or_else(|_| "http://localhost:11434".into());
-    if let Ok(resp) = client
-        .get(format!("{ollama_url}/api/tags"))
-        .timeout(std::time::Duration::from_secs(3))
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(data) = resp.json::<serde_json::Value>().await
-    {
-        let models: Vec<serde_json::Value> = data
-            .get("models")
-            .and_then(|m| m.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|m| {
-                        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
-                        serde_json::json!({"id": name, "name": name})
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !models.is_empty() {
-            available.insert("ollama".into(), serde_json::json!(models));
-        }
-    }
-
-    // Hoosh/AGNOS gateway
-    let has_hoosh = std::env::var("AGNOS_GATEWAY_API_KEY")
-        .map(|k| !k.is_empty())
-        .unwrap_or(false)
-        || std::env::var("HOOSH_URL")
-            .map(|u| !u.is_empty())
-            .unwrap_or(false);
-    if has_hoosh {
-        let hoosh_url = std::env::var("HOOSH_URL")
-            .or_else(|_| std::env::var("AGNOS_GATEWAY_URL"))
-            .unwrap_or_else(|_| "http://127.0.0.1:8088".into());
-        if let Ok(resp) = client
-            .get(format!("{hoosh_url}/v1/models"))
-            .timeout(std::time::Duration::from_secs(3))
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(data) = resp.json::<serde_json::Value>().await
-        {
-            let models: Vec<serde_json::Value> = data
-                .get("data")
-                .and_then(|d| d.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .map(|m| {
-                            let id = m.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
-                            serde_json::json!({"id": id, "name": id})
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !models.is_empty() {
-                available.insert("hoosh".into(), serde_json::json!(models));
-            }
-        }
-    }
-
-    let has_openai = available.contains_key("openai");
-    let has_anthropic = available.contains_key("anthropic");
-
-    // Missing model_config tables (pre-migration state) must not 500 — the
-    // dashboard relies on this endpoint to decide whether Chat is enabled.
-    // Treat any DB lookup failure as "no persisted config" and fall through
-    // to the provider-probe defaults.
-    let persisted = model_db::get_model_info(pool, "default")
-        .await
-        .ok()
-        .flatten();
-
-    let result = match persisted {
-        Some(row) => {
-            let provider = row.provider.clone();
-            let model_name = row.model_name.clone();
-            serde_json::json!({
-                "current": {
-                    "provider": provider,
-                    "model": model_name,
-                },
-                "available": available,
-            })
-        }
-        None => {
-            let default_provider = if has_hoosh {
-                "hoosh"
-            } else if has_openai {
-                "openai"
-            } else if has_anthropic {
-                "anthropic"
-            } else {
-                "none"
-            };
-            serde_json::json!({
-                "current": {
-                    "provider": default_provider,
-                    "model": "default",
-                },
-                "available": available,
-            })
-        }
+    let (provider, model) = match llm::default_choice(Some(pool)).await {
+        Ok(choice) => choice,
+        Err(e) => return LlmError::from(e).into_response(),
     };
+    let local_first = match model_db::get_local_first(pool).await {
+        Ok(on) => on,
+        Err(e) => return LlmError::from(e).into_response(),
+    };
+    let offers = futures::future::join_all(llm::PROVIDERS.iter().map(offered_models)).await;
+    let available: serde_json::Map<String, serde_json::Value> = llm::PROVIDERS
+        .iter()
+        .zip(offers)
+        .filter(|(_, models)| !models.is_empty())
+        .map(|(provider, models)| (provider.id.to_string(), models.into()))
+        .collect();
 
-    // Cache the successful result
-    {
-        let mut cache = MODEL_INFO_CACHE.lock().await;
-        cache.data = Some(result.clone());
-        cache.fetched_at = std::time::Instant::now();
-    }
-
+    let result = serde_json::json!({
+        "current": {
+            "provider": provider,
+            "model": model,
+            "maxTokens": llm::MAX_OUTPUT_TOKENS,
+            "temperature": null,
+            "localFirst": local_first,
+        },
+        "available": available,
+    });
+    cache.data = Some(result.clone());
+    cache.fetched_at = std::time::Instant::now();
     Json(result).into_response()
 }
 
+/// A model picked on the dashboard.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateModelInfoRequest {
-    provider: Option<String>,
-    model_name: Option<String>,
-    config: Option<serde_json::Value>,
-}
-
-/// PATCH /api/v1/model/info — update the active model config.
-async fn update_model_info(
-    State(state): State<AppState>,
-    Json(body): Json<UpdateModelInfoRequest>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let provider = body.provider.as_deref().unwrap_or("ollama");
-    let model_name = body.model_name.as_deref().unwrap_or("default");
-    let config = body.config.unwrap_or(serde_json::json!({}));
-    match model_db::upsert_model_info(pool, &id, "default", provider, model_name, &config).await {
-        Ok(row) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SwitchModelRequest {
+struct ModelChoiceRequest {
+    #[serde(default)]
     provider: String,
-    #[serde(alias = "modelName")]
+    #[serde(default)]
     model: String,
-    config: Option<serde_json::Value>,
 }
 
-/// POST /api/v1/model/switch — switch the active model.
+/// Make a model the one chat uses when a personality does not name its own.
+async fn store_choice(
+    state: &AppState,
+    choice: &ModelChoiceRequest,
+) -> Result<Target, axum::response::Response> {
+    let pool = state.db().ok_or_else(database_unavailable)?;
+    let (provider, model) = (choice.provider.trim(), choice.model.trim());
+    if provider.is_empty() || model.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "provider and model are required"})),
+        )
+            .into_response());
+    }
+    let target = Target::new(provider, model).map_err(|_| {
+        let ids: Vec<&str> = llm::PROVIDERS.iter().map(|p| p.id).collect();
+        let error = format!("Invalid provider. Must be one of: {}", ids.join(", "));
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response()
+    })?;
+    // One that cannot answer is refused now rather than at the next message.
+    target
+        .provider
+        .check()
+        .map_err(IntoResponse::into_response)?;
+    model_db::set_default_model(pool, target.provider.id, model)
+        .await
+        .map_err(|e| LlmError::from(e).into_response())?;
+    invalidate_model_info_cache().await;
+    Ok(target)
+}
+
+/// POST /api/v1/model/switch — `{ success, model: "provider/model" }`. The
+/// choice outlives a restart, as it did in the TS gateway.
 async fn switch_model(
     State(state): State<AppState>,
-    Json(body): Json<SwitchModelRequest>,
+    Json(body): Json<ModelChoiceRequest>,
 ) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let config = body.config.unwrap_or(serde_json::json!({}));
-    match model_db::upsert_model_info(pool, &id, "default", &body.provider, &body.model, &config)
-        .await
-    {
-        Ok(_row) => Json(serde_json::json!({
+    match store_choice(&state, &body).await {
+        Ok(target) => Json(serde_json::json!({
             "success": true,
-            "model": body.model,
+            "model": format!("{}/{}", target.provider.id, target.model),
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(response) => response,
     }
 }
 
 // ── Default Model ───────────────────────────────────────────────────────
 
-/// GET /api/v1/model/default — get the default model.
+/// GET /api/v1/model/default — `{ provider, model }`, both null when none is
+/// set.
 async fn get_default_model(State(state): State<AppState>) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return database_unavailable();
     };
-    match model_db::get_default_model(pool, "default").await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "No default model set"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match model_db::get_default_model(pool).await {
+        Ok(stored) => {
+            let (provider, model) = stored.unzip();
+            Json(serde_json::json!({ "provider": provider, "model": model })).into_response()
+        }
+        Err(e) => LlmError::from(e).into_response(),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SetDefaultModelRequest {
-    provider: String,
-    model_name: String,
-    config: Option<serde_json::Value>,
-}
-
-/// POST /api/v1/model/default — set the default model.
+/// POST /api/v1/model/default — `{ success, provider, model }`.
 async fn set_default_model(
     State(state): State<AppState>,
-    Json(body): Json<SetDefaultModelRequest>,
+    Json(body): Json<ModelChoiceRequest>,
 ) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let config = body.config.unwrap_or(serde_json::json!({}));
-    match model_db::set_default_model(
-        pool,
-        &id,
-        "default",
-        &body.provider,
-        &body.model_name,
-        &config,
-    )
-    .await
-    {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match store_choice(&state, &body).await {
+        Ok(target) => Json(serde_json::json!({
+            "success": true,
+            "provider": target.provider.id,
+            "model": target.model,
+        }))
+        .into_response(),
+        Err(response) => response,
     }
 }
 
-/// DELETE /api/v1/model/default — clear the default model.
+/// DELETE /api/v1/model/default — go back to what the environment offers.
 async fn clear_default_model(State(state): State<AppState>) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return database_unavailable();
     };
-    match model_db::clear_default_model(pool, "default").await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match model_db::clear_default_model(pool).await {
+        Ok(()) => {
+            invalidate_model_info_cache().await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => LlmError::from(e).into_response(),
     }
 }
 
@@ -679,46 +532,95 @@ async fn model_health(State(_state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-/// GET /api/v1/ai/health — AI subsystem health check.
-async fn ai_health(State(_state): State<AppState>) -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "ok",
-        "subsystems": {
-            "inference": "ok",
-            "routing": "ok",
-            "cache": "ok",
-        },
-    }))
+/// GET /api/v1/ai/health — whether the default model can be used:
+/// `{ status, provider, model, local, baseUrl?, latencyMs? }`. A provider that
+/// needs no key is asked (`reachable`, `unreachable`); of the others only the
+/// key is looked at (`configured`, `missing_key`), because asking costs money.
+async fn ai_health(State(state): State<AppState>) -> impl IntoResponse {
+    let target = match llm::default_choice(state.db()).await {
+        Ok((provider, model)) => Target::new(&provider, &model),
+        Err(e) => Err(e.into()),
+    };
+    let Target { provider, model } = match target {
+        Ok(target) => target,
+        Err(e) => return e.into_response(),
+    };
+    let mut answer = serde_json::json!({
+        "provider": provider.id,
+        "model": model,
+        "local": !provider.key_required(),
+    });
+    if provider.key_required() {
+        answer["status"] = match provider.check() {
+            Ok(()) => "configured".into(),
+            Err(LlmError::NotConfigured { .. }) => "missing_key".into(),
+            Err(e) => return e.into_response(),
+        };
+        return Json(answer).into_response();
+    }
+    let started = std::time::Instant::now();
+    let asked = provider.models_request().timeout(PROBE_TIMEOUT).send();
+    answer["baseUrl"] = provider.base_url().into();
+    if asked.await.is_ok_and(|r| r.status().is_success()) {
+        answer["status"] = "reachable".into();
+        answer["latencyMs"] = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .into();
+    } else {
+        answer["status"] = "unreachable".into();
+    }
+    Json(answer).into_response()
 }
 
 /// GET /api/v1/model/config — model configuration for the settings page.
-async fn get_model_config(State(_state): State<AppState>) -> impl IntoResponse {
-    let anthropic_avail = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .is_some();
-    let openai_avail = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .is_some();
-
+async fn get_model_config(State(state): State<AppState>) -> impl IntoResponse {
+    let (_, model) = match llm::default_choice(state.db()).await {
+        Ok(choice) => choice,
+        Err(e) => return LlmError::from(e).into_response(),
+    };
+    let enabled = |id| llm::provider(id).is_some_and(Provider::is_configured);
     Json(serde_json::json!({
         "providers": {
-            "anthropic": {"enabled": anthropic_avail, "models": ["claude-sonnet-4-6", "claude-haiku-4-5"]},
-            "openai": {"enabled": openai_avail, "models": ["gpt-4o", "gpt-4o-mini"]},
+            "anthropic": {"enabled": enabled("anthropic"), "models": ["claude-sonnet-4-6", "claude-haiku-4-5"]},
+            "openai": {"enabled": enabled("openai"), "models": ["gpt-4o", "gpt-4o-mini"]},
             "hoosh": {"enabled": true, "models": ["default"]},
         },
-        "defaultModel": if anthropic_avail { "claude-sonnet-4-6" } else if openai_avail { "gpt-4o" } else { "default" },
+        "defaultModel": model,
         "routingStrategy": "priority",
-        "maxTokens": 4096,
+        "maxTokens": llm::MAX_OUTPUT_TOKENS,
     }))
+    .into_response()
 }
 
-/// PUT /api/v1/model/config — update model configuration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateModelConfigRequest {
+    #[serde(default)]
+    local_first: serde_json::Value,
+}
+
+/// PATCH /api/v1/model/config — store the local-first preference;
+/// `{ success, localFirst }`. It is kept and shown; choosing the model does not
+/// take it into account yet.
 async fn update_model_config(
-    State(_state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
+    State(state): State<AppState>,
+    Json(body): Json<UpdateModelConfigRequest>,
 ) -> impl IntoResponse {
-    // Accept the config update and echo back — persistence TBD
-    Json(body)
+    let Some(on) = body.local_first.as_bool() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "localFirst (boolean) is required"})),
+        )
+            .into_response();
+    };
+    let Some(pool) = state.db() else {
+        return database_unavailable();
+    };
+    match model_db::set_local_first(pool, on).await {
+        Ok(()) => {
+            invalidate_model_info_cache().await;
+            Json(serde_json::json!({ "success": true, "localFirst": on })).into_response()
+        }
+        Err(e) => LlmError::from(e).into_response(),
+    }
 }

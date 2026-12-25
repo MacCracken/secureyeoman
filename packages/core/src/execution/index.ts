@@ -1,5 +1,5 @@
 /**
- * Sandboxed Code Execution Module (Phase 6.4b)
+ * Code Execution Module (Phase 6.4b)
  */
 
 export type {
@@ -15,6 +15,7 @@ export { ExecutionStorage } from './storage.js';
 export {
   CodeExecutionManager,
   ApprovalRequiredError,
+  ExecutionNotAllowedError,
   type CodeExecutionManagerDeps,
 } from './manager.js';
 export { NodeRuntime, PythonRuntime, ShellRuntime, type RuntimeAdapter } from './runtimes.js';

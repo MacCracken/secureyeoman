@@ -2,15 +2,20 @@
  * Web Tools — web scraping and search (opt-in, admin-only).
  *
  * Follows the filesystem-tools.ts pattern: tools are always registered at the
- * MCP protocol level, but feature toggles (exposeWeb) control visibility in
- * the core API response.
+ * MCP protocol level, and answer that they are disabled unless exposeWeb and
+ * the group's own toggle (exposeWebScraping, exposeWebSearch) are on.
  */
 
+import { lookup as dnsLookup } from 'node:dns';
+import { isIP, type LookupFunction } from 'node:net';
+import { NodeHtmlMarkdown } from 'node-html-markdown';
+import { Agent, fetch as undiciFetch, ProxyAgent } from 'undici';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
+import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler, textResponse } from './tool-utils.js';
+import { wrapToolHandler, errorResponse, textResponse, type ToolResult } from './tool-utils.js';
 import { ProxyManager, detectCaptcha, RetryableError } from './proxy-manager.js';
 
 const MAX_OUTPUT_BYTES = 500 * 1024; // 500KB output cap
@@ -29,10 +34,13 @@ const BLOCKED_IP_RANGES = [
   /^169\.254\./, // link-local / cloud metadata
   /^0\./, // 0.0.0.0/8
   /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./, // 100.64.0.0/10 CGNAT (tailnets)
+  /^192\.0\.0\./, // 192.0.0.0/24, some clouds' metadata
+  /^(22[4-9]|2[3-5]\d)\./, // multicast, reserved, broadcast
   /^::1$/, // IPv6 loopback
   /^::$/, // IPv6 unspecified
   /^f[cd][0-9a-f]{0,2}:/i, // IPv6 unique-local fc00::/7 (fd.. in practice)
-  /^fe[89ab][0-9a-f]?:/i, // IPv6 link-local fe80::/10
+  /^fe[89a-f][0-9a-f]?:/i, // IPv6 link-local fe80::/10, site-local fec0::/10
+  /^ff[0-9a-f]{2}:/i, // IPv6 multicast
 ];
 
 const BLOCKED_HOSTNAMES = ['localhost', 'metadata.google.internal', 'metadata.internal'];
@@ -44,17 +52,16 @@ const BLOCKED_HOSTNAMES = ['localhost', 'metadata.google.internal', 'metadata.in
  * or `http://[::ffff:169.254.169.254]/` (IPv4-mapped IPv6). Returns the input
  * unchanged when it is not a recognized numeric form.
  *
- * NOTE: this does not resolve DNS names — a name that resolves to a private IP
- * (DNS rebinding) is not caught here and requires connect-time IP pinning
- * (tracked for a follow-up).
+ * NOTE: this does not resolve DNS names; {@link publicLookup} checks what a name
+ * resolves to when the connection is made.
  */
 function normalizeHost(host: string): string {
   const h = host.replace(/^\[|\]$/g, ''); // strip IPv6 brackets
   const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(h);
   if (mapped) return mapped[1]!;
   // IPv4-mapped IPv6 in hex form (Node normalizes ::ffff:169.254.169.254 →
-  // ::ffff:a9fe:a9fe).
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(h);
+  // ::ffff:a9fe:a9fe), and the same address behind a NAT64 gateway.
+  const mappedHex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(h);
   if (mappedHex) {
     const hi = parseInt(mappedHex[1]!, 16);
     const lo = parseInt(mappedHex[2]!, 16);
@@ -76,6 +83,30 @@ function normalizeHost(host: string): string {
   }
   return h;
 }
+
+/** Whether an IP address is loopback, private, link-local or otherwise off limits. */
+export function isBlockedAddress(address: string): boolean {
+  const host = normalizeHost(address);
+  return isIP(host) !== 0 && BLOCKED_IP_RANGES.some((pattern) => pattern.test(host));
+}
+
+/**
+ * `dns.lookup` that refuses a name pointing at a private address. The connection
+ * goes to the addresses checked here, so the name cannot change its mind between.
+ */
+export const publicLookup: LookupFunction = (hostname, options, callback) => {
+  dnsLookup(hostname, options, (err, address, family) => {
+    const found = Array.isArray(address) ? address.map((a) => a.address) : [address];
+    const blocked = err ? undefined : found.find(isBlockedAddress);
+    if (blocked) {
+      callback(new Error(`"${hostname}" resolves to the private address ${blocked}`), '', 0);
+      return;
+    }
+    callback(err, address, family);
+  });
+};
+
+const publicAgent = new Agent({ connect: { lookup: publicLookup } });
 
 class UrlValidationError extends Error {
   constructor(url: string, reason: string) {
@@ -138,18 +169,21 @@ function validateUrl(urlStr: string, config: McpServiceConfig): URL {
   }
 
   // Hostname checks. Normalize alternate IP encodings first so decimal/hex/octal
-  // /IPv4-mapped forms can't slip past the dotted-quad range patterns.
-  const rawHostname = parsed.hostname.toLowerCase();
+  // /IPv4-mapped forms can't slip past the dotted-quad range patterns. A trailing
+  // dot names the same host (`localhost.`).
+  const rawHostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
   const hostname = normalizeHost(rawHostname);
 
-  if (BLOCKED_HOSTNAMES.includes(hostname) || BLOCKED_HOSTNAMES.includes(rawHostname)) {
+  if (
+    BLOCKED_HOSTNAMES.includes(hostname) ||
+    BLOCKED_HOSTNAMES.includes(rawHostname) ||
+    hostname.endsWith('.localhost')
+  ) {
     throw new UrlValidationError(urlStr, 'Hostname blocked (private/reserved)');
   }
 
-  for (const pattern of BLOCKED_IP_RANGES) {
-    if (pattern.test(hostname)) {
-      throw new UrlValidationError(urlStr, 'IP address blocked (private/reserved range)');
-    }
+  if (isBlockedAddress(hostname)) {
+    throw new UrlValidationError(urlStr, 'IP address blocked (private/reserved range)');
   }
 
   // Allowlist enforcement
@@ -231,66 +265,74 @@ async function safeFetch(
       // SSRF validation always applies to the target URL
       validateUrl(currentUrl, config);
 
-      let fetchUrl = currentUrl;
-      let extraHeaders: Record<string, string> = {};
-
-      if (proxyManager) {
-        const proxyOpts = proxyManager.buildFetchOptions(currentUrl, {
-          country: options?.country ?? config.proxyDefaultCountry,
-        });
-        if (proxyOpts) {
-          fetchUrl = proxyOpts.url;
-          extraHeaders = proxyOpts.headers;
-        }
-      }
+      const provider = proxyManager?.getNextProvider() ?? null;
+      const viaProvider = provider?.formatUrl(currentUrl, {
+        country: options?.country ?? config.proxyDefaultCountry,
+      });
+      // An http-proxy provider's URL holds the account's password: it belongs in
+      // the connection to the proxy, never in anything the scraped site receives.
+      const proxyAgent =
+        provider?.type === 'http-proxy' && viaProvider ? new ProxyAgent(viaProvider) : null;
 
       const acceptHeader = options?.acceptMarkdown
         ? 'text/markdown, text/html;q=0.9, */*;q=0.8'
         : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
-
-      const response = await fetch(fetchUrl, {
-        redirect: 'manual',
+      const init = {
+        redirect: 'manual' as const,
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: {
-          'User-Agent': 'SecureYeoman-WebMCP/1.0 (bot)',
-          Accept: acceptHeader,
-          ...extraHeaders,
-        },
-      });
+        headers: { 'User-Agent': 'SecureYeoman-WebMCP/1.0 (bot)', Accept: acceptHeader },
+      };
 
-      // Handle redirects manually (re-validate each hop)
-      if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.get('location');
-        if (!location) throw new Error('Redirect without Location header');
-        currentUrl = new URL(location, currentUrl).href;
-        redirectCount++;
-        continue;
+      try {
+        // Node's own fetch may not accept a dispatcher from the undici package.
+        const response = await undiciFetch(proxyAgent ? currentUrl : (viaProvider ?? currentUrl), {
+          ...init,
+          dispatcher: proxyAgent ?? publicAgent,
+        });
+
+        // Handle redirects manually (re-validate each hop)
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          const location = response.headers.get('location');
+          if (!location) throw new Error('Redirect without Location header');
+          currentUrl = new URL(location, currentUrl).href;
+          redirectCount++;
+          continue;
+        }
+
+        const contentType = response.headers.get('content-type') ?? 'text/html';
+
+        // Content-Signal enforcement
+        const contentSignal = response.headers.get('content-signal') ?? '';
+        if (config.respectContentSignal && contentSignal.includes('ai-input=no')) {
+          throw new ContentSignalBlockedError(currentUrl);
+        }
+
+        // Token count telemetry from upstream markdown publisher
+        const tokenHeader = response.headers.get('x-markdown-tokens');
+        const markdownTokens = tokenHeader ? parseInt(tokenHeader, 10) || null : null;
+
+        const body = await response.text();
+
+        // CAPTCHA detection when proxy is active
+        if (proxyManager && detectCaptcha(body, response.status)) {
+          throw new RetryableError('CAPTCHA detected', response.status, true);
+        }
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        }
+
+        return { body, finalUrl: currentUrl, contentType, markdownTokens };
+      } catch (err) {
+        // fetch only says "fetch failed" and keeps the reason in the cause.
+        const cause = err instanceof TypeError ? (err.cause as NodeJS.ErrnoException) : undefined;
+        if (!cause) throw err;
+        throw new Error(`Cannot load ${currentUrl}: ${cause.message || cause.code}`, {
+          cause: err,
+        });
+      } finally {
+        await proxyAgent?.destroy();
       }
-
-      const contentType = response.headers.get('content-type') ?? 'text/html';
-
-      // Content-Signal enforcement
-      const contentSignal = response.headers.get('content-signal') ?? '';
-      if (config.respectContentSignal && contentSignal.includes('ai-input=no')) {
-        throw new ContentSignalBlockedError(currentUrl);
-      }
-
-      // Token count telemetry from upstream markdown publisher
-      const tokenHeader = response.headers.get('x-markdown-tokens');
-      const markdownTokens = tokenHeader ? parseInt(tokenHeader, 10) || null : null;
-
-      const body = await response.text();
-
-      // CAPTCHA detection when proxy is active
-      if (proxyManager && detectCaptcha(body, response.status)) {
-        throw new RetryableError('CAPTCHA detected', response.status, true);
-      }
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      }
-
-      return { body, finalUrl: currentUrl, contentType, markdownTokens };
     }
 
     throw new Error(`Too many redirects (max ${MAX_REDIRECTS})`);
@@ -349,19 +391,10 @@ function truncateOutput(text: string): string {
   return truncated + '\n\n[OUTPUT TRUNCATED — exceeded 500KB limit]';
 }
 
-// ─── HTML to Markdown (lightweight) ─────────────────────────
+// ─── HTML to Markdown ───────────────────────────────────────
 
 function htmlToMarkdown(html: string): string {
-  // Lazy-load node-html-markdown to avoid hard crash if not installed
-  try {
-    const { NodeHtmlMarkdown } = require('node-html-markdown') as {
-      NodeHtmlMarkdown: { translate(html: string): string };
-    };
-    return NodeHtmlMarkdown.translate(html);
-  } catch {
-    // Fallback: strip tags manually
-    return stripHtmlTags(html);
-  }
+  return NodeHtmlMarkdown.translate(html);
 }
 
 function stripHtmlTags(html: string): string {
@@ -778,9 +811,12 @@ function aggregateResults(
   return [...byUrl.values()].sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
 }
 
+/** What the web tools need of the core API. */
+type SearchClient = Pick<CoreApiClient, 'get' | 'post'>;
+
 /** Try to call a connected MCP search server (e.g. Brave Search, Exa) via the core API. */
 async function searchViaMcpServer(
-  client: { post: <T>(path: string, body?: unknown) => Promise<T> } | null,
+  client: SearchClient | null,
   serverName: string,
   toolName: string,
   query: string,
@@ -788,15 +824,20 @@ async function searchViaMcpServer(
 ): Promise<SearchResult[]> {
   if (!client) return [];
   try {
-    const res = await client.post<{
-      content?: { type: string; text: string }[];
+    const { servers } = await client.get<{
+      servers?: { id: string; name: string; enabled: boolean }[];
+    }>('/api/v1/mcp/servers', { limit: '100' });
+    const server = servers?.find((s) => s.name === serverName && s.enabled);
+    if (!server) return [];
+    const { result } = await client.post<{
+      result?: { content?: { type: string; text: string }[] };
     }>('/api/v1/mcp/tools/call', {
-      serverName,
+      serverId: server.id,
       toolName,
-      arguments: { query, count: maxResults, max_results: maxResults },
+      args: { query, count: maxResults, max_results: maxResults },
     });
     // Parse MCP tool response — most search MCP servers return JSON in text content
-    const text = res.content?.[0]?.text;
+    const text = result?.content?.[0]?.text;
     if (!text) return [];
     try {
       const parsed = JSON.parse(text) as
@@ -838,10 +879,23 @@ export function registerWebTools(
   server: McpServer,
   config: McpServiceConfig,
   middleware: ToolMiddleware,
-  client?: { post: <T>(path: string, body?: unknown) => Promise<T> } | null
+  client?: SearchClient | null
 ): void {
   const webLimiter = new WebRateLimiter(config.webRateLimitPerMinute);
   const proxyManager = config.proxyEnabled ? new ProxyManager(config) : null;
+
+  const gated =
+    (enabled: boolean, groupFlag: string) =>
+    <T extends Record<string, unknown>>(name: string, handler: (args: T) => Promise<ToolResult>) =>
+      wrapToolHandler(name, middleware, async (args: T) =>
+        config.exposeWeb && enabled
+          ? handler(args)
+          : errorResponse(
+              `Web tools are disabled. Set ${config.exposeWeb ? groupFlag : 'MCP_EXPOSE_WEB'}=true to enable ${name}.`
+            )
+      );
+  const scraping = gated(config.exposeWebScraping, 'MCP_EXPOSE_WEB_SCRAPING');
+  const search = gated(config.exposeWebSearch, 'MCP_EXPOSE_WEB_SEARCH');
 
   // 1. web_scrape_markdown — convert webpage to clean LLM-ready markdown
   server.registerTool(
@@ -858,7 +912,7 @@ export function registerWebTools(
           .describe('ISO 3166-1 alpha-2 country code for geo-targeting (e.g., US, DE)'),
       },
     },
-    wrapToolHandler('web_scrape_markdown', middleware, async (args) => {
+    scraping('web_scrape_markdown', async (args) => {
       const { body, finalUrl, contentType, markdownTokens } = await safeFetch(
         args.url,
         config,
@@ -899,7 +953,7 @@ export function registerWebTools(
           .describe('ISO 3166-1 alpha-2 country code for geo-targeting (e.g., US, DE)'),
       },
     },
-    wrapToolHandler('web_scrape_html', middleware, async (args) => {
+    scraping('web_scrape_html', async (args) => {
       const { body, finalUrl } = await safeFetch(args.url, config, webLimiter, proxyManager, {
         country: args.country,
         acceptMarkdown: false,
@@ -925,7 +979,7 @@ export function registerWebTools(
           .describe('ISO 3166-1 alpha-2 country code for geo-targeting (e.g., US, DE)'),
       },
     },
-    wrapToolHandler('web_scrape_batch', middleware, async (args) => {
+    scraping('web_scrape_batch', async (args) => {
       const results = await Promise.allSettled(
         args.urls.map(async (url: string) => {
           const { body, finalUrl } = await safeFetch(url, config, webLimiter, proxyManager, {
@@ -974,7 +1028,7 @@ export function registerWebTools(
           .describe('ISO 3166-1 alpha-2 country code for geo-targeting (e.g., US, DE)'),
       },
     },
-    wrapToolHandler('web_extract_structured', middleware, async (args) => {
+    scraping('web_extract_structured', async (args) => {
       const { body, finalUrl } = await safeFetch(args.url, config, webLimiter, proxyManager, {
         country: args.country,
         acceptMarkdown: false,
@@ -1017,7 +1071,7 @@ export function registerWebTools(
           .describe('Maximum results to return'),
       },
     },
-    wrapToolHandler('web_search', middleware, async (args) => {
+    search('web_search', async (args) => {
       const rate = webLimiter.check();
       if (!rate.allowed) {
         throw new Error(`Web rate limit exceeded. Retry after ${rate.retryAfterMs}ms.`);
@@ -1048,7 +1102,7 @@ export function registerWebTools(
         url: z.string().describe('URL to fetch as markdown'),
       },
     },
-    wrapToolHandler('web_fetch_markdown', middleware, async (args) => {
+    scraping('web_fetch_markdown', async (args) => {
       const { body, finalUrl, contentType, markdownTokens } = await safeFetch(
         args.url,
         config,
@@ -1091,7 +1145,7 @@ export function registerWebTools(
           .describe('Max results per query'),
       },
     },
-    wrapToolHandler('web_search_batch', middleware, async (args) => {
+    search('web_search_batch', async (args) => {
       const results = await Promise.allSettled(
         args.queries.map(async (query: string) => {
           const rate = webLimiter.check();
@@ -1150,7 +1204,7 @@ export function registerWebTools(
           ),
       },
     },
-    wrapToolHandler('web_search_multi', middleware, async (args) => {
+    search('web_search_multi', async (args) => {
       const rate = webLimiter.check();
       if (!rate.allowed) {
         throw new Error(`Web rate limit exceeded. Retry after ${rate.retryAfterMs}ms.`);

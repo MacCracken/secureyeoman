@@ -6,19 +6,28 @@
  * history, and an input line with live chat support.
  *
  * Usage:
- *   secureyeoman tui [--url URL]
+ *   secureyeoman tui [--url URL] [--token TOKEN]
  *
  * Key bindings (shown in footer):
  *   Enter       Send message / execute command
  *   Ctrl+R      Refresh status pane
  *   Ctrl+L      Clear chat history
- *   Ctrl+C / q  Quit
- *   Tab         Toggle focus: chat ↔ command bar
+ *   Ctrl+C / q  Quit (q only while the input line is empty)
  */
 
 import * as readline from 'node:readline';
 import type { Command, CommandContext } from '../router.js';
-import { extractBoolFlag, extractCommonFlags, apiCall, formatUptime } from '../utils.js';
+import {
+  extractBoolFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+  authHeaders,
+  connectionError,
+  formatUptime,
+  LONG_TIMEOUT_MS,
+} from '../utils.js';
+import { errorToString } from '../../utils/errors.js';
 
 // ── ANSI helpers ──────────────────────────────────────────────────────────────
 
@@ -107,6 +116,14 @@ interface StatusData {
   model: string;
   provider: string;
   error?: string;
+}
+
+/** The answer of /health. */
+interface Health {
+  status: string;
+  version: string;
+  uptime: number;
+  checks: Record<string, unknown>;
 }
 
 // ── TUI renderer ─────────────────────────────────────────────────────────────
@@ -397,7 +414,7 @@ export const tuiCommand: Command = {
   name: 'tui',
   aliases: ['dashboard'],
   description: 'Full-screen terminal dashboard',
-  usage: 'secureyeoman tui [--url URL]',
+  usage: 'secureyeoman tui [--url URL] [--token TOKEN]',
 
   async run(ctx: CommandContext): Promise<number> {
     let argv = ctx.argv;
@@ -407,23 +424,25 @@ export const tuiCommand: Command = {
       ctx.stdout.write(`
 Usage: ${this.usage}
 
-Open an interactive full-screen TUI dashboard with live status, chat, and
-memory monitoring. Requires a running SecureYeoman server.
+Open an interactive full-screen TUI dashboard with live status and chat.
+Requires a running SecureYeoman server.
 
 Options:
-      --url <url>    Server URL (default: http://127.0.0.1:3000)
-  -h, --help         Show this help
+      --url <url>      Server URL (default: http://127.0.0.1:18789)
+      --token <token>  Auth token (default: SECUREYEOMAN_TOKEN)
+  -h, --help           Show this help
 \n`);
       return 0;
     }
     argv = helpResult.rest;
 
-    if (!process.stdout.isTTY) {
+    // Without a keyboard nothing could end it.
+    if (!process.stdout.isTTY || !process.stdin.isTTY) {
       ctx.stderr.write('Error: TUI requires an interactive terminal (TTY).\n');
       return 1;
     }
 
-    const { baseUrl } = extractCommonFlags(argv);
+    const { baseUrl, token } = extractCommonFlags(argv);
 
     const out = process.stdout as NodeJS.WriteStream;
     const renderer = new TuiRenderer(out);
@@ -432,13 +451,14 @@ Options:
     out.write(A.altScreenOn + A.clear + A.home);
 
     readline.emitKeypressEvents(process.stdin);
-    if (process.stdin.isTTY) {
-      process.stdin.setRawMode(true);
-    }
+    process.stdin.setRawMode(true);
 
     let running = true;
     let inputBuf = '';
-    let conversationId: string | undefined;
+    /** What was said so far: the server remembers nothing between two messages. */
+    let history: { role: 'user' | 'assistant'; content: string }[] = [];
+    // An open request would keep the process alive after the end.
+    const quit = new AbortController();
 
     const now = (): string => {
       const d = new Date();
@@ -453,47 +473,41 @@ Options:
 
     const fetchStatus = async (): Promise<void> => {
       try {
-        const [healthRes, personalityRes] = await Promise.all([
-          apiCall(baseUrl, '/health').catch(() => null),
-          apiCall(baseUrl, '/api/v1/soul/personality').catch(() => null),
+        const optional = (path: string) => apiCall(baseUrl, path, { token }).catch(() => null);
+        const [healthRes, personalityRes, modelRes] = await Promise.all([
+          optional('/health'),
+          optional('/api/v1/soul/personality'),
+          optional('/api/v1/model/info'),
         ]);
 
-        if (!healthRes?.ok) {
+        // The status comes with a 503 too, when a part of the server is down.
+        const health = healthRes?.data as Partial<Health> | undefined;
+        if (!health?.status) {
           renderer.setStatus({ status: 'unreachable', error: `Cannot reach ${baseUrl}` });
           return;
         }
 
-        const health = healthRes.data as Record<string, unknown>;
         const personality = personalityRes?.ok
-          ? ((personalityRes.data as Record<string, unknown>)?.personality as Record<
-              string,
-              unknown
-            > | null)
+          ? (personalityRes.data as { personality: { name: string } | null }).personality
           : null;
-
-        // Try to get model info from usage or config endpoint
-        let model = '';
-        let provider = '';
-        try {
-          const cfgRes = await apiCall(baseUrl, '/api/v1/config');
-          if (cfgRes?.ok) {
-            const cfg = cfgRes.data as Record<string, unknown>;
-            const modelCfg = cfg?.model as Record<string, unknown> | null;
-            model = (modelCfg?.model as string) ?? '';
-            provider = (modelCfg?.provider as string) ?? '';
-          }
-        } catch {
-          // ignore
-        }
+        const model = modelRes?.ok
+          ? (modelRes.data as { current: { provider: string; model: string } }).current
+          : undefined;
+        const down = Object.entries(health.checks ?? {}).filter(([, ok]) => ok === false);
 
         renderer.setStatus({
-          status: (health.status as string) ?? 'unknown',
-          version: (health.version as string) ?? '',
-          uptime: formatUptime((health.uptime as number) ?? 0),
-          personality: (personality?.name as string) ?? '—',
-          model,
-          provider,
-          error: undefined,
+          status: health.status,
+          version: health.version ?? '',
+          uptime: formatUptime(health.uptime ?? 0),
+          personality: personality?.name ?? '—',
+          model: model?.model ?? '',
+          provider: model?.provider ?? '',
+          error:
+            modelRes?.status === 401
+              ? apiErrorMessage(modelRes)
+              : down.length > 0
+                ? `Not working: ${down.map(([name]) => name).join(', ')}`
+                : undefined,
         });
       } catch (err) {
         renderer.setStatus({ status: 'error', error: String(err) });
@@ -509,26 +523,27 @@ Options:
 
       let thinkingAcc = '';
       let contentAcc = '';
+      let ended = false;
 
       try {
-        const body: Record<string, unknown> = { message };
-        if (conversationId) body.conversationId = conversationId;
-
         const res = await fetch(`${baseUrl}/api/v1/chat/stream`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(30_000),
+          headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+          body: JSON.stringify({ message, history }),
+          signal: AbortSignal.any([quit.signal, AbortSignal.timeout(LONG_TIMEOUT_MS)]),
+        }).catch((err: unknown) => {
+          throw connectionError(baseUrl, err);
         });
 
         if (!res.ok || !res.body) {
-          renderer.setThinking(false);
-          renderer.addMessage({
-            role: 'error',
-            content: `Request failed: ${res.status}`,
-            timestamp: now(),
-          });
-          return;
+          const text = await res.text();
+          let data: unknown = text;
+          try {
+            data = JSON.parse(text);
+          } catch {
+            // Not from the API, but from a proxy.
+          }
+          throw new Error(`Request failed: ${apiErrorMessage({ status: res.status, data })}`);
         }
 
         const reader = res.body.getReader();
@@ -571,17 +586,19 @@ Options:
               });
               renderer.render();
             } else if (type === 'done') {
-              const data = event;
-              if (data.conversationId) conversationId = data.conversationId as string;
+              ended = true;
+              const content = (event.content as string) ?? contentAcc;
+              history.push({ role: 'user', content: message }, { role: 'assistant', content });
               renderer.setThinking(false);
               renderer.addMessage({
                 role: 'assistant',
-                content: (data.content as string) ?? contentAcc,
+                content,
                 timestamp: now(),
                 thinkingContent: thinkingAcc || undefined,
               });
               renderer.render();
             } else if (type === 'error') {
+              ended = true;
               renderer.setThinking(false);
               renderer.addMessage({
                 role: 'error',
@@ -592,9 +609,10 @@ Options:
             }
           }
         }
+        if (!ended) throw new Error(`The connection ended during the reply. ${contentAcc}`);
       } catch (err) {
         renderer.setThinking(false);
-        renderer.addMessage({ role: 'error', content: String(err), timestamp: now() });
+        renderer.addMessage({ role: 'error', content: errorToString(err), timestamp: now() });
       }
     };
 
@@ -621,7 +639,7 @@ Options:
       if (key.ctrl && key.name === 'r') {
         fetchStatus()
           .then(() => {
-            renderer.render();
+            if (running) renderer.render();
           })
           .catch(() => null);
         return;
@@ -630,7 +648,7 @@ Options:
       // Clear chat
       if (key.ctrl && key.name === 'l') {
         renderer.clearMessages();
-        conversationId = undefined;
+        history = [];
         sysMsg('Chat cleared.');
         renderer.render();
         return;
@@ -666,7 +684,8 @@ Options:
         if (msg) {
           sendChat(msg)
             .then(() => {
-              renderer.render();
+              // Not over the shell, which has the terminal back.
+              if (running) renderer.render();
             })
             .catch(() => null);
         }
@@ -721,11 +740,10 @@ Options:
 
     // ── Cleanup ───────────────────────────────────────────────────────────────
     clearInterval(pollInterval);
+    quit.abort();
     process.stdout.removeListener('resize', onResize);
     process.stdin.removeListener('keypress', onKeypress);
-    if (process.stdin.isTTY) {
-      process.stdin.setRawMode(false);
-    }
+    process.stdin.setRawMode(false);
     out.write(A.altScreenOff);
     process.stdin.pause();
 

@@ -4,6 +4,12 @@ SecureYeoman exposes native Gmail and Twitter/X API tools to your AI personality
 MCP server. This means the personality can read emails, compose drafts, search tweets, post, like,
 and retweet — all without browser automation, and all subject to the access mode you configure.
 
+> **Two servers.** The gateway is what the released binaries and the published container image
+> contain. `sy-core` is what `Dockerfile` and `docker-compose.yml` in this repository build. The
+> chat of the gateway uses the tools. The chat of `sy-core` does not call tools yet; other MCP
+> clients can use them with it. `sy-core` cannot sign in to Google (`501`): see
+> [Gmail with sy-core](#gmail-with-sy-core).
+
 ## Prerequisites
 
 | Service | Requirement |
@@ -15,7 +21,7 @@ and retweet — all without browser automation, and all subject to the access mo
 
 ## Google Cloud Console Setup (Gmail)
 
-This section is for **operators** deploying SecureYeoman. Each step is required before users can
+This section is for **operators** deploying the gateway. Each step is required before users can
 connect Gmail accounts.
 
 ### 1 — Create or select a GCP project
@@ -67,16 +73,16 @@ use an existing one).
    <BASE_URL>/api/v1/auth/oauth/gmail/callback
    ```
 
-   Example for local development:
+   Example for a local installation:
    ```
-   http://localhost:3000/api/v1/auth/oauth/google/callback
-   http://localhost:3000/api/v1/auth/oauth/gmail/callback
+   http://localhost:18789/api/v1/auth/oauth/google/callback
+   http://localhost:18789/api/v1/auth/oauth/gmail/callback
    ```
 
-   Example for a dev server:
+   Example for a server with a domain:
    ```
-   https://dev.example.com:3000/api/v1/auth/oauth/google/callback
-   https://dev.example.com:3000/api/v1/auth/oauth/gmail/callback
+   https://assistant.example.com/api/v1/auth/oauth/google/callback
+   https://assistant.example.com/api/v1/auth/oauth/gmail/callback
    ```
 
    > **Why two URIs?** SecureYeoman uses **separate OAuth providers** for generic Google sign-in
@@ -108,21 +114,33 @@ Try again." after clicking Continue on the unverified-app warning screen.
 Add the credentials to your `.env` (or `.env.dev`):
 
 ```env
-GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
-GOOGLE_CLIENT_SECRET=your-client-secret
-OAUTH_REDIRECT_BASE_URL=https://your-domain.com:port
+GOOGLE_OAUTH_CLIENT_ID=your-client-id.apps.googleusercontent.com
+GOOGLE_OAUTH_CLIENT_SECRET=your-client-secret
+OAUTH_REDIRECT_BASE_URL=https://your-domain.com
 ```
+
+The client ID and secret can also be entered in the dashboard, under **Connections > Integrations >
+OAuth**. To use other credentials for Gmail than for Google sign-in, set `GMAIL_OAUTH_CLIENT_ID` and
+`GMAIL_OAUTH_CLIENT_SECRET`.
 
 `OAUTH_REDIRECT_BASE_URL` must exactly match the base of the redirect URIs registered in step 4
 (no trailing slash).
 
-### 7 — Connect a Gmail account in the dashboard
+### 7 — Connect a Gmail account
 
-1. Go to **Settings → Connections → OAuth**.
-2. Under **Add Account**, select the **Gmail** provider (not Google — that is the generic sign-in
-   flow without Gmail scopes).
-3. Click **Connect** and complete the OAuth flow.
-4. The account now appears under **Connected Accounts** with its email address.
+1. Open `<BASE_URL>/api/v1/auth/oauth/gmail` in the browser. The dashboard has no button for it:
+   Google in the **OAuth** tab is the generic sign-in without Gmail scopes, and **Connect Gmail** in
+   the **Email** tab asks for an access token, which the tools of the gateway do not use.
+2. Choose the account and grant the permissions.
+3. The account now appears under **Connections → Integrations → OAuth**, in **Connected Accounts**,
+   with its email address.
+
+### Gmail with sy-core
+
+`sy-core` uses a Gmail access token from the environment variable `GMAIL_OAUTH_TOKEN`, or the one of
+an enabled Gmail integration (**Connections → Integrations → Email → Connect Gmail**, or the field
+`accessToken` in the API). It does not renew the token: when it has expired, you
+have to replace it.
 
 ---
 
@@ -132,28 +150,28 @@ Access is gated at **two levels**. Both must be enabled for the personality to u
 
 ### Level 1 — Global (Connections → MCP)
 
-1. Go to **Settings → Connections → MCP**.
-2. Click on **SecureYeoman MCP** to expand it.
+1. Go to **Connections → MCP**.
+2. Click on **YEOMAN MCP** to expand it.
 3. Under **Connected Account Tools**, toggle on **Gmail** and/or **Twitter / X**.
 
-The tool count badge updates immediately. When the global toggle is off, personality-level toggles
-are greyed out (disabled) to prevent confusion.
+When the global toggle is off, personality-level toggles are greyed out.
 
-### Level 2 — Per-Personality (Edit Personality → Body → MCP)
+### Level 2 — Per-Personality (Body → MCP Connections)
 
-1. Go to **Personalities** and click the pencil icon on a personality.
-2. Open the **Body** section → scroll to **MCP Features**.
+1. Go to **Personality** and edit a personality.
+2. Open **Body - Endowments → MCP Connections**, switch on **Enable MCP connections** and select
+   **YEOMAN MCP**.
 3. Under **Connected Account Tools**, toggle on **Gmail** and/or **Twitter / X**.
 
 > Tools only appear in the AI's context when **both** the global and per-personality toggles are on.
 
 ## Access Modes
 
-The integration access mode (set in **Body → Integration Access** or on the Connections page) controls
+The integration access mode (set in the personality editor, **Body - Endowments → Integration Access**) controls
 what each tool is allowed to do. The server enforces it on every write route, from the active
-personality's entry for the credentials in use; with no entry the mode is `suggest`. Credentials
-configured through environment variables (`GMAIL_OAUTH_TOKEN`, `TWITTER_BEARER_TOKEN`, …) have no
-integration id, so their entry uses the platform name as its id (`gmail`, `twitter`, `github`).
+personality's entry for the credentials in use; with no entry the mode is `suggest`. In `sy-core`,
+credentials can also come from environment variables (`GMAIL_OAUTH_TOKEN`, `TWITTER_BEARER_TOKEN`).
+They have no integration id, so their entry uses the platform name as its id (`gmail`, `twitter`).
 
 ### Gmail
 
@@ -203,11 +221,13 @@ integration id, so their entry uses the platform name as its id (`gmail`, `twitt
 | `twitter_like_tweet` | Like a tweet (`auto` mode only) |
 | `twitter_retweet` | Retweet a tweet (`auto` mode only) |
 | `twitter_unretweet` | Undo a retweet (`auto` mode only) |
-| `twitter_upload_media` | Upload an image or video, returns `mediaId` (OAuth 1.0a + `auto` mode only) |
+| `twitter_upload_media` | Upload an image or video, returns `mediaId` (gateway, OAuth 1.0a and `auto` mode only) |
 
 ## Twitter Authentication
 
-Twitter tools require credentials in the integration config. Two authentication methods are supported:
+Twitter tools require credentials in the integration config. The gateway supports two authentication
+methods. `sy-core` supports the OAuth 2.0 token and the bearer token, but not OAuth 1.0a; with it,
+everything that acts as the account needs `oauth2AccessToken`, and media upload answers `501`.
 
 ### OAuth 1.0a (full access including media upload)
 
@@ -223,24 +243,25 @@ Configure `oauth2AccessToken` (and optionally `oauth2RefreshToken` for storage).
 
 - Supports all Twitter API v2 operations: profile, timeline, search, post, like, retweet
 - **Does not support media upload** — `twitter_upload_media` will return a 400 error with a clear message
-- Useful when you have a user-context token from the developer portal or a PKCE flow
+- The refresh token is only stored. When the access token has expired, you have to replace it
 
 ### Read-only (bearer token only)
 
 Configure only `bearerToken`.
 
 - Supports search, single tweet lookup, user lookup
-- No user-context operations (profile, timeline, posting)
+- No user-context operations (profile, mentions, timeline, posting)
 
 ### Credential Priority
 
-When multiple credentials are configured, the system resolves in this order:
+For everything that acts as the account, the gateway takes the OAuth 2.0 access token if there is one,
+otherwise the OAuth 1.0a fields. For search and lookups it takes the bearer token if there is one.
 
-1. OAuth 2.0 access token (if `oauth2AccessToken` present)
-2. OAuth 1.0a (if all four OAuth 1.0a fields present)
-3. Bearer-only (read-only)
+> Media upload uses the same choice. With an OAuth 2.0 access token in the integration, the upload is
+> made with that token, which Twitter does not accept there, even if the OAuth 1.0a fields are also
+> filled in. Leave `oauth2AccessToken` empty to upload media.
 
-Add credentials when creating or editing the Twitter integration in **Settings → Connections**.
+Add credentials when creating the Twitter integration in **Connections → Integrations**.
 
 ### Media Upload Workflow
 
@@ -253,23 +274,22 @@ The `twitter_upload_media` tool accepts either:
 - `url` — a publicly accessible URL the backend will fetch
 - `data` — base64-encoded file bytes
 
-Supported MIME types: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `video/mp4`
+Give the type of the file in `mimeType`, for example `image/jpeg`, `image/png`, `image/gif` or `video/mp4`.
 
 > **Important**: Media upload requires OAuth 1.0a credentials and `auto` mode. Attempting to upload
 > with only an OAuth 2.0 token returns HTTP 400 with a clear explanation.
 
 ## Soul Prompt Awareness
 
-When Gmail or Twitter is connected, the personality's system prompt automatically includes the
-available tool names filtered by the integration's access mode. For example:
+When Gmail or Twitter is connected, the gateway adds the available tool names to the personality's
+system prompt, filtered by the integration's access mode. For example (shortened):
 
 ```
-Connected integrations:
-  • Gmail (user@example.com) [mode: draft]. MCP tools: gmail_profile, gmail_list_messages,
-    gmail_read_message, gmail_read_thread, gmail_list_labels, gmail_compose_draft
-  • Twitter (@handle) [mode: auto]. MCP tools: twitter_profile, twitter_search, twitter_get_tweet,
-    twitter_get_user, twitter_get_mentions, twitter_get_timeline, twitter_post_tweet,
-    twitter_like_tweet, twitter_retweet, twitter_unretweet
+### Connected Integrations
+The following integrations are available to you with their permission modes:
+
+- **user@example.com** (gmail) — **draft**: …. MCP tools: gmail_profile, gmail_list_messages, …
+- **My Twitter** (twitter) — **auto**: …. MCP tools: twitter_profile, twitter_search, …
 ```
 
 This tells the personality exactly which actions it can take without needing to probe tool
@@ -279,7 +299,7 @@ availability at runtime.
 
 - Gmail tools proxy through `/api/v1/gmail/*`; Twitter through `/api/v1/twitter/*`. Both require
   an authenticated session (the logged-in dashboard user).
-- Token refresh for Gmail is handled automatically by `OAuthTokenService.getValidToken()`.
+- The gateway renews the Gmail token by itself.
 - Twitter API rate limits are enforced server-side by the Twitter API itself. The personality
   should be aware of this and avoid bulk operations.
 - Neither Gmail nor Twitter tokens are ever exposed to the MCP client or the AI model directly —
@@ -287,7 +307,7 @@ availability at runtime.
 
 ## Reference
 
-- [ADR 009 — Integrations & Platforms](../adr/009-integrations-and-platforms.md)
-- MCP Feature Toggles: `packages/core/src/mcp/storage.ts`
-- Gmail routes: `packages/core/src/integrations/gmail/gmail-routes.ts`
-- Twitter routes: `packages/core/src/integrations/twitter/twitter-routes.ts`
+- [ADR 009 — Integrations & Platforms](../../adr/009-integrations-and-platforms.md)
+- Switches of the MCP tools: `packages/core/src/mcp/tool-switches.ts`
+- Gmail routes: `packages/core/src/integrations/gmail/gmail-routes.ts`, `crates/sy-core/src/routes/gmail.rs`
+- Twitter routes: `packages/core/src/integrations/twitter/twitter-routes.ts`, `crates/sy-core/src/routes/twitter.rs`

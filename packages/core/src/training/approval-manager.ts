@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import type { SecureLogger } from '../logging/logger.js';
+import { sleep } from '../utils/sleep.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -158,9 +159,9 @@ export class PipelineApprovalManager {
 
   /**
    * Poll until the request is decided or it times out.
-   * Throws if rejected or timed out; resolves on approval.
+   * Throws if rejected or timed out, or when the signal ends the wait; resolves on approval.
    */
-  async waitForDecision(requestId: string): Promise<'approved'> {
+  async waitForDecision(requestId: string, signal?: AbortSignal): Promise<'approved'> {
     const deadline = Date.now() + (await this.getTimeoutMs(requestId));
 
     while (Date.now() < deadline) {
@@ -177,7 +178,12 @@ export class PipelineApprovalManager {
         throw new Error('Approval request timed out');
       }
 
-      await new Promise((r) => setTimeout(r, PipelineApprovalManager.POLL_INTERVAL_MS));
+      try {
+        await sleep(PipelineApprovalManager.POLL_INTERVAL_MS, signal);
+      } catch (err) {
+        await this.reject(requestId, undefined, 'The workflow run was cancelled');
+        throw err;
+      }
     }
 
     // Mark as timed out

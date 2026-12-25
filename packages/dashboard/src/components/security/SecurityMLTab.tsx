@@ -17,6 +17,7 @@ import {
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { fetchMlSummary, fetchSecurityEvents } from '../../api/client';
 import type { MlSecuritySummary } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 const ML_EVENT_TYPES = 'anomaly,injection_attempt,sandbox_violation,secret_access';
 const ML_PAGE_SIZE = 20;
@@ -48,13 +49,17 @@ export function MLSecurityTab() {
   const [offset, setOffset] = useState(0);
   const [expandedEvent, setExpandedEvent] = useState<string | null>(null);
 
-  const { data: summary, isLoading: summaryLoading } = useQuery({
+  const { data: summary, error: summaryError } = useQuery({
     queryKey: ['ml-summary', period],
     queryFn: () => fetchMlSummary({ period }),
     refetchInterval: 30_000,
   });
 
-  const { data: eventsData, isLoading: eventsLoading } = useQuery({
+  const {
+    data: eventsData,
+    isLoading: eventsLoading,
+    error: eventsError,
+  } = useQuery({
     queryKey: ['ml-events', typeFilter, offset],
     queryFn: () =>
       fetchSecurityEvents({
@@ -69,18 +74,6 @@ export function MLSecurityTab() {
   const total = eventsData?.total ?? 0;
   const pageCount = Math.ceil(total / ML_PAGE_SIZE);
   const currentPage = Math.floor(offset / ML_PAGE_SIZE) + 1;
-
-  const enabled = summary?.enabled ?? false;
-  const riskScore = summary?.riskScore ?? 0;
-  const riskLevel = summary?.riskLevel ?? 'low';
-  const detections = summary?.detections ?? {
-    anomaly: 0,
-    injectionAttempt: 0,
-    sandboxViolation: 0,
-    secretAccess: 0,
-    total: 0,
-  };
-  const trend = summary?.trend ?? [];
 
   const handlePeriodChange = (p: '24h' | '7d' | '30d') => {
     setPeriod(p);
@@ -120,19 +113,11 @@ export function MLSecurityTab() {
       </div>
 
       {/* Detection status banner */}
-      {!enabled ? (
+      {!summary ? null : !summary.enabled ? (
         <div className="flex items-center gap-3 rounded-lg border border-warning/40 bg-warning/10 px-4 py-3 text-sm">
           <AlertTriangle className="w-4 h-4 text-warning shrink-0" />
           <span className="text-warning-foreground">
-            ML anomaly detection is disabled.{' '}
-            <button
-              className="underline font-medium"
-              onClick={() => {
-                window.location.assign('/security?tab=nodes');
-              }}
-            >
-              Enable in Security Settings
-            </button>
+            No anomaly detector is running. The figures are counted from the audit log.
           </span>
         </div>
       ) : (
@@ -143,40 +128,44 @@ export function MLSecurityTab() {
       )}
 
       {/* Stats row */}
-      {summaryLoading ? (
-        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Loader2 className="w-4 h-4 animate-spin" />
-          Loading summary…
-        </div>
+      {!summary ? (
+        summaryError ? (
+          <ErrorNote prefix="The ML security summary is not available" error={summaryError} />
+        ) : (
+          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+            <Loader2 className="w-4 h-4 animate-spin" />
+            Loading summary…
+          </div>
+        )
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {/* Risk score card */}
           <div className="card p-4 flex flex-col gap-1">
             <p className="text-xs text-muted-foreground">Risk Score</p>
             <div className="flex items-center gap-2">
-              <p className="text-2xl font-bold">{riskScore}</p>
+              <p className="text-2xl font-bold">{summary.riskScore}</p>
               <span
-                className={`text-xs font-semibold px-1.5 py-0.5 rounded-sm border capitalize ${RISK_COLORS[riskLevel]}`}
+                className={`text-xs font-semibold px-1.5 py-0.5 rounded-sm border capitalize ${RISK_COLORS[summary.riskLevel]}`}
               >
-                {riskLevel}
+                {summary.riskLevel}
               </span>
             </div>
           </div>
           <div className="card p-4 flex flex-col gap-1">
             <p className="text-xs text-muted-foreground">Anomalies</p>
-            <p className="text-2xl font-bold">{detections.anomaly}</p>
+            <p className="text-2xl font-bold">{summary.detections.anomaly}</p>
           </div>
           <div className="card p-4 flex flex-col gap-1">
             <p className="text-xs text-muted-foreground">Injections</p>
-            <p className="text-2xl font-bold">{detections.injectionAttempt}</p>
+            <p className="text-2xl font-bold">{summary.detections.injectionAttempt}</p>
           </div>
           <div className="card p-4 flex flex-col gap-1">
             <p className="text-xs text-muted-foreground">Sandbox Violations</p>
-            <p className="text-2xl font-bold">{detections.sandboxViolation}</p>
+            <p className="text-2xl font-bold">{summary.detections.sandboxViolation}</p>
           </div>
           <div className="card p-4 flex flex-col gap-1">
             <p className="text-xs text-muted-foreground">Credential Scans</p>
-            <p className="text-2xl font-bold">{detections.secretAccess}</p>
+            <p className="text-2xl font-bold">{summary.detections.secretAccess}</p>
           </div>
         </div>
       )}
@@ -187,13 +176,15 @@ export function MLSecurityTab() {
           <TrendingUp className="w-4 h-4 text-muted-foreground" />
           Detection Activity
         </h4>
-        {trend.length === 0 ? (
+        {!summary ? (
+          <p className="text-sm text-muted-foreground py-6 text-center">Not available</p>
+        ) : summary.trend.length === 0 ? (
           <p className="text-sm text-muted-foreground py-6 text-center">
             No detection events in this period.
           </p>
         ) : (
           <ResponsiveContainer width="100%" height={180}>
-            <BarChart data={trend} margin={{ top: 4, right: 8, left: -20, bottom: 0 }}>
+            <BarChart data={summary.trend} margin={{ top: 4, right: 8, left: -20, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
               <XAxis
                 dataKey="bucket"
@@ -202,8 +193,8 @@ export function MLSecurityTab() {
               />
               <YAxis tick={{ fontSize: 10 }} allowDecimals={false} />
               <Tooltip
-                formatter={(value: number) => [value, 'Detections']}
-                labelFormatter={(label: string) => label}
+                formatter={(value) => [Number(value), 'Detections']}
+                labelFormatter={(label) => label}
                 contentStyle={{ fontSize: 12 }}
               />
               <Bar dataKey="count" fill="#f59e0b" radius={[2, 2, 0, 0]} />
@@ -250,6 +241,8 @@ export function MLSecurityTab() {
             <Loader2 className="w-4 h-4 animate-spin" />
             Loading events…
           </div>
+        ) : !eventsData && eventsError ? (
+          <ErrorNote prefix="The events could not be loaded" error={eventsError} />
         ) : events.length === 0 ? (
           <div className="card p-6 text-center text-sm text-muted-foreground">
             No ML events found{typeFilter ? ` for type "${typeFilter}"` : ''}.

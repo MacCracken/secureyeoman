@@ -1,4 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { gatewayError, runCommand } from '../__tests__/run-command.js';
 import { integrationCommand } from './integration.js';
 
 function createStreams() {
@@ -58,8 +62,8 @@ describe('integration command', () => {
       status: 200,
       data: {
         integrations: [
-          { id: 'i1', name: 'Slack', platform: 'slack', enabled: true },
-          { id: 'i2', name: 'Discord', platform: 'discord', enabled: false },
+          { id: 'i1', displayName: 'Team chat', platform: 'slack', enabled: true },
+          { id: 'i2', displayName: 'Players', platform: 'discord', enabled: false },
         ],
         total: 2,
         running: 1,
@@ -70,8 +74,8 @@ describe('integration command', () => {
     const code = await integrationCommand.run({ argv: ['list'], stdout, stderr });
     expect(code).toBe(0);
     expect(getStdout()).toContain('Total: 2');
-    expect(getStdout()).toContain('Slack');
-    expect(getStdout()).toContain('Discord');
+    expect(getStdout()).toMatch(/i1 +Team chat +slack +true/);
+    expect(getStdout()).toMatch(/i2 +Players +discord +false/);
   });
 
   it('should list integrations as JSON', async () => {
@@ -89,7 +93,7 @@ describe('integration command', () => {
       ok: true,
       status: 200,
       data: {
-        integration: { id: 'i1', name: 'Slack', platform: 'slack' },
+        integration: { id: 'i1', displayName: 'Slack', platform: 'slack' },
         running: true,
         healthy: true,
       },
@@ -164,11 +168,75 @@ describe('integration command', () => {
   });
 
   it('should handle 404 on show', async () => {
-    mockFetch({ ok: false, status: 404, data: { error: 'Not found' } });
+    mockFetch({
+      ok: false,
+      status: 404,
+      data: { error: 'Not Found', message: 'Integration not found', statusCode: 404 },
+    });
 
     const { stdout, stderr, getStderr } = createStreams();
     const code = await integrationCommand.run({ argv: ['show', 'missing'], stdout, stderr });
     expect(code).toBe(1);
     expect(getStderr()).toContain('not found');
+  });
+
+  it.each([
+    [['list']],
+    [['show', 'i1']],
+    [['create', '--platform', 'slack', '--name', 'x']],
+    [['delete', 'i1']],
+    [['start', 'i1']],
+    [['stop', 'i1']],
+  ])('prints why the server refused %j', async (argv) => {
+    const { code, err } = await runCommand(integrationCommand, argv, () =>
+      gatewayError(400, 'Bad Request', 'No adapter for platform slack')
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('No adapter for platform slack (HTTP 400)');
+  });
+
+  it.each([
+    ['delete', new Response(null, { status: 204 }), { deleted: true }],
+    ['start', { message: 'Integration started' }, { message: 'Integration started' }],
+    ['stop', { message: 'Integration stopped' }, { message: 'Integration stopped' }],
+  ])('prints JSON for %s --json', async (action, answer, printed) => {
+    const { code, out } = await runCommand(
+      integrationCommand,
+      [action, 'i1', '--json'],
+      () => answer
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toEqual(printed);
+  });
+
+  it('says that create needs a license', async () => {
+    const { code, err } = await runCommand(
+      integrationCommand,
+      ['create', '--platform', 'slack', '--name', 'x'],
+      () => Response.json({ error: 'x', feature: 'custom_integrations' }, { status: 402 })
+    );
+    expect(code).toBe(1);
+    expect(err).toContain('requires an Enterprise license (feature: custom_integrations)');
+  });
+
+  it('reads the config from a file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sy-integration-'));
+    try {
+      const file = join(dir, 'slack.json');
+      writeFileSync(file, '{"botToken":"xoxb-1"}');
+      const { code, requests } = await runCommand(
+        integrationCommand,
+        ['create', '--platform', 'slack', '--name', 'x', '--config', `@${file}`],
+        () => ({ integration: { id: 'i1' } })
+      );
+      expect(code).toBe(0);
+      expect(requests[0]!.body).toEqual({
+        platform: 'slack',
+        displayName: 'x',
+        config: { botToken: 'xoxb-1' },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

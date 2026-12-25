@@ -39,7 +39,10 @@ export function registerBatchInferenceRoutes(
       if (!batchManager) return sendError(reply, 503, 'Batch inference not available');
 
       const body = request.body;
-      if (!body?.prompts?.length) return sendError(reply, 400, 'prompts array is required');
+      if (!Array.isArray(body?.prompts) || !body.prompts.length)
+        return sendError(reply, 400, 'prompts array is required');
+      if (body.prompts.some((p) => typeof p?.prompt !== 'string' || !p.prompt.trim()))
+        return sendError(reply, 400, 'Each prompt needs a text in "prompt"');
       if (body.prompts.length > 10_000)
         return sendError(reply, 400, 'Maximum 10,000 prompts per batch');
 
@@ -48,12 +51,12 @@ export function registerBatchInferenceRoutes(
           name: body.name,
           prompts: body.prompts,
           concurrency: body.concurrency,
-          createdBy: (request as unknown as Record<string, unknown>).userId as string | undefined,
+          createdBy: request.authUser?.userId,
         });
 
         // Execute in background
-        batchManager.executeJob(job.id).catch((_err: unknown) => {
-          // Error already recorded in DB
+        batchManager.executeJob(job.id).catch((err: unknown) => {
+          request.log.error({ jobId: job.id, error: toErrorMessage(err) }, 'Batch job broke off');
         });
 
         return reply.code(202).send(job);

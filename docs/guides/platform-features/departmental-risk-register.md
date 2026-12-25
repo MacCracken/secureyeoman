@@ -1,23 +1,23 @@
 # Departmental Risk Register Guide
 
-Phase 111 adds per-department risk tracking with independent risk appetites, compliance targets, organizational hierarchies, and a centralized risk register. This guide covers setup, usage, and reporting.
+Per-department risk tracking with independent risk appetites, compliance targets, organizational hierarchies, and a centralized risk register. This guide covers setup, usage, and reporting. It works with `sy-core` and with the TypeScript gateway; where they differ, the text says so.
 
 ## Overview
 
 The Departmental Risk Register extends SecureYeoman's risk assessment capabilities from organization-level to department-level. Each department has:
 
-- **Risk appetite** — per-domain thresholds that trigger breach alerts when exceeded
-- **Compliance targets** — framework-specific compliance goals
+- **Risk appetite** — per-domain thresholds from 0 to 100; a score above its threshold is a breach
+- **Compliance targets** — compliance goals per framework, with a status you set
 - **Objectives** — prioritized business objectives
 - **Register entries** — individual risk items with severity, likelihood, impact, mitigations, and status tracking
 
 ## Configuration
 
-No additional configuration is required. Departmental risk features are available immediately after migration. Departments are tenant-scoped for multi-tenancy support.
+No additional configuration is required. Departments are shared by all users of the server; the tenant is not used to separate them.
 
 ## REST API
 
-All endpoints are under `/api/v1/risk/` and require authentication.
+All endpoints are under `/api/v1/risk/` and require authentication. The examples leave out the address of the server and the `Authorization: Bearer` header. Requests with a body need `Content-Type: application/json`.
 
 ### Department Management
 
@@ -30,7 +30,7 @@ curl -X POST /api/v1/risk/departments \
     "description": "Software engineering division",
     "mission": "Build and maintain secure, reliable software",
     "objectives": [
-      { "name": "Zero critical vulnerabilities", "priority": "high" }
+      { "title": "Zero critical vulnerabilities", "priority": "high" }
     ],
     "riskAppetite": {
       "security": 30,
@@ -38,29 +38,36 @@ curl -X POST /api/v1/risk/departments \
       "compliance": 20
     },
     "complianceTargets": [
-      { "framework": "SOC 2", "targetScore": 90 }
+      { "framework": "SOC 2", "targetDate": "2027-06-30", "status": "in_progress" }
     ]
   }'
 
 # List departments
 curl /api/v1/risk/departments
 
-# Get department tree (hierarchical)
+# List the children of a department (parentId=null lists the top level)
+curl "/api/v1/risk/departments?parentId=:id"
+
+# Get department tree (TypeScript gateway only)
 curl /api/v1/risk/departments/tree
 
-# Update a department
+# Update a department (riskAppetite is replaced as a whole: a domain left out becomes 50)
 curl -X PUT /api/v1/risk/departments/:id \
-  -d '{ "riskAppetite": { "security": 25 } }'
+  -H "Content-Type: application/json" \
+  -d '{ "riskAppetite": { "security": 25, "operational": 50, "financial": 50, "compliance": 20, "reputational": 50 } }'
 
-# Delete (with cascade)
-curl -X DELETE /api/v1/risk/departments/:id?force=true
+# Delete, together with its register entries and scores
+curl -X DELETE "/api/v1/risk/departments/:id?force=true"
 ```
+
+The appetite has five domains: `security`, `operational`, `financial`, `compliance` and `reputational`. A domain you do not set has the threshold 50. Without `force=true`, a department with open risks cannot be deleted.
 
 ### Register Entries
 
 ```bash
 # Create a risk entry
 curl -X POST /api/v1/risk/register \
+  -H "Content-Type: application/json" \
   -d '{
     "departmentId": "dept-uuid",
     "title": "Unpatched production servers",
@@ -81,13 +88,23 @@ curl "/api/v1/risk/register?departmentId=X&status=open&severity=critical&overdue
 curl -X PATCH /api/v1/risk/register/:id/close
 ```
 
+`departmentId`, `title`, `category`, `severity`, `likelihood` and `impact` are required.
+
+| Field | Values |
+|-------|--------|
+| `category` | `security`, `operational`, `financial`, `compliance`, `reputational`, `strategic`, `technology`, `third_party`, `environmental`, `other` |
+| `severity` | `critical`, `high`, `medium`, `low`, `info` |
+| `likelihood`, `impact` | 1 to 5 |
+| `status` | `open` (default), `in_progress`, `mitigated`, `accepted`, `closed`, `transferred` |
+| mitigation `status` | `planned` (default), `in_progress`, `implemented`, `verified` |
+
 ### Scoring & Analysis
 
 ```bash
 # Snapshot department score (computes domain scores, detects appetite breaches)
 curl -X POST /api/v1/risk/departments/:id/snapshot
 
-# Snapshot all departments
+# Snapshot all departments (TypeScript gateway only)
 curl -X POST /api/v1/risk/departments/snapshot-all
 
 # Get department scorecard
@@ -100,12 +117,14 @@ curl /api/v1/risk/heatmap
 curl /api/v1/risk/summary
 
 # Get score trend (default 30 days)
-curl /api/v1/risk/departments/:id/trend?days=90
+curl "/api/v1/risk/departments/:id/trend?days=90"
 ```
+
+A snapshot is taken on request. On the TypeScript gateway, a finished risk assessment of the department takes one too. The heatmap, the average score and the trend are read from the snapshots, so take one after you change the register.
 
 ### Reports
 
-Reports support 4 formats: `json`, `html`, `md`, `csv`.
+Choose the format with `format`: `json` (default), `html`, `md` or `csv`. The executive report has no `csv`, the register report only `json` and `csv`.
 
 ```bash
 # Department scorecard report
@@ -116,9 +135,6 @@ curl "/api/v1/risk/reports/register?format=csv&departmentId=X" > register.csv
 
 # Executive report
 curl "/api/v1/risk/reports/executive?format=md" > executive.md
-
-# Heatmap report
-curl "/api/v1/risk/reports/heatmap?format=json"
 ```
 
 ## CLI
@@ -132,7 +148,8 @@ secureyeoman risk departments delete <id> --force
 
 # Register entries
 secureyeoman risk register list --department <id> --status open --severity critical
-secureyeoman risk register create --department <id> --title "..." --category security
+secureyeoman risk register create --department <id> --title "..." --category security \
+  --severity high --likelihood 4 --impact 5
 secureyeoman risk register close <id>
 
 # Cross-department views
@@ -140,48 +157,54 @@ secureyeoman risk heatmap
 secureyeoman risk summary
 
 # Reports
-secureyeoman risk report --format md --output report.md
-secureyeoman risk report --format csv --output register.csv
+secureyeoman risk report <department-id> --format html --output scorecard.html
+secureyeoman risk report executive --format md --output report.md
+secureyeoman risk report register --format csv --output register.csv
 ```
 
-Use `--json` with any command for machine-readable output.
+`risk report` needs a target: the ID of a department, `executive` or `register`. All other commands take `--json` for machine-readable output.
 
 ## Dashboard
 
-The departmental risk features are integrated into the **Risk Assessment** tab:
+The register is under **Organization → Risk**. The **Organization** page appears after you turn on **Administration → Security → Organization**.
 
-- **Department Form** — Create/edit departments with objectives editor, compliance targets, and risk appetite sliders per domain
-- **Risk Register Table** — Full CRUD with inline editing, filtering by status/severity/category, and bulk operations
-- **Scorecard Panel** — Bar chart showing domain scores with appetite threshold reference lines
-- **Appetite Radar Chart** — Visual comparison of current scores vs appetite thresholds
-- **Enhanced Heatmap** — Interactive grid showing domain scores across all departments with color-coded severity
-- **Trend Chart** — Line chart tracking overall score, open risks, and overdue risks over time
-- **Mitigation Plans** — Status tracking for individual mitigation items
-- **Executive Summary** — KPI cards (departments, open risks, overdue, critical, breaches, avg score) with export dropdown
+**Business Risks**:
+
+- **Executive Risk Summary** — Departments, open, overdue and critical risks, breaches and average score, with an **Export** menu (JSON, HTML, Markdown)
+- **Heatmap** — Latest domain scores of all departments. Click a cell to open its department
+
+**Department Risks** — a list of departments with **New** and edit buttons. For the selected department:
+
+- **Intent** — Mission, a chart of the current scores against the appetite, objectives, and the mitigations of its highest risks
+- **Risk** — Scorecard, trend, and the risk register. You can filter the register by status, category and severity, change the status of an entry, delete it and add new ones
+- **Snapshot** — Computes the scores from the register
 
 ## Score Computation
 
 When a score snapshot is triggered:
 
-1. Open register entries for the department are queried
-2. Each entry contributes to its domain's score based on severity/likelihood/impact (normalized to 0–100, max single risk = 25)
-3. Domain scores are averaged for the overall score
-4. Each domain score is compared against the department's `riskAppetite` threshold
-5. Breaches (score > threshold) are recorded and trigger alerts
+1. The entries of the department with the status `open` or `in_progress` are read
+2. The score of an entry is likelihood times impact, at most 25. The severity does not count
+3. The score of a domain is the average of its entries, multiplied by 4 to give 0–100
+4. The overall score is the average of the domain scores
+5. Each domain score is compared against the department's `riskAppetite` threshold; breaches (score > threshold) are stored with the snapshot
 
 ## Alerts
 
-Appetite breach alerts fire automatically when a snapshot detects a domain score exceeding its threshold. The alert payload includes:
+A breach by itself sends no message. On the TypeScript gateway, a snapshot with a breach is checked against your [alert rules](notifications.md), so you need a rule on one of these metric paths:
 
-- Department name and ID
-- Breached domain, current score, threshold, and delta
-- Open and overdue risk counts
+| Metric path | Value |
+|-------------|-------|
+| `risk.appetite_breach.breachCount` | Number of breached domains |
+| `risk.appetite_breach.overallScore` | Overall score of the department |
+| `risk.appetite_breach.openRisks` | Open risks |
+| `risk.appetite_breach.overdueRisks` | Overdue risks |
 
-Alerts integrate with the existing AlertManager and can trigger notification channels (email, Slack, webhook).
+`sy-core` stores breaches but does not send alerts.
 
 ## Organizational Hierarchy
 
-Departments support parent-child relationships via `parentId`. The tree endpoint returns the full hierarchy using a recursive CTE query. This supports organizational structures like:
+Departments support parent-child relationships via `parentId`, set through the API. Scores are not added up from children to parents. This supports organizational structures like:
 
 ```
 Company
@@ -208,3 +231,5 @@ All endpoints require authentication. Route permissions use the `risk` resource:
 | Create/update/delete/close register entries | `risk:write` |
 | Generate reports | `risk:read` |
 | Snapshot scores | `risk:write` |
+
+On `sy-core`, the admin has both permissions and the auditor has `risk:read`. On the TypeScript gateway, only the admin has them unless you give them to a custom role.

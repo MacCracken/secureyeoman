@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import { connect, fakeCore, passThrough } from '../test-support/fake-core.js';
 import { registerPdfTools } from './pdf-tools.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 
@@ -210,11 +211,65 @@ describe('registerPdfTools', () => {
     expect(data.summary).toContain('additions');
   });
 
-  it('pdf_list calls core documents endpoint with format=pdf', async () => {
-    register();
-    const tool = mockServer._tools.find((t) => t.name === 'pdf_list')!;
-    await tool.handler({});
-    expect(mockClient.get).toHaveBeenCalledWith('/api/v1/brain/documents', { format: 'pdf' });
+  describe('against core', () => {
+    afterEach(() => void vi.unstubAllGlobals());
+
+    const run = async (tool: string, args: Record<string, unknown>, routes = {}) => {
+      const { client, requests } = fakeCore(routes);
+      const config = { exposePdf: true, exposePdfAdvanced: true } as McpServiceConfig;
+      const { call } = await connect((server) =>
+        registerPdfTools(server, client, config, passThrough())
+      );
+      return { result: await call(tool, args), requests };
+    };
+    const UPLOAD = 'POST /api/v1/brain/documents/upload';
+    const contract = {
+      pdfBase64: Buffer.from('%PDF-1.7 terms').toString('base64'),
+      filename: 'contract',
+      visibility: 'shared',
+    };
+
+    it('pdf_upload sends the file itself', async () => {
+      const answer = { document: { id: 'd1', status: 'ready', format: 'pdf' } };
+      const { result, requests } = await run('pdf_upload', contract, { [UPLOAD]: answer });
+      expect(result.json()).toEqual(answer);
+      const form = requests[0]?.body as FormData;
+      const file = form.get('file') as File;
+      expect(file.name).toBe('contract.pdf');
+      expect(await file.text()).toBe('%PDF-1.7 terms');
+      expect(form.get('visibility')).toBe('shared');
+      expect(form.get('title')).toBe('contract');
+    });
+
+    it('pdf_upload stores nothing in a core that cannot read PDFs', async () => {
+      const { result, requests } = await run('pdf_upload', contract);
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('This core does not offer this function');
+      expect(requests).toHaveLength(1);
+    });
+
+    it('pdf_upload reports a document that core could not index', async () => {
+      const { result } = await run('pdf_upload', contract, {
+        [UPLOAD]: { document: { status: 'error', errorMessage: 'bad XRef' } },
+      });
+      expect(result).toMatchObject({
+        isError: true,
+        text: 'The document was not indexed: bad XRef',
+      });
+    });
+
+    it('pdf_list lists only PDFs, and only those in the state asked for', async () => {
+      const documents = [
+        { id: 'a', format: 'pdf', status: 'ready' },
+        { id: 'b', format: 'txt', status: 'ready' },
+        { id: 'c', format: 'pdf', status: 'error' },
+      ];
+      const routes = { 'GET /api/v1/brain/documents': { documents, total: 3 } };
+      const ids = async (args: Record<string, unknown>) =>
+        (await run('pdf_list', args, routes)).result.json().documents.map((d: any) => d.id);
+      expect(await ids({})).toEqual(['a', 'c']);
+      expect(await ids({ status: 'ready' })).toEqual(['a']);
+    });
   });
 
   // ── Phase 122-B: Advanced PDF tools ─────────────────────────────────

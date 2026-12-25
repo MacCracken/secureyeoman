@@ -13,6 +13,7 @@ import {
   Tooltip,
 } from 'recharts';
 import { Target } from 'lucide-react';
+import { seriesOrder } from '../../utils/chart-order';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -131,6 +132,7 @@ export function AppetiteRadarChart({
               borderRadius: '6px',
               fontSize: '12px',
             }}
+            itemSorter={seriesOrder(['threshold', 'score'])}
           />
         </RadarChart>
       </ResponsiveContainer>

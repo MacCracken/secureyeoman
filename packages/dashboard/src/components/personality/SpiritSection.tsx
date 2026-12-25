@@ -13,7 +13,7 @@ import {
   deletePain,
 } from '../../api/client';
 import type { Passion, Inspiration, Pain } from '../../types';
-import { CollapsibleSection } from './shared';
+import { CollapsibleSection, FailureNote, lastError } from './shared';
 
 export function SpiritSection({
   includeArchetypes,
@@ -35,12 +35,18 @@ export function SpiritSection({
   });
   const [newPain, setNewPain] = useState({ trigger: '', description: '', severity: 0.5 });
 
-  const { data: passionsData } = useQuery({ queryKey: ['passions'], queryFn: fetchPassions });
-  const { data: inspirationsData } = useQuery({
+  const { data: passionsData, error: passionsError } = useQuery({
+    queryKey: ['passions'],
+    queryFn: fetchPassions,
+  });
+  const { data: inspirationsData, error: inspirationsError } = useQuery({
     queryKey: ['inspirations'],
     queryFn: fetchInspirations,
   });
-  const { data: painsData } = useQuery({ queryKey: ['pains'], queryFn: fetchPains });
+  const { data: painsData, error: painsError } = useQuery({
+    queryKey: ['pains'],
+    queryFn: fetchPains,
+  });
 
   const passions = passionsData?.passions ?? [];
   const inspirations = inspirationsData?.inspirations ?? [];
@@ -90,6 +96,7 @@ export function SpiritSection({
       {/* Passions */}
       <div>
         <h4 className="text-sm font-medium mb-2">Passions</h4>
+        <FailureNote errors={[passionsError, lastError(createPassionMut, deletePassionMut)]} />
         <div className="space-y-1 mb-2">
           {passions.map((p: Passion) => (
             <div
@@ -104,6 +111,7 @@ export function SpiritSection({
                 onClick={() => {
                   deletePassionMut.mutate(p.id);
                 }}
+                aria-label={`Delete ${p.name}`}
                 className="text-destructive hover:text-destructive/80 p-1"
               >
                 <Trash2 className="w-3 h-3" />
@@ -149,7 +157,7 @@ export function SpiritSection({
               onClick={() => {
                 createPassionMut.mutate();
               }}
-              disabled={!newPassion.name.trim()}
+              disabled={!newPassion.name.trim() || createPassionMut.isPending}
               className="btn btn-ghost px-3 py-1.5 text-sm"
             >
               Add
@@ -161,6 +169,9 @@ export function SpiritSection({
       {/* Inspirations */}
       <div>
         <h4 className="text-sm font-medium mb-2">Inspirations</h4>
+        <FailureNote
+          errors={[inspirationsError, lastError(createInspirationMut, deleteInspirationMut)]}
+        />
         <div className="space-y-1 mb-2">
           {inspirations.map((i: Inspiration) => (
             <div
@@ -175,6 +186,7 @@ export function SpiritSection({
                 onClick={() => {
                   deleteInspirationMut.mutate(i.id);
                 }}
+                aria-label={`Delete ${i.source}`}
                 className="text-destructive hover:text-destructive/80 p-1"
               >
                 <Trash2 className="w-3 h-3" />
@@ -220,7 +232,7 @@ export function SpiritSection({
               onClick={() => {
                 createInspirationMut.mutate();
               }}
-              disabled={!newInspiration.source.trim()}
+              disabled={!newInspiration.source.trim() || createInspirationMut.isPending}
               className="btn btn-ghost px-3 py-1.5 text-sm"
             >
               Add
@@ -232,6 +244,7 @@ export function SpiritSection({
       {/* Pains */}
       <div>
         <h4 className="text-sm font-medium mb-2">Pain Points</h4>
+        <FailureNote errors={[painsError, lastError(createPainMut, deletePainMut)]} />
         <div className="space-y-1 mb-2">
           {pains.map((p: Pain) => (
             <div
@@ -246,6 +259,7 @@ export function SpiritSection({
                 onClick={() => {
                   deletePainMut.mutate(p.id);
                 }}
+                aria-label={`Delete ${p.trigger}`}
                 className="text-destructive hover:text-destructive/80 p-1"
               >
                 <Trash2 className="w-3 h-3" />
@@ -291,7 +305,7 @@ export function SpiritSection({
               onClick={() => {
                 createPainMut.mutate();
               }}
-              disabled={!newPain.trigger.trim()}
+              disabled={!newPain.trigger.trim() || createPainMut.isPending}
               className="btn btn-ghost px-3 py-1.5 text-sm"
             >
               Add

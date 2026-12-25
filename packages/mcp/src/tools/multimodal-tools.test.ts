@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { registerMultimodalTools } from './multimodal-tools.js';
 import type { CoreApiClient } from '../core-client.js';
+import { connect, fakeCore, passThrough } from '../test-support/fake-core.js';
 import type { ToolMiddleware } from './index.js';
 
 function mockClient(overrides: Partial<CoreApiClient> = {}): CoreApiClient {
@@ -207,5 +208,26 @@ describe('multimodal-tools', () => {
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('Injection detected');
     });
+  });
+
+  it('fails with the reason when core has no engine for the work', async () => {
+    const { client } = fakeCore({
+      'POST /api/v1/multimodal/audio/transcribe': () =>
+        Response.json(
+          { error: 'Not implemented', message: 'Transcription is not available' },
+          { status: 501 }
+        ),
+    });
+    try {
+      const { call } = await connect((server) => {
+        registerMultimodalTools(server, client, passThrough());
+      });
+      const result = await call('multimodal_transcribe', { audioBase64: 'AAAA' });
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('This core does not offer this function');
+      expect(result.text).toContain('Transcription is not available');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

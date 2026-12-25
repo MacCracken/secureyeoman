@@ -5,7 +5,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { registerBrowserTools, getBrowserPool } from './browser-tools.js';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { registerBrowserTools, getBrowserPool, shutdownBrowserPool } from './browser-tools.js';
 import { BrowserPool } from './browser-pool.js';
 
 // ── Mock Playwright ──────────────────────────────────────────────
@@ -17,6 +19,8 @@ const mockPage = {
   evaluate: vi.fn().mockResolvedValue('Hello world content'),
   click: vi.fn().mockResolvedValue(undefined),
   fill: vi.fn().mockResolvedValue(undefined),
+  press: vi.fn().mockResolvedValue(undefined),
+  on: vi.fn(),
   screenshot: vi.fn().mockResolvedValue(Buffer.from('fake-png')),
   pdf: vi.fn().mockResolvedValue(Buffer.from('fake-pdf')),
   setViewportSize: vi.fn().mockResolvedValue(undefined),
@@ -34,11 +38,11 @@ const mockBrowser = {
   isConnected: vi.fn().mockReturnValue(true),
 };
 
-vi.mock('playwright', () => ({
-  chromium: {
-    launch: vi.fn().mockResolvedValue(mockBrowser),
-  },
-}));
+const launch = vi.hoisted(() => vi.fn());
+vi.mock('playwright', () => ({ chromium: { launch } }));
+beforeEach(() => {
+  launch.mockReset().mockResolvedValue(mockBrowser);
+});
 
 // ── Mock MCP Server ──────────────────────────────────────────────
 
@@ -189,7 +193,7 @@ describe('browser tools with exposeBrowser=true', () => {
     expect(mockPage.goto).not.toHaveBeenCalled();
   });
 
-  it('guards every request the page makes, redirects and frames included', async () => {
+  it('keeps the page from loading file URLs and private hosts itself', async () => {
     await server.getHandler('browser_navigate')!({ url: 'https://example.com', timeout: 30000 });
     expect(mockPage.route).toHaveBeenCalledWith('**/*', expect.any(Function));
     const guard = mockPage.route.mock.calls[0]![1] as (route: unknown) => Promise<void>;
@@ -207,6 +211,86 @@ describe('browser tools with exposeBrowser=true', () => {
     expect(await decide('http://169.254.169.254/latest/meta-data/')).toBe('blocked');
     expect(await decide('http://[fd00::1]/')).toBe('blocked');
     expect(await decide('http://localhost:3001/')).toBe('blocked');
+    expect(await decide('file:///etc/passwd')).toBe('blocked');
+  });
+
+  it('sends all browser traffic, loopback included, through a proxy that refuses private hosts', async () => {
+    await shutdownBrowserPool();
+    let hits = 0;
+    const internal = http.createServer((_req, res) => {
+      hits++;
+      res.end('INTERNAL');
+    });
+    await new Promise<void>((resolve) => internal.listen(0, '127.0.0.1', resolve));
+    try {
+      await server.getHandler('browser_navigate')!({ url: 'https://example.com', timeout: 30000 });
+      const { proxy } = launch.mock.calls[0]![0] as { proxy: { server: string; bypass: string } };
+      expect(proxy.bypass).toBe('<-loopback>');
+
+      const { port } = internal.address() as AddressInfo;
+      const answered = await new Promise((resolve) => {
+        http
+          .get({
+            host: '127.0.0.1',
+            port: new URL(proxy.server).port,
+            path: `http://127.0.0.1:${port}/`,
+          })
+          .on('response', () => resolve(true))
+          .on('error', () => resolve(false));
+      });
+      expect(answered).toBe(false);
+      expect(hits).toBe(0);
+    } finally {
+      internal.close();
+    }
+  });
+
+  it('gives the page slot back when the guard cannot be installed', async () => {
+    const navigate = () =>
+      server.getHandler('browser_navigate')!({ url: 'https://example.com', timeout: 30000 });
+    for (let i = 0; i < 5; i++) {
+      mockPage.route.mockRejectedValueOnce(new Error('Target closed'));
+      expect((await navigate()).content[0].text).toContain('Target closed');
+    }
+    expect((await navigate()).isError).toBeUndefined();
+  });
+
+  it('names the redirect hop that was refused', async () => {
+    mockPage.goto.mockImplementationOnce(async () => {
+      const first = { url: () => 'https://example.com/', redirectedFrom: () => null };
+      const failed = mockPage.on.mock.calls.find(([event]) => event === 'requestfailed')![1];
+      failed({
+        url: () => 'http://169.254.169.254/latest/',
+        redirectedFrom: () => first,
+        isNavigationRequest: () => true,
+      });
+      throw new Error('net::ERR_EMPTY_RESPONSE');
+    });
+    const result = await server.getHandler('browser_navigate')!({
+      url: 'https://example.com',
+      timeout: 30000,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('http://169.254.169.254/latest/');
+    expect(result.content[0].text).toContain('blocked');
+  });
+
+  it("does not return Chromium's error page as page content", async () => {
+    mockPage.url.mockReturnValue('chrome-error://chromewebdata/');
+    try {
+      const url = 'https://example.com';
+      for (const [tool, args] of [
+        ['browser_navigate', { url, timeout: 30000 }],
+        ['browser_screenshot', { url, fullPage: false, width: 1280, height: 720 }],
+        ['browser_pdf', { url, format: 'A4' }],
+        ['browser_click', { url, selector: '#go', waitAfter: 0 }],
+      ] as const) {
+        const result = await server.getHandler(tool)!(args);
+        expect(result.isError, tool).toBe(true);
+      }
+    } finally {
+      mockPage.url.mockReturnValue('https://example.com');
+    }
   });
 
   it('browser_navigate returns page info', async () => {
@@ -218,7 +302,7 @@ describe('browser tools with exposeBrowser=true', () => {
     expect(parsed.url).toBe('https://example.com');
   });
 
-  it('browser_screenshot returns base64 PNG', async () => {
+  it('browser_screenshot returns PNG image content', async () => {
     const handler = server.getHandler('browser_screenshot')!;
     const result = await handler({
       url: 'https://example.com',
@@ -227,78 +311,146 @@ describe('browser tools with exposeBrowser=true', () => {
       height: 720,
     });
     expect(result.isError).toBeUndefined();
-    expect(result.content[1].text).toContain('data:image/png;base64,');
+    expect(result.content[1]).toEqual({
+      type: 'image',
+      mimeType: 'image/png',
+      data: Buffer.from('fake-png').toString('base64'),
+    });
   });
 
-  it('browser_click returns confirmation', async () => {
-    const handler = server.getHandler('browser_click')!;
-    const result = await handler({ selector: '#btn', waitAfter: 0 });
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain('Clicked');
+  it('click, fill and evaluate act on the page at the given URL', async () => {
+    const url = 'https://example.com/form';
+    const events: string[] = [];
+    for (const step of ['goto', 'click', 'fill', 'press', 'evaluate'] as const) {
+      const value = await mockPage[step]();
+      mockPage[step].mockImplementation(async (...args: unknown[]) => {
+        events.push(`${step} ${String(args[0])}`);
+        return value;
+      });
+    }
+
+    const clicked = await server.getHandler('browser_click')!({
+      url,
+      selector: '#go',
+      waitAfter: 0,
+    });
+    expect(events.slice(0, 2)).toEqual([`goto ${url}`, 'click #go']);
+    expect(JSON.parse(clicked.content[0].text)).toMatchObject({
+      clicked: '#go',
+      title: 'Test Page',
+      snippet: 'Hello world content',
+    });
+
+    events.length = 0;
+    const filled = await server.getHandler('browser_fill')!({
+      url,
+      selector: '#q',
+      value: 'x',
+      submit: true,
+    });
+    expect(events.slice(0, 3)).toEqual([`goto ${url}`, 'fill #q', 'press #q']);
+    expect(JSON.parse(filled.content[0].text)).toMatchObject({ filled: '#q', submitted: true });
+
+    events.length = 0;
+    const evaluated = await server.getHandler('browser_evaluate')!({ url, script: '1 + 1' });
+    expect(events).toEqual([`goto ${url}`, 'evaluate 1 + 1']);
+    expect(evaluated.content[0].text).toContain('Hello world content');
   });
 
-  it('browser_fill returns confirmation', async () => {
-    const handler = server.getHandler('browser_fill')!;
-    const result = await handler({ selector: '#input', value: 'hello' });
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain('Filled');
+  it('click, fill and evaluate refuse a private URL', async () => {
+    const url = 'http://127.0.0.1:18789/';
+    for (const [tool, args] of [
+      ['browser_click', { url, selector: '#go', waitAfter: 0 }],
+      ['browser_fill', { url, selector: '#q', value: 'x', submit: false }],
+      ['browser_evaluate', { url, script: '1' }],
+    ] as const) {
+      const result = await server.getHandler(tool)!(args);
+      expect(result.isError, tool).toBe(true);
+    }
+    expect(mockPage.goto).not.toHaveBeenCalled();
   });
 
-  it('browser_evaluate returns JSON result', async () => {
-    const handler = server.getHandler('browser_evaluate')!;
-    const result = await handler({ script: 'document.title' });
-    expect(result.isError).toBeUndefined();
-    expect(result.content[0].text).toContain('Hello world content');
-  });
-
-  it('browser_pdf returns base64 PDF', async () => {
+  it('browser_pdf returns the PDF as an embedded resource', async () => {
     const handler = server.getHandler('browser_pdf')!;
     const result = await handler({ url: 'https://example.com', format: 'A4' });
     expect(result.isError).toBeUndefined();
-    expect(result.content[1].text).toContain('data:application/pdf;base64,');
+    expect(result.content[1]).toEqual({
+      type: 'resource',
+      resource: {
+        uri: 'https://example.com',
+        mimeType: 'application/pdf',
+        blob: Buffer.from('fake-pdf').toString('base64'),
+      },
+    });
   });
 });
 
 describe('BrowserPool', () => {
-  it('enforces page limit', async () => {
-    const pool = new BrowserPool({ headless: true, maxPages: 2, timeoutMs: 5000 });
+  const newPool = (maxPages: number) =>
+    new BrowserPool({ headless: true, maxPages, timeoutMs: 5000, checkUrl: () => undefined });
 
-    // Access private browser field through monkey-patching for test
-    (pool as any).browser = mockBrowser;
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
 
+  it('enforces the page limit', async () => {
+    const pool = newPool(2);
     const page1 = await pool.getPage();
-    const page2 = await pool.getPage();
+    await pool.getPage();
     expect(pool.pageCount).toBe(2);
-
     await expect(pool.getPage()).rejects.toThrow('page limit reached');
 
     await pool.releasePage(page1);
-    expect(pool.pageCount).toBe(1);
-
-    // Can now get another page
-    const page3 = await pool.getPage();
+    await pool.getPage();
     expect(pool.pageCount).toBe(2);
-
-    await pool.releasePage(page2);
-    await pool.releasePage(page3);
+    await pool.shutdown();
   });
 
-  it('shutdown closes all pages and browser', async () => {
-    const pool = new BrowserPool({ headless: true, maxPages: 3, timeoutMs: 5000 });
-    (pool as any).browser = mockBrowser;
+  it('launches one browser for concurrent first calls and stays within the limit', async () => {
+    const pool = newPool(2);
+    const opened = await Promise.allSettled([pool.getPage(), pool.getPage(), pool.getPage()]);
+    expect(opened.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled', 'rejected']);
+    expect(launch).toHaveBeenCalledTimes(1);
+    await pool.shutdown();
+    expect(mockBrowser.close).toHaveBeenCalledTimes(1);
+  });
 
+  it('works again after a failed launch and a failed page', async () => {
+    const pool = newPool(1);
+    launch.mockRejectedValueOnce(new Error('no chromium'));
+    await expect(pool.getPage()).rejects.toThrow('no chromium');
+    mockBrowser.newPage.mockRejectedValueOnce(new Error('crashed'));
+    await expect(pool.getPage()).rejects.toThrow('crashed');
+    await expect(pool.getPage()).resolves.toBe(mockPage);
+    await pool.shutdown();
+  });
+
+  it('shutdown closes a browser that was still starting', async () => {
+    const pool = newPool(1);
+    let started!: (browser: typeof mockBrowser) => void;
+    launch.mockReturnValueOnce(new Promise((resolve) => (started = resolve)));
+    const starting = pool.getBrowser();
+    const stopped = pool.shutdown();
+    await vi.waitFor(() => expect(launch).toHaveBeenCalled());
+    started(mockBrowser);
+    await starting;
+    await stopped;
+    expect(mockBrowser.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('shutdown closes all pages and the browser', async () => {
+    const pool = newPool(3);
     await pool.getPage();
     await pool.getPage();
-    expect(pool.pageCount).toBe(2);
-
     await pool.shutdown();
     expect(pool.pageCount).toBe(0);
-    expect(mockBrowser.close).toHaveBeenCalled();
+    expect(mockPage.close).toHaveBeenCalledTimes(2);
+    expect(mockBrowser.close).toHaveBeenCalledTimes(1);
   });
 
-  it('getBrowserPool returns null when no pool initialized', () => {
-    // getBrowserPool() is a module-level getter; before any tool is invoked it should be null or a pool
-    expect(getBrowserPool).toBeDefined();
+  it('getBrowserPool returns null when no pool is running', async () => {
+    await shutdownBrowserPool();
+    expect(getBrowserPool()).toBeNull();
   });
 });
 

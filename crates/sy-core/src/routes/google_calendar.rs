@@ -1,18 +1,20 @@
 //! Google Calendar proxy routes — Calendar API v3.
 //!
-//! Credentials: OAuth Bearer token from integration config `accessToken` field.
+//! Credentials: an OAuth access token from the integration config
+//! (`accessToken`) or from `GOOGLE_CALENDAR_OAUTH_TOKEN`.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use reqwest::Method;
 use serde::Deserialize;
+use serde_json::{Value, json};
 
-use crate::integrations::proxy::{self, AuthMode};
+use crate::integrations::access::{self, Account};
+use crate::integrations::message::{Message, created_id};
+use crate::integrations::upstream::{Refusal, Upstream, missing, set};
 use crate::state::AppState;
-
-const GCAL_API: &str = "https://www.googleapis.com/calendar/v3";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -22,23 +24,15 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v1/integrations/googlecalendar/events",
-            get(list_events),
+            get(list_events).post(create_event),
+        )
+        .route(
+            "/api/v1/integrations/googlecalendar/events/quick",
+            post(quick_add),
         )
         .route(
             "/api/v1/integrations/googlecalendar/events/{eventId}",
-            get(get_event),
-        )
-        .route(
-            "/api/v1/integrations/googlecalendar/events",
-            post(create_event),
-        )
-        .route(
-            "/api/v1/integrations/googlecalendar/events/{eventId}",
-            put(update_event),
-        )
-        .route(
-            "/api/v1/integrations/googlecalendar/events/{eventId}",
-            delete(delete_event),
+            get(get_event).put(update_event).delete(delete_event),
         )
         .route(
             "/api/v1/integrations/googlecalendar/freebusy",
@@ -50,241 +44,235 @@ pub fn router() -> Router<AppState> {
         ))
 }
 
-async fn resolve_auth(state: &AppState) -> Result<AuthMode, (StatusCode, Json<serde_json::Value>)> {
-    let pool = state.db().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({"error": "Database not available"})),
-    ))?;
-    let token = proxy::resolve_bearer_token(pool, "googlecalendar", "accessToken").await?;
-    Ok(AuthMode::Bearer(token))
+fn api(account: &Account) -> Result<Upstream, Refusal> {
+    let token = account.require(&["accessToken"])?;
+    Ok(Upstream::at("SY_GCAL_API_URL", "https://www.googleapis.com/calendar/v3").bearer(token))
+}
+
+/// Read one entry of the account's calendar list.
+pub(crate) async fn check(account: &Account) -> Result<(), Refusal> {
+    api(account)?
+        .get(
+            &["users", "me", "calendarList"],
+            &[("maxResults", Some("1"))],
+        )
+        .await
+        .map(drop)
+}
+
+/// Have Google make an event of the text, in the calendar `chat_id`.
+pub(crate) async fn send(account: &Account, message: &Message<'_>) -> Result<String, Refusal> {
+    let calendar = message.place(account, "calendarId").unwrap_or("primary");
+    let created = quick_event(&api(account)?, calendar, message.text).await?;
+    created_id(&created, "/id")
+}
+
+/// Google takes the text as a query parameter of a POST without a body.
+async fn quick_event(google: &Upstream, calendar: &str, text: &str) -> Result<Value, Refusal> {
+    google
+        .send(
+            Method::POST,
+            &["calendars", calendar, "events", "quickAdd"],
+            &[("text", Some(text))],
+            None,
+        )
+        .await
+}
+
+async fn calendar(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account(state, "googlecalendar").await?)
+}
+
+/// The API for a change.
+async fn writable_calendar(state: &AppState) -> Result<Upstream, Refusal> {
+    api(&access::account_for_write(state, "googlecalendar").await?)
+}
+
+async fn list_calendars(State(state): State<AppState>) -> Result<Json<Value>, Refusal> {
+    let google = calendar(&state).await?;
+    google
+        .get(&["users", "me", "calendarList"], &[])
+        .await
+        .map(Json)
+}
+
+/// The calendar an event is in when the request names none.
+fn primary() -> String {
+    "primary".to_string()
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventsQuery {
-    calendar_id: Option<String>,
+    #[serde(default = "primary")]
+    calendar_id: String,
     time_min: Option<String>,
     time_max: Option<String>,
-    max_results: Option<u32>,
-}
-
-async fn list_calendars(State(state): State<AppState>) -> impl IntoResponse {
-    if let Some(client) = state.google_calendar() {
-        return match client.list_calendars().await {
-            Ok(cals) => Json(serde_json::to_value(cals).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(GCAL_API, "/users/me/calendarList", &auth, None)
-        .await
-        .into_response()
+    max_results: Option<String>,
+    q: Option<String>,
 }
 
 async fn list_events(
     State(state): State<AppState>,
     Query(q): Query<EventsQuery>,
-) -> impl IntoResponse {
-    if let Some(client) = state.google_calendar() {
-        let cal_id = q.calendar_id.as_deref().unwrap_or("primary");
-        return match client
-            .list_events(cal_id, q.time_min.as_deref(), q.time_max.as_deref())
-            .await
-        {
-            Ok(events) => Json(serde_json::to_value(events).unwrap()).into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    let cal_id = q.calendar_id.as_deref().unwrap_or("primary");
-    let mut params = Vec::new();
-    if let Some(ref t) = q.time_min {
-        params.push(format!("timeMin={t}"));
-    }
-    if let Some(ref t) = q.time_max {
-        params.push(format!("timeMax={t}"));
-    }
-    if let Some(m) = q.max_results {
-        params.push(format!("maxResults={m}"));
-    }
-    params.push("singleEvents=true".to_string());
-    params.push("orderBy=startTime".to_string());
-    let qs = if params.is_empty() {
-        None
-    } else {
-        Some(params.join("&"))
-    };
-    proxy::proxy_get(
-        GCAL_API,
-        &format!("/calendars/{cal_id}/events"),
-        &auth,
-        qs.as_deref(),
-    )
-    .await
-    .into_response()
+) -> Result<Json<Value>, Refusal> {
+    let query = [
+        ("timeMin", q.time_min.as_deref()),
+        ("timeMax", q.time_max.as_deref()),
+        ("maxResults", Some(q.max_results.as_deref().unwrap_or("10"))),
+        ("q", q.q.as_deref()),
+        // Single occurrences in order, which Google only sorts together.
+        ("singleEvents", Some("true")),
+        ("orderBy", Some("startTime")),
+    ];
+    let google = calendar(&state).await?;
+    google
+        .get(&["calendars", &q.calendar_id, "events"], &query)
+        .await
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventQuery {
+    #[serde(default = "primary")]
+    calendar_id: String,
 }
 
 async fn get_event(
     State(state): State<AppState>,
     Path(event_id): Path<String>,
-) -> impl IntoResponse {
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_get(
-        GCAL_API,
-        &format!("/calendars/primary/events/{event_id}"),
-        &auth,
-        None,
-    )
-    .await
-    .into_response()
+    Query(q): Query<EventQuery>,
+) -> Result<Json<Value>, Refusal> {
+    let google = calendar(&state).await?;
+    google
+        .get(&["calendars", &q.calendar_id, "events", &event_id], &[])
+        .await
+        .map(Json)
+}
+
+/// When an event starts or ends.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Time {
+    /// An ISO 8601 date and time, as the MCP tools send it.
+    DateTime(String),
+    /// Google's own `{dateTime | date, timeZone}`.
+    Google(serde_json::Map<String, Value>),
+}
+
+impl From<Time> for Value {
+    fn from(time: Time) -> Self {
+        match time {
+            Time::DateTime(at) => json!({ "dateTime": at }),
+            Time::Google(time) => Value::Object(time),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    #[serde(default = "primary")]
+    calendar_id: String,
+    summary: Option<String>,
+    start: Option<Time>,
+    end: Option<Time>,
+    description: Option<String>,
+    location: Option<String>,
+}
+
+impl Event {
+    /// The calendar and Google's event resource with the fields given.
+    fn into_resource(self) -> (String, Value) {
+        let mut event = json!({});
+        set(&mut event, "summary", self.summary);
+        set(&mut event, "start", self.start);
+        set(&mut event, "end", self.end);
+        set(&mut event, "description", self.description);
+        set(&mut event, "location", self.location);
+        (self.calendar_id, event)
+    }
 }
 
 async fn create_event(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    use crate::integrations::google_calendar::EventDateTime;
-
-    if let Some(client) = state.google_calendar() {
-        let summary = body
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Untitled Event");
-        let start: EventDateTime = body
-            .get("start")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or(EventDateTime {
-                date_time: None,
-                date: None,
-                time_zone: None,
-            });
-        let end: EventDateTime = body
-            .get("end")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or(EventDateTime {
-                date_time: None,
-                date: None,
-                time_zone: None,
-            });
-        let description = body.get("description").and_then(|v| v.as_str());
-        let cal_id = body
-            .get("calendarId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("primary");
-        return match client
-            .create_event(cal_id, summary, &start, &end, description)
-            .await
-        {
-            Ok(event) => (
-                StatusCode::CREATED,
-                Json(serde_json::to_value(event).unwrap()),
-            )
-                .into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
+    Json(event): Json<Event>,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    if event.summary.is_none() || event.start.is_none() || event.end.is_none() {
+        return Err(missing("summary, start and end"));
     }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_post(GCAL_API, "/calendars/primary/events", &auth, &body)
-        .await
-        .into_response()
+    let (calendar_id, event) = event.into_resource();
+    let google = writable_calendar(&state).await?;
+    let created = google
+        .post(&["calendars", &calendar_id, "events"], &event)
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickAdd {
+    text: Option<String>,
+    #[serde(default = "primary")]
+    calendar_id: String,
+}
+
+async fn quick_add(
+    State(state): State<AppState>,
+    Json(body): Json<QuickAdd>,
+) -> Result<(StatusCode, Json<Value>), Refusal> {
+    let text = body
+        .text
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| missing("text"))?;
+    let google = writable_calendar(&state).await?;
+    let created = quick_event(&google, &body.calendar_id, &text).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+/// Change only the fields given: Google's `PATCH`, where its `PUT` would
+/// clear the rest.
 async fn update_event(
     State(state): State<AppState>,
     Path(event_id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_post(
-        GCAL_API,
-        &format!("/calendars/primary/events/{event_id}"),
-        &auth,
-        &body,
-    )
-    .await
-    .into_response()
+    Json(event): Json<Event>,
+) -> Result<Json<Value>, Refusal> {
+    let (calendar_id, event) = event.into_resource();
+    let google = writable_calendar(&state).await?;
+    google
+        .send(
+            Method::PATCH,
+            &["calendars", &calendar_id, "events", &event_id],
+            &[],
+            Some(&event),
+        )
+        .await
+        .map(Json)
 }
 
 async fn delete_event(
     State(state): State<AppState>,
     Path(event_id): Path<String>,
-) -> impl IntoResponse {
-    if let Some(client) = state.google_calendar() {
-        return match client.delete_event("primary", &event_id).await {
-            Ok(()) => StatusCode::NO_CONTENT.into_response(),
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response(),
-        };
-    }
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    // Delete needs a custom call — proxy_get doesn't support DELETE
-    let url = format!("{GCAL_API}/calendars/primary/events/{event_id}");
-    let client = crate::net::client();
-    let mut req = client.delete(&url);
-    if let AuthMode::Bearer(ref token) = auth {
-        req = req.bearer_auth(token);
-    }
-    match req.send().await {
-        Ok(res) if res.status().is_success() => StatusCode::NO_CONTENT.into_response(),
-        Ok(res) => {
-            let s = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
-            (
-                StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_GATEWAY),
-                Json(serde_json::json!({"error": body})),
-            )
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({"error": e.to_string()})),
+    Query(q): Query<EventQuery>,
+) -> Result<StatusCode, Refusal> {
+    let google = writable_calendar(&state).await?;
+    google
+        .send(
+            Method::DELETE,
+            &["calendars", &q.calendar_id, "events", &event_id],
+            &[],
+            None,
         )
-            .into_response(),
-    }
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
+/// Google's `freeBusy` query: `{timeMin, timeMax, items: [{id}]}`.
 async fn freebusy(
     State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
-) -> impl IntoResponse {
-    let auth = match resolve_auth(&state).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
-    proxy::proxy_post(GCAL_API, "/freeBusy", &auth, &body)
-        .await
-        .into_response()
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, Refusal> {
+    let google = calendar(&state).await?;
+    google.post(&["freeBusy"], &body).await.map(Json)
 }

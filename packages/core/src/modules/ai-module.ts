@@ -6,7 +6,7 @@
  *   1. doInit()     — providerAccountStorage, systemPreferences, usageStorage,
  *                     aiClient, costBudgetChecker, persisted model/localFirst defaults
  *   2. initLate()   — providerAccountManager (needs secretsManager),
- *                     costOptimizer (needs aiClient.usageTracker)
+ *                     costOptimizer (needs aiClient.usageTracker), batch inference
  *
  * Config mutation: onConfigUpdate callback propagates model config changes
  * back to the parent SecureYeoman instance.
@@ -14,15 +14,18 @@
 
 import { BaseModule } from './types.js';
 import { AIClient } from '../ai/client.js';
+import { BatchInferenceManager } from '../ai/batch-inference-manager.js';
+import { KvCacheWarmer } from '../ai/kv-cache-warmer.js';
 import { UsageStorage } from '../ai/usage-storage.js';
 import { CostOptimizer } from '../ai/cost-optimizer.js';
-import { PROVIDER_KEY_ENV } from '../ai/cost-calculator.js';
+import { defaultKeyEnv } from '../ai/provider-keys.js';
 import { ProviderAccountStorage } from '../ai/provider-account-storage.js';
 import { ProviderAccountManager } from '../ai/provider-account-manager.js';
 import { ProviderHealthTracker } from '../ai/provider-health.js';
 import { CostBudgetChecker } from '../ai/cost-budget-checker.js';
 import { ProviderKeyValidator } from '../ai/provider-key-validator.js';
 import { SystemPreferencesStorage } from '../config/system-preferences-storage.js';
+import { getPool } from '../storage/pg-pool.js';
 import { OllamaProvider } from '../ai/providers/ollama.js';
 import os from 'os';
 import type { AuditChain } from '../logging/audit-chain.js';
@@ -60,6 +63,7 @@ export class AIModule extends BaseModule {
   private providerAccountStorage: ProviderAccountStorage | null = null;
   private providerAccountManager: ProviderAccountManager | null = null;
   private providerHealthTracker: ProviderHealthTracker = new ProviderHealthTracker();
+  private soulManager: SoulManager | undefined;
   private costBudgetChecker: CostBudgetChecker | null = null;
   private systemPreferences: SystemPreferencesStorage | null = null;
   private modelDefaultSet = false;
@@ -105,7 +109,7 @@ export class AIModule extends BaseModule {
           auditChain: this.deps.auditChain ?? undefined,
           logger: this.logger.child({ component: 'AIClient' }),
           usageStorage: this.usageStorage,
-          providerAccountManager: this.providerAccountManager ?? undefined,
+          getProviderAccountManager: () => this.providerAccountManager,
           healthTracker: this.providerHealthTracker,
         }
       );
@@ -166,8 +170,7 @@ export class AIModule extends BaseModule {
               const memGb = (totalMem / 1e9).toFixed(1);
               this.logger.warn(
                 `Ollama model "${ollamaModel}" (${sizeGb} GB) may exceed available RAM ` +
-                  `(${memGb} GB). Consider a lower quantization (e.g. Q4_K_M). ` +
-                  `See docs/guides/model-quantization.md`
+                  `(${memGb} GB). Consider a lower quantization (e.g. Q4_K_M).`
               );
             }
           }
@@ -226,6 +229,8 @@ export class AIModule extends BaseModule {
       });
       this.logger.debug('Cost optimizer initialized');
     }
+
+    this.initInferenceOptimization();
   }
 
   // ------------------------------------------------------------------
@@ -263,7 +268,7 @@ export class AIModule extends BaseModule {
       ...currentModelConfig,
       provider: provider as typeof currentModelConfig.provider,
       model,
-      apiKeyEnv: PROVIDER_KEY_ENV[provider] ?? currentModelConfig.apiKeyEnv,
+      apiKeyEnv: defaultKeyEnv(provider) ?? currentModelConfig.apiKeyEnv,
     };
 
     try {
@@ -280,7 +285,9 @@ export class AIModule extends BaseModule {
           logger: this.logger?.child({ component: 'AIClient' }),
           usageStorage: this.usageStorage ?? undefined,
           usageTracker: this.aiClient?.getUsageTracker(),
-          providerAccountManager: this.providerAccountManager ?? undefined,
+          getProviderAccountManager: () => this.providerAccountManager,
+          healthTracker: this.providerHealthTracker,
+          soulManager: this.soulManager,
         }
       );
 
@@ -356,7 +363,9 @@ export class AIModule extends BaseModule {
           logger: this.logger?.child({ component: 'AIClient' }),
           usageStorage: this.usageStorage ?? undefined,
           usageTracker: this.aiClient.getUsageTracker(),
-          providerAccountManager: this.providerAccountManager ?? undefined,
+          getProviderAccountManager: () => this.providerAccountManager,
+          healthTracker: this.providerHealthTracker,
+          soulManager: this.soulManager,
         }
       );
     }
@@ -373,6 +382,7 @@ export class AIModule extends BaseModule {
 
   /** Wire soul manager into AI client for personality_id tracking. */
   setSoulManager(soulManager: SoulManager): void {
+    this.soulManager = soulManager;
     this.aiClient?.setSoulManager(soulManager);
   }
 
@@ -428,11 +438,10 @@ export class AIModule extends BaseModule {
     return this.systemPreferences;
   }
 
-  // Phase 132 stubs — initialized lazily to avoid dependency on pool
-  private batchInferenceManager:
-    import('../ai/batch-inference-manager.js').BatchInferenceManager | null = null;
+  // Phase 132
+  private batchInferenceManager: BatchInferenceManager | null = null;
   private semanticCache: import('../ai/semantic-cache.js').SemanticCache | null = null;
-  private kvCacheWarmer: import('../ai/kv-cache-warmer.js').KvCacheWarmer | null = null;
+  private kvCacheWarmer: KvCacheWarmer | null = null;
 
   getBatchInferenceManager() {
     return this.batchInferenceManager;
@@ -445,26 +454,20 @@ export class AIModule extends BaseModule {
   }
 
   /** Initialize Phase 132 inference optimization managers. */
-  async initInferenceOptimization(pool: import('pg').Pool): Promise<void> {
-    if (!this.aiClient) return;
-
-    // Batch inference manager
-    const { BatchInferenceManager } = await import('../ai/batch-inference-manager.js');
+  private initInferenceOptimization(): void {
     this.batchInferenceManager = new BatchInferenceManager({
-      pool,
+      pool: getPool(),
       logger: this.logger.child({ component: 'BatchInferenceManager' }),
-      aiClient: this.aiClient,
+      getAIClient: () => this.aiClient,
     });
-    this.logger.debug('BatchInferenceManager initialized');
 
-    // KV cache warmer
-    const ollamaBaseUrl = this.config.model.baseUrl ?? 'http://localhost:11434';
-    const { KvCacheWarmer } = await import('../ai/kv-cache-warmer.js');
+    const { provider, baseUrl } = this.config.model;
     this.kvCacheWarmer = new KvCacheWarmer({
       logger: this.logger.child({ component: 'KvCacheWarmer' }),
-      ollamaBaseUrl,
-      config: { enabled: false, keepAlive: '30m' },
+      ollamaBaseUrl: (provider === 'ollama' && baseUrl) || 'http://localhost:11434',
+      // On request; nothing is warmed by itself
+      config: { enabled: true, keepAlive: '30m' },
     });
-    this.logger.debug('KvCacheWarmer initialized');
+    this.logger.debug('Batch inference and model warming initialized');
   }
 }

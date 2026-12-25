@@ -10,7 +10,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { ToolMiddleware } from './index.js';
-import { buildQueryFromArgs, registerApiProxyTool } from './tool-utils.js';
+import { buildQueryFromArgs, registerApiProxyTool, pathSegment } from './tool-utils.js';
 
 export function registerGoogleWorkspaceTools(
   server: McpServer,
@@ -58,7 +58,7 @@ export function registerGoogleWorkspaceTools(
     inputSchema: {
       fileId: z.string().describe('Google Drive file ID'),
     },
-    buildPath: (args) => `/api/v1/integrations/gdrive/files/${args.fileId}`,
+    buildPath: (args) => `/api/v1/integrations/gdrive/files/${pathSegment(args.fileId)}`,
   });
 
   // ── gdrive_search ───────────────────────────────────────────────
@@ -127,7 +127,7 @@ export function registerGoogleWorkspaceTools(
       fileId: z.string().describe('Google Drive file or folder ID to delete'),
     },
     method: 'delete',
-    buildPath: (args) => `/api/v1/integrations/gdrive/files/${args.fileId}`,
+    buildPath: (args) => `/api/v1/integrations/gdrive/files/${pathSegment(args.fileId)}`,
   });
 
   // ── gdrive_share_file ──────────────────────────────────────────
@@ -143,7 +143,7 @@ export function registerGoogleWorkspaceTools(
         .describe('Permission role: "reader", "writer", or "commenter"'),
     },
     method: 'post',
-    buildPath: (args) => `/api/v1/integrations/gdrive/files/${args.fileId}/share`,
+    buildPath: (args) => `/api/v1/integrations/gdrive/files/${pathSegment(args.fileId)}/share`,
     buildBody: (args) => ({
       email: args.email,
       role: args.role,
@@ -162,7 +162,8 @@ export function registerGoogleWorkspaceTools(
     inputSchema: {
       spreadsheetId: z.string().describe('Google Sheets spreadsheet ID'),
     },
-    buildPath: (args) => `/api/v1/integrations/gsheets/spreadsheets/${args.spreadsheetId}`,
+    buildPath: (args) =>
+      `/api/v1/integrations/gsheets/spreadsheets/${pathSegment(args.spreadsheetId)}`,
   });
 
   // ── gsheets_get_values ──────────────────────────────────────────
@@ -174,7 +175,8 @@ export function registerGoogleWorkspaceTools(
       spreadsheetId: z.string().describe('Google Sheets spreadsheet ID'),
       range: z.string().describe('Cell range in A1 notation (e.g. "Sheet1!A1:D10", "A1:Z100")'),
     },
-    buildPath: (args) => `/api/v1/integrations/gsheets/spreadsheets/${args.spreadsheetId}/values`,
+    buildPath: (args) =>
+      `/api/v1/integrations/gsheets/spreadsheets/${pathSegment(args.spreadsheetId)}/values`,
     buildQuery: (args) => ({
       range: args.range as string,
     }),
@@ -193,7 +195,8 @@ export function registerGoogleWorkspaceTools(
         .describe('2D array of cell values (rows of columns)'),
     },
     method: 'put',
-    buildPath: (args) => `/api/v1/integrations/gsheets/spreadsheets/${args.spreadsheetId}/values`,
+    buildPath: (args) =>
+      `/api/v1/integrations/gsheets/spreadsheets/${pathSegment(args.spreadsheetId)}/values`,
     buildBody: (args) => ({
       range: args.range,
       values: args.values,
@@ -218,7 +221,7 @@ export function registerGoogleWorkspaceTools(
     },
     method: 'post',
     buildPath: (args) =>
-      `/api/v1/integrations/gsheets/spreadsheets/${args.spreadsheetId}/values/append`,
+      `/api/v1/integrations/gsheets/spreadsheets/${pathSegment(args.spreadsheetId)}/values/append`,
     buildBody: (args) => ({
       range: args.range,
       values: args.values,
@@ -259,7 +262,7 @@ export function registerGoogleWorkspaceTools(
     inputSchema: {
       documentId: z.string().describe('Google Docs document ID'),
     },
-    buildPath: (args) => `/api/v1/integrations/gdocs/documents/${args.documentId}`,
+    buildPath: (args) => `/api/v1/integrations/gdocs/documents/${pathSegment(args.documentId)}`,
   });
 
   // ── gdocs_create_document ───────────────────────────────────────

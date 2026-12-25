@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Pool } from 'pg';
 import type { SecureLogger } from '../logging/logger.js';
@@ -23,7 +24,11 @@ describe('DatasetCuratorManager', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    manager = new DatasetCuratorManager({ pool: mockPool, logger: mockLogger });
+    manager = new DatasetCuratorManager({
+      pool: mockPool,
+      logger: mockLogger,
+      outputRoot: tmpdir(),
+    });
   });
 
   describe('previewDataset', () => {
@@ -53,7 +58,7 @@ describe('DatasetCuratorManager', () => {
 
       await manager.previewDataset({ personalityIds: ['p1', 'p2'] });
       const params = mockQuery.mock.calls[0][1] as unknown[];
-      expect(params[0]).toEqual(['p1', 'p2']);
+      expect(params).toContainEqual(['p1', 'p2']);
     });
 
     it('applies date range filters', async () => {
@@ -65,13 +70,11 @@ describe('DatasetCuratorManager', () => {
       expect(sql).toContain('created_at <=');
     });
 
-    it('excludes tool error conversations when requested', async () => {
-      mockQuery.mockResolvedValueOnce({ rows: [] });
-
-      await manager.previewDataset({ excludeToolErrors: true });
-      const sql = mockQuery.mock.calls[0][0] as string;
-      expect(sql).toContain('NOT IN');
-      expect(sql).toContain("LIKE '%error%'");
+    it('refuses the rules that nothing stored can answer', async () => {
+      for (const rules of [{ excludeToolErrors: true }, { dedupThreshold: 0.9 }]) {
+        await expect(manager.previewDataset(rules)).rejects.toThrow('cannot be applied');
+      }
+      expect(mockQuery).not.toHaveBeenCalled();
     });
   });
 

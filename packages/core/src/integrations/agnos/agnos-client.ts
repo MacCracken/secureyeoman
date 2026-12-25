@@ -309,25 +309,54 @@ export class AgnosClient {
   }
 
   // ── Vector Store Bridge ────────────────────────────────────
+  /** Answers the ids that the runtime gives to the vectors; it takes none from us. */
   async vectorInsert(
-    vectors: { id: string; vector: number[]; metadata?: Record<string, unknown> }[]
-  ): Promise<void> {
-    await this._fetch('/v1/vectors/insert', { method: 'POST', body: { vectors } });
+    collection: string,
+    vectors: { embedding: number[]; content: string; metadata?: Record<string, unknown> }[]
+  ): Promise<string[]> {
+    const res = await this._fetch('/v1/vectors/insert', {
+      method: 'POST',
+      body: { collection, vectors },
+    });
+    return (res as { ids?: string[] }).ids ?? [];
   }
 
   async vectorSearch(
-    vector: number[],
+    collection: string,
+    embedding: number[],
     limit: number,
     threshold?: number
-  ): Promise<{ id: string; score: number; metadata?: Record<string, unknown> }[]> {
+  ): Promise<{ id: string; score: number; content: string; metadata?: Record<string, unknown> }[]> {
     const res = await this._fetch('/v1/vectors/search', {
       method: 'POST',
-      body: { vector, limit, threshold },
+      body: { collection, embedding, top_k: limit, min_score: threshold },
     });
     return (
-      (res as { results: { id: string; score: number; metadata?: Record<string, unknown> }[] })
-        .results ?? []
+      (
+        res as {
+          results?: {
+            id: string;
+            score: number;
+            content: string;
+            metadata?: Record<string, unknown>;
+          }[];
+        }
+      ).results ?? []
     );
+  }
+
+  /** How many vectors the collections have, by their names. */
+  async vectorCollections(): Promise<Map<string, number>> {
+    const { collections } = (await this._fetch('/v1/vectors/collections')) as {
+      collections: { name: string; vector_count: number }[];
+    };
+    return new Map(collections.map((c) => [c.name, c.vector_count]));
+  }
+
+  async deleteVectorCollection(collection: string): Promise<void> {
+    await this._fetch(`/v1/vectors/collections/${encodeURIComponent(collection)}`, {
+      method: 'DELETE',
+    });
   }
 
   // ── Health ─────────────────────────────────────────────────

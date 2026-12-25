@@ -41,7 +41,7 @@ static STRING_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
             "[REDACTED_PASSWORD]",
         ),
         (
-            r"-----BEGIN[^-]+PRIVATE KEY-----[\s\S]*?-----END[^-]+PRIVATE KEY-----",
+            r"-----BEGIN[^-]+PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END[^-]+PRIVATE KEY(?: BLOCK)?-----",
             "[REDACTED_PRIVATE_KEY]",
         ),
         (
@@ -216,6 +216,7 @@ mod tests {
             "dsn": "postgres://admin:hunter2@db:5432/sy",
             "jwt": jwt,
             "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----",
+            "pgp": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOY\n-----END PGP PRIVATE KEY BLOCK-----",
             "plain": "nothing secret here",
         });
         redact_secrets(&mut v);
@@ -224,6 +225,7 @@ mod tests {
         assert_eq!(v["dsn"], "postgres://[REDACTED]@db:5432/sy");
         assert_eq!(v["jwt"], "[REDACTED_JWT]");
         assert_eq!(v["pem"], "[REDACTED_PRIVATE_KEY]");
+        assert_eq!(v["pgp"], "[REDACTED_PRIVATE_KEY]");
         assert_eq!(v["plain"], "nothing secret here");
     }
 

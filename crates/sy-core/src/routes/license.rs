@@ -8,6 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::state::AppState;
+use crate::types::config::env_value;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -16,9 +17,9 @@ pub fn router() -> Router<AppState> {
 }
 
 async fn license_status() -> impl IntoResponse {
-    let tier = std::env::var("SY_LICENSE_TIER").unwrap_or_else(|_| "community".to_string());
-    let expiry = std::env::var("SY_LICENSE_EXPIRY").ok();
-    let key_present = std::env::var("SY_LICENSE_KEY").is_ok();
+    let tier = env_value("SY_LICENSE_TIER").unwrap_or_else(|| "community".to_string());
+    let expiry = env_value("SY_LICENSE_EXPIRY");
+    let key_present = env_value("SY_LICENSE_KEY").is_some();
 
     Json(serde_json::json!({
         "tier": tier,

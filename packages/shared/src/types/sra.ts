@@ -101,7 +101,7 @@ export const SraBlueprintSchema = z.object({
   controls: z.array(SraControlSchema),
   status: SraBlueprintStatusSchema,
   isBuiltin: z.boolean().default(false),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
   createdBy: z.string().optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
@@ -125,7 +125,7 @@ export const SraAssessmentSummarySchema = z.object({
   notImplemented: z.number().int(),
   notApplicable: z.number().int(),
   topGaps: z.array(z.string()),
-  domainScores: z.record(z.number()).default({}),
+  domainScores: z.record(z.string(), z.number()).default({}),
 });
 export type SraAssessmentSummary = z.infer<typeof SraAssessmentSummarySchema>;
 
@@ -154,7 +154,7 @@ export const SraBlueprintCreateSchema = z.object({
   framework: SraFrameworkSchema,
   controls: z.array(SraControlSchema).default([]),
   status: SraBlueprintStatusSchema.default('draft'),
-  metadata: z.record(z.unknown()).default({}),
+  metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type SraBlueprintCreate = z.infer<typeof SraBlueprintCreateSchema>;
 
@@ -165,7 +165,7 @@ export const SraBlueprintUpdateSchema = z.object({
   framework: SraFrameworkSchema.optional(),
   controls: z.array(SraControlSchema).optional(),
   status: SraBlueprintStatusSchema.optional(),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 export type SraBlueprintUpdate = z.infer<typeof SraBlueprintUpdateSchema>;
 
@@ -206,8 +206,8 @@ export const SraExecutiveSummarySchema = z.object({
   totalBlueprints: z.number().int(),
   totalAssessments: z.number().int(),
   avgComplianceScore: z.number(),
-  byProvider: z.record(z.number().int()),
-  byFramework: z.record(z.number().int()),
+  byProvider: z.record(z.string(), z.number().int()),
+  byFramework: z.record(z.string(), z.number().int()),
   topGaps: z.array(z.string()),
   recentAssessments: z.array(SraAssessmentSchema),
 });

@@ -20,6 +20,7 @@ import {
   cancelAbTest,
   evaluateAbTest,
 } from '../../api/client';
+import { ErrorNote } from '../common/ErrorNote';
 
 function VersionBadge({ isActive }: { isActive: boolean }) {
   return isActive ? (
@@ -71,13 +72,21 @@ export function DeploymentTab() {
     trafficPctB: 50,
   });
 
-  const { data: versionsData, isLoading: versionsLoading } = useQuery({
+  const {
+    data: versionsData,
+    isLoading: versionsLoading,
+    error: versionsError,
+  } = useQuery({
     queryKey: ['model-versions', personalityId],
     queryFn: () => (personalityId ? fetchModelVersions(personalityId) : null),
     enabled: !!personalityId,
   });
 
-  const { data: testsData, isLoading: testsLoading } = useQuery({
+  const {
+    data: testsData,
+    isLoading: testsLoading,
+    error: testsError,
+  } = useQuery({
     queryKey: ['ab-tests'],
     queryFn: () => fetchAbTests(),
   });
@@ -143,6 +152,8 @@ export function DeploymentTab() {
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="w-4 h-4 animate-spin" /> Loading...
           </div>
+        ) : versionsError ? (
+          <ErrorNote error={versionsError} prefix="Could not load the versions" />
         ) : personalityId && versions.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No deployed versions for this personality.
@@ -216,6 +227,8 @@ export function DeploymentTab() {
             <RotateCcw className="w-3.5 h-3.5" /> Rollback
           </button>
         </div>
+        <ErrorNote error={deployMutation.error} prefix="Could not deploy the model" />
+        <ErrorNote error={rollbackMutation.error} prefix="Could not roll back" />
       </section>
 
       {/* A/B Tests */}
@@ -289,13 +302,20 @@ export function DeploymentTab() {
               <Plus className="w-3 h-3" /> Create
             </button>
           </div>
+          <ErrorNote error={createTestMutation.error} prefix="Could not create the A/B test" />
         </div>
+
+        <ErrorNote error={evaluateMutation.error} prefix="Could not evaluate the A/B test" />
+        <ErrorNote error={completeMutation.error} prefix="Could not promote the model" />
+        <ErrorNote error={cancelMutation.error} prefix="Could not cancel the A/B test" />
 
         {/* Test list */}
         {testsLoading ? (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="w-4 h-4 animate-spin" /> Loading...
           </div>
+        ) : testsError ? (
+          <ErrorNote error={testsError} prefix="Could not load the A/B tests" />
         ) : tests.length === 0 ? (
           <p className="text-sm text-muted-foreground">No A/B tests yet.</p>
         ) : (

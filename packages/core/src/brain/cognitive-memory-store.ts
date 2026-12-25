@@ -45,15 +45,6 @@ export class CognitiveMemoryStorage extends PgBaseStorage {
     );
   }
 
-  async recordMemoryAccess(memoryId: string): Promise<void> {
-    await this.execute(
-      `UPDATE brain.memories
-         SET access_count = access_count + 1, last_accessed_at = $2
-       WHERE id = $1`,
-      [memoryId, Date.now()]
-    );
-  }
-
   // ── Hebbian Co-Activation ───────────────────────────────────
 
   /**
@@ -166,7 +157,8 @@ export class CognitiveMemoryStorage extends PgBaseStorage {
   async getCognitiveStats(personalityId?: string): Promise<CognitiveStats> {
     const now = Date.now();
 
-    const pidFilter = personalityId ? `WHERE personality_id = $2 OR personality_id IS NULL` : '';
+    const pidScope = personalityId ? '(personality_id = $2 OR personality_id IS NULL)' : 'TRUE';
+    const pidFilter = `WHERE ${pidScope}`;
     const pidParams = personalityId ? [now, personalityId] : [now];
 
     const topMemories = await this.queryMany<{ id: string; activation: number }>(
@@ -185,9 +177,17 @@ export class CognitiveMemoryStorage extends PgBaseStorage {
       pidParams
     );
 
+    // Links belong to a personality through the two memories they join
     const assocStats = await this.queryOne<{ cnt: string; avg_weight: number }>(
       `SELECT COUNT(*)::TEXT AS cnt, COALESCE(AVG(weight), 0) AS avg_weight
-       FROM brain.associations`
+       FROM brain.associations
+       ${
+         personalityId
+           ? `WHERE source_id IN (SELECT id FROM brain.memories WHERE personality_id = $1 OR personality_id IS NULL)
+         AND target_id IN (SELECT id FROM brain.memories WHERE personality_id = $1 OR personality_id IS NULL)`
+           : ''
+       }`,
+      personalityId ? [personalityId] : []
     );
 
     // 7-day access trend from memories
@@ -196,10 +196,10 @@ export class CognitiveMemoryStorage extends PgBaseStorage {
          TO_CHAR(TO_TIMESTAMP(last_accessed_at / 1000.0), 'YYYY-MM-DD') AS day,
          COUNT(*)::TEXT AS count
        FROM brain.memories
-       WHERE last_accessed_at > $1
+       WHERE last_accessed_at > $1 AND ${pidScope}
        GROUP BY day
        ORDER BY day`,
-      [now - 7 * 86_400_000]
+      [now - 7 * 86_400_000, ...pidParams.slice(1)]
     );
 
     return {

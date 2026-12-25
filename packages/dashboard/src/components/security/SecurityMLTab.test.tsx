@@ -95,7 +95,7 @@ describe('MLSecurityTab', () => {
     mockFetchMlSummary.mockResolvedValue({ ...defaultSummary, enabled: false } as any);
     renderComponent();
     await waitFor(() => {
-      expect(screen.getByText(/ML anomaly detection is disabled/)).toBeInTheDocument();
+      expect(screen.getByText(/No anomaly detector is running/)).toBeInTheDocument();
     });
   });
 
@@ -303,14 +303,6 @@ describe('MLSecurityTab', () => {
       expect(mockFetchSecurityEvents).toHaveBeenCalledWith(
         expect.objectContaining({ type: 'anomaly' })
       );
-    });
-  });
-
-  it('shows disabled warning and Enable link', async () => {
-    mockFetchMlSummary.mockResolvedValue({ ...defaultSummary, enabled: false } as any);
-    renderComponent();
-    await waitFor(() => {
-      expect(screen.getByText('Enable in Security Settings')).toBeInTheDocument();
     });
   });
 

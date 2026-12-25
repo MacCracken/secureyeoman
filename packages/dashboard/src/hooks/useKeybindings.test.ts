@@ -51,6 +51,14 @@ describe('matchesShortcut', () => {
     expect(matchesShortcut(e, 'Ctrl+Shift+G')).toBe(true);
   });
 
+  it.each([' ', '+', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape', 'F2', 'é'])(
+    'matches the shortcut that the settings store for the key "%s"',
+    (key) => {
+      const e = new KeyboardEvent('keydown', { key, ctrlKey: true });
+      expect(matchesShortcut(e, eventToShortcut(e))).toBe(true);
+    }
+  );
+
   it('returns false for empty shortcut', () => {
     const e = new KeyboardEvent('keydown', { key: 'a' });
     expect(matchesShortcut(e, '')).toBe(false);

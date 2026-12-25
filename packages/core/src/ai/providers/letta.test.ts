@@ -189,10 +189,7 @@ describe('LettaProvider', () => {
       const p2 = provider.chat(simpleRequest);
 
       // Resolve agent creation
-      resolveAgent({
-        ok: true,
-        json: async () => ({ id: 'agent-concurrent', name: 'test' }),
-      } as Response);
+      resolveAgent(Response.json({ id: 'agent-concurrent', name: 'test' }));
 
       await Promise.all([p1, p2]);
 
@@ -573,7 +570,7 @@ describe('LettaProvider', () => {
         json: async () => ({
           models: [
             { id: 'openai/gpt-4o', context_window: 128000 },
-            { id: 'anthropic/claude-sonnet-4-20250514', context_window: 200000 },
+            { id: 'anthropic/claude-sonnet-4-6', context_window: 200000 },
           ],
         }),
       });
@@ -614,7 +611,7 @@ describe('LettaProvider', () => {
           models: [
             { id: 'openai/gpt-4o' },
             { id: '' },
-            { id: 'anthropic/claude-haiku-3-5-20241022' },
+            { id: 'anthropic/claude-haiku-4-5-20251001' },
           ],
         }),
       });
@@ -633,8 +630,8 @@ describe('LettaProvider', () => {
       const ids = models.map((m) => m.id);
       expect(ids).toContain('openai/gpt-4o');
       expect(ids).toContain('openai/gpt-4o-mini');
-      expect(ids).toContain('anthropic/claude-sonnet-4-20250514');
-      expect(ids).toContain('anthropic/claude-haiku-3-5-20241022');
+      expect(ids).toContain('anthropic/claude-sonnet-4-6');
+      expect(ids).toContain('anthropic/claude-haiku-4-5-20251001');
     });
   });
 });

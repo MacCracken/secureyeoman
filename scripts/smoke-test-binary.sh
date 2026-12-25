@@ -149,6 +149,7 @@ logging:
   audit:
     enabled: false
 security:
+  secretBackend: env  # not the keyring of the person running this
   encryption:
     enabled: false
 YAML
@@ -176,6 +177,7 @@ logging:
   audit:
     enabled: false
 security:
+  secretBackend: env  # not the keyring of the person running this
   encryption:
     enabled: false
 YAML
@@ -241,7 +243,7 @@ smoke_test() {
   # ── 1. --version ──────────────────────────────────────────────────────────
   local ver_out ver_rc=0
   ver_out="$(env "${SMOKE_SECRETS[@]}" "${binary}" --version 2>&1)" || ver_rc=$?
-  # Accept "secureyeoman..." (Bun-compiled Tier 1/2/2.5 binaries) or "sy-..." (Rust sy-edge and future Rust bins)
+  # Accept "secureyeoman..." (Bun-compiled Tier 1/2.5 binaries) or "sy-..." (Rust sy-edge and future Rust bins)
   if [ "${ver_rc}" -eq 0 ] && printf '%s' "${ver_out}" | grep -qiE 'secureyeoman|sy-'; then
     pass "--version        →  ${ver_out}"
   else
@@ -257,6 +259,22 @@ smoke_test() {
   esac
 
   # ── Tier 1/2: full smoke suite ──────────────────────────────────────────
+
+  # Run a copy laid out as site/install.sh leaves it, not the one in dist/: a file
+  # that the binary reads at start but the release lacks has to fail here.
+  local archive="${DIST_DIR}/secureyeoman-${DATE_TAG}-migrations.tar.gz"
+  mkdir "${tmpdir}/install"
+  if ! tar -xzf "${archive}" -C "${tmpdir}/install"; then
+    fail "migrations       cannot unpack ${archive}"
+    return
+  fi
+  archive="${DIST_DIR}/secureyeoman-${DATE_TAG}-dashboard.tar.gz"
+  if ! tar -xzf "${archive}" -C "${tmpdir}/install"; then
+    fail "dashboard        cannot unpack ${archive}"
+    return
+  fi
+  cp "${binary}" "${tmpdir}/install/"
+  binary="${tmpdir}/install/${name}"
 
   # ── 2. config validate --json ─────────────────────────────────────────────
   write_validate_config "${tmpdir}"
@@ -367,6 +385,13 @@ smoke_test() {
     else
       fail "health --json    →  (exit=${health_rc}): ${health_out:0:200}"
     fi
+
+    # ── 5. the dashboard ────────────────────────────────────────────────────
+    if curl -sf --max-time 5 "http://127.0.0.1:${port}/" | grep -qi '<div id="root"'; then
+      pass "dashboard        →  served at /"
+    else
+      fail "dashboard        →  / does not answer with the dashboard"
+    fi
   else
     fail "health --json    →  server not ready on port ${port} within 30 s"
     [ -s "${tmpdir}/server.stderr" ] && info "stderr: $(head -3 "${tmpdir}/server.stderr")"
@@ -381,7 +406,7 @@ smoke_test() {
 }
 
 # ---------------------------------------------------------------------------
-# Tier 2.5 (Agent) smoke test — different CLI than Tier 1/2.
+# Tier 2.5 (Agent) smoke test — different CLI than Tier 1.
 # Agent binary uses: secureyeoman agent <subcommand>
 # Available: --version, agent start, agent register, agent status
 # Does NOT support: config validate, migrate, start --config
@@ -480,7 +505,6 @@ fi
 echo ""
 echo -e "${BOLD}SecureYeoman Binary Smoke Test${RESET}"
 echo -e "${DIM}Tier 1 (PostgreSQL-backed): ${DATE_TAG}-linux-x64  -linux-arm64  -darwin-arm64  -windows-x64${RESET}"
-echo -e "${DIM}Tier 2 (SQLite, full platform):   ${DATE_TAG}-sqlite-linux-x64  -sqlite-linux-arm64  -sqlite-windows-x64${RESET}"
 echo -e "${DIM}Tier 2.5 (Agent):           ${DATE_TAG}-agent-linux-x64  -agent-linux-arm64  -agent-darwin-arm64${RESET}"
 echo -e "${DIM}Tier 3 (Edge/IoT):          ${DATE_TAG}-edge-linux-x64 (Rust sy-edge; arm64/armv7/riscv64 cross-compile deferred)${RESET}"
 if [ "${PG_AVAILABLE}" = "true" ]; then
@@ -495,15 +519,6 @@ for b in \
   "${DIST_DIR}/secureyeoman-${DATE_TAG}-linux-arm64" \
   "${DIST_DIR}/secureyeoman-${DATE_TAG}-darwin-arm64" \
   "${DIST_DIR}/secureyeoman-${DATE_TAG}-windows-x64.exe"
-do
-  smoke_test "${b}"
-done
-
-echo -e "\n${BOLD}── Tier 2 ──${RESET}"
-for b in \
-  "${DIST_DIR}/secureyeoman-${DATE_TAG}-sqlite-linux-x64" \
-  "${DIST_DIR}/secureyeoman-${DATE_TAG}-sqlite-linux-arm64" \
-  "${DIST_DIR}/secureyeoman-${DATE_TAG}-sqlite-windows-x64.exe"
 do
   smoke_test "${b}"
 done

@@ -11,6 +11,12 @@ import { z } from 'zod';
 export const McpTransportSchema = z.enum(['stdio', 'streamable-http']);
 export type McpTransport = z.infer<typeof McpTransportSchema>;
 
+/**
+ * Names the personality that a tool call is made for, signed by core. The MCP service
+ * sends it back unread with whatever the tool asks of core.
+ */
+export const ACTING_PERSONALITY_HEADER = 'x-acting-personality';
+
 // ─── MCP Tool Definition ────────────────────────────────────
 
 export const McpToolDefSchema = z.object({
@@ -172,8 +178,6 @@ export const McpServiceConfigSchema = z.object({
   twingateApiKey: z.string().optional(),
   /** Enable organizational intent tools (signal read). Off by default — requires allowOrgIntent in Security Settings. */
   exposeOrgIntentTools: z.boolean().default(false),
-  /** Enable organizational knowledge base access for this personality. Off by default. */
-  exposeOrgKnowledgeBase: z.boolean().default(false),
   /** When true (default), honour Content-Signal: ai-input=no and refuse to feed blocked content to the agent. Set MCP_RESPECT_CONTENT_SIGNAL=false to override. */
   respectContentSignal: z.boolean().default(true),
   allowBruteForce: z.boolean().default(false),
@@ -269,7 +273,7 @@ export const McpConfigSchema = z
     exposeSkillsAsTools: z.boolean().default(true),
     exposeKnowledgeAsResources: z.boolean().default(true),
   })
-  .default({});
+  .prefault({});
 
 export type McpConfig = z.infer<typeof McpConfigSchema>;
 
@@ -296,7 +300,7 @@ export const AgnosBridgeProfileSchema = z.enum([
   'devops', // docker, CI/CD, git, terminal
   'web', // web scraping, search, browser
   'analysis', // PDF, charting, excalidraw
-  'full', // all enabled tools
+  'full', // all enabled tools except the AGNOS ones themselves
 ]);
 
 export type AgnosBridgeProfile = z.infer<typeof AgnosBridgeProfileSchema>;
@@ -393,8 +397,10 @@ export function getToolPrefixesForProfile(profile: AgnosBridgeProfile): string[]
   return prefixes;
 }
 
-/** Check if a tool name matches any prefix in the given profile. */
+/** Check if the given profile includes a tool: 'full' has them all, the others go by prefix. */
 export function toolMatchesProfile(toolName: string, profile: AgnosBridgeProfile): boolean {
+  // The bridge must not call itself, nor offer AGNOS its own tools.
+  if (profile === 'full') return !toolName.startsWith('agnos_');
   const prefixes = getToolPrefixesForProfile(profile);
   return prefixes.some((p) => toolName.startsWith(p));
 }

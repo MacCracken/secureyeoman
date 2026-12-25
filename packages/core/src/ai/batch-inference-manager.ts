@@ -1,5 +1,5 @@
 /**
- * BatchInferenceManager — creates batch jobs, processes prompts with p-limit
+ * BatchInferenceManager — creates batch jobs, processes prompts with limited
  * concurrency, calls AIClient.chat() per prompt, tracks progress.
  */
 
@@ -29,18 +29,16 @@ function rowToJob(row: Record<string, unknown>): BatchInferenceJob {
 export interface BatchInferenceManagerDeps {
   pool: Pool;
   logger: SecureLogger;
-  aiClient: AIClient;
+  /** Asked for each prompt: another model gets another client. */
+  getAIClient: () => AIClient | null;
   maxConcurrency?: number;
-  timeoutMs?: number;
 }
 
 export class BatchInferenceManager {
   private readonly maxConcurrency: number;
-  private readonly timeoutMs: number;
 
   constructor(private readonly deps: BatchInferenceManagerDeps) {
     this.maxConcurrency = deps.maxConcurrency ?? 5;
-    this.timeoutMs = deps.timeoutMs ?? 120_000;
   }
 
   async createJob(data: {
@@ -67,8 +65,9 @@ export class BatchInferenceManager {
   }
 
   async getJob(id: string): Promise<BatchInferenceJob | null> {
+    // As text, so that an id which is no UUID is not found instead of an error
     const { rows } = await this.deps.pool.query<Record<string, unknown>>(
-      `SELECT * FROM ai.batch_inference_jobs WHERE id = $1`,
+      `SELECT * FROM ai.batch_inference_jobs WHERE id::text = $1`,
       [id]
     );
     return rows[0] ? rowToJob(rows[0]) : null;
@@ -84,7 +83,7 @@ export class BatchInferenceManager {
   async cancelJob(id: string): Promise<boolean> {
     const { rowCount } = await this.deps.pool.query(
       `UPDATE ai.batch_inference_jobs SET status='cancelled', completed_at=NOW()
-       WHERE id=$1 AND status IN ('pending','running')`,
+       WHERE id::text=$1 AND status IN ('pending','running')`,
       [id]
     );
     return (rowCount ?? 0) > 0;
@@ -107,23 +106,25 @@ export class BatchInferenceManager {
     let completed = 0;
     let failed = 0;
 
-    // Simple p-limit implementation
-    const concurrency = Math.min(job.concurrency, this.maxConcurrency);
     const queue = [...job.prompts];
-    const active: Promise<void>[] = [];
 
     const processPrompt = async (prompt: BatchPrompt): Promise<void> => {
       const start = Date.now();
       try {
-        const response = await this.deps.aiClient.chat({
-          messages: [
-            ...(prompt.systemPrompt
-              ? [{ role: 'system' as const, content: prompt.systemPrompt }]
-              : []),
-            { role: 'user' as const, content: prompt.prompt },
-          ],
-          stream: false,
-        });
+        const aiClient = this.deps.getAIClient();
+        if (!aiClient) throw new Error('No AI client');
+        const response = await aiClient.chat(
+          {
+            messages: [
+              ...(prompt.systemPrompt
+                ? [{ role: 'system' as const, content: prompt.systemPrompt }]
+                : []),
+              { role: 'user' as const, content: prompt.prompt },
+            ],
+            stream: false,
+          },
+          { source: 'batch', jobId }
+        );
         completed++;
         results.push({
           promptId: prompt.id,
@@ -154,34 +155,26 @@ export class BatchInferenceManager {
       }
     };
 
-    // Process with concurrency limit
-    for (const prompt of queue) {
-      // Check cancellation
-      const current = await this.getJob(jobId);
-      if (current?.status === 'cancelled') return;
-
-      const task = processPrompt(prompt);
-      active.push(task);
-
-      if (active.length >= concurrency) {
-        await Promise.race(active);
-        // Remove completed tasks
-        for (let i = active.length - 1; i >= 0; i--) {
-          const settled = await Promise.race([active[i]!.then(() => true), Promise.resolve(false)]);
-          if (settled) void active.splice(i, 1);
-        }
+    // Each worker takes the next prompt when it is done with one
+    const worker = async (): Promise<void> => {
+      for (let prompt = queue.shift(); prompt; prompt = queue.shift()) {
+        const { rows } = await this.deps.pool.query<{ status: string }>(
+          `SELECT status FROM ai.batch_inference_jobs WHERE id=$1`,
+          [jobId]
+        );
+        if (rows[0]?.status === 'cancelled') return;
+        await processPrompt(prompt);
       }
-    }
+    };
+    const concurrency = Math.max(1, Math.min(job.concurrency, this.maxConcurrency));
+    await Promise.all(Array.from({ length: concurrency }, worker));
 
-    // Wait for remaining
-    await Promise.allSettled(active);
-
-    // Final update
+    // Final update. A job that was cancelled meanwhile stays cancelled
     const finalStatus = failed > 0 && completed === 0 ? 'failed' : 'completed';
     await this.deps.pool.query(
       `UPDATE ai.batch_inference_jobs
        SET status=$1, completed_prompts=$2, failed_prompts=$3, results=$4, completed_at=NOW()
-       WHERE id=$5`,
+       WHERE id=$5 AND status='running'`,
       [finalStatus, completed, failed, JSON.stringify(results), jobId]
     );
 

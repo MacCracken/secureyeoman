@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
-# Mint a self-signed Ed25519 cert+key for the probe's HTTPS listener.
+# Makes cert.pem and key.pem, a self-signed pair for the HTTPS listener. Neither is in git (.gitignore).
 #
-# tls_native (the pure-Cyrius server TLS stack) supports Ed25519 / ECDSA P-256 /
-# P-384 private keys but REJECTS RSA (TLS_ERR_KEY_UNSUPPORTED) — so this uses
-# Ed25519. Output is cert.pem (leaf, loaded via sigil pem_decode_certs) + key.pem
-# (PKCS#8, passed to tls_native_new_server as PEM). Both are gitignored
-# (*.pem / *.key) — regenerate locally, like lib/. Reproducible: ./gen-certs.sh
+# The key is ECDSA P-256 because Chromium and Firefox take no Ed25519 certificate. The server also takes Ed25519 and
+# P-384 keys, but no RSA key.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-openssl req -x509 -newkey ed25519 -nodes \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -keyout key.pem -out cert.pem -days 3650 \
   -subj "/CN=localhost" \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 
-echo "✓ minted cert.pem + key.pem (Ed25519, CN=localhost, SAN localhost/127.0.0.1)"
+echo "✓ made cert.pem + key.pem (P-256, CN=localhost, SAN localhost/127.0.0.1)"

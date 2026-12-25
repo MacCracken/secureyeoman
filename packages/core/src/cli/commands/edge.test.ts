@@ -1,13 +1,22 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { edgeCommand } from './edge.js';
 import type { CommandContext } from '../router.js';
 
+const { created, initialize, shutdown, registerWithParent } = vi.hoisted(() => ({
+  created: vi.fn(),
+  initialize: vi.fn(),
+  shutdown: vi.fn(),
+  registerWithParent: vi.fn(),
+}));
+
 vi.mock('../../edge/edge-runtime.js', () => ({
-  createEdgeRuntime: vi.fn().mockResolvedValue({
-    registerWithParent: vi.fn().mockResolvedValue({ peerId: 'edge-peer-456' }),
-    shutdown: vi.fn().mockResolvedValue(undefined),
-  }),
   EdgeRuntime: class {
+    constructor(options?: unknown) {
+      created(options);
+    }
+    initialize = initialize;
+    shutdown = shutdown;
+    registerWithParent = registerWithParent;
     getCapabilities() {
       return {
         nodeId: 'edge-node-1',
@@ -52,7 +61,43 @@ function makeCtx(argv: string[] = []): CommandContext & { stdoutData: string; st
 
 describe('edge command', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    registerWithParent.mockResolvedValue({ peerId: 'edge-peer-456' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  describe('start', () => {
+    it.each(['abc', '0', '70000'])('rejects --port %s', async (port) => {
+      const ctx = makeCtx(['start', '--port', port]);
+      expect(await edgeCommand.run(ctx)).toBe(1);
+      expect(ctx.stderrData).toContain(`got: ${port}`);
+      expect(initialize).not.toHaveBeenCalled();
+    });
+
+    it('prints the port of the config', async () => {
+      vi.stubEnv('SECUREYEOMAN_PORT', '18791');
+      const on = vi.spyOn(process, 'on').mockReturnValue(process);
+      const ctx = makeCtx(['start']);
+      const done = edgeCommand.run(ctx);
+      await vi.waitFor(() => {
+        expect(on).toHaveBeenCalledWith('SIGTERM', expect.any(Function));
+      });
+      expect(ctx.stdoutData).toContain('http://0.0.0.0:18791/health');
+      on.mock.calls.find(([signal]) => (signal as string) === 'SIGTERM')![1]();
+      expect(await done).toBe(0);
+      on.mockRestore();
+    });
+
+    it('stops what had started when the start fails', async () => {
+      initialize.mockRejectedValue(new Error('listen EADDRINUSE: address already in use'));
+      const ctx = makeCtx(['start']);
+      expect(await edgeCommand.run(ctx)).toBe(1);
+      expect(ctx.stderrData).toContain('Failed to start edge runtime: listen EADDRINUSE');
+      expect(shutdown).toHaveBeenCalled();
+    });
   });
 
   it('has correct metadata', () => {
@@ -115,6 +160,32 @@ describe('edge command', () => {
       expect(code).toBe(0);
       expect(ctx.stdoutData).toContain('Registered');
       expect(ctx.stdoutData).toContain('edge-peer-456');
+    });
+
+    it('leaves the port to the running node', async () => {
+      const argv = ['register', '--parent', 'http://parent:3000', '--port', '18791'];
+      expect(await edgeCommand.run(makeCtx([...argv, '--token', 'tok']))).toBe(0);
+      expect(initialize).not.toHaveBeenCalled();
+      expect(created).toHaveBeenCalledWith(expect.objectContaining({ port: 18791 }));
+      expect(registerWithParent).toHaveBeenCalledWith('http://parent:3000', 'tok');
+    });
+
+    it('rejects a --port that is none', async () => {
+      const ctx = makeCtx(['register', '--parent', 'http://parent:3000', '--port', 'abc']);
+      expect(await edgeCommand.run(ctx)).toBe(1);
+      expect(ctx.stderrData).toContain('got: abc');
+      expect(registerWithParent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [new Error('connect ECONNREFUSED 10.0.0.1:3000'), 'connect ECONNREFUSED 10.0.0.1:3000'],
+      // What Node has for "localhost": no message, only a code.
+      [Object.assign(new AggregateError([]), { code: 'ECONNREFUSED' }), 'ECONNREFUSED'],
+    ])('says why the parent cannot be reached', async (cause, reason) => {
+      registerWithParent.mockRejectedValue(new TypeError('fetch failed', { cause }));
+      const ctx = makeCtx(['register', '--parent', 'http://parent:3000']);
+      expect(await edgeCommand.run(ctx)).toBe(1);
+      expect(ctx.stderrData).toBe(`Registration failed: ${reason}\n`);
     });
   });
 });

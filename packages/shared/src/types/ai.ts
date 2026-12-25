@@ -17,6 +17,8 @@ export const TokenUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
   cachedTokens: z.number().int().nonnegative().default(0),
+  /** Input tokens written to the provider's prompt cache, where that has a price of its own. */
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
   totalTokens: z.number().int().nonnegative(),
   thinkingTokens: z.number().int().nonnegative().optional(),
 });
@@ -67,6 +69,8 @@ export type ToolResult = z.infer<typeof ToolResultSchema>;
 export const ThinkingBlockSchema = z.object({
   thinking: z.string(),
   signature: z.string(),
+  /** Encrypted content of a block that the provider returned redacted, without a text. */
+  redactedData: z.string().optional(),
 });
 
 export type ThinkingBlock = z.infer<typeof ThinkingBlockSchema>;
@@ -121,6 +125,7 @@ export const StopReasonSchema = z.enum([
   'tool_use',
   'max_tokens',
   'stop_sequence',
+  'refusal',
   'error',
 ]);
 
@@ -132,6 +137,8 @@ export const AIResponseSchema = z.object({
   toolCalls: z.array(ToolCallSchema).optional(),
   usage: TokenUsageSchema,
   stopReason: StopReasonSchema,
+  /** Why the provider declined to answer, if it said so (stopReason 'refusal'). */
+  refusalReason: z.string().optional(),
   model: z.string(),
   provider: z.string(),
   thinkingContent: z.string().optional(),
@@ -165,6 +172,7 @@ export const AIStreamChunkSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('done'),
     stopReason: StopReasonSchema,
+    refusalReason: z.string().optional(),
     usage: TokenUsageSchema.optional(),
     toolCalls: z.array(ToolCallSchema).optional(),
     thinkingBlocks: z.array(ThinkingBlockSchema).optional(),

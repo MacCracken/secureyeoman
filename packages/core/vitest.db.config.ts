@@ -90,6 +90,34 @@ const DB_TESTS = [
   'src/backup/backup-storage.test.ts', //     <1s → shard 5
   'src/tenants/tenant-storage.test.ts', //    <1s → shard 4
   'src/brain/debug2.test.ts', //              <1s → shard 3
+  'src/training/training-db.test.ts', //       ~5s → shard 2
+  'src/training/training-containers-db.test.ts',
+  'src/simulation/training-experiments-db.test.ts',
+  'src/soul/skill-counters-db.test.ts',
+  'src/security-policy-db.test.ts',
+  'src/a2a/storage-db.test.ts',
+  'src/edge/edge-store-db.test.ts',
+  'src/agent/agent-runtime-db.test.ts',
+  'src/brain/brain-search-db.test.ts',
+  'src/brain/vector/index-keeper-db.test.ts',
+  'src/brain/cognitive-memory-db.test.ts',
+  'src/brain/audit/audit-db.test.ts',
+  'src/simulation/simulation-db.test.ts',
+  'src/extensions/extension-storage-db.test.ts',
+  'src/risk-assessment/risk-assessment-db.test.ts',
+  'src/analytics/analytics-db.test.ts',
+  'src/modules/security-module-db.test.ts',
+  'src/modules/delegation-module-db.test.ts',
+  'src/modules/audit-module-db.test.ts',
+  'src/modules/secret-rotation-db.test.ts',
+  'src/execution/approval-db.test.ts',
+  'src/integrations/message-answer-db.test.ts',
+  'src/ai/batch-inference-db.test.ts',
+  'src/ai/provider-account-db.test.ts',
+  'src/events/event-delivery-db.test.ts',
+  'src/__integration__/sign-in.integration.test.ts',
+  // Attacks on login, tokens, roles and the audit chain; they live outside the package
+  '../../tests/security/*.test.ts',
   // ── Process-level benchmarks (excluded from sharded runs) ──────
   // These spawn full server via tsx — slow, flaky under parallel load.
   // Run separately: npx vitest run src/startup-time.test.ts src/memory-baseline.test.ts

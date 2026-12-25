@@ -4,9 +4,9 @@
 //! `draft` allows drafts and answers other writes with a preview, `auto`
 //! acts. Skipped unless `SY_TEST_DATABASE_URL` is set.
 //!
-//! No integration is configured here, so a write the gate lets through
-//! fails afterwards for lack of credentials — a different answer from the
-//! gate's own.
+//! The accounts come from environment tokens and the providers' addresses are
+//! closed ports, so a write the gate lets through fails afterwards with 502 —
+//! a different answer from the gate's own.
 
 #[allow(dead_code)]
 mod common;
@@ -59,6 +59,17 @@ async fn writes_follow_the_active_personality_access_mode() {
     let Some(state) = common::db_state().await else {
         return;
     };
+    // SAFETY: the only test of this binary; nothing else reads the environment.
+    for (name, value) in [
+        ("GMAIL_OAUTH_TOKEN", "t"),
+        ("GITHUB_TOKEN", "t"),
+        ("TWITTER_BEARER_TOKEN", "t"),
+        ("SY_GMAIL_API_URL", "http://127.0.0.1:1"),
+        ("SY_GITHUB_API_URL", "http://127.0.0.1:1"),
+        ("SY_TWITTER_API_URL", "http://127.0.0.1:1"),
+    ] {
+        unsafe { std::env::set_var(name, value) };
+    }
     let pool = state.db().unwrap().clone();
     let app = build_router(state);
     let admin = common::test_token("admin");
@@ -114,10 +125,7 @@ async fn writes_follow_the_active_personality_access_mode() {
     let send_mail = post(&app, &admin, "/api/v1/gmail/send", mail.clone()).await;
     assert!(refused(&send_mail, "draft"), "{send_mail:?}");
     let draft = post(&app, &admin, "/api/v1/gmail/drafts", mail.clone()).await;
-    assert!(
-        !refused(&draft, "draft") && draft.0 != StatusCode::OK,
-        "{draft:?}"
-    );
+    assert_eq!(draft.0, StatusCode::BAD_GATEWAY, "{draft:?}");
     let pull = post(&app, &admin, "/api/v1/github/repos/o/r/pulls", pr.clone()).await;
     assert_eq!(pull.0, StatusCode::OK, "{pull:?}");
     assert_eq!(pull.1["preview"], true);
@@ -129,7 +137,7 @@ async fn writes_follow_the_active_personality_access_mode() {
     let liked = post(&app, &admin, "/api/v1/twitter/tweets/123/like", json!({})).await;
     assert!(refused(&liked, "draft"), "{liked:?}");
 
-    // Auto: the gate lets everything through (here to a missing credential).
+    // Auto: the gate lets everything through (here to a closed port).
     set_access(
         &pool,
         &id,
@@ -140,12 +148,9 @@ async fn writes_follow_the_active_personality_access_mode() {
     )
     .await;
     let send_mail = post(&app, &admin, "/api/v1/gmail/send", mail).await;
-    assert!(
-        send_mail.0 != StatusCode::FORBIDDEN && send_mail.0 != StatusCode::OK,
-        "{send_mail:?}"
-    );
+    assert_eq!(send_mail.0, StatusCode::BAD_GATEWAY, "{send_mail:?}");
     let pull = post(&app, &admin, "/api/v1/github/repos/o/r/pulls", pr).await;
-    assert!(pull.1.get("preview").is_none(), "{pull:?}");
+    assert_eq!(pull.0, StatusCode::BAD_GATEWAY, "{pull:?}");
     // Twitter has no entry any more: back to suggest.
     let posted = post(&app, &admin, "/api/v1/twitter/tweets", tweet).await;
     assert!(refused(&posted, "suggest"), "{posted:?}");

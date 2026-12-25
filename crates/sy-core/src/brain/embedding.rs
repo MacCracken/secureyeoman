@@ -6,6 +6,8 @@
 
 use std::future::Future;
 
+use super::pg_vector::EMBEDDING_DIMENSIONS;
+
 /// Result from an embedding operation.
 pub type EmbedResult = Result<Vec<Vec<f32>>, EmbedError>;
 
@@ -99,6 +101,12 @@ impl OpenAiEmbeddingProvider {
         }
     }
 
+    /// Whether the model shortens its embeddings on request, so that they fit
+    /// the index. The older ones answer such a request with an error.
+    fn width_is_free(&self) -> bool {
+        self.config.model.starts_with("text-embedding-3")
+    }
+
     /// Create a provider pointing to the Hoosh/AGNOS gateway.
     pub fn hoosh(base_url: Option<&str>, api_key: Option<String>) -> Self {
         Self::new(OpenAiEmbeddingConfig {
@@ -135,13 +143,14 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
     async fn embed(&self, texts: &[String]) -> EmbedResult {
         let url = format!("{}/embeddings", self.config.base_url);
 
+        let mut body = serde_json::json!({ "input": texts, "model": self.config.model });
+        if self.width_is_free() {
+            body["dimensions"] = EMBEDDING_DIMENSIONS.into();
+        }
         let mut req = self
             .client
             .post(&url)
-            .json(&serde_json::json!({
-                "input": texts,
-                "model": self.config.model,
-            }))
+            .json(&body)
             .timeout(std::time::Duration::from_secs(60));
 
         if let Some(ref key) = self.config.api_key {
@@ -159,7 +168,7 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(5000);
+                .unwrap_or(5);
             return Err(EmbedError::RateLimited {
                 retry_after_ms: retry_after * 1000,
             });
@@ -187,9 +196,10 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
     }
 
     fn dimensions(&self) -> usize {
+        if self.width_is_free() {
+            return EMBEDDING_DIMENSIONS;
+        }
         match self.config.model.as_str() {
-            "text-embedding-3-large" => 3072,
-            "text-embedding-3-small" | "text-embedding-ada-002" => 1536,
             "models/text-embedding-004" => 768,
             _ => 1536,
         }
@@ -208,7 +218,7 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
 pub struct OllamaEmbeddingConfig {
     /// Ollama server URL. Default: "http://localhost:11434".
     pub base_url: String,
-    /// Model name. Default: "nomic-embed-text".
+    /// Model name. Default: "all-minilm", whose embeddings fit the index.
     pub model: String,
 }
 
@@ -216,7 +226,7 @@ impl Default for OllamaEmbeddingConfig {
     fn default() -> Self {
         Self {
             base_url: "http://localhost:11434".to_string(),
-            model: "nomic-embed-text".to_string(),
+            model: "all-minilm".to_string(),
         }
     }
 }
@@ -310,34 +320,55 @@ mod tests {
     }
 
     #[test]
-    fn openai_dimensions() {
-        let p = OpenAiEmbeddingProvider::openai("test", None);
-        assert_eq!(p.dimensions(), 1536);
-
-        let p = OpenAiEmbeddingProvider::new(OpenAiEmbeddingConfig {
-            model: "text-embedding-3-large".to_string(),
-            ..Default::default()
-        });
-        assert_eq!(p.dimensions(), 3072);
+    fn the_default_models_fit_the_index() {
+        assert_eq!(
+            OpenAiEmbeddingProvider::openai("test", None).dimensions(),
+            EMBEDDING_DIMENSIONS
+        );
+        assert_eq!(
+            OpenAiEmbeddingProvider::hoosh(None, None).dimensions(),
+            EMBEDDING_DIMENSIONS
+        );
+        let ollama = OllamaEmbeddingProvider::new(OllamaEmbeddingConfig::default());
+        assert_eq!(ollama.dimensions(), EMBEDDING_DIMENSIONS);
     }
 
     #[test]
-    fn ollama_dimensions() {
-        let p = OllamaEmbeddingProvider::new(OllamaEmbeddingConfig::default());
-        assert_eq!(p.dimensions(), 768);
-
-        let p = OllamaEmbeddingProvider::new(OllamaEmbeddingConfig {
-            model: "all-minilm".to_string(),
+    fn other_models_have_their_own_width() {
+        let ada = OpenAiEmbeddingProvider::openai("test", Some("text-embedding-ada-002"));
+        assert_eq!(ada.dimensions(), 1536);
+        let nomic = OllamaEmbeddingProvider::new(OllamaEmbeddingConfig {
+            model: "nomic-embed-text".to_string(),
             ..Default::default()
         });
-        assert_eq!(p.dimensions(), 384);
+        assert_eq!(nomic.dimensions(), 768);
     }
 
-    #[test]
-    fn hoosh_defaults() {
-        let p = OpenAiEmbeddingProvider::hoosh(None, None);
-        assert_eq!(p.name(), "hoosh");
-        assert_eq!(p.dimensions(), 1536);
+    /// The width is asked for only where the model takes it.
+    #[tokio::test]
+    async fn openai_is_asked_for_the_width_of_the_index() {
+        use axum::{Json, Router, routing::post};
+        let answer = async |Json(body): Json<serde_json::Value>| {
+            let width = body["dimensions"].as_u64().unwrap_or(1536) as usize;
+            Json(serde_json::json!({ "data": [{ "index": 0, "embedding": vec![0.5; width] }] }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/embeddings", post(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (model, width) in [
+            ("text-embedding-3-small", EMBEDDING_DIMENSIONS),
+            ("text-embedding-3-large", EMBEDDING_DIMENSIONS),
+            ("text-embedding-ada-002", 1536),
+        ] {
+            let provider = OpenAiEmbeddingProvider::new(OpenAiEmbeddingConfig {
+                base_url: base_url.clone(),
+                model: model.to_string(),
+                ..Default::default()
+            });
+            let vectors = provider.embed(&["hello".into()]).await.unwrap();
+            assert_eq!(vectors[0].len(), width, "{model}");
+        }
     }
 
     #[test]

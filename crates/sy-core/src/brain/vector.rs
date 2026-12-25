@@ -6,6 +6,24 @@
 
 use std::future::Future;
 
+/// What a stored vector stands for. A search is for one kind: when they shared
+/// the hits, a long document left no room for the memories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Memory,
+    Knowledge,
+}
+
+impl EntryKind {
+    /// The `kind` of the metadata an entry is stored with.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Knowledge => "knowledge",
+        }
+    }
+}
+
 /// A vector search result with score and metadata.
 #[derive(Debug, Clone)]
 pub struct VectorResult {
@@ -30,7 +48,9 @@ pub type VectorStoreResult<T> = Result<T, VectorError>;
 
 /// Provider-agnostic vector storage and search interface.
 pub trait VectorStore: Send + Sync {
-    /// Insert a single vector with its ID and optional metadata.
+    /// Insert a single vector with its ID and metadata, whose `kind` is an
+    /// [`EntryKind`] and whose `content`, if it is there, the text that was
+    /// embedded: an entry that says something else by now is not indexed.
     fn insert(
         &self,
         id: &str,
@@ -44,12 +64,13 @@ pub trait VectorStore: Send + Sync {
         items: &[(String, Vec<f32>, serde_json::Value)],
     ) -> impl Future<Output = VectorStoreResult<()>> + Send;
 
-    /// Search for nearest neighbors.
+    /// Search for nearest neighbors among the entries of one kind.
     ///
     /// Returns up to `limit` results with score >= `threshold`.
     fn search(
         &self,
         vector: &[f32],
+        kind: EntryKind,
         limit: usize,
         threshold: f32,
     ) -> impl Future<Output = VectorStoreResult<Vec<VectorResult>>> + Send;
@@ -133,12 +154,14 @@ impl VectorStore for InMemoryVectorStore {
     async fn search(
         &self,
         vector: &[f32],
+        kind: EntryKind,
         limit: usize,
         threshold: f32,
     ) -> VectorStoreResult<Vec<VectorResult>> {
         let store = self.vectors.read().await;
         let mut results: Vec<VectorResult> = store
             .iter()
+            .filter(|(_, _, meta)| meta["kind"] == kind.as_str())
             .map(|(id, v, meta)| {
                 let score = cosine_similarity(vector, v);
                 VectorResult {
@@ -202,19 +225,22 @@ mod tests {
     async fn in_memory_insert_and_search() {
         let store = InMemoryVectorStore::new();
         store
-            .insert("a", &[1.0, 0.0, 0.0], serde_json::json!({"type": "test"}))
+            .insert("a", &[1.0, 0.0, 0.0], serde_json::json!({"kind": "memory"}))
             .await
             .unwrap();
         store
-            .insert("b", &[0.9, 0.1, 0.0], serde_json::json!({"type": "test"}))
+            .insert("b", &[0.9, 0.1, 0.0], serde_json::json!({"kind": "memory"}))
             .await
             .unwrap();
         store
-            .insert("c", &[0.0, 1.0, 0.0], serde_json::json!({"type": "test"}))
+            .insert("c", &[0.0, 1.0, 0.0], serde_json::json!({"kind": "memory"}))
             .await
             .unwrap();
 
-        let results = store.search(&[1.0, 0.0, 0.0], 2, 0.5).await.unwrap();
+        let results = store
+            .search(&[1.0, 0.0, 0.0], EntryKind::Memory, 2, 0.5)
+            .await
+            .unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].id, "a");
         assert!(results[0].score > results[1].score);
@@ -251,15 +277,35 @@ mod tests {
     async fn search_respects_threshold() {
         let store = InMemoryVectorStore::new();
         store
-            .insert("a", &[1.0, 0.0], serde_json::json!({}))
+            .insert("a", &[1.0, 0.0], serde_json::json!({"kind": "memory"}))
             .await
             .unwrap();
         store
-            .insert("b", &[0.0, 1.0], serde_json::json!({}))
+            .insert("b", &[0.0, 1.0], serde_json::json!({"kind": "memory"}))
             .await
             .unwrap();
 
-        let results = store.search(&[1.0, 0.0], 10, 0.9).await.unwrap();
+        let results = store
+            .search(&[1.0, 0.0], EntryKind::Memory, 10, 0.9)
+            .await
+            .unwrap();
         assert_eq!(results.len(), 1); // only "a" is above 0.9
+    }
+
+    #[tokio::test]
+    async fn a_search_is_for_one_kind() {
+        let store = InMemoryVectorStore::new();
+        for (id, kind) in [("m", "memory"), ("k1", "knowledge"), ("k2", "knowledge")] {
+            store
+                .insert(id, &[1.0, 0.0], serde_json::json!({ "kind": kind }))
+                .await
+                .unwrap();
+        }
+        let hits = store
+            .search(&[1.0, 0.0], EntryKind::Memory, 1, 0.5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m");
     }
 }

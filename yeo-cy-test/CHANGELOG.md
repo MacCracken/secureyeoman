@@ -4,6 +4,98 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Breaking
+- **Sign-in moved to sy-core's paths.** `POST /api/login` → `POST /api/v1/auth/login`, which answers `accessToken` and
+  `refreshToken` instead of `token`, and `expiresIn` and `tokenType`. The access token lasts 15 minutes, no longer an hour;
+  `POST /api/v1/auth/refresh` with the refresh token gives a new pair. `GET /api/me` → `GET /api/v1/auth/me`, which
+  answers `userId`, `role`, `permissions` and `authMethod`. The demo role `user` is now sy-core's `operator`. Tokens issued
+  before this change are refused: sign in again.
+- **The audit trail starts anew.** It is now the table `audit_entries` in `yeo.patra`, in sy-core's 1.0.0 format. The old
+  `yeo-audit.patra` is neither read nor deleted.
+- **The server listens on 127.0.0.1 only**, sy-core's default, on both ports. It used to answer on every interface, with
+  demo passwords that its own page prints.
+- **`SY_SEAL_KEY` must be at least 32 bytes**, and the server refuses to start when a key file does not open under it.
+  README.md says how to set or change it.
+- **The API routes under `/api/v1` that need a JSON body take it only as `application/json`** (415 otherwise), and the auth
+  routes only up to 16 KB (413), as in sy-core. Logout ignores any other body, so its refresh token is then not ended. No
+  answer carries `Access-Control-Allow-Origin` any more.
+
+### Added — `audit` is sy-core's format, not libro's
+- `src/audit_chain.cyr` ports `db/audit.rs`: canonical JSON, entry hash, HMAC signature chain, verification that names the
+  broken entry, filtered listing, and retention that keeps the remaining chain verifiable. Hashes and signatures match
+  the TypeScript original on a five-entry chain and 12 documents, and number formatting matches it on 20,000 doubles
+  (`tests/oracle/audit.sh`).
+- `src/audit.cyr` ports `AuditTrail` and 8 of the 10 routes under `/api/v1/audit`. Logins, failed logins, logouts, role
+  refusals and note changes are recorded. The two export routes are not ported.
+- `verify.py` recomputes the whole chain in Python, edits one word of the database file and expects the server to name
+  the entry, and checks the chain across a restart and a retention run.
+
+### Added — `auth`: tokens, roles and revocation
+- Access and refresh tokens with sy-core's claims and rules, single-use refresh, logout that survives a restart, "remember
+  me", and rotation of the signing secret (`src/jwt.cyr`, `src/revocation.cyr`).
+- sy-core's role table and route table, compared with the Rust over the generated cases in `tests/oracle/rbac.txt`
+  (`src/permissions.cyr`). Not ported: the user store, API keys, custom roles, OAuth, SSO, WebAuthn.
+
+### Added — `crypto`: all 13 public functions
+- MD5, HMAC, AES-256-GCM, X25519, Ed25519, HKDF and the rest of `crypto/mod.rs`, against RFC, NIST and OpenSSL vectors.
+
+### Added — `sandbox`
+- Detection of seccomp, Landlock, cgroup v2 and user namespaces, and the syscall lists. 383 answers match the committed
+  Rust, compiled and run (`tests/oracle/sandbox.sh`). Served at `/api/v1/sandbox/capabilities` and `/health`. kavach was
+  tried and is not needed for this: it confines processes, while this module only reports.
+
+### Added — `privacy`
+- The classifier that finds personal data and leaked secrets in a text, and the masking of secrets in text and JSON
+  (`src/privacy.cyr`), with hand-written matchers in place of Rust's regexes. Answers equal the committed Rust's on
+  10.3 million generated texts and 20,004 JSON documents; a selection of them is the regular test
+  (`tests/oracle/privacy.sh`). Served at `/api/v1/security/dlp/classify` and `/scan`. Not ported: custom patterns.
+
+### Added — `types`
+- The JSON types sy-core shares with its clients, and the reading of its configuration (`src/types.cyr`), with serde's
+  rules. Answers equal the committed Rust's on 300,000 generated JSON documents and 180,000 TOML files. The configuration file is read as TOML
+  1.0, where Rust reads 1.1; the header lists what that changes. The server does not use the module yet.
+
+### Fixed — faults of the versions before this one, each reproduced first
+- **A wrong, missing or changed `SY_SEAL_KEY` destroyed the server's keys.** A key file that could not be opened was
+  silently replaced by a new one, which ended every session and changed the server's identity. A damaged file or a failed
+  write went the same way. Each now stops the server with the reason, and changes nothing.
+- **Anyone could use up the server's memory.** Over 5 MiB of a 64 KB JSON body, 256 KiB for every `GET /` and all of a
+  long `Authorization` header stayed allocated for good. These, note reads and audit answers now use memory that is given
+  back, and the frontend is read once at startup.
+- **The sign-in limit did not hold for local programs**: each address in 127.0.0.0/8 had a budget of its own. They share
+  one now. Attempts in quick succession also stopped the budget from refilling. It refills now, but a program that keeps
+  trying still uses it up for everyone on this machine. And two clients that each waited for their answer could be told
+  that too many signed in at once.
+- **Chromium could not open the HTTPS page**: it takes no Ed25519 certificate, nor does Firefox. `gen-certs.sh` makes a P-256 pair
+  now; run it again to replace an older one. The server takes P-256, P-384 and Ed25519 keys.
+- Four clients kept everyone else waiting for 30 seconds by sending nothing, and for as long as they liked by sending
+  slowly. It is 5 and 10 seconds now: a request that takes longer than 10 to arrive is given up.
+- **A deleted note's id was given to the next note**, so a page still open on the deleted one changed the new one. The
+  server counts the ids itself now (`note_ids` in `yeo.patra`), and passes over some when it restarts.
+- A note whose text the database cannot give back was served as an empty note. It is now an error that is printed.
+- A listener that could not bind left the server running half dead, or ended it with exit code 0. A TLS key that cannot
+  be used, or is not the certificate's, showed only as failed handshakes. Both now stop the server with the reason.
+- `GET /api/notes` answered 200 with an empty list when the database could not be read. It answers 500. Database faults
+  are printed.
+- The frontend: a slow answer could replace the view opened after it; a failed action replaced the page, with the text
+  that was not saved; text typed while a note was being added was lost, and pressing Enter twice added it twice; a double
+  click on "delete" deleted the next note too; saving a note removed its line breaks; and going back after signing out
+  could sign out the next session.
+- Answers with a body carry `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
+
+### Changed — toolchain and libraries (2026-12-25)
+- cyrius **6.6.6 → 6.7.24**, sandhi **1.10.0 → 1.14.10**, patra **1.15.0 → 1.17.3**, libro **2.10.3 → 2.15.0**, ai-hwaccel
+  **2.4.0 → 2.6.0**. sakshi comes from the toolchain (2.7.1) instead of its own pin (2.5.5). sigil goes from 3.12.18 to
+  3.14.9 with the toolchain. The refresh itself needed no source change.
+  6.7.24 rather than 6.8 is the owner's decision; each library is at its newest release built on 6.7.
+- libro stays linked but only `src/test.cyr` uses it.
+- `build.sh` stops when `node --check` rejects the emitted frontend. `web/app.tsx` avoids `.finally()`, which the emitter
+  breaks (FINDINGS).
+- `tests/run.sh` also runs `tests/*.tcyr`, and ignores `SY_*` and `SECUREYEOMAN_*` settings of the shell it runs in.
+- `tests/concurrency_repro.sh` exits 1 when an answer is wrong. It used to exit 0 always, and never ended by itself.
+- `docs/development/state.md` and `README.md` are rewritten from measurements made this day. They had said that PKCE has
+  no implementation in the ecosystem and that majra's PostgreSQL client has neither SCRAM nor TLS; both are now untrue.
+
 ### Fixed — test harnesses can no longer test a stale server
 - **`tests/verify.py`** tracks every server it starts and reaps them on *any* exit
   (`atexit`, plus SIGTERM → normal exit), refuses to start when :8080/:8443 are already

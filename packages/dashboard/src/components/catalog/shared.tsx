@@ -54,14 +54,14 @@ export function ContentTypeSelector({
     : CONTENT_TYPES;
   if (visible.length <= 1) return null;
   return (
-    <div className="flex gap-1 p-1 bg-muted rounded-lg w-fit">
+    <div className="flex gap-1 p-1 bg-muted rounded-lg w-fit max-w-full overflow-x-auto scrollbar-hide">
       {visible.map((t) => (
         <button
           key={t.value}
           onClick={() => {
             onChange(t.value);
           }}
-          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
+          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
             value === t.value
               ? 'bg-background text-foreground shadow-xs'
               : 'text-muted-foreground hover:text-foreground'

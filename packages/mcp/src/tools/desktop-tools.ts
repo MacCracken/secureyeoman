@@ -32,7 +32,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CoreApiClient } from '../core-client.js';
 import type { McpServiceConfig } from '@secureyeoman/shared';
 import type { ToolMiddleware } from './index.js';
-import { wrapToolHandler } from './tool-utils.js';
+import { wrapToolHandler, type ToolResult } from './tool-utils.js';
 
 const NOT_EXPOSED_MSG =
   'Remote Desktop Control tools are not enabled on this server. ' +
@@ -41,26 +41,28 @@ const NOT_EXPOSED_MSG =
 
 // ── Response helpers ─────────────────────────────────────────────────────────
 
-function capabilityDisabledResponse(reason: string) {
+function capabilityDisabledResponse(reason: string): ToolResult {
   return {
     content: [
       {
-        type: 'text' as const,
+        type: 'text',
         text: JSON.stringify({ error: 'capability_disabled', reason }),
       },
     ],
+    isError: true,
   };
 }
 
-function textResponse(data: unknown) {
+function textResponse(data: unknown): ToolResult {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
+    content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
   };
 }
 
-function errorResponse(message: string) {
+function errorResponse(message: string): ToolResult {
   return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: message }) }],
+    content: [{ type: 'text', text: JSON.stringify({ error: message }) }],
+    isError: true,
   };
 }
 
@@ -80,33 +82,26 @@ async function getSecurityPolicy(
 ): Promise<{ allowDesktopControl: boolean; allowCamera: boolean; allowMultimodal: boolean }> {
   const now = Date.now();
   if (_policyCache && _policyCache.expiresAt > now) return _policyCache.data;
-  try {
-    const result = await client.get('/api/v1/security/policy');
-    const data = {
-      allowDesktopControl: (result as Record<string, unknown>)?.allowDesktopControl === true,
-      allowCamera: (result as Record<string, unknown>)?.allowCamera === true,
-      allowMultimodal: (result as Record<string, unknown>)?.allowMultimodal === true,
-    };
-    _policyCache = { data, expiresAt: now + POLICY_CACHE_TTL_MS };
-    return data;
-  } catch {
-    return { allowDesktopControl: false, allowCamera: false, allowMultimodal: false };
-  }
+  // When core does not answer, the tool fails with that reason: "disabled" would be a guess.
+  const result = await client.get<Record<string, unknown> | null>('/api/v1/security/policy');
+  const data = {
+    allowDesktopControl: result?.allowDesktopControl === true,
+    allowCamera: result?.allowCamera === true,
+    allowMultimodal: result?.allowMultimodal === true,
+  };
+  _policyCache = { data, expiresAt: now + POLICY_CACHE_TTL_MS };
+  return data;
 }
 
 async function getPersonalityCapabilities(client: CoreApiClient): Promise<string[]> {
   const now = Date.now();
   if (_capabilitiesCache && _capabilitiesCache.expiresAt > now) return _capabilitiesCache.data;
-  try {
-    const result = await client.get('/api/v1/soul/personality');
-    const personality = (result as Record<string, Record<string, unknown>>)?.personality;
-    const body = personality?.body as Record<string, unknown> | undefined;
-    const data = (body?.capabilities as string[]) ?? [];
-    _capabilitiesCache = { data, expiresAt: now + POLICY_CACHE_TTL_MS };
-    return data;
-  } catch {
-    return [];
-  }
+  const result = await client.get<{
+    personality?: { body?: { capabilities?: string[] } } | null;
+  } | null>('/api/v1/soul/personality');
+  const data = result?.personality?.body?.capabilities ?? [];
+  _capabilitiesCache = { data, expiresAt: now + POLICY_CACHE_TTL_MS };
+  return data;
 }
 
 async function hasVisionCapability(client: CoreApiClient): Promise<boolean> {
@@ -132,7 +127,7 @@ export function registerDesktopTools(
   // rather than being unregistered, so the agent understands why the tool isn't working.
   const desktopHandler = <T extends Record<string, unknown>>(
     name: string,
-    fn: (args: T) => Promise<ReturnType<typeof capabilityDisabledResponse>>
+    fn: (args: T) => Promise<ToolResult>
   ) =>
     wrapToolHandler(name, middleware, async (args: T) => {
       if (!config.exposeDesktopControl) {

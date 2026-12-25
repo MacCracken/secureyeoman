@@ -2,8 +2,20 @@
  * Model Command — View and manage AI model configuration.
  */
 
+import type { Personality } from '@secureyeoman/shared';
+import type { AvailableModel } from '../../ai/cost-calculator.js';
 import type { Command, CommandContext } from '../router.js';
-import { extractFlag, extractBoolFlag, extractCommonFlags, apiCall } from '../utils.js';
+import {
+  extractFlag,
+  extractBoolFlag,
+  extractCommonFlags,
+  apiCall,
+  apiErrorMessage,
+  authHeaders,
+  connectionError,
+  findPersonality,
+  unwrap,
+} from '../utils.js';
 import { errorToString } from '../../utils/errors.js';
 
 const USAGE = `
@@ -23,11 +35,11 @@ Actions:
   personality-fallbacks clear [--personality-id ID]                  Clear fallback list
 
 Options:
-  --url <url>              Server URL (default: http://127.0.0.1:3000)
-  --token <token>          Auth token
+  --url <url>              Server URL (default: http://127.0.0.1:18789)
+  --token <token>          Auth token (default: SECUREYEOMAN_TOKEN)
   --json                   Output raw JSON
   --provider <prov>        Filter provider (for list)
-  --personality-id <id>    Target personality ID (defaults to active)
+  --personality-id <id>    Target personality ID or name (defaults to active)
   -h, --help               Show this help
 `;
 
@@ -71,9 +83,9 @@ export const modelCommand: Command = {
         case 'default':
           return await modelDefault(ctx, baseUrl, token, jsonOutput, actionArgs);
         case 'pull':
-          return await ollamaPull(ctx, baseUrl, token, actionArgs);
+          return await ollamaPull(ctx, baseUrl, token, jsonOutput, actionArgs);
         case 'rm':
-          return await ollamaRm(ctx, baseUrl, token, actionArgs);
+          return await ollamaRm(ctx, baseUrl, token, jsonOutput, actionArgs);
         case 'personality-fallbacks':
           return await personalityFallbacks(
             ctx,
@@ -105,12 +117,12 @@ async function modelInfo(
 ): Promise<number> {
   const result = await apiCall(baseUrl, '/api/v1/model/info', { token });
   if (!result.ok) {
-    ctx.stderr.write(`Failed to get model info (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to get model info: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
   const data = result.data as {
-    current: { provider: string; model: string; maxTokens: number; temperature: number };
+    current: { provider: string; model: string; maxTokens: number; temperature: number | null };
   };
 
   if (json) {
@@ -122,7 +134,7 @@ async function modelInfo(
   ctx.stdout.write(`Provider:     ${cur.provider}\n`);
   ctx.stdout.write(`Model:        ${cur.model}\n`);
   ctx.stdout.write(`Max Tokens:   ${String(cur.maxTokens)}\n`);
-  ctx.stdout.write(`Temperature:  ${String(cur.temperature)}\n`);
+  ctx.stdout.write(`Temperature:  ${String(cur.temperature ?? 'default of the provider')}\n`);
   return 0;
 }
 
@@ -137,18 +149,11 @@ async function modelList(
 ): Promise<number> {
   const result = await apiCall(baseUrl, '/api/v1/model/info', { token });
   if (!result.ok) {
-    ctx.stderr.write(`Failed to get model info (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to get model info: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
-  const data = result.data as {
-    available: Record<
-      string,
-      { models: Record<string, { inputPricePerMToken: number; outputPricePerMToken: number }> }
-    >;
-  };
-
-  const available = data.available ?? {};
+  const { available } = result.data as { available: Record<string, AvailableModel[]> };
   const providers = filterProvider
     ? Object.fromEntries(Object.entries(available).filter(([p]) => p === filterProvider))
     : available;
@@ -158,30 +163,20 @@ async function modelList(
     return 0;
   }
 
-  for (const [provider, info] of Object.entries(providers)) {
+  if (Object.keys(providers).length === 0) {
+    const whose = filterProvider ? ` of ${filterProvider}` : '';
+    ctx.stdout.write(`No models${whose} available. Is the provider configured?\n`);
+    return 0;
+  }
+
+  // sy-core sends null for a price it does not know.
+  const price = (value: number | null, direction: string) =>
+    typeof value === 'number' ? [`$${value.toFixed(4)}/MTok ${direction}`] : [];
+  for (const [provider, models] of Object.entries(providers)) {
     ctx.stdout.write(`\n${provider}:\n`);
-    const models =
-      typeof info === 'object' && info !== null && 'models' in info
-        ? (
-            info as {
-              models: Record<
-                string,
-                { inputPricePerMToken?: number; outputPricePerMToken?: number }
-              >;
-            }
-          ).models
-        : {};
-    for (const [modelName, pricing] of Object.entries(models)) {
-      const inp =
-        typeof pricing?.inputPricePerMToken === 'number'
-          ? `$${pricing.inputPricePerMToken.toFixed(4)}/MTok in`
-          : '';
-      const out =
-        typeof pricing?.outputPricePerMToken === 'number'
-          ? `$${pricing.outputPricePerMToken.toFixed(4)}/MTok out`
-          : '';
-      const pricingStr = inp || out ? `  (${[inp, out].filter(Boolean).join(', ')})` : '';
-      ctx.stdout.write(`  ${modelName}${pricingStr}\n`);
+    for (const { model, inputPer1M, outputPer1M } of models) {
+      const prices = [...price(inputPer1M, 'in'), ...price(outputPer1M, 'out')].join(', ');
+      ctx.stdout.write(`  ${model}${prices ? `  (${prices})` : ''}\n`);
     }
   }
   return 0;
@@ -209,8 +204,7 @@ async function modelSwitch(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to switch model: ${err}\n`);
+    ctx.stderr.write(`Failed to switch model: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -256,7 +250,7 @@ async function defaultGet(
 ): Promise<number> {
   const result = await apiCall(baseUrl, '/api/v1/model/default', { token });
   if (!result.ok) {
-    ctx.stderr.write(`Failed to get model default (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to get model default: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -296,8 +290,7 @@ async function defaultSet(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to set model default: ${err}\n`);
+    ctx.stderr.write(`Failed to set model default: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -322,16 +315,11 @@ async function defaultClear(
   });
 
   if (!result.ok) {
-    ctx.stderr.write(`Failed to clear model default (HTTP ${String(result.status)})\n`);
+    ctx.stderr.write(`Failed to clear model default: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
-  if (json) {
-    ctx.stdout.write(JSON.stringify(result.data, null, 2) + '\n');
-    return 0;
-  }
-
-  ctx.stdout.write('Model default cleared\n');
+  ctx.stdout.write(json ? '{"success":true}\n' : 'Model default cleared\n');
   return 0;
 }
 
@@ -363,24 +351,19 @@ async function personalityFallbacks(
   }
 }
 
-/** Resolve the target personality: by ID when provided, otherwise the active personality. */
+/** Resolve the target personality: the given one, otherwise the active personality. */
 async function resolvePersonality(
   baseUrl: string,
   token: string | undefined,
   personalityId: string | undefined
-): Promise<{ id: string; modelFallbacks: { provider: string; model: string }[] } | null> {
-  if (personalityId) {
-    const result = await apiCall(baseUrl, `/api/v1/soul/personalities/${personalityId}`, { token });
-    if (!result.ok) return null;
-    return result.data as {
-      id: string;
-      modelFallbacks: { provider: string; model: string }[];
-    };
-  }
+): Promise<Personality> {
+  if (personalityId) return findPersonality(baseUrl, token, personalityId);
 
   const result = await apiCall(baseUrl, '/api/v1/soul/personality', { token });
-  if (!result.ok) return null;
-  return result.data as { id: string; modelFallbacks: { provider: string; model: string }[] };
+  if (!result.ok) throw new Error(`Failed to resolve personality: ${apiErrorMessage(result)}`);
+  const { personality } = result.data as { personality: Personality | null };
+  if (!personality) throw new Error('No personality is active; pass --personality-id');
+  return personality;
 }
 
 async function pfGet(
@@ -391,11 +374,6 @@ async function pfGet(
   personalityId: string | undefined
 ): Promise<number> {
   const personality = await resolvePersonality(baseUrl, token, personalityId);
-  if (!personality) {
-    ctx.stderr.write('Failed to resolve personality\n');
-    return 1;
-  }
-
   const fallbacks = personality.modelFallbacks ?? [];
 
   if (json) {
@@ -435,17 +413,17 @@ async function pfSet(
     return 1;
   }
 
+  const malformed = args.find((entry) => !/^[^/]+\/./.test(entry));
+  if (malformed) {
+    ctx.stderr.write(`Error: "${malformed}" is not <provider/model>\n`);
+    return 1;
+  }
   const modelFallbacks = args.map((entry) => {
-    const [provider, ...rest] = entry.split('/');
-    return { provider: provider ?? '', model: rest.join('/') };
+    const [provider = '', ...rest] = entry.split('/');
+    return { provider, model: rest.join('/') };
   });
 
   const personality = await resolvePersonality(baseUrl, token, personalityId);
-  if (!personality) {
-    ctx.stderr.write('Failed to resolve personality\n');
-    return 1;
-  }
-
   const result = await apiCall(baseUrl, `/api/v1/soul/personalities/${personality.id}`, {
     method: 'PUT',
     body: { modelFallbacks },
@@ -453,19 +431,13 @@ async function pfSet(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to set model fallbacks: ${err}\n`);
+    ctx.stderr.write(`Failed to set model fallbacks: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
   if (json) {
-    ctx.stdout.write(
-      JSON.stringify(
-        (result.data as Record<string, unknown>)?.modelFallbacks ?? modelFallbacks,
-        null,
-        2
-      ) + '\n'
-    );
+    const updated = unwrap<Personality>(result.data, 'personality');
+    ctx.stdout.write(JSON.stringify(updated.modelFallbacks ?? modelFallbacks, null, 2) + '\n');
     return 0;
   }
 
@@ -485,11 +457,6 @@ async function pfClear(
   personalityId: string | undefined
 ): Promise<number> {
   const personality = await resolvePersonality(baseUrl, token, personalityId);
-  if (!personality) {
-    ctx.stderr.write('Failed to resolve personality\n');
-    return 1;
-  }
-
   const result = await apiCall(baseUrl, `/api/v1/soul/personalities/${personality.id}`, {
     method: 'PUT',
     body: { modelFallbacks: [] },
@@ -497,8 +464,7 @@ async function pfClear(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.error ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to clear model fallbacks: ${err}\n`);
+    ctx.stderr.write(`Failed to clear model fallbacks: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
@@ -517,6 +483,7 @@ async function ollamaPull(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
+  json: boolean,
   args: string[]
 ): Promise<number> {
   const model = args[0];
@@ -525,25 +492,24 @@ async function ollamaPull(
     return 1;
   }
 
-  ctx.stdout.write(`Pulling ${model}...\n`);
+  const progress = json ? ctx.stderr : ctx.stdout;
+  progress.write(`Pulling ${model}...\n`);
 
-  const url = `${baseUrl}/api/v1/model/ollama/pull`;
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
+  // No timeout: a large model takes as long as it takes.
+  const response = await fetch(`${baseUrl}/api/v1/model/ollama/pull`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders(token) },
+    body: JSON.stringify({ model }),
+  }).catch((err: unknown) => {
+    throw connectionError(baseUrl, err);
+  });
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ model }),
-      signal: AbortSignal.timeout(30_000),
-    });
-  } catch (err) {
-    ctx.stderr.write(`Connection failed: ${errorToString(err)}\n`);
+  if (!response.ok) {
+    const data: unknown = await response.json().catch(() => undefined);
+    const reason = apiErrorMessage({ status: response.status, data });
+    ctx.stderr.write(`Failed to pull ${model}: ${reason}\n`);
     return 1;
   }
-
   if (!response.body) {
     ctx.stderr.write('No response body\n');
     return 1;
@@ -552,9 +518,10 @@ async function ollamaPull(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let pulled = false;
 
   try {
-    while (true) {
+    while (!pulled) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -562,32 +529,26 @@ async function ollamaPull(
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
-        const trimmed = line.replace(/^data: /, '').trim();
-        if (!trimmed) continue;
-        try {
-          const parsed = JSON.parse(trimmed) as {
-            status?: string;
-            completed?: number;
-            total?: number;
-            error?: string;
-          };
-          if (parsed.error) {
-            ctx.stderr.write(`Error: ${parsed.error}\n`);
-            return 1;
-          }
-          if (parsed.status === 'done') {
-            ctx.stdout.write(`✓ ${model} pulled successfully\n`);
-            return 0;
-          }
-          if (parsed.total && parsed.completed !== undefined) {
-            const pct = Math.round((parsed.completed / parsed.total) * 100);
-            const bar = '='.repeat(Math.floor(pct / 5)).padEnd(20);
-            ctx.stdout.write(`\r[${bar}] ${String(pct)}% ${parsed.status ?? ''}`);
-          } else if (parsed.status) {
-            ctx.stdout.write(`  ${parsed.status}\n`);
-          }
-        } catch {
-          // ignore parse errors
+        if (!line.startsWith('data: ')) continue;
+        const event = JSON.parse(line.slice('data: '.length)) as {
+          status?: string;
+          completed?: number;
+          total?: number;
+          error?: string;
+        };
+        if (event.error) {
+          ctx.stderr.write(`Error: ${event.error}\n`);
+          return 1;
+        }
+        // "success" is the last word of Ollama, to which the gateway adds "done".
+        if (event.status === 'done' || event.status === 'success') {
+          pulled = true;
+        } else if (event.total && event.completed !== undefined) {
+          const pct = Math.round((event.completed / event.total) * 100);
+          const bar = '='.repeat(Math.floor(pct / 5)).padEnd(20);
+          progress.write(`\r[${bar}] ${String(pct)}% ${event.status ?? ''}`);
+        } else if (event.status) {
+          progress.write(`  ${event.status}\n`);
         }
       }
     }
@@ -595,7 +556,13 @@ async function ollamaPull(
     reader.releaseLock();
   }
 
-  ctx.stdout.write(`✓ ${model} pulled successfully\n`);
+  if (!pulled) {
+    ctx.stderr.write(`\nThe connection ended before ${model} was pulled\n`);
+    return 1;
+  }
+  ctx.stdout.write(
+    json ? JSON.stringify({ success: true, model }) + '\n' : `\n✓ ${model} pulled successfully\n`
+  );
   return 0;
 }
 
@@ -605,6 +572,7 @@ async function ollamaRm(
   ctx: CommandContext,
   baseUrl: string,
   token: string | undefined,
+  json: boolean,
   args: string[]
 ): Promise<number> {
   const model = args[0];
@@ -620,11 +588,10 @@ async function ollamaRm(
   });
 
   if (!result.ok) {
-    const err = (result.data as Record<string, string>)?.message ?? `HTTP ${String(result.status)}`;
-    ctx.stderr.write(`Failed to remove model: ${err}\n`);
+    ctx.stderr.write(`Failed to remove model: ${apiErrorMessage(result)}\n`);
     return 1;
   }
 
-  ctx.stdout.write(`✓ ${model} removed\n`);
+  ctx.stdout.write(json ? JSON.stringify({ success: true, model }) + '\n' : `✓ ${model} removed\n`);
   return 0;
 }

@@ -15,6 +15,7 @@ import {
   ReferenceLine,
   ResponsiveContainer,
 } from 'recharts';
+import { seriesOrder } from '../../utils/chart-order';
 
 export interface WaterfallItem {
   label: string;
@@ -69,7 +70,8 @@ export function WaterfallChart({ items, height = 350 }: WaterfallChartProps) {
         <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
         <XAxis dataKey="label" tick={{ fontSize: 10 }} />
         <YAxis tick={{ fontSize: 10 }} />
-        <ReferenceLine y={0} stroke="hsl(var(--muted-foreground))" strokeWidth={0.5} />
+        {/* zIndex 0 keeps the zero line behind the bars; Recharts 3 draws it in front by default */}
+        <ReferenceLine y={0} stroke="hsl(var(--muted-foreground))" strokeWidth={0.5} zIndex={0} />
         <Tooltip
           contentStyle={{
             backgroundColor: 'hsl(var(--card))',
@@ -77,9 +79,10 @@ export function WaterfallChart({ items, height = 350 }: WaterfallChartProps) {
             borderRadius: '6px',
             fontSize: '12px',
           }}
-          formatter={(value: number, name: string) => {
+          itemSorter={seriesOrder(['invisible', 'delta'])}
+          formatter={(value, name) => {
             if (name === 'invisible') return [null, null];
-            return [value.toLocaleString(), 'Value'];
+            return [Number(value).toLocaleString(), 'Value'];
           }}
         />
         {/* Invisible base bar */}

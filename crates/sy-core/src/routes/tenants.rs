@@ -1,249 +1,185 @@
-//! Tenant routes — multi-tenant administration.
+//! Tenant routes — the registry of tenants, for administrators (TS
+//! `tenant-routes.ts`).
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 
+use crate::auth::middleware::AuthContext;
+use crate::db::audit::NewAuditEntry;
 use crate::db::tenants;
+use crate::routes::Page;
+use crate::routes::respond::{bad_request, db_unavailable, internal_error, not_found};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/admin/tenants", get(list_tenants))
-        .route("/api/v1/admin/tenants", post(create_tenant))
-        .route("/api/v1/admin/tenants/{id}", get(get_tenant))
-        .route("/api/v1/admin/tenants/{id}", put(update_tenant))
-        .route("/api/v1/admin/tenants/{id}", delete(delete_tenant))
-        .route("/api/v1/admin/tenants/{id}/quotas", get(get_tenant_quotas))
-        .route("/api/v1/admin/tenants/{id}/usage", get(get_tenant_usage))
         .route(
-            "/api/v1/admin/tenants/{id}/usage/reset",
-            post(reset_tenant_usage),
+            "/api/v1/admin/tenants",
+            get(list_tenants).post(create_tenant),
         )
         .route(
-            "/api/v1/admin/tenants/{id}/usage/tokens",
-            get(get_tenant_token_usage),
+            "/api/v1/admin/tenants/{id}",
+            get(get_tenant).put(update_tenant).delete(delete_tenant),
         )
 }
 
-async fn list_tenants(State(state): State<AppState>) -> impl IntoResponse {
+/// The tenant that everything belongs to until there are others.
+const DEFAULT_TENANT: &str = "default";
+const DEFAULT_PLAN: &str = "free";
+const MAX_SLUG_BYTES: usize = 63;
+
+fn is_slug(slug: &str) -> bool {
+    (1..=MAX_SLUG_BYTES).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+}
+
+/// GET /api/v1/admin/tenants — `{ tenants, total, limit, offset }`, oldest
+/// first.
+async fn list_tenants(State(state): State<AppState>, Query(page): Query<Page>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match tenants::list_tenants(pool).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    let (limit, offset) = (page.limit(50), page.offset());
+    match tenants::list_tenants(pool, limit, offset).await {
+        Ok((tenants, total)) => Json(serde_json::json!({
+            "tenants": tenants,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }))
+        .into_response(),
+        Err(e) => internal_error(e),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct CreateTenantRequest {
     name: String,
+    slug: String,
+    plan: Option<String>,
 }
 
+/// POST /api/v1/admin/tenants — 201 `{ tenant }`.
 async fn create_tenant(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Json(body): Json<CreateTenantRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() || body.slug.is_empty() {
+        return bad_request("name and slug are required");
+    }
+    if !is_slug(&body.slug) {
+        return bad_request(
+            "Invalid slug: must be lowercase alphanumeric and hyphens, no leading/trailing hyphens",
+        );
+    }
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    let id = uuid::Uuid::now_v7().to_string();
-    match tenants::create_tenant(pool, &id, &body.name).await {
-        Ok(row) => (
-            StatusCode::CREATED,
-            Json(serde_json::to_value(row).unwrap()),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    let plan = body.plan.as_deref().unwrap_or(DEFAULT_PLAN);
+    match tenants::create_tenant(pool, name, &body.slug, plan).await {
+        Ok(tenant) => {
+            state.audit_event(
+                NewAuditEntry::new(
+                    "tenant_created",
+                    "info",
+                    &format!("Tenant created: {}", tenant.slug),
+                )
+                .user(&auth.user_id)
+                .metadata(serde_json::json!({ "tenantId": tenant.id, "slug": tenant.slug })),
+            );
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "tenant": tenant })),
+            )
+                .into_response()
+        }
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            bad_request(format!("Slug already exists: {}", body.slug))
+        }
+        Err(e) => internal_error(e),
     }
 }
 
-async fn get_tenant(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+/// GET /api/v1/admin/tenants/{id} — `{ tenant }`.
+async fn get_tenant(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
     match tenants::get_tenant(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Tenant not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(Some(tenant)) => Json(serde_json::json!({ "tenant": tenant })).into_response(),
+        Ok(None) => not_found("Tenant"),
+        Err(e) => internal_error(e),
     }
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct UpdateTenantRequest {
-    name: String,
-    #[serde(default = "default_enabled")]
-    enabled: bool,
+    name: Option<String>,
+    plan: Option<String>,
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-fn default_enabled() -> bool {
-    true
-}
-
+/// PUT /api/v1/admin/tenants/{id} — `{ tenant }`; what is left out stays.
 async fn update_tenant(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<UpdateTenantRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    let name = body.name.as_deref().map(str::trim);
+    if name == Some("") {
+        return bad_request("name must not be empty");
+    }
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
+        return db_unavailable();
     };
-    match tenants::update_tenant(pool, &id, &body.name, body.enabled).await {
-        Ok(true) => Json(serde_json::json!({"id": id, "name": body.name, "enabled": body.enabled}))
-            .into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Tenant not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+    match tenants::update_tenant(
+        pool,
+        &id,
+        name,
+        body.plan.as_deref(),
+        body.metadata.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(tenant)) => Json(serde_json::json!({ "tenant": tenant })).into_response(),
+        Ok(None) => not_found("Tenant"),
+        Err(e) => internal_error(e),
     }
 }
 
-async fn get_tenant_quotas(
+/// DELETE /api/v1/admin/tenants/{id} — 204; never the default tenant.
+async fn delete_tenant(
     State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match tenants::get_tenant_quotas(pool, &id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+) -> Response {
+    if id == DEFAULT_TENANT {
+        return bad_request("Cannot delete the default tenant");
     }
-}
-
-async fn get_tenant_usage(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
     let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match tenants::get_tenant_usage(pool, &id).await {
-        Ok(Some(row)) => Json(serde_json::to_value(row).unwrap()).into_response(),
-        Ok(None) => {
-            Json(serde_json::json!({"tenantId": id, "tokens": 0, "requests": 0})).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn reset_tenant_usage(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match tenants::reset_tenant_usage(pool, &id).await {
-        Ok(_) => Json(serde_json::json!({"tenantId": id, "reset": true})).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_tenant_token_usage(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "Database not available"})),
-        )
-            .into_response();
-    };
-    match tenants::get_tenant_token_usage(pool, &id).await {
-        Ok(rows) => Json(serde_json::to_value(rows).unwrap()).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn delete_tenant(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
-    let Some(pool) = state.db() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return db_unavailable();
     };
     match tenants::delete_tenant(pool, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "Tenant not found"})),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Ok(true) => {
+            state.audit_event(
+                NewAuditEntry::new("tenant_deleted", "warn", &format!("Tenant deleted: {id}"))
+                    .user(&auth.user_id)
+                    .metadata(serde_json::json!({ "tenantId": id })),
+            );
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => not_found("Tenant"),
+        Err(e) => internal_error(e),
     }
 }

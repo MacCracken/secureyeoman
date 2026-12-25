@@ -1260,7 +1260,7 @@ export class SraManager {
               },
             },
           };
-          alertMgr.evaluate(snapshot as any).catch((e: unknown) => {
+          alertMgr.evaluate(snapshot).catch((e: unknown) => {
             this.logger.debug({ error: String(e) }, 'SRA alert evaluation failed');
           });
         }
