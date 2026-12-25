@@ -1,7 +1,8 @@
 import { useLayoutEffect, useState } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { ExcalidrawWidget } from './ExcalidrawWidget';
+import { useTheme, type ThemeId } from '../../../hooks/useTheme';
 
 // ── Mocks ────────────────────────────────────────────────────────────
 
@@ -26,7 +27,7 @@ vi.mock('@excalidraw/excalidraw', () => ({
       onChange(elements, {});
     });
     return (
-      <div data-testid="excalidraw-editor">
+      <div data-testid="excalidraw-editor" data-theme={String(props.theme)}>
         <span data-testid="drawn">{elements.map((e) => e.id).join(' ')}</span>
         <button
           onClick={() => {
@@ -101,6 +102,30 @@ describe('ExcalidrawWidget', () => {
     render(<ExcalidrawWidget />);
     await screen.findByTestId('excalidraw-editor');
     expect(loaded.assetPath).toBe('/excalidraw/');
+  });
+
+  it('follows theme switches while the canvas is open', async () => {
+    let switchTheme: (theme: ThemeId) => void = () => {};
+    function ThemeSwitcher() {
+      switchTheme = useTheme().setTheme;
+      return null;
+    }
+    render(
+      <>
+        <ThemeSwitcher />
+        <ExcalidrawWidget />
+      </>
+    );
+    const editor = await screen.findByTestId('excalidraw-editor');
+
+    act(() => {
+      switchTheme('github-light');
+    });
+    expect(editor).toHaveAttribute('data-theme', 'light');
+    act(() => {
+      switchTheme('nord');
+    });
+    expect(editor).toHaveAttribute('data-theme', 'dark');
   });
 
   it('toggles between Draw, JSON, and SVG modes', async () => {

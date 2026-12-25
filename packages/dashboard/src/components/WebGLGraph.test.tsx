@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, act } from '@testing-library/react';
 import { WebGLGraph } from './WebGLGraph';
+import { useTheme, type ThemeId } from '../hooks/useTheme';
 // Imported after vi.mock hoisting — these resolve to the mocked versions
 import _forceAtlas2 from 'graphology-layout-forceatlas2';
 import _dagre from '@dagrejs/dagre';
@@ -13,6 +14,7 @@ const mockLoadGraph = vi.fn();
 const mockRegisterEvents = vi.fn((handlers: Record<string, (args: unknown) => void>) => {
   capturedRegisterHandlers = handlers;
 });
+const mockSigma = { setStyles: vi.fn() };
 
 vi.mock('@react-sigma/core', () => ({
   SigmaContainer: ({
@@ -28,7 +30,7 @@ vi.mock('@react-sigma/core', () => ({
   ),
   useLoadGraph: () => mockLoadGraph,
   useRegisterEvents: () => mockRegisterEvents,
-  useSigma: vi.fn(() => ({ getCamera: vi.fn(), refresh: vi.fn() })),
+  useSigma: () => mockSigma,
 }));
 
 vi.mock('@react-sigma/core/lib/style.css', () => ({}));
@@ -270,5 +272,59 @@ describe('WebGLGraph', () => {
     await screen.findByTestId('sigma-container');
     expect(setNodeAttributeSpy).toHaveBeenCalledWith(expect.any(String), 'x', 100);
     expect(setNodeAttributeSpy).toHaveBeenCalledWith(expect.any(String), 'y', 200);
+  });
+});
+
+describe('WebGLGraph theming', () => {
+  let switchTheme: (theme: ThemeId) => void = () => {};
+  function ThemeSwitcher() {
+    switchTheme = useTheme().setTheme;
+    return null;
+  }
+
+  const labelColor = () => mockSigma.setStyles.mock.lastCall![0].nodes[1].labelColor;
+
+  beforeEach(() => {
+    mockSigma.setStyles.mockClear();
+    mockWebGLSupport(true);
+  });
+
+  afterEach(() => {
+    document.documentElement.style.removeProperty('--foreground');
+    vi.restoreAllMocks();
+  });
+
+  it('draws labels in the theme foreground on a transparent canvas', async () => {
+    document.documentElement.style.setProperty('--foreground', '210 40% 98%');
+    render(<WebGLGraph nodes={sampleNodes} edges={sampleEdges} />);
+    const container = await screen.findByTestId('sigma-container');
+
+    expect(container.style.backgroundColor).toBe('transparent');
+    // As rgb(), because Sigma draws hsl() black. The box behind a hovered label is white in every
+    // theme, so that label stays black.
+    expect(labelColor()).toEqual({
+      whenState: 'isHovered',
+      then: '#000',
+      else: 'rgb(248, 250, 252)',
+    });
+  });
+
+  it('reads the foreground again when the theme switches', async () => {
+    render(
+      <>
+        <ThemeSwitcher />
+        <WebGLGraph nodes={sampleNodes} edges={sampleEdges} />
+      </>
+    );
+    await screen.findByTestId('sigma-container');
+    act(() => {
+      switchTheme('dark');
+    });
+
+    document.documentElement.style.setProperty('--foreground', '215 14% 17%');
+    act(() => {
+      switchTheme('github-light');
+    });
+    expect(labelColor()).toMatchObject({ else: 'rgb(37, 42, 49)' });
   });
 });

@@ -36,7 +36,7 @@ interface Props {
 export function EditorWidget({ filePath: initialPath, onConfigChange }: Props) {
   const [filePath, setFilePath] = useState(initialPath ?? '');
   const [isDirty, setIsDirty] = useState(false);
-  const { theme } = useTheme();
+  const { isDark } = useTheme();
 
   const handlePathChange = useCallback(
     (path: string) => {
@@ -64,7 +64,7 @@ export function EditorWidget({ filePath: initialPath, onConfigChange }: Props) {
         <CodeEditor
           height="100%"
           language={detectLang(filePath)}
-          theme={theme === 'dark' ? 'vs-dark' : 'light'}
+          theme={isDark ? 'vs-dark' : 'vs'}
           onChange={() => {
             setIsDirty(true);
           }}

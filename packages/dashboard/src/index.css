@@ -4,7 +4,11 @@
 @source '../index.html';
 @source '../src/**/*.{js,ts,jsx,tsx}';
 
-/* `dark:` follows the theme that is chosen here, not the preference of the operating system. */
+/*
+  `dark:` follows the app theme, not the OS: applyTheme() (hooks/useTheme.ts) sets the `dark`
+  class on <html> for every dark theme, named and custom ones included. Tailwind 4's default
+  is the prefers-color-scheme media query.
+*/
 @custom-variant dark (&:where(.dark, .dark *));
 
 /*
@@ -1170,4 +1174,27 @@ html[data-theme="nightowl"] {
       min-width: 44px;
     }
   }
+}
+
+/*
+  React Flow's stylesheet, which the graph components import unlayered, paints the controls and
+  the minimap white. Unlayered rules beat every layer in this file, so these overrides stay
+  unlayered, scoped under .react-flow to win, and follow the theme.
+*/
+.react-flow .react-flow__controls-button {
+  background: hsl(var(--card));
+  border-bottom-color: hsl(var(--border));
+  color: hsl(var(--card-foreground));
+}
+
+.react-flow .react-flow__controls-button:hover {
+  background: hsl(var(--muted));
+}
+
+.react-flow .react-flow__controls-button svg {
+  fill: currentColor;
+}
+
+.react-flow .react-flow__minimap {
+  background-color: hsl(var(--card));
 }
