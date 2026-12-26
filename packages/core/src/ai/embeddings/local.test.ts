@@ -311,7 +311,7 @@ describe('LocalEmbeddingProvider.ensureProcess()', () => {
     (provider as any).responseQueue.push({ resolve: vi.fn(), reject: pendingReject });
 
     // Simulate process exit
-    proc.emit('exit', 1);
+    proc.emit('close', 1);
 
     expect(pendingReject).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.stringContaining('exited with code 1') })

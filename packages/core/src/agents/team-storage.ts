@@ -81,8 +81,10 @@ function runFromRow(row: TeamRunRow): TeamRun {
 
 // ─── Builtin team definitions ────────────────────────────────────────
 
-const BUILTIN_TEAMS: Omit<TeamDefinition, 'id' | 'createdAt' | 'updatedAt'>[] = [
+/** The ids are those of the migration 004_sy_core.sql, which adds these teams too. */
+const BUILTIN_TEAMS: Omit<TeamDefinition, 'createdAt' | 'updatedAt'>[] = [
   {
+    id: 'builtin-full-stack',
     name: 'Full-Stack Development Crew',
     description:
       'A full-stack crew with research, coding, review, and specification roles. The coordinator assigns the right member based on task type.',
@@ -112,6 +114,7 @@ const BUILTIN_TEAMS: Omit<TeamDefinition, 'id' | 'createdAt' | 'updatedAt'>[] = 
     isBuiltin: true,
   },
   {
+    id: 'builtin-research',
     name: 'Research Team',
     description:
       'A compact research team with a researcher and analyst. Best for information gathering and analysis tasks.',
@@ -131,6 +134,7 @@ const BUILTIN_TEAMS: Omit<TeamDefinition, 'id' | 'createdAt' | 'updatedAt'>[] = 
     isBuiltin: true,
   },
   {
+    id: 'builtin-security-audit',
     name: 'Security Audit Team',
     description: 'A security-focused team for code audits and vulnerability assessments.',
     members: [
@@ -240,7 +244,6 @@ export class TeamStorage extends PgBaseStorage {
           [def.name]
         );
         if (existing) continue;
-        const id = uuidv7();
         const now = Date.now();
         await this.execute(
           `INSERT INTO agents.teams
@@ -248,7 +251,7 @@ export class TeamStorage extends PgBaseStorage {
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
            ON CONFLICT (id) DO NOTHING`,
           [
-            id,
+            def.id,
             def.name,
             def.description ?? null,
             JSON.stringify(def.members),

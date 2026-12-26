@@ -12,11 +12,20 @@ afterAll(() => {
   rmSync(home, { recursive: true, force: true });
 });
 
-/** Runs the entry point as a program of its own. */
+/**
+ * Runs the entry point as a program of its own, with the sources of the shared
+ * package: its dist/ is missing in a fresh checkout.
+ */
 function cli(args: string[], closeOutput = false) {
   const child = spawn(
     process.execPath,
-    ['--import', import.meta.resolve('tsx'), join(import.meta.dirname, 'cli.ts'), ...args],
+    [
+      '--conditions=source',
+      '--import',
+      import.meta.resolve('tsx'),
+      join(import.meta.dirname, 'cli.ts'),
+      ...args,
+    ],
     {
       cwd: home,
       env: { PATH: process.env.PATH, HOME: home, SECUREYEOMAN_PORT: '4001' },
@@ -46,9 +55,9 @@ describe('cli', () => {
 
   it('reads .env from the current directory, and lets the environment win', async () => {
     writeFileSync(join(home, '.env'), 'SECUREYEOMAN_PORT=4002\nSECUREYEOMAN_HOST=0.0.0.0\n');
-    const { code, out } = await cli(['config', '--json']);
-    expect(code).toBe(0);
-    expect(JSON.parse(out).gateway).toEqual({ host: '0.0.0.0', port: 4001 });
+    const result = await cli(['config', '--json']);
+    expect(result).toMatchObject({ code: 0, err: '' });
+    expect(JSON.parse(result.out).gateway).toEqual({ host: '0.0.0.0', port: 4001 });
   });
 
   // Vitest gives every module a "require", so sbom.test.ts would not notice one.

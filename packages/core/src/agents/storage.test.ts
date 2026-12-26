@@ -75,10 +75,17 @@ describe('SubAgentStorage', () => {
   });
 
   describe('seedBuiltinProfiles', () => {
-    it('inserts each builtin profile via upsert', async () => {
+    const statements = () => mockQuery.mock.calls.map(([sql]) => String(sql).trim().split(' ')[0]);
+
+    it('inserts each of the 9 builtin profiles that is missing', async () => {
       await storage.seedBuiltinProfiles();
-      // 9 builtin profiles
-      expect(mockQuery).toHaveBeenCalledTimes(9);
+      expect(statements()).toEqual(Array(9).fill(['UPDATE', 'INSERT']).flat());
+    });
+
+    it('updates those that exist', async () => {
+      mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
+      await storage.seedBuiltinProfiles();
+      expect(statements()).toEqual(Array(9).fill('UPDATE'));
     });
   });
 

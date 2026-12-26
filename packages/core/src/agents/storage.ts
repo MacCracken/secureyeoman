@@ -169,25 +169,29 @@ export class SubAgentStorage extends PgBaseStorage {
 
   async seedBuiltinProfiles(): Promise<void> {
     for (const profile of BUILTIN_PROFILES) {
-      await this.query(
-        `INSERT INTO agents.profiles (id, name, description, system_prompt, max_token_budget, allowed_tools, default_model, is_builtin)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, true)
-         ON CONFLICT (id) DO UPDATE SET
-           description = EXCLUDED.description,
-           system_prompt = EXCLUDED.system_prompt,
-           max_token_budget = EXCLUDED.max_token_budget,
-           allowed_tools = EXCLUDED.allowed_tools,
-           default_model = EXCLUDED.default_model,
-           updated_at = now()`,
-        [
-          profile.id,
-          profile.name,
-          profile.description,
-          profile.systemPrompt,
-          profile.maxTokenBudget,
-          JSON.stringify(profile.allowedTools),
-          profile.defaultModel,
-        ]
+      const values = [
+        profile.id,
+        profile.description,
+        profile.systemPrompt,
+        profile.maxTokenBudget,
+        JSON.stringify(profile.allowedTools),
+        profile.defaultModel,
+      ];
+      const updated = await this.execute(
+        `UPDATE agents.profiles
+         SET description = $2, system_prompt = $3, max_token_budget = $4,
+             allowed_tools = $5::jsonb, default_model = $6, updated_at = now()
+         WHERE id = $1`,
+        values
+      );
+      if (updated) continue;
+      // The name is unique too: another gateway that starts now may have added the profile,
+      // or somebody has one of that name. ON CONFLICT (id) would fail on the name.
+      await this.execute(
+        `INSERT INTO agents.profiles (id, description, system_prompt, max_token_budget, allowed_tools, default_model, name, is_builtin)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, true)
+         ON CONFLICT DO NOTHING`,
+        [...values, profile.name]
       );
     }
   }

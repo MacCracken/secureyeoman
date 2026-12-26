@@ -123,25 +123,28 @@ export class SwarmStorage extends PgBaseStorage {
   async seedBuiltinTemplates(): Promise<void> {
     const now = Date.now();
     for (const tmpl of BUILTIN_SWARM_TEMPLATES) {
-      await this.query(
+      const values = [
+        tmpl.id,
+        tmpl.description,
+        tmpl.strategy,
+        JSON.stringify(tmpl.roles),
+        tmpl.coordinatorProfile,
+      ];
+      const updated = await this.execute(
+        `UPDATE agents.swarm_templates
+         SET description = $2, strategy = $3, roles = $4::jsonb, coordinator_profile = $5
+         WHERE id = $1`,
+        values
+      );
+      if (updated) continue;
+      // The name is unique too, and somebody may have a template of that name:
+      // ON CONFLICT (id) would fail on it
+      await this.execute(
         `INSERT INTO agents.swarm_templates
-           (id, name, description, strategy, roles, coordinator_profile, is_builtin, created_at)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, true, $7)
-         ON CONFLICT (id) DO UPDATE SET
-           name                = EXCLUDED.name,
-           description         = EXCLUDED.description,
-           strategy            = EXCLUDED.strategy,
-           roles               = EXCLUDED.roles,
-           coordinator_profile = EXCLUDED.coordinator_profile`,
-        [
-          tmpl.id,
-          tmpl.name,
-          tmpl.description,
-          tmpl.strategy,
-          JSON.stringify(tmpl.roles),
-          tmpl.coordinatorProfile,
-          now,
-        ]
+           (id, description, strategy, roles, coordinator_profile, name, is_builtin, created_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5, $6, true, $7)
+         ON CONFLICT DO NOTHING`,
+        [...values, tmpl.name, now]
       );
     }
   }

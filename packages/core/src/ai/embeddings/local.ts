@@ -123,7 +123,7 @@ export class LocalEmbeddingProvider extends BaseEmbeddingProvider {
       this.logger?.debug({ message: data.toString().trim() }, 'Local embedding process stderr');
     });
 
-    // Writing to a process that has ended is an error of the pipe; 'exit' says more
+    // Writing to a process that has ended is an error of the pipe; 'close' says more
     child.stdin.on('error', () => {});
 
     const ended = new Promise<never>((_, reject) => {
@@ -133,7 +133,8 @@ export class LocalEmbeddingProvider extends BaseEmbeddingProvider {
         // After close() the requests may be those of the next process
         if (this.process === child) this.forgetProcess(err);
       };
-      child.on('exit', (code) => {
+      // Not 'exit', which can come before the last of stderr and stdout is read
+      child.on('close', (code) => {
         this.logger?.warn({ code }, 'Local embedding process exited');
         end(`Embedding process exited with code ${code}: ${this.lastWords}`);
       });

@@ -283,10 +283,12 @@ describe('HTTP method enforcement', () => {
     expect([404, 405]).toContain(res.status);
   });
 
+  // Only the POST is public. Without a login, the GET is refused like any unknown API route.
   it('rejects GET on login endpoint', async () => {
-    const res = await fetch(`${server.baseUrl}/api/v1/auth/login`, {
-      method: 'GET',
-    });
+    const url = `${server.baseUrl}/api/v1/auth/login`;
+    expect((await fetch(url)).status).toBe(401);
+    const { accessToken } = await login(server.baseUrl);
+    const res = await fetch(url, { headers: { authorization: `Bearer ${accessToken}` } });
     expect([404, 405]).toContain(res.status);
   });
 });

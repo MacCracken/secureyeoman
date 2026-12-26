@@ -63,9 +63,18 @@ describe('SwarmStorage', () => {
   });
 
   describe('seedBuiltinTemplates', () => {
-    it('upserts all builtin templates (5)', async () => {
+    const statements = () => mockQuery.mock.calls.map(([sql]) => String(sql).trim().split(' ')[0]);
+
+    it('inserts each of the 5 builtin templates that is missing', async () => {
+      mockQuery.mockResolvedValue({ rows: [], rowCount: 0 });
       await storage.seedBuiltinTemplates();
-      expect(mockQuery).toHaveBeenCalledTimes(5);
+      expect(statements()).toEqual(Array(5).fill(['UPDATE', 'INSERT']).flat());
+    });
+
+    it('updates those that exist', async () => {
+      mockQuery.mockResolvedValue({ rows: [], rowCount: 1 });
+      await storage.seedBuiltinTemplates();
+      expect(statements()).toEqual(Array(5).fill('UPDATE'));
     });
   });
 

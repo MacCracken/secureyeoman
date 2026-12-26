@@ -226,6 +226,59 @@ async function stepsOf(workflows: Workflows, runId: string) {
   return Object.fromEntries(stepRuns!.map(({ stepId, status }) => [stepId, status]));
 }
 
+describe('the built-in profiles', () => {
+  const prompt = async (name: string) =>
+    (await getPool().query('SELECT system_prompt FROM agents.profiles WHERE name = $1', [name]))
+      .rows;
+
+  it('leave a profile of the same name alone, and the gateway starts with workflows', async () => {
+    await getPool().query(
+      `INSERT INTO agents.profiles (id, name, system_prompt) VALUES ('mine', 'coder', 'Mine.')`
+    );
+    expect((await gateway()).workflows).not.toBeNull();
+    expect(await prompt('coder')).toEqual([{ system_prompt: 'Mine.' }]);
+    expect(await prompt('vision-analyst')).toHaveLength(1);
+  });
+
+  it('are added once when gateways start together, and updated at the next start', async () => {
+    const together = await Promise.all(Array.from({ length: 4 }, () => gateway()));
+    expect(together.map(({ workflows }) => workflows)).not.toContain(null);
+
+    await getPool().query(`UPDATE agents.profiles SET system_prompt = 'Old' WHERE is_builtin`);
+    await gateway();
+    const [coder, ...more] = await prompt('coder');
+    expect(more).toEqual([]);
+    expect(coder.system_prompt).not.toBe('Old');
+  });
+});
+
+describe('the built-in teams and swarm templates', () => {
+  const rows = async (sql: string) => (await getPool().query(sql)).rows;
+
+  it('are added once when gateways start together, the teams as the migration does', async () => {
+    await Promise.all(Array.from({ length: 4 }, () => gateway()));
+    expect(await rows('SELECT id FROM agents.teams ORDER BY id')).toEqual([
+      { id: 'builtin-full-stack' },
+      { id: 'builtin-research' },
+      { id: 'builtin-security-audit' },
+    ]);
+    expect(await rows('SELECT id FROM agents.swarm_templates')).toHaveLength(5);
+  });
+
+  it('leave a swarm template of the same name alone, and the others are added', async () => {
+    await getPool().query(
+      `INSERT INTO agents.swarm_templates (id, name, description, strategy)
+       VALUES ('mine', 'research-and-code', 'Mine.', 'parallel')`
+    );
+    await gateway();
+    const templates = await rows('SELECT id, name, description FROM agents.swarm_templates');
+    expect(templates).toHaveLength(5);
+    expect(templates.filter(({ name }) => name === 'research-and-code')).toEqual([
+      { id: 'mine', name: 'research-and-code', description: 'Mine.' },
+    ]);
+  });
+});
+
 describe('the built-in workflows', () => {
   it.each([
     ['PASS', 'notify-pass', 'notify-fail', 'passed'],
